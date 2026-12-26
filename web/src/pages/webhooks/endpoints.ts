@@ -1,10 +1,11 @@
 // Webhook 端点模型与配置读写：daemon 配置键 `webhook.endpoints`（JSON 数组字符串），
 // 与 `engine::webhook::EndpointSpec` 同 wire 形状（camelCase）。
 
-import type { TFunction } from '../../i18n'
+import type { TFunction } from '../../i18n/types'
 import { createConfigListPatcher } from '../../lib/configList'
-import { errorMessage } from '../../lib/rpc'
-import type { WebhookDeliveryDto, WebhookTestResponse } from '../../lib/rpc'
+import type { ConfigListDeps } from '../../lib/configList'
+import { errorMessage } from '../../lib/rpc/error'
+import type { WebhookDeliveryDto, WebhookTestResponse } from '../../lib/rpc/protocol'
 
 export const ENDPOINTS_KEY = 'webhook.endpoints'
 
@@ -81,24 +82,25 @@ export function parseEndpoints(raw: string | undefined): EndpointSpec[] {
   }
 }
 
-/** 读-改-写端点列表（串行化 + 冲突重试见 `createConfigListPatcher`）。 */
-export const patchEndpoints = createConfigListPatcher(ENDPOINTS_KEY, parseEndpoints, (list) => JSON.stringify(list))
-
-/** 新增或按 id 覆盖。 */
-export const upsertEndpoint = (draft: EndpointSpec) =>
-  patchEndpoints((list) => {
-    const index = list.findIndex((entry) => entry.id === draft.id)
-    if (index < 0) return [...list, draft]
-    return list.map((entry, i) => (i === index ? draft : entry))
-  })
-
-export const setEndpointEnabled = (id: string, enabled: boolean) =>
-  patchEndpoints((list) => {
-    if (!list.some((entry) => entry.id === id)) return null
-    return list.map((entry) => (entry.id === id ? { ...entry, enabled } : entry))
-  })
-
-export const removeEndpoint = (id: string) => patchEndpoints((list) => list.filter((entry) => entry.id !== id))
+/** 端点列表写入器（串行化 + 冲突重试见 `createConfigListPatcher`）；一个宿主只创建一个。 */
+export function createEndpointsWriter(deps: ConfigListDeps) {
+  const patch = createConfigListPatcher(deps, ENDPOINTS_KEY, parseEndpoints, (list) => JSON.stringify(list))
+  return {
+    /** 新增或按 id 覆盖。 */
+    upsertEndpoint: (draft: EndpointSpec) =>
+      patch((list) => {
+        const index = list.findIndex((entry) => entry.id === draft.id)
+        if (index < 0) return [...list, draft]
+        return list.map((entry, i) => (i === index ? draft : entry))
+      }),
+    setEndpointEnabled: (id: string, enabled: boolean) =>
+      patch((list) => {
+        if (!list.some((entry) => entry.id === id)) return null
+        return list.map((entry) => (entry.id === id ? { ...entry, enabled } : entry))
+      }),
+    removeEndpoint: (id: string) => patch((list) => list.filter((entry) => entry.id !== id)),
+  }
+}
 
 /** 端点的最近一次投递（按时间戳最大）。 */
 export function latestDelivery(deliveries: readonly WebhookDeliveryDto[], endpointId: string): WebhookDeliveryDto | undefined {

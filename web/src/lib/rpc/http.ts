@@ -2,22 +2,9 @@
 // 鉴权 = `Authorization: Bearer <访问密钥>`（fetch/XHR）或 `?token=`（浏览器原生下载）。
 
 import { getToken } from '../access/credentials'
+import { UploadError } from './error'
 
 export type BlobKind = 'torrents' | 'plugins'
-
-/** 上传失败类别：网络错误 / 调用方中止 / 服务端 HTTP 应答；`message` 仅作诊断，展示走 `describeUploadError`。 */
-export type UploadErrorKind = 'network' | 'aborted' | 'http'
-
-export class UploadError extends Error {
-  readonly status: number
-  readonly kind: UploadErrorKind
-  constructor(status: number, message: string, kind: UploadErrorKind) {
-    super(message)
-    this.name = 'UploadError'
-    this.status = status
-    this.kind = kind
-  }
-}
 
 export interface UploadOptions {
   /** 上传进度 0..1。 */

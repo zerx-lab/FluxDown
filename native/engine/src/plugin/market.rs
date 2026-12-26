@@ -200,7 +200,7 @@ impl MarketClient {
             )
         })
         .map_err(client_build_error)?;
-        let egress = crate::egress::Egress::new(db.clone()).with_plugins(manager.clone());
+        let egress = crate::egress::Egress::new(db.clone()).with_rewriter(manager.clone());
         Ok(Self {
             manager,
             db,
@@ -609,7 +609,7 @@ fn network_error(error: reqwest::Error) -> MarketError {
     MarketError::Network(safe_error_chain(&error.without_url()))
 }
 
-fn client_build_error(error: crate::downloader::DownloadError) -> MarketError {
+fn client_build_error(error: crate::error::DownloadError) -> MarketError {
     MarketError::Network(format!(
         "构造市场 HTTP 客户端失败: {}",
         safe_error_chain(&error)

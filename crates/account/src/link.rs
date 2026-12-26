@@ -244,6 +244,7 @@ mod tests {
             path_style: None,
             custom_name: None,
             app_version: None,
+            address: None,
             cloud_device_id: None,
             grants_control: false,
             controllable: false,

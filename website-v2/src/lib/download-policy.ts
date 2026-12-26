@@ -2,6 +2,8 @@ export interface DownloadAsset {
   name: string;
   size: number;
   browser_download_url: string;
+  /** GitHub 计算的 `sha256:<hex>`；较早的发布没有。 */
+  digest?: string | null;
 }
 
 export interface DownloadRelease {
@@ -65,7 +67,7 @@ export type MirrorLimit = "ip-quota" | "budget" | "asset";
 
 export function downloadRedirect(
   location: string,
-  source: "github" | "cdn" | "pan123",
+  source: "github" | "cdn" | "pan123" | "cnb",
   stale = false,
   limit: MirrorLimit | null = null,
   member = false,

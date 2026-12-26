@@ -7,7 +7,7 @@ order: 2
 
 ## How download interception works
 
-When **Download Intercept** is on (it is by default) and you click something the extension recognizes as a downloadable file, FluxDown steps in before the browser's own download UI appears — the native "Save As" prompt and download bar stay hidden — and hands the request to the FluxDown desktop app over the local connection described in [Install the Extension](/docs/en/browser-extension/install/). By default the desktop app then opens its own quick-download dialog so you can confirm the filename, save folder, and thread count before the transfer starts. This works the same way whether the download came from a plain link, a JavaScript redirect, or a form submission — the extension catches it regardless of how the page triggered it.
+When **Download Intercept** is on (the default), the extension sends eligible downloads to the desktop app over the local connection described in [Install the Extension](/docs/en/browser-extension/install/). The app normally opens a dialog where you can confirm the filename, save folder, and thread count. Some downloads still need the browser to save the file.
 
 If the desktop app can't be reached at the moment a download is attempted, the extension automatically lets the browser download the file normally instead of blocking it, and shows one "FluxDown app not detected" notification. It won't repeat that notification for further downloads for about 30 seconds, and it silently resumes intercepting as soon as the app answers again.
 
@@ -32,6 +32,13 @@ Whichever mode is active, two checks always run first: excluded domains are skip
 - **Excluded Domains**: downloads from a listed domain are always left to the browser, regardless of mode. Click **+** to type a domain in manually, or **Current Site** to exclude whatever domain the active tab is on with one click. Remove one with the **×** next to it.
 
 <!-- TODO(screenshot): popup Intercept File Types and Excluded Domains sections with a few entries added -->
+
+## Keep browser prompts or your chosen save location
+
+The extension's interception settings include two independent options:
+
+- **Keep the browser download UI visible** (off by default): In supported Chromium browsers, turn this on to see the browser’s download button and review warnings, such as a download over HTTP. FluxDown cannot approve a warning for you. If another extension hides the button, open the browser’s Downloads page.
+- **Automatically archive blob: and data: downloads** (on by default): When connected to the local desktop app, FluxDown can move browser-generated files to its save folder and remove their browser history entries. Turn this off before downloading to keep files in the folder you choose in **Save As** and retain their download history. Ordinary links and POST downloads are unaffected.
 
 ## Turn interception on or off
 

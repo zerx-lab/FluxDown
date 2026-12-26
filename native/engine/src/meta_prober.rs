@@ -33,7 +33,7 @@ impl ProbedMeta {
     /// - HTML 页面不提供目标文件名或大小；明确的 HTML 附件保留探测元数据，
     ///   但其名称仍视为推断，不能授权后续响应保存任意网页。
     /// - 其它名字只有 Content-Disposition（含 URL 查询里的 CD）才算权威。
-    pub(crate) fn from_file_info(info: &crate::downloader::FileInfo) -> Self {
+    pub(crate) fn from_file_info(info: &crate::job::FileInfo) -> Self {
         if !info.html_attachment
             && crate::downloader::html_evidence(
                 &info.content_type,
@@ -59,7 +59,7 @@ impl ProbedMeta {
 /// 探测队列任务的文件名和大小。
 ///
 /// `spec` 携带任务的鉴权上下文（cookies / referrer / extra_headers），HTTP HEAD
-/// probe 会用它通过 `downloader::build_request` 重建与真正下载一致的请求
+/// probe 会用它通过 `crate::http_exchange::build_request` 重建与真正下载一致的请求
 /// （F020）。鉴权站点对缺少 cookies/Referer 的裸 HEAD 常返回登录页 / 错误页，
 /// 携带鉴权后才能拿到真实的 Content-Disposition / Content-Length。FTP / magnet
 /// 协议无 HTTP 头语义，忽略 `spec`。
@@ -68,7 +68,7 @@ pub async fn probe_task_meta(
     file_name: &str, // DB 中已有的文件名；非空则跳过名称探测
     client: &reqwest::Client,
     proxy_config: &crate::proxy_config::ProxyConfig,
-    spec: &crate::downloader::RequestSpec,
+    spec: &crate::request_spec::RequestSpec,
 ) -> ProbedMeta {
     // torrent-file:// 任务的名称由 librqbit 元数据解析后上报，跳过探测
     if url.starts_with("torrent-file://") {
@@ -203,7 +203,7 @@ async fn probe_ftp_meta(
     let result = tokio::time::timeout(
         Duration::from_secs(PROBE_TIMEOUT_SECS),
         // 元信息探测只要名称 / 大小；服务器时间由下载器完成期按需取。
-        crate::ftp_downloader::resolve_ftp_file_info(url, proxy_config, false),
+        crate::ftp_downloader::resolve_ftp_file_info(url, proxy_config, false, false),
     )
     .await;
     match result {
@@ -231,13 +231,13 @@ async fn probe_http_meta(
     url: &str,
     file_name: &str,
     client: &reqwest::Client,
-    spec: &crate::downloader::RequestSpec,
+    spec: &crate::request_spec::RequestSpec,
 ) -> ProbedMeta {
     // F020（完整）：用 build_request 携带任务的 cookies/referrer/extra_headers
     // 重建 HEAD probe，使其与真正下载使用一致的鉴权上下文。HEAD method 显式覆盖
     // spec.method（即便任务是 POST 触发，probe 也只发 HEAD，与原行为一致；
     // build_request 对 GET/HEAD 不会附加 body）。
-    let request = crate::downloader::build_request(client, url, reqwest::Method::HEAD, spec);
+    let request = crate::http_exchange::build_request(client, url, reqwest::Method::HEAD, spec);
     let result =
         tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), request.send()).await;
 
@@ -256,10 +256,13 @@ async fn probe_http_meta(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     let resolved = extract_filename(response.headers(), url, response.url().as_str());
-    let html_attachment =
-        crate::downloader::is_html_attachment(response.headers(), &resolved.name, resolved.source);
+    let html_attachment = crate::http_exchange::is_html_attachment(
+        response.headers(),
+        &resolved.name,
+        resolved.source,
+    );
     if (!html_attachment
-        || (!file_name.is_empty() && !crate::downloader::filename_looks_like_html(file_name)))
+        || (!file_name.is_empty() && !crate::http_exchange::filename_looks_like_html(file_name)))
         && crate::downloader::html_evidence(content_type, &resolved.name, resolved.source).is_some()
     {
         return ProbedMeta::default();
@@ -331,16 +334,20 @@ pub struct LinkProbe {
     pub mime: String,
     /// 0 = 未知。
     pub total_bytes: i64,
+    /// 最终响应的状态码；0 = 没有收到响应。
+    pub http_status: u16,
 }
 
 impl LinkProbe {
-    fn unknown(url: &str) -> Self {
+    /// 没有收到响应，或没有发出请求。
+    pub(crate) fn unknown(url: &str) -> Self {
         Self {
             verdict: LinkVerdict::Unknown,
             final_url: url.to_string(),
             file_name: String::new(),
             mime: String::new(),
             total_bytes: 0,
+            http_status: 0,
         }
     }
 }
@@ -350,9 +357,9 @@ impl LinkProbe {
 pub async fn probe_link_kind(
     url: &str,
     client: &reqwest::Client,
-    spec: &crate::downloader::RequestSpec,
+    spec: &crate::request_spec::RequestSpec,
 ) -> LinkProbe {
-    let request = crate::downloader::build_request(client, url, reqwest::Method::HEAD, spec);
+    let request = crate::http_exchange::build_request(client, url, reqwest::Method::HEAD, spec);
     let Ok(Ok(response)) = tokio::time::timeout(LINK_PROBE_TIMEOUT, request.send()).await else {
         return LinkProbe::unknown(url);
     };
@@ -372,6 +379,7 @@ fn classify_probe_response(
     final_url: &str,
 ) -> LinkProbe {
     let mut probe = LinkProbe::unknown(final_url);
+    probe.http_status = status.as_u16();
     if !status.is_success() {
         return probe;
     }
@@ -502,6 +510,7 @@ mod link_probe_tests {
         for (name, status, h, want) in cases {
             let got = classify_probe_response(status, &h, "https://x.test/d", "https://x.test/d");
             assert_eq!(got.verdict, want, "case: {name}");
+            assert_eq!(got.http_status, status.as_u16(), "case: {name}");
         }
     }
 
@@ -582,8 +591,8 @@ mod tests {
         source: crate::naming::NameSource,
         content_type: &str,
         total: i64,
-    ) -> crate::downloader::FileInfo {
-        crate::downloader::FileInfo {
+    ) -> crate::job::FileInfo {
+        crate::job::FileInfo {
             file_name: name.to_string(),
             name_source: source,
             html_attachment: false,
@@ -593,7 +602,6 @@ mod tests {
             etag: String::new(),
             last_modified: String::new(),
             content_encoding_compressed: false,
-            sha256: None,
         }
     }
 

@@ -623,19 +623,27 @@ impl AgentDownloadsPort {
                     (method::DAEMON_QUEUE_BOOST, json!({ "id": task_id }))
                 }
                 DownloadsCommand::Redownload(request, task_id) => {
+                    let create = serialize(projection.recreate(*request))?;
                     let outcome: TaskRestartFileOutcome = client
                         .call(
                             method::DAEMON_TASK_RESTART_FILE,
-                            Some(json!({ "taskId": task_id, "recreateIfPresent": true })),
+                            Some(json!({
+                                "taskId": task_id,
+                                "recreateIfPresent": true,
+                                "recreate": &create,
+                            })),
                         )
                         .await?;
-                    if outcome == TaskRestartFileOutcome::RestartedInPlace {
-                        return Ok(DownloadsResult::RestartedInPlace);
+                    match outcome {
+                        TaskRestartFileOutcome::RestartedInPlace => {
+                            return Ok(DownloadsResult::RestartedInPlace);
+                        }
+                        TaskRestartFileOutcome::Recreated(task_id) => {
+                            return Ok(DownloadsResult::Value(json!({ "taskId": task_id })));
+                        }
+                        // An older host has only deleted the original.
+                        TaskRestartFileOutcome::Recreate => (method::DAEMON_TASK_CREATE, create),
                     }
-                    (
-                        method::DAEMON_TASK_CREATE,
-                        serialize(projection.recreate(*request))?,
-                    )
                 }
                 DownloadsCommand::MoveToQueue { task_id, queue_id } => (
                     method::DAEMON_QUEUE_MOVE_TASK,

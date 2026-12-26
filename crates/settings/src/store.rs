@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::port::{PortFuture, SettingsPort};
 
+mod association;
 mod mutation;
 mod sync;
 
@@ -42,10 +43,6 @@ const BT_PORT_STATUS_ACTION: &str = "btPortStatus";
 const MAX_CONFLICT_RETRIES: u8 = 3;
 /// Doctor 上一次修复结果（`{key, ok}`，`key` 为 i18n 键）在 `transient` 里的键。
 pub(crate) const DOCTOR_REPAIR_OUTCOME: &str = "doctor_repair_outcome";
-/// 代理页「手动配置」分组是否已展开（`transient` 键，`true` = 展开）；离开代理页即清除。
-pub(crate) const PROXY_MANUAL_EXPANDED: &str = "proxy_manual_expanded";
-/// 只属于某个分类页的视图状态：切换分类时全部清除，下次进入恢复默认。
-const PAGE_VIEW_STATE: &[&str] = &[PROXY_MANUAL_EXPANDED];
 /// 关于页浏览器扩展状态的加载闸门 / 在途动作名。
 pub(crate) const BROWSER_EXTENSION_LOAD: &str = "browserExtensions";
 /// 浏览器扩展一键安装的在途动作名（按钮标签 = 浏览器线上取值）。
@@ -1027,57 +1024,11 @@ impl SettingsStore {
             Self::absorb_integration,
         );
     }
-    /// `opt_out`：该关联的 opt-out 偏好键；用户在系统确认框里拒绝移交时撤销它。
-    pub fn set_file_association(
-        &mut self,
-        enabled: bool,
-        opt_out: Option<&'static str>,
-        cx: &mut Context<Self>,
-    ) {
-        self.call_with(
-            "integration",
-            method::AGENT_PLATFORM_SET_FILE_ASSOCIATION,
-            json!({ "enabled": enabled }),
-            cx,
-            Self::absorb_association(opt_out),
-        );
-    }
-    pub fn set_url_protocol(
-        &mut self,
-        scheme: &str,
-        enabled: bool,
-        opt_out: Option<&'static str>,
-        cx: &mut Context<Self>,
-    ) {
-        self.call_with(
-            "integration",
-            method::AGENT_PLATFORM_SET_URL_PROTOCOL,
-            json!({ "scheme": scheme, "enabled": enabled }),
-            cx,
-            Self::absorb_association(opt_out),
-        );
-    }
     fn absorb_integration(&mut self, result: Result<Value, RpcErrorData>, _cx: &mut Context<Self>) {
         if let Ok(value) = result
             && let Ok(dto) = serde_json::from_value::<PlatformIntegrationDto>(value)
         {
             self.integration = Some(dto);
-        }
-    }
-    /// 关联开关的回调。`Cancelled` = 用户在 macOS 确认框里拒绝了变更：关闭时选「继续使用
-    /// FluxDown」→ 系统默认仍是 FluxDown，撤销刚写的 opt-out（否则开关显示关闭、捕获入口
-    /// 还会拦截系统交来的文件 / 链接）；开启时拒绝 → opt-out 本就为 false。不报错，重新探测。
-    fn absorb_association(
-        opt_out: Option<&'static str>,
-    ) -> impl FnOnce(&mut Self, Result<Value, RpcErrorData>, &mut Context<Self>) + 'static {
-        move |this, result, cx| match result {
-            Err(error) if error.code == ApplicationErrorCode::Cancelled => {
-                if let Some(key) = opt_out {
-                    this.set_pref_bool(key, false, cx);
-                }
-                this.load_integration(cx);
-            }
-            result => this.absorb_integration(result, cx),
         }
     }
 
@@ -1171,16 +1122,6 @@ impl SettingsStore {
     /// 清除上一次修复的就地提示（重新运行诊断时）。
     pub fn clear_repair_outcome(&mut self, cx: &mut Context<Self>) {
         if self.transient.remove(DOCTOR_REPAIR_OUTCOME).is_some() {
-            cx.notify();
-        }
-    }
-
-    /// 切换分类时清除页面级视图状态（见 [`PAGE_VIEW_STATE`]）。
-    pub fn clear_page_view_state(&mut self, cx: &mut Context<Self>) {
-        let before = self.transient.len();
-        self.transient
-            .retain(|key, _| !PAGE_VIEW_STATE.contains(key));
-        if self.transient.len() != before {
             cx.notify();
         }
     }

@@ -1,7 +1,7 @@
 // 「重命名 / 更换链接 / 修改线程数」的可用性判定与线程数输入解析（镜像 GPUI `TaskMenuFacts::can_rename` /
 // `can_change_url` / `can_change_segments` 与 `pages/task_edit.rs::parse_task_segments`，改一处须同步另一处）。
 
-import type { SetTaskBtLimitsParams, TaskEditSnapshot } from '../../../lib/rpc'
+import type { SetTaskBtLimitsParams, TaskEditSnapshot } from '../../../lib/rpc/protocol'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 import type { DownloadTaskView } from './task'
 

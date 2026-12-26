@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdown_engine::db::Db;
-use fluxdown_engine::downloader::{
-    DownloadParams, ProgressUpdate, RequestSpec, build_client, run_download,
-};
+use fluxdown_engine::downloader::run_download;
+use fluxdown_engine::egress_router::EgressRouter;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::{DownloadParams, ProgressUpdate};
+use fluxdown_engine::proxy_config::rules::ProxyRuleSet;
 use fluxdown_engine::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
-use fluxdown_engine::proxy_rules::ProxyRuleSet;
-use fluxdown_engine::rule_route::EgressRouter;
+use fluxdown_engine::request_spec::RequestSpec;
 use fluxdown_engine::speed_limiter::SpeedLimiter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -272,7 +273,7 @@ async fn run(
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         auto_max_connections: 0,
@@ -285,7 +286,7 @@ async fn run(
         range_verified: true,
         db: db.clone(),
         client: build_client(&task_proxy, TEST_UA).expect("build_client"),
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: CancellationToken::new(),
         speed_limiter: SpeedLimiter::new(0),
         cookies: String::new(),

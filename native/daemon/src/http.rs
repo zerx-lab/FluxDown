@@ -79,10 +79,22 @@ pub async fn serve(
         .route("/plugin-images/{session}/{id}", get(download_plugin_image))
         .layer(axum::extract::DefaultBodyLimit::max(REQUEST_BODY_LIMIT))
         .with_state(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(cancel.cancelled_owned())
-        .await
+    let stopping = cancel.clone();
+    let serving = axum::serve(listener, app).with_graceful_shutdown(cancel.cancelled_owned());
+    tokio::select! {
+        result = async { serving.await } => result,
+        () = async {
+            stopping.cancelled().await;
+            tokio::time::sleep(CONNECTION_DRAIN_BUDGET).await;
+        } => {
+            tracing::warn!("open HTTP connections did not finish before shutdown");
+            Ok(())
+        }
+    }
 }
+
+/// 停机时等在途连接结束的上限：正在传输的大文件不能让 daemon 一直占着数据目录。
+const CONNECTION_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// 加载或创建 daemon token 文件。
 pub async fn load_or_create_token(
@@ -389,6 +401,10 @@ async fn run_socket(
                         }
                         let reply = match session.accept(&text) {
                             Step::Reply(reply) => reply,
+                            Step::Call(call) if call.is_uncapped() => {
+                                slow.spawn_uncapped(call.id(), call.is_cancellable(), call.run());
+                                continue;
+                            }
                             Step::Call(call) if call.is_slow() => {
                                 match slow.spawn(call.id(), call.is_cancellable(), call.run()) {
                                     Ok(()) => continue,

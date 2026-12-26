@@ -18,17 +18,16 @@ use fluxdown_ui_components::{ButtonVariant, FluxIcon};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, Context, Entity, Image, ImageFormat, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, PathPromptOptions, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, prelude::FluentBuilder as _,
-    px,
+    AnyElement, AnyWindowHandle, App, Context, Entity, Image, ImageFormat, IntoElement as _,
+    ParentElement as _, PathPromptOptions, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{Icon, WindowExt as _, h_flex, v_flex};
 use serde_json::{Value, json};
 
 use super::SectionContext;
 use crate::store::{SettingsStore, rpc_error_text};
-use crate::ui::{Control, SettingsRow, row_button};
+use crate::ui::{Control, SettingsRow, choice_card, choice_mark, row_button};
 
 const DEFAULT_PNG: &[u8] = include_bytes!("../../../../assets/logo/fluxdown_logo.png");
 
@@ -84,9 +83,20 @@ const PREVIEW_SIZE: f32 = 40.;
 const CUSTOM_PREVIEW_PIXELS: u32 = 96;
 
 pub(crate) fn item(ctx: &SectionContext) -> SettingsRow {
-    ctx.item("appIcon", Some("appIconDesc"), field(ctx))
+    ctx.setting("AppIcon", field(ctx))
         .vertical()
         .keywords([ctx.t("searchKeywordsAppIcon")])
+}
+
+/// 当前应用图标的名称。
+pub(super) fn current_label(ctx: &SectionContext, cx: &App) -> SharedString {
+    ctx.t(
+        match AppIconChoice::from_preference(ctx.store.read(cx).pref(APP_ICON_PREF_KEY)) {
+            AppIconChoice::Default => "appIconDefault",
+            AppIconChoice::Builtin(icon) => builtin_card(icon).label_key,
+            AppIconChoice::Custom { .. } => "appIconCustom",
+        },
+    )
 }
 
 /// 自定义预览：已导入图片的修订号与 96px PNG。
@@ -190,15 +200,12 @@ fn field(ctx: &SectionContext) -> Control {
                 .map(|preview| Arc::clone(&preview.image));
             let has_custom = custom_image.is_some();
 
-            let state = active_theme(cx);
-            let tokens = state.tokens().clone();
-            let extended = state.extended().clone();
-            let card_width = state.text_extent(CARD_WIDTH);
-            let make_card = |id: &'static str,
-                             label: &SharedString,
-                             image: Option<Arc<Image>>,
-                             selected: bool,
-                             on_select: SelectHandler| {
+            let gap = active_theme(cx).tokens().spacing.sm;
+            let mut make_card = |id: &'static str,
+                                 label: &SharedString,
+                                 image: Option<Arc<Image>>,
+                                 selected: bool,
+                                 on_select: SelectHandler| {
                 card(
                     CardView {
                         id,
@@ -207,10 +214,9 @@ fn field(ctx: &SectionContext) -> Control {
                         selected,
                     },
                     disabled,
-                    &tokens,
-                    &extended,
-                    card_width,
                     on_select,
+                    window,
+                    cx,
                 )
             };
 
@@ -235,43 +241,38 @@ fn field(ctx: &SectionContext) -> Control {
                 Box::new(pick.clone())
             };
 
+            let mut cards = vec![make_card(
+                "app-icon-default",
+                &default_label,
+                Some(Arc::clone(&DEFAULT_IMAGE)),
+                current == AppIconChoice::Default,
+                select(AppIconKind::Default),
+            )];
+            for ((icon, label), image) in BuiltinAppIcon::ALL
+                .into_iter()
+                .zip(builtin_labels.iter())
+                .zip(BUILTIN_IMAGES.iter())
+            {
+                cards.push(make_card(
+                    builtin_card(icon).id,
+                    label,
+                    Some(Arc::clone(image)),
+                    current == AppIconChoice::Builtin(icon),
+                    select(icon.kind()),
+                ));
+            }
+            cards.push(make_card(
+                "app-icon-custom",
+                &custom_label,
+                custom_image,
+                current.kind() == AppIconKind::Custom,
+                select_custom,
+            ));
+
             v_flex()
                 .w_full()
-                .gap(tokens.spacing.sm)
-                .child(
-                    h_flex()
-                        .gap(tokens.spacing.sm)
-                        .flex_wrap()
-                        .child(make_card(
-                            "app-icon-default",
-                            &default_label,
-                            Some(Arc::clone(&DEFAULT_IMAGE)),
-                            current == AppIconChoice::Default,
-                            select(AppIconKind::Default),
-                        ))
-                        .children(
-                            BuiltinAppIcon::ALL
-                                .into_iter()
-                                .zip(builtin_labels.iter())
-                                .zip(BUILTIN_IMAGES.iter())
-                                .map(|((icon, label), image)| {
-                                    make_card(
-                                        builtin_card(icon).id,
-                                        label,
-                                        Some(Arc::clone(image)),
-                                        current == AppIconChoice::Builtin(icon),
-                                        select(icon.kind()),
-                                    )
-                                }),
-                        )
-                        .child(make_card(
-                            "app-icon-custom",
-                            &custom_label,
-                            custom_image,
-                            current.kind() == AppIconKind::Custom,
-                            select_custom,
-                        )),
-                )
+                .gap(gap)
+                .child(h_flex().gap(gap).flex_wrap().children(cards))
                 .child(
                     h_flex().child(
                         row_button(
@@ -300,10 +301,9 @@ struct CardView {
 fn card(
     view: CardView,
     disabled: bool,
-    tokens: &fluxdown_ui_theme::SemanticThemeTokens,
-    extended: &fluxdown_ui_theme::ExtendedTokens,
-    width: gpui::Pixels,
     on_select: SelectHandler,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let CardView {
         id,
@@ -311,9 +311,14 @@ fn card(
         image,
         selected,
     } = view;
+    let id = SharedString::from(id);
+    let width = active_theme(cx).text_extent(CARD_WIDTH);
+    let mark = choice_mark(&id, selected, window, cx);
+    let frame = choice_card(id, selected, disabled, width, window, cx);
+    let theme = active_theme(cx);
+    let tokens = theme.tokens();
+    let extended = theme.extended();
     let colors = tokens.colors;
-    let row_hover = extended.colors.row_hover;
-    let check_size = extended.icon.sm;
     let preview = match image {
         Some(image) => img(image)
             .size(px(PREVIEW_SIZE))
@@ -334,50 +339,35 @@ fn card(
             )
             .into_any_element(),
     };
-    div()
-        .id(id)
-        .w(width)
-        .p(tokens.spacing.sm)
-        .rounded(tokens.radius.lg)
-        .border_1()
-        .border_color(if selected {
-            colors.primary
-        } else {
-            colors.border
-        })
-        .bg(gpui::transparent_black())
+    frame
         .when(!disabled, |this| {
-            this.cursor_pointer()
-                .when(!selected, |this| {
-                    this.hover(move |style| style.bg(row_hover))
-                })
-                .on_click(move |_, window, cx| {
-                    if !selected {
-                        on_select(window, cx);
-                    }
-                })
+            this.on_click(move |_, window, cx| {
+                if !selected {
+                    on_select(window, cx);
+                }
+            })
         })
+        // 名称居中，选中勾放右上角，不占名称的位置。
+        .child(
+            div()
+                .absolute()
+                .top(tokens.spacing.xs)
+                .right(tokens.spacing.xs)
+                .child(mark),
+        )
         .child(
             v_flex()
                 .items_center()
                 .gap(tokens.spacing.xs)
                 .child(preview)
                 .child(
-                    h_flex()
+                    div()
                         .max_w_full()
-                        .gap(tokens.spacing.xxs)
-                        .items_center()
+                        .truncate()
                         .text_size(tokens.typography.xs.size)
                         .line_height(tokens.typography.xs.line_height)
                         .text_color(colors.foreground)
-                        .child(div().min_w_0().truncate().child(label))
-                        .when(selected, |this| {
-                            this.child(
-                                Icon::new(FluxIcon::Check)
-                                    .size(check_size)
-                                    .text_color(colors.primary),
-                            )
-                        }),
+                        .child(label),
                 ),
         )
         .into_any_element()

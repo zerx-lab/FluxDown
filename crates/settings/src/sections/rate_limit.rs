@@ -7,12 +7,20 @@
 use std::rc::Rc;
 
 use fluxdown_ui_theme::active_theme;
-use gpui::{App, IntoElement as _, ParentElement as _, SharedString, Styled as _, Window, div};
-use gpui_component::h_flex;
+use gpui::{
+    App, AppContext as _, Context, Div, Entity, IntoElement as _, ParentElement as _, SharedString,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
+};
+use gpui_component::{
+    h_flex,
+    slider::{Slider, SliderEvent, SliderState},
+};
 
 use super::SectionContext;
+use crate::store::SettingsStore;
 use crate::ui::{
-    Control, Getter, NUMBER_WIDTH, Setter, UNIT_DROPDOWN_WIDTH, dropdown_button, render_number,
+    Control, Getter, NumberText, Setter, UNIT_DROPDOWN_WIDTH, beside_unit, dropdown_button,
+    meta_text, render_number_text,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,9 +117,62 @@ fn switch_target(bytes: i64, from: RateUnit, to: RateUnit) -> i64 {
     to_bytes(to_display(bytes, from), to)
 }
 
+/// 限速值的存放处。
+#[derive(Clone, Copy)]
+enum RateSource {
+    Daemon(&'static str),
+    /// 设备本地偏好（字节/秒整数）与缺省值。
+    Pref(&'static str, i64),
+}
+
+impl RateSource {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Daemon(key) | Self::Pref(key, _) => key,
+        }
+    }
+
+    fn read(self, store: &SettingsStore) -> i64 {
+        match self {
+            Self::Daemon(key) => store.daemon_i64(key),
+            Self::Pref(key, default) => store
+                .pref(key)
+                .and_then(|value| {
+                    value
+                        .as_i64()
+                        .or_else(|| value.as_u64().and_then(|value| i64::try_from(value).ok()))
+                })
+                .unwrap_or(default)
+                .max(0),
+        }
+    }
+
+    fn write(self, store: &mut SettingsStore, bytes: i64, cx: &mut Context<SettingsStore>) {
+        match self {
+            Self::Daemon(key) => store.set_daemon_i64(key, bytes, cx),
+            Self::Pref(key, _) => store.set_pref(key, serde_json::json!(bytes), cx),
+        }
+    }
+}
+
 /// `key`：字节/秒 daemon 键；`unit_key`：会话内记住所选单位的 transient 键。
 pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'static str) -> Control {
+    rate_control(ctx, RateSource::Daemon(key), unit_key)
+}
+
+/// 设备本地偏好版速率限制控件：`key` 为偏好键（字节/秒整数），`default_bytes` 为缺省值。
+pub(crate) fn pref_control(
+    ctx: &SectionContext,
+    key: &'static str,
+    unit_key: &'static str,
+    default_bytes: i64,
+) -> Control {
+    rate_control(ctx, RateSource::Pref(key, default_bytes), unit_key)
+}
+
+fn rate_control(ctx: &SectionContext, source: RateSource, unit_key: &'static str) -> Control {
     let store = ctx.store();
+    let unlimited = ctx.t("setValueUnlimited");
     let options: Vec<_> = RateUnit::ALL
         .into_iter()
         .map(|unit| {
@@ -122,10 +183,8 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
         })
         .collect();
     Control::field(
-        NUMBER_WIDTH,
         move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
-            let gap = active_theme(cx).tokens().spacing.sm;
-            let bytes = store.read(cx).daemon_i64(key);
+            let bytes = source.read(store.read(cx));
             let chosen = store
                 .read(cx)
                 .transient(unit_key)
@@ -136,11 +195,11 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
             let get_store = store.clone();
             let set_store = store.clone();
             let get: Getter<f64> =
-                Rc::new(move |cx: &App| to_display(get_store.read(cx).daemon_i64(key), unit));
+                Rc::new(move |cx: &App| to_display(source.read(get_store.read(cx)), unit));
             let set: Setter<f64> = Rc::new(move |value: f64, cx: &mut App| {
                 set_store.update(cx, |store, cx| {
-                    store.set_daemon_i64(key, to_bytes(value, unit), cx);
-                    // 超出两位小数的输入落库时被截断；字节值可能没变（set_daemon 不通知），
+                    source.write(store, to_bytes(value, unit), cx);
+                    // 超出两位小数的输入落库时被截断；字节值可能没变（写入不通知），
                     // 强制重绘让输入框回显实际生效的值。
                     if (round2(value) - value).abs() >= f64::EPSILON {
                         cx.notify();
@@ -148,15 +207,19 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
                 });
             });
             // 数字槽按单位分键：步长与换算随单位切换重建。
-            let number = render_number(
+            let number = render_number_text(
                 0.0,
                 (i64::MAX / unit.factor()) as f64,
                 unit.step(),
                 &get,
                 &set,
                 disabled,
-                &SharedString::from(format!("{row_key}-{key}-{}", unit.id())),
-                width,
+                &SharedString::from(format!("{row_key}-{}-{}", source.key(), unit.id())),
+                beside_unit(width, cx),
+                NumberText {
+                    unit: None,
+                    zero: Some(unlimited.clone()),
+                },
                 window,
                 cx,
             );
@@ -177,10 +240,10 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
                     }
                     unit_store.update(cx, |store, cx| {
                         // 保留输入框里的数字，只换单位：「10」+ 选 MB/s = 10 MB/s。
-                        let target = switch_target(store.daemon_i64(key), unit, next);
-                        store.set_daemon_i64(key, target, cx);
+                        let target = switch_target(source.read(store), unit, next);
+                        source.write(store, target, cx);
                         // 写入被拒（断连等）时不切单位，避免显示与实际限速不符。
-                        if store.daemon_i64(key) == target {
+                        if source.read(store) == target {
                             store.set_transient(unit_key, serde_json::json!(next.id()), cx);
                         }
                     });
@@ -188,13 +251,15 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
                 cx,
             );
 
+            let theme = active_theme(cx);
             h_flex()
-                .gap(gap)
+                .gap(theme.tokens().spacing.xs)
                 .items_center()
                 .child(number)
                 .child(
                     div()
-                        .w(active_theme(cx).text_extent(UNIT_DROPDOWN_WIDTH))
+                        .flex_none()
+                        .w(theme.text_extent(UNIT_DROPDOWN_WIDTH))
                         .child(dropdown),
                 )
                 .into_any_element()
@@ -202,111 +267,153 @@ pub(crate) fn control(ctx: &SectionContext, key: &'static str, unit_key: &'stati
     )
 }
 
-/// 设备本地偏好版速率限制控件：`key` 为偏好键（字节/秒整数），`default_bytes` 为缺省值。
-pub(crate) fn pref_control(
+/// 滑杆左端的速率；每 [`SLIDER_SPAN`] / [`SLIDER_OCTAVES`] 翻一倍。
+const SLIDER_MIN_KB: f32 = 64.;
+const SLIDER_OCTAVES: f32 = 11.;
+/// 有限速率占用的滑杆长度（百分比）；再往右为不限。
+const SLIDER_SPAN: f32 = 96.;
+const SLIDER_UNLIMITED: f32 = 100.;
+/// 滑杆下方的刻度（KB/s）。
+const SLIDER_TICKS: [i64; 4] = [64, 1024, 10 * 1024, 50 * 1024];
+
+/// 速率在滑杆上的位置（0..=100），对数刻度；超出滑杆上限的速率停在有限段末端。
+fn slider_position(bytes: i64) -> f32 {
+    if bytes <= 0 {
+        return SLIDER_UNLIMITED;
+    }
+    let kb = bytes as f32 / RateUnit::Kb.factor() as f32;
+    ((kb / SLIDER_MIN_KB).log2() / SLIDER_OCTAVES * SLIDER_SPAN).clamp(0., SLIDER_SPAN)
+}
+
+/// 滑杆位置对应的速率，取整到好读的数字；越过有限段即不限（0）。
+fn slider_bytes(position: f32) -> i64 {
+    if position > SLIDER_SPAN + 1. {
+        return 0;
+    }
+    let kb = SLIDER_MIN_KB * (position / SLIDER_SPAN * SLIDER_OCTAVES).exp2();
+    let step = if kb < 1024. {
+        64.
+    } else if kb < 10. * 1024. {
+        512.
+    } else {
+        5. * 1024.
+    };
+    ((kb / step).round() * step) as i64 * RateUnit::Kb.factor()
+}
+
+struct SliderSlot {
+    state: Entity<SliderState>,
+    /// 滑杆当前代表的字节值；拖动写入后与存储相等，不再把滑块吸附到取整后的位置。
+    bytes: i64,
+    _subscription: Subscription,
+}
+
+/// 限速行下方的滑杆：对数刻度，最右端为不限；与数字框共用同一份值和单位。
+pub(crate) fn slider(
     ctx: &SectionContext,
     key: &'static str,
     unit_key: &'static str,
-    default_bytes: i64,
-) -> Control {
+    label: SharedString,
+) -> impl Fn(bool, &SharedString, &mut Window, &mut App) -> Div + 'static {
+    let source = RateSource::Daemon(key);
     let store = ctx.store();
-    let options: Vec<_> = RateUnit::ALL
-        .into_iter()
-        .map(|unit| {
-            (
-                SharedString::from(unit.id()),
-                SharedString::from(unit.label()),
-            )
-        })
-        .collect();
-    Control::field(
-        NUMBER_WIDTH,
-        move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
-            let gap = active_theme(cx).tokens().spacing.sm;
-            let bytes = read_pref_bytes(store.read(cx), key, default_bytes);
-            let chosen = store
-                .read(cx)
-                .transient(unit_key)
-                .and_then(serde_json::Value::as_str)
-                .and_then(RateUnit::from_id);
-            let unit = effective_unit(bytes, chosen);
-
-            let get_store = store.clone();
-            let set_store = store.clone();
-            let get: Getter<f64> = Rc::new(move |cx: &App| {
-                to_display(
-                    read_pref_bytes(get_store.read(cx), key, default_bytes),
-                    unit,
-                )
-            });
-            let set: Setter<f64> = Rc::new(move |value: f64, cx: &mut App| {
-                set_store.update(cx, |store, cx| {
-                    store.set_pref(key, serde_json::json!(to_bytes(value, unit)), cx);
-                    if (round2(value) - value).abs() >= f64::EPSILON {
-                        cx.notify();
-                    }
+    let unlimited = ctx.t("setValueUnlimited");
+    move |disabled, row_key, window, cx| {
+        let bytes = source.read(store.read(cx));
+        let slot = window.use_keyed_state(SharedString::from(format!("{row_key}-slider")), cx, {
+            let store = store.clone();
+            move |_, cx| {
+                let state = cx.new(|_| {
+                    SliderState::new()
+                        .step(0.5)
+                        .default_value(slider_position(bytes))
+                });
+                let subscription = cx.subscribe(
+                    &state,
+                    move |slot: &mut SliderSlot, _, event: &SliderEvent, cx| {
+                        let SliderEvent::Change(value) = event else {
+                            return;
+                        };
+                        let target = slider_bytes(value.end());
+                        if target == slot.bytes {
+                            return;
+                        }
+                        slot.bytes = target;
+                        store.update(cx, |store, cx| {
+                            source.write(store, target, cx);
+                            if target > 0 {
+                                let unit = if target >= RateUnit::Mb.factor() {
+                                    RateUnit::Mb
+                                } else {
+                                    RateUnit::Kb
+                                };
+                                store.set_transient(unit_key, serde_json::json!(unit.id()), cx);
+                            }
+                        });
+                    },
+                );
+                SliderSlot {
+                    state,
+                    bytes,
+                    _subscription: subscription,
+                }
+            }
+        });
+        if slot.read(cx).bytes != bytes {
+            slot.update(cx, |slot, cx| {
+                slot.bytes = bytes;
+                slot.state.update(cx, |state, cx| {
+                    state.set_value(slider_position(bytes), window, cx);
                 });
             });
-            let number = render_number(
-                0.0,
-                (i64::MAX / unit.factor()) as f64,
-                unit.step(),
-                &get,
-                &set,
-                disabled,
-                &SharedString::from(format!("{row_key}-{key}-{}", unit.id())),
-                width,
-                window,
-                cx,
-            );
+        }
 
-            let unit_store = store.clone();
-            let dropdown = dropdown_button(
-                format!("{row_key}-unit"),
-                &options,
-                SharedString::from(unit.id()),
-                disabled,
-                None,
-                Rc::new(move |value: SharedString, cx: &mut App| {
-                    let Some(next) = RateUnit::from_id(&value) else {
-                        return;
-                    };
-                    if next == unit {
-                        return;
-                    }
-                    unit_store.update(cx, |store, cx| {
-                        let target =
-                            switch_target(read_pref_bytes(store, key, default_bytes), unit, next);
-                        store.set_pref(key, serde_json::json!(target), cx);
-                        store.set_transient(unit_key, serde_json::json!(next.id()), cx);
-                    });
-                }),
-                cx,
-            );
-
-            h_flex()
-                .gap(gap)
-                .items_center()
-                .child(number)
+        let theme = active_theme(cx);
+        let spacing = theme.tokens().spacing;
+        let tick = |bytes: i64| {
+            let unit = best_unit(bytes);
+            SharedString::from(format!("{} {}", to_display(bytes, unit), unit.label()))
+        };
+        // 刻度文字以各自位置为中心；两端贴边，不超出滑杆。
+        let ticks = SLIDER_TICKS.into_iter().enumerate().map(|(index, kb)| {
+            let bytes = kb * RateUnit::Kb.factor();
+            div()
+                .absolute()
+                .top_0()
+                .left(relative(slider_position(bytes) / 100.))
+                .w(px(0.))
+                .flex()
+                .when(index > 0, |this| this.justify_center())
                 .child(
-                    div()
-                        .w(active_theme(cx).text_extent(UNIT_DROPDOWN_WIDTH))
-                        .child(dropdown),
+                    meta_text(cx)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(tick(bytes)),
                 )
-                .into_any_element()
-        },
-    )
-}
-
-fn read_pref_bytes(store: &crate::store::SettingsStore, key: &str, default_bytes: i64) -> i64 {
-    store
-        .pref(key)
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
-        })
-        .unwrap_or(default_bytes)
-        .max(0)
+        });
+        div()
+            .w_full()
+            .pt(spacing.xs)
+            .child(
+                Slider::new(&slot.read(cx).state)
+                    .disabled(disabled)
+                    .accessibility_label(label.clone()),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(theme.tokens().typography.xs.line_height)
+                    .children(ticks)
+                    .child(
+                        meta_text(cx)
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .child(unlimited.clone()),
+                    ),
+            )
+    }
 }
 
 #[cfg(test)]
@@ -314,6 +421,21 @@ mod tests {
     use super::*;
 
     const MB: i64 = 1 << 20;
+
+    #[test]
+    fn slider_ends_are_lowest_rate_and_unlimited() {
+        assert_eq!(slider_bytes(0.), 64 * 1024);
+        assert_eq!(slider_bytes(SLIDER_UNLIMITED), 0);
+        assert!(slider_position(0) > slider_position(i64::MAX));
+    }
+
+    #[test]
+    fn slider_position_and_rate_agree_on_ticks() {
+        for kb in SLIDER_TICKS {
+            let bytes = kb * 1024;
+            assert_eq!(slider_bytes(slider_position(bytes)), bytes);
+        }
+    }
 
     #[test]
     fn unlimited_keeps_chosen_unit_and_defaults_to_mb() {

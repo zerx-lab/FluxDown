@@ -8,6 +8,8 @@
 //! 内容路径的布局与完成态任务一致：任务 `save_dir` = 路径的父目录、`file_name` = 路径末段，
 //! 续种时单文件落在 `save_dir`、多文件以 `save_dir/<file_name>` 为根。
 
+#[cfg(feature = "bt")]
+use crate::bt_config::MAX_WEB_SEEDS;
 use std::path::Path;
 
 use thiserror::Error;
@@ -218,8 +220,6 @@ pub enum InvalidBuildOption {
     TooManyWebSeeds,
 }
 
-/// 一个种子最多写入的 HTTP 源（与 librqbit 相同）。
-pub(crate) const MAX_WEB_SEEDS: usize = 64;
 /// HTTP 源地址的最大字节数（与 librqbit 相同）。
 const MAX_WEB_SEED_URL_LEN: usize = 4096;
 /// 分片大小下限 / 上限（BEP 52 块大小 / libtorrent 上限）。

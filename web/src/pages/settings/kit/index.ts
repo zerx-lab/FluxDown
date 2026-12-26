@@ -1,6 +1,6 @@
 // 设置页共享表单套件（WebSettingsA 提供；各分类分区目录 `sections/<name>/` 统一从这里导入）。
-export { SettingsCustomRow, SettingsPage, SettingsRow, SettingsSection } from './layout'
-export type { SettingsTabDef } from './layout'
+export { SettingsCustomRow, SettingsKids, SettingsLinkRow, SettingsPage, SettingsRow, SettingsSection, SettingsSwitchRow, SubpageRow } from './layout'
+export type { SettingsExplain, SettingsSubpageDef } from './layout'
 export {
   DaemonEnumRow,
   DaemonNumberRow,
@@ -12,14 +12,11 @@ export {
   PrefSwitchRow,
   TextField,
 } from './fields'
-export { WIDTH_DROPDOWN, WIDTH_INPUT, WIDTH_INPUT_WIDE, WIDTH_NUMBER, camel, formatNumber, optionalText } from './util'
+export { WIDTH_CONTROL, camel, formatNumber, onOff, optionalText, settingText, subpageTitle } from './util'
 export {
   SETTINGS_ERROR_KEYS,
   clearSettingsError,
-  daemonSyncKey,
   flushSettings,
-  normalizeDaemonValue,
-  prefSyncKey,
   setDaemon,
   setDaemonBool,
   setDaemonNumber,

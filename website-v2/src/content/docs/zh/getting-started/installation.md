@@ -3,7 +3,7 @@ title: 安装
 description: 在 Windows、macOS 或 Linux 上安装 FluxDown,完成首次启动配置。
 section: getting-started
 order: 1
-sourceHash: "616eaf0e94eb"
+sourceHash: "1c13754dfaf7"
 ---
 
 FluxDown 为 Windows、macOS、Linux 三大平台提供完整的原生构建,每个安装包内置相同的 Rust 下载引擎与相同的界面——没有"精简版",也不需要注册账号。
@@ -13,7 +13,7 @@ FluxDown 为 Windows、macOS、Linux 三大平台提供完整的原生构建,每
 | 平台 | 要求 |
 |---|---|
 | Windows | Windows 10(64 位)或更高版本,支持 x64 / ARM64 |
-| macOS | macOS 10.15(Catalina)或更高版本,支持 Apple Silicon / Intel |
+| macOS | macOS 12(Monterey)或更高版本,支持 Apple Silicon / Intel |
 | Linux | 64 位、具备现代 GTK3 环境的桌面发行版 |
 
 ## Windows

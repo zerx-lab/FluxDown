@@ -4,10 +4,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    ActiveTaskEntry, BatchItemOutcome, BtConfig, CreateRejection, Db, DownloadManager,
-    DownloadManagerConfig, EngineEvent, EventSink, MAIN_QUEUE_ID, META_PROBE_CONCURRENCY,
-    NewTaskSpec, ProxyConfig,
+    BatchItemOutcome, BtConfig, CreateRejection, Db, DownloadManager, DownloadManagerConfig,
+    EngineEvent, EventSink, META_PROBE_CONCURRENCY, NewTaskSpec, ProxyConfig,
 };
+use crate::download_manager::run_registry::ActiveRun;
+use crate::model::MAIN_QUEUE_ID;
 
 #[derive(Default)]
 struct ImportSink(Mutex<Vec<EngineEvent>>);
@@ -52,9 +53,10 @@ async fn fixture() -> (Db, DownloadManager, Arc<ImportSink>) {
 
 fn occupy_five_slots(manager: &mut DownloadManager) {
     for slot in 0..5 {
-        manager.active_tasks.insert(
+        manager.runs.insert_active(
             format!("occupied-{slot}"),
-            ActiveTaskEntry {
+            ActiveRun {
+                awaiting_decision: false,
                 hls_discard: None,
                 token: CancellationToken::new(),
                 generation: 0,
@@ -114,8 +116,8 @@ async fn paused_creation_fact_matches_every_persisted_field() {
             .iter()
             .any(|event| matches!(event, EngineEvent::TasksSnapshot(_)))
     );
-    assert!(manager.active_tasks.is_empty());
-    assert!(manager.pending_queue.is_empty());
+    assert!(manager.runs.is_idle());
+    assert!(manager.queue.pending.is_empty());
 }
 
 #[tokio::test]
@@ -140,7 +142,7 @@ async fn rejected_resolver_creation_never_publishes_pending_fact() {
         EngineEvent::TasksSnapshot(_) => false,
         _ => true,
     }));
-    assert!(manager.active_tasks.is_empty());
+    assert!(manager.runs.is_idle());
 }
 
 #[tokio::test]
@@ -168,13 +170,13 @@ async fn queued_import_coalesces_positions_and_pause_stops_every_queued_task() {
         event,
         EngineEvent::TasksSnapshot(_) | EngineEvent::QueuePositionsChanged(_)
     )));
-    assert_eq!(manager.active_tasks.len(), 5);
+    assert_eq!(manager.runs.active_len(), 5);
     assert_eq!(manager.max_concurrent, 5);
-    assert_eq!(manager.pending_queue.len(), 128);
-    let queue_storage = manager.pending_queue.as_slices().0.as_ptr();
+    assert_eq!(manager.queue.pending.len(), 128);
+    let queue_storage = manager.queue.pending.as_slices().0.as_ptr();
     manager.drain_queue().await;
     assert_eq!(
-        manager.pending_queue.as_slices().0.as_ptr(),
+        manager.queue.pending.as_slices().0.as_ptr(),
         queue_storage,
         "a full scheduler must not rebuild the waiting queue"
     );
@@ -197,7 +199,7 @@ async fn queued_import_coalesces_positions_and_pause_stops_every_queued_task() {
     );
 
     manager.batch_pause_all(&ids).await;
-    assert!(manager.pending_queue.is_empty());
+    assert!(manager.queue.pending.is_empty());
     assert!(
         db.load_all_tasks()
             .await
@@ -233,18 +235,14 @@ async fn queue_drain_refills_all_five_configured_slots_not_one() {
                 .expect("create queued task"),
         );
     }
-    manager.active_tasks.clear();
+    manager.runs.clear_active();
     manager.drain_queue().await;
     assert_eq!(manager.max_concurrent, 5);
-    assert_eq!(manager.active_tasks.len(), 5);
-    assert_eq!(manager.pending_queue.len(), 3);
-    assert!(
-        ids[..5]
-            .iter()
-            .all(|id| manager.active_tasks.contains_key(id))
-    );
+    assert_eq!(manager.runs.active_len(), 5);
+    assert_eq!(manager.queue.pending.len(), 3);
+    assert!(ids[..5].iter().all(|id| manager.runs.is_active(id)));
     assert_eq!(
-        manager.pending_queue.front().expect("pending head").task_id,
+        manager.queue.pending.front().expect("pending head").task_id,
         ids[5]
     );
     // The spawned workers are real downloader tasks; join cancellation before cleanup.
@@ -625,7 +623,7 @@ async fn batch_publishes_one_tasks_changed_before_any_progress_and_coalesces_pos
         .filter(|event| matches!(event, EngineEvent::TaskProgress { status: 4, .. }))
         .count();
     assert_eq!(failed, 2, "fail-closed items report their error progress");
-    assert_eq!(manager.pending_queue.len(), 6);
+    assert_eq!(manager.queue.pending.len(), 6);
 
     manager.flush_queue_positions();
     let positions = sink.take();
@@ -686,7 +684,7 @@ async fn meta_probe_waits_for_a_gate_permit() {
         "probe-task".into(),
         format!("http://127.0.0.1:{port}/file.bin"),
         String::new(),
-        crate::downloader::RequestSpec::from_captured(
+        crate::request_spec::RequestSpec::from_captured(
             None,
             String::new(),
             String::new(),
@@ -706,7 +704,7 @@ async fn meta_probe_waits_for_a_gate_permit() {
             track_pair: false,
             is_resume: false,
         },
-        crate::intercept::RunMeta::default(),
+        crate::intercept_port::RunMeta::default(),
     );
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
@@ -740,8 +738,8 @@ async fn queue_head_dequeue_publishes_only_removed_ids_after_the_first_full_tabl
     assert!(full.windows(2).all(|pair| pair[0].order < pair[1].order));
     let tail_order = full[5].order;
 
-    manager.pending_queue.pop_front();
-    manager.queue_positions_dirty = true;
+    manager.queue.pending.pop_front();
+    manager.queue.mark_reordered();
     manager.flush_queue_positions();
     let events = sink.take();
     let [EngineEvent::QueueOrderChanged { removed, added }] = events.as_slice() else {
@@ -790,7 +788,7 @@ async fn bulk_queued_import_probes_at_most_the_window_and_small_imports_probe_ev
         3,
         "a handful of tasks keeps the probe-per-task behaviour"
     );
-    for index in 3..(super::META_PROBE_WINDOW + 40) {
+    for index in 3..(crate::download_manager::meta_probe::META_PROBE_WINDOW + 40) {
         manager
             .create_task(NewTaskSpec {
                 hint_file_size: 0,
@@ -803,7 +801,7 @@ async fn bulk_queued_import_probes_at_most_the_window_and_small_imports_probe_ev
         manager
             .probes_outstanding
             .load(std::sync::atomic::Ordering::Relaxed),
-        super::META_PROBE_WINDOW,
+        crate::download_manager::meta_probe::META_PROBE_WINDOW,
         "only the head of the queue is probed"
     );
     drop(permits);
@@ -818,7 +816,7 @@ async fn bulk_paused_import_keeps_in_flight_probes_within_the_window() {
         .acquire_many_owned(META_PROBE_CONCURRENCY as u32)
         .await
         .expect("hold every permit");
-    for index in 0..(super::META_PROBE_WINDOW + 40) {
+    for index in 0..(crate::download_manager::meta_probe::META_PROBE_WINDOW + 40) {
         manager
             .create_task(NewTaskSpec {
                 hint_file_size: 0,
@@ -832,7 +830,7 @@ async fn bulk_paused_import_keeps_in_flight_probes_within_the_window() {
         manager
             .probes_outstanding
             .load(std::sync::atomic::Ordering::Relaxed),
-        super::META_PROBE_WINDOW
+        crate::download_manager::meta_probe::META_PROBE_WINDOW
     );
     drop(permits);
 }

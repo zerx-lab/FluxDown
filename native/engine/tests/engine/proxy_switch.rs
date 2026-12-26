@@ -13,12 +13,13 @@ use std::time::Duration;
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::download_manager::NewTaskSpec;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::proxy_config::rules::ProxyRuleSet;
 use fluxdown_engine::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
-use fluxdown_engine::proxy_rules::ProxyRuleSet;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::Receiver;
+
+use crate::driver::next_finished;
 
 const ORIGIN_HOST: &str = "origin.fluxdown-proxy-switch.invalid";
 /// 足够大且限速，保证切换代理时任务仍在下载。
@@ -218,7 +219,6 @@ impl EventSink for QueueEdgeSink {
 
 struct Harness {
     engine: Engine,
-    done_rx: Receiver<fluxdown_engine::download_manager::TaskDone>,
     work: std::path::PathBuf,
     sink: Arc<QueueEdgeSink>,
 }
@@ -243,19 +243,10 @@ impl Harness {
             database_url: None,
         };
         let sink = Arc::new(QueueEdgeSink::default());
-        let mut engine = Engine::new(config, sink.clone(), Arc::new(NoopSelection))
+        let engine = Engine::new(config, sink.clone(), Arc::new(NoopSelection))
             .await
             .expect("engine");
-        if let Some(mut rx) = engine.manager.take_progress_rx() {
-            tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        }
-        let done_rx = engine.manager.take_done_rx().expect("done receiver");
-        Self {
-            engine,
-            done_rx,
-            work,
-            sink,
-        }
+        Self { engine, work, sink }
     }
 
     fn queue_edges(&self) -> Vec<String> {
@@ -311,35 +302,25 @@ impl Harness {
     async fn pump_all(&mut self, task_ids: &[&str]) {
         let mut pending: Vec<&str> = task_ids.to_vec();
         while !pending.is_empty() {
-            let done = tokio::time::timeout(Duration::from_secs(10), self.done_rx.recv())
-                .await
-                .expect("paused downloader should stop")
-                .expect("done channel should stay open");
-            pending.retain(|task_id| *task_id != done.task_id);
-            self.engine.manager.on_task_done(&done).await;
+            let stopped = next_finished(&mut self.engine, Duration::from_secs(10)).await;
+            pending.retain(|task_id| *task_id != stopped.task_id);
         }
     }
 
     /// 与生产 actor 一样把 writer 退出信号交回 manager（暂停后挂起的恢复在此起飞），
     /// 直到收到 `task_id` 的那一条。
     async fn pump_done(&mut self, task_id: &str) {
-        loop {
-            let done = tokio::time::timeout(Duration::from_secs(10), self.done_rx.recv())
-                .await
-                .expect("paused downloader should stop")
-                .expect("done channel should stay open");
-            let matched = done.task_id == task_id;
-            self.engine.manager.on_task_done(&done).await;
-            if matched {
-                return;
-            }
-        }
+        while next_finished(&mut self.engine, Duration::from_secs(10))
+            .await
+            .task_id
+            != task_id
+        {}
     }
 
     /// `window` 内没有任何 writer 退出（任务未被打断）。
     async fn assert_not_interrupted(&mut self, window: Duration) {
-        let done = tokio::time::timeout(window, self.done_rx.recv()).await;
-        assert!(done.is_err(), "task must keep its running downloader");
+        let wake = tokio::time::timeout(window, self.engine.next()).await;
+        assert!(wake.is_err(), "task must keep its running downloader");
     }
 
     async fn status(&self, task_id: &str) -> i32 {
@@ -396,10 +377,9 @@ impl Harness {
         for task_id in task_ids {
             self.engine.manager.pause_task(task_id).await;
         }
-        while let Ok(Some(done)) =
-            tokio::time::timeout(Duration::from_secs(3), self.done_rx.recv()).await
+        while let Ok(wake) = tokio::time::timeout(Duration::from_secs(3), self.engine.next()).await
         {
-            self.engine.manager.on_task_done(&done).await;
+            self.engine.handle(wake).await;
         }
         let work = self.work.clone();
         drop(self);
@@ -961,7 +941,7 @@ async fn unified_edit_relocates_and_reconnects_with_protected_credentials() {
     let reference = format!("editorref::{site}");
     fluxdown_engine::auth::save(
         &h.engine.db,
-        &fluxdown_engine::auth::AuthProfile {
+        &fluxdown_engine::model::AuthProfile {
             auth_ref: reference.clone(),
             plugin_id: "editorref".into(),
             site,
@@ -1034,7 +1014,7 @@ async fn unified_edit_relocates_and_reconnects_with_protected_credentials() {
         !h.work
             .join(format!(
                 "original.bin{}",
-                fluxdown_engine::downloader::TEMP_EXT
+                fluxdown_engine::path_guard::TEMP_EXT
             ))
             .exists()
     );
@@ -1042,7 +1022,7 @@ async fn unified_edit_relocates_and_reconnects_with_protected_credentials() {
         destination
             .join(format!(
                 "renamed 文档.bin{}",
-                fluxdown_engine::downloader::TEMP_EXT
+                fluxdown_engine::path_guard::TEMP_EXT
             ))
             .exists()
     );

@@ -6,7 +6,8 @@ use tokio::net::TcpListener;
 
 use super::{FiletrackTestDir, sched_manager};
 use crate::db::Db;
-use crate::download_manager::{DownloadManager, FileExistsBehavior, NewTaskSpec};
+use crate::download_manager::{DownloadManager, NewTaskSpec};
+use crate::file_exists::FileExistsBehavior;
 
 const MEDIA: &str = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
     #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nclip\n#EXT-X-ENDLIST\n";
@@ -36,6 +37,10 @@ async fn serve(listener: TcpListener, mut stop: tokio::sync::oneshot::Receiver<(
                 ("Location: /Final.m3u8\r\n", "")
             }
             "/Final.m3u8" => ("", MEDIA),
+            "/hidden.m3u8" | "/hidden-collision.m3u8" => (
+                "Content-Disposition: attachment; filename=.concert\r\n",
+                MEDIA,
+            ),
             "/master.m3u8" => (
                 TITLE,
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nchild.m3u8\n",
@@ -74,8 +79,9 @@ async fn finish_download(manager: &mut DownloadManager, id: &str) {
             .await
             .unwrap()
             .unwrap();
-        manager.on_task_done(&done).await;
-        if done.task_id == id {
+        let last = done.task_id == id;
+        manager.on_task_done(done).await;
+        if last {
             break;
         }
     }
@@ -115,6 +121,10 @@ async fn check_download(path: &str, name: &str, start: Start, expected: &str) {
     std::fs::write(&old, b"earlier episode").unwrap();
     if path == "/collision.m3u8" {
         std::fs::write(dir.0.join("Chapter 12.mp4"), b"first copy").unwrap();
+    } else if path == "/hidden-collision.m3u8" {
+        std::fs::write(dir.0.join(".concert.mp4"), b"first copy").unwrap();
+    } else if path == "/hidden-partial.m3u8" {
+        std::fs::write(dir.0.join(".ts.ts.fdownloading"), b"paused").unwrap();
     } else {
         manager.set_file_exists_behavior(FileExistsBehavior::Overwrite);
     }
@@ -171,6 +181,17 @@ async fn check_download(path: &str, name: &str, start: Start, expected: &str) {
             b"first copy"
         );
     }
+    if path == "/hidden-collision.m3u8" {
+        assert_eq!(
+            std::fs::read(dir.0.join(".concert.mp4")).unwrap(),
+            b"first copy"
+        );
+    } else if path == "/hidden-partial.m3u8" {
+        assert_eq!(
+            std::fs::read(dir.0.join(".ts.ts.fdownloading")).unwrap(),
+            b"paused"
+        );
+    }
     assert_eq!(row.total_bytes, 9);
 }
 
@@ -180,6 +201,75 @@ async fn root_get_names_direct_queued_and_paused_tasks_without_a_probe() {
         check_download("/index.m3u8", "", start, "Chapter 12.mp4").await;
         check_download("/signed?token=a%2Fb", "", start, "Chapter 12.mp4").await;
     }
+}
+
+#[tokio::test]
+async fn hidden_manifest_keeps_its_stem_through_remux_and_dedup() {
+    assert_eq!(
+        crate::hls_downloader::force_ts_extension(".concert"),
+        ".concert.ts"
+    );
+    let device = format!("CON.{}.ts", "a".repeat(193));
+    assert_eq!(
+        crate::hls_downloader::force_ts_extension(&device),
+        format!("_CON.{}.ts", "a".repeat(192))
+    );
+    check_download(
+        "/hidden-partial.m3u8",
+        "\u{200b}.ts",
+        Start::Immediate,
+        ".ts (1).mp4",
+    )
+    .await;
+    check_download("/hidden.m3u8", "", Start::Immediate, ".concert.mp4").await;
+    check_download(
+        "/hidden-collision.m3u8",
+        "",
+        Start::Immediate,
+        ".concert (1).mp4",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn renamed_hls_resume_keeps_the_bound_partial() {
+    let dir = FiletrackTestDir::new("hls_dotfile_resume");
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let mut manager = sched_manager(&db, 1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hidden.m3u8", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(serve(listener, stopped));
+    let id = manager
+        .create_task(NewTaskSpec {
+            url,
+            file_name: "clip.ts".into(),
+            save_dir: dir.0.to_string_lossy().into_owned(),
+            start_paused: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    db.update_task_progress(&id, 9).await.unwrap();
+    db.set_config(&format!("hls_resume_{id}"), "1:9:0")
+        .await
+        .unwrap();
+    std::fs::write(dir.0.join("clip.ts.fdownloading"), b"initprior").unwrap();
+    manager.rename_task(&id, ".concert").await.unwrap();
+    let other = dir.0.join(".concert.ts.fdownloading");
+    std::fs::write(&other, b"foreign").unwrap();
+    manager.resume_task(&id).await;
+    finish_download(&mut manager, &id).await;
+    stop.send(()).unwrap();
+    let requests = server.await.unwrap();
+    assert_single_get(&requests, "/hidden.m3u8");
+    let task = db.load_task_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(task.status, 3, "{}", task.error_message);
+    assert_eq!(std::fs::read(other).unwrap(), b"foreign");
+    assert_eq!(
+        std::fs::read(dir.0.join(task.file_name)).unwrap(),
+        b"initprior"
+    );
 }
 
 #[tokio::test]

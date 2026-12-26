@@ -1,4 +1,4 @@
-//! 跨平台可用磁盘空间查询。零新依赖:Windows 用已启用的 windows-sys
+//! 跨平台可用磁盘空间查询与普通 `fsync`。零新依赖:Windows 用已启用的 windows-sys
 //! `Win32_Storage_FileSystem` feature(`GetDiskFreeSpaceExW`),Unix 用既有
 //! `libc::statvfs`，Apple 用 64-bit `statfs`，保留块数乘法的饱和语义。
 //!
@@ -116,6 +116,24 @@ pub async fn available_space_checked(dir: PathBuf) -> Option<u64> {
         Ok(Ok(v)) => v,
         _ => None,
     }
+}
+
+/// 普通 `fsync`：Apple 上标准库只发 `F_FULLFSYNC`，没有安全接口能发它。
+#[cfg(target_vendor = "apple")]
+pub(crate) fn plain_fsync(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    // SAFETY: `file` 在整个调用期间持有这个打开的描述符，fsync 不访问调用方内存。
+    if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 其他平台上标准库的 `sync_all` 就是普通 `fsync`。
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn plain_fsync(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
 }
 
 #[cfg(test)]

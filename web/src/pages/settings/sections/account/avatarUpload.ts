@@ -1,6 +1,7 @@
 // 自定义头像上传的纯逻辑：文件 → base64、体积预检、错误 → 文案键（契约见 `agent.profile.setAvatar`）。
 
-import { AVATAR_SOURCE_MAX_BYTES, INVALID_PARAMS_CODE, RpcError } from '../../../../lib/rpc'
+import { RpcError } from '../../../../lib/rpc/error'
+import { AVATAR_SOURCE_MAX_BYTES, INVALID_PARAMS_CODE } from '../../../../lib/rpc/protocol'
 
 /** 文件选择器接受的类型（与 agent 可解码的格式一致）。 */
 export const AVATAR_ACCEPT = 'image/png,image/jpeg,image/webp,image/gif,image/bmp'

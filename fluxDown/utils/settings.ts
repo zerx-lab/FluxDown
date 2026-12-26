@@ -38,6 +38,10 @@ export type BypassKey = "alt" | "shift" | "off";
 export interface FluxDownSettings {
   /** 是否启用下载拦截 */
   enabled: boolean;
+  /** 本机桌面模式下，自动归档浏览器生成的 blob: / data: 下载。 */
+  archiveBlobDataDownloads: boolean;
+  /** 拦截开启时仍保留浏览器原生下载界面。 */
+  keepBrowserDownloadUi: boolean;
   /** 拦截模式 */
   interceptMode: InterceptMode;
   /** 最小文件大小（字节），小于此值的文件不拦截 */
@@ -217,6 +221,8 @@ export function effectiveExtensions(settings: FluxDownSettings): string[] {
 
 const DEFAULT_SETTINGS: FluxDownSettings = {
   enabled: true,
+  archiveBlobDataDownloads: true,
+  keepBrowserDownloadUi: false,
   interceptMode: "smart",
   minFileSize: 0, // 不限
   interceptMimeTypes: [

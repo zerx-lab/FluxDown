@@ -1,4 +1,5 @@
-// 账户页（GPUI `crates/account`）：未登录 hero → 登录/注册；已登录 profile → 账号与安全 → 设备；始终有云功能。
+// 账户页（GPUI `crates/account`）：未登录 hero → 登录/注册；已登录 profile → 账号与安全 → 受信任设备；
+// 始终有已配对设备与云功能，末尾是「推介有奖」子页入口。
 // 调试用的「服务器地址」卡片不在 Web 出现。数据全部来自快照 `session / cloudDevices / sync`，无本地副本。
 
 import { CircleUser } from 'lucide-react'
@@ -8,7 +9,10 @@ import { useAgent, useConnection } from '../../../../lib/rpc'
 import { maxOnlineDevices } from '../../../../lib/cloud-presence'
 import type { CloudDevice, LinkDeviceInfo, SyncStatusDto } from '../../../../lib/rpc'
 import { Button, Card } from '../../../../ui'
-import { SettingsPage } from '../../kit'
+import { SettingsPage, SettingsSection, SubpageRow, subpageTitle, usePrefBoolean } from '../../kit'
+import { ReferralPanel } from '../referral/ReferralSettings'
+import { SHOW_REFERRAL_PREF } from '../referral/pref'
+import { AddDeviceDialog } from './AddDeviceDialog'
 import { CloudFeaturesCard } from './CloudFeaturesCard'
 import { DevicesCard } from './DevicesCard'
 import { PairedDevicesCard } from './PairedDevicesCard'
@@ -52,14 +56,27 @@ export function AccountSettings() {
   const sync = useAgent((snapshot) => snapshot.sync, NO_SYNC)
   const cloudConnection = useAgent((snapshot) => snapshot.cloudConnection, undefined)
   const disabled = useConnection().phase !== 'ready'
+  // GPUI `build_pages`：「推介有奖」子页 = 已登录 && 设备本地偏好开启。
+  const referral = usePrefBoolean(SHOW_REFERRAL_PREF, false) && Boolean(session)
+  // 受信任设备卡片里的「添加设备」：对话框挂在页面上，配对途中登出也不会被卸载。
+  const [addingDevice, setAddingDevice] = useState(false)
 
   return (
-    <SettingsPage title={t('settingsCatAccount')} description={t('settingsCatAccountDesc')}>
+    <SettingsPage
+      title={t('setPageAccount')}
+      subpages={referral ? [{ id: 'referral', label: subpageTitle(t, 'Referral'), content: <ReferralPanel /> }] : []}
+    >
       {session ? <ProfileCard session={session} disabled={disabled} /> : <HeroCard disabled={disabled} />}
       {session ? <SecurityCard session={session} disabled={disabled} /> : null}
-      {session ? <DevicesCard devices={devices} disabled={disabled} connection={cloudConnection} maxOnline={maxOnlineDevices(session.entitlements)} /> : null}
+      {session ? <DevicesCard devices={devices} disabled={disabled} connection={cloudConnection} maxOnline={maxOnlineDevices(session.entitlements)} onAddDevice={() => setAddingDevice(true)} /> : null}
       <PairedDevicesCard devices={linked} disabled={disabled} />
       <CloudFeaturesCard loggedIn={session !== null} sync={sync} devices={devices} entitlements={session?.entitlements} disabled={disabled} connection={cloudConnection} />
+      {referral ? (
+        <SettingsSection>
+          <SubpageRow tab="referral" name="Referral" />
+        </SettingsSection>
+      ) : null}
+      {addingDevice ? <AddDeviceDialog onClose={() => setAddingDevice(false)} /> : null}
     </SettingsPage>
   )
 }

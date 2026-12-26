@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 // 状态栏小部件（下行 / 上行速度、全部暂停 / 全部开始、剩余空间）。
 // 状态直接读全局 store（`useRuntimeStats` / `useDaemonReady`），动作直接走 rpc（`pauseAll` / `resumeAll`），
 // 所以既能放进外壳的任意区域，也能用在移动端页面级状态栏。

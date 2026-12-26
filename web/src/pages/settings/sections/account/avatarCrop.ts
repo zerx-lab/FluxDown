@@ -2,7 +2,7 @@
 // 裁剪框直接用协议的 `AvatarCrop` 表示（按 EXIF 摆正后的源图归一化坐标），拖动 / 缩放都在源图坐标里夹取，
 // 所以任何时刻视口都被图片完整覆盖，且与视口边长无关（窗口缩放不会丢状态）。
 
-import type { AvatarCrop } from '../../../../lib/rpc'
+import type { AvatarCrop } from '../../../../lib/rpc/protocol'
 
 export const MIN_ZOOM = 1
 export const MAX_ZOOM = 4

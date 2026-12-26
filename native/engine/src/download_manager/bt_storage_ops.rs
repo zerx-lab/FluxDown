@@ -6,30 +6,37 @@
 //! （释放文件句柄，保留快速恢复位图），再按 [`crate::bt_move`] 挪动保存目录下属于任务的
 //! 顶层条目，落库新位置后恢复原来的运行状态。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use super::content_reuse::{canonicalize_lenient, linked_path_in};
 use super::{
     DownloadManager, ReseedStart, SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED, is_bt_url,
-    is_magnet, is_safe_file_name,
+    is_magnet,
 };
-use crate::bt_downloader::{self, BtHandle, SharedBtSession, TorrentSource};
+use crate::bt_downloader::{self, SharedBtSession, TorrentSource};
 use crate::bt_move::{self, MoveError, MoveJournal};
 use crate::bt_seeding::SeedingStopReason;
 use crate::bt_task_files::{
     BtTaskOpError, format_rename_table, normalize_rename, parse_rename_table, rename_staged_file,
     with_renames,
 };
+use crate::bt_types::BtHandle;
 use crate::db::Db;
 use crate::logger::{log_info, log_warn};
 use crate::model::TaskInfo;
+use crate::path_guard::canonicalize_lenient;
+use crate::path_guard::is_safe_file_name;
+use crate::publication::linked_path_in;
 use crate::task_edit::storage::{SyncDir, prepare_move_destination};
 use crate::task_jobs::TaskJobGuard;
 
 /// 移动期间做种任务显示的说明。
 const MOVING_MESSAGE: &str = "moving data";
+
+/// 启动时续搬最多等这么久；跨盘大文件转到后台，不拖住引擎就绪。
+const STARTUP_MOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 // This journal is never an active move and does not block retry or deletion.
 const MOVE_CLEANUP_PREFIX: &str = "bt_flat_move_cleanup_";
@@ -82,8 +89,9 @@ impl MoveMarkerCleanup<'_> {
 pub enum BtMoveStart {
     /// 目标就是当前保存目录：无事可做。
     Unchanged,
-    /// 任务刚被暂停、下载循环还在退出：稍后以同样的参数（`resume_after` 原样带回）再调一次。
-    Wait { resume_after: bool },
+    /// 任务刚被暂停、下载循环还在退出：稍后以同样的参数再调一次；放弃时调用
+    /// [`DownloadManager::abandon_bt_move`]。
+    Wait,
     /// 已开始：在 actor 之外 `await` 它，结果交回 [`DownloadManager::finish_bt_move`]。
     Started(BtMoveJob),
 }
@@ -95,7 +103,6 @@ pub type BtMoveJob = Pin<Box<dyn Future<Output = BtMoveOutcome> + Send>>;
 pub struct BtMoveOutcome {
     task_id: String,
     journal: MoveJournal,
-    resume_after: bool,
     result: Result<(usize, Vec<Arc<Path>>), MoveError>,
     guard: Arc<TaskJobGuard>,
 }
@@ -142,6 +149,16 @@ impl DownloadManager {
         Ok(task)
     }
 
+    /// 上次中断的搬移或改属性还没完成时数据分散在两处，不能在旧位置动文件。
+    async fn require_settled_storage(&self, task_id: &str) -> Result<(), BtTaskOpError> {
+        if self.relocation_pending(task_id).await || self.bt_move_pending(task_id).await {
+            return Err(BtTaskOpError::StateConflict(
+                "the task's data is being moved".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 重命名 BT 任务里的一个文件（`path` 是任务目录内的新相对路径，`/` 或 `\` 分隔）。会话
     /// 里的任务由 librqbit 当场挪动文件；不在会话里的任务直接挪 staging 里的文件（还没落盘
     /// 的只改记录）。重命名表落库，之后每次加入会话都带上。
@@ -162,6 +179,7 @@ impl DownloadManager {
                 "the download has already completed".to_owned(),
             ));
         }
+        self.require_settled_storage(task_id).await?;
         if self.db.load_bt_selected_files(task_id).await?.is_none() {
             return Err(BtTaskOpError::StateConflict(
                 "the files to download have not been chosen yet".to_owned(),
@@ -268,6 +286,14 @@ impl DownloadManager {
     /// 会话（`Conflict`）；加入会话失败（`Operation`）。
     pub async fn recheck_bt_task(&mut self, task_id: &str) -> Result<(), BtTaskOpError> {
         let task = self.load_bt_task_for_op(task_id).await?;
+        // 校验会在旧目录重建已搬走的文件，续搬时这些空白文件会盖掉新位置的数据。
+        self.require_settled_storage(task_id).await?;
+        // 数据已落位、完成状态等待补写：库里还不是完成，暂存目录却已搬空。
+        if self.uncommitted.contains_key(task_id) {
+            return Err(BtTaskOpError::StateConflict(
+                "the download is being finalized".to_owned(),
+            ));
+        }
         match task.status {
             1 | 2 | 4 => {}
             3 => {
@@ -291,6 +317,11 @@ impl DownloadManager {
                     "the files to download have not been chosen yet".to_owned(),
                 )
             })?;
+        if self.bt_rebuild.is_some() {
+            return Err(BtTaskOpError::StateConflict(
+                super::bt_rebuild::REBUILDING_MESSAGE.to_owned(),
+            ));
+        }
         if self.bt_session.is_none() {
             self.ensure_bt_session()
                 .await
@@ -299,7 +330,7 @@ impl DownloadManager {
         let bt = self.bt_session.clone().ok_or_else(|| {
             BtTaskOpError::Operation("the BitTorrent session is not available".to_owned())
         })?;
-        let running = self.active_tasks.contains_key(task_id);
+        let running = self.runs.is_active(task_id);
         if let Some(handle) = bt.cached_handle(task_id).await {
             let in_error = matches!(handle.stats().state, librqbit::TorrentStatsState::Error);
             if running && !in_error && !handle.is_paused() {
@@ -340,6 +371,16 @@ impl DownloadManager {
             .await
             .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
         let stage = bt_downloader::bt_stage_dir(&task.save_dir, task_id);
+        if let Some(hash) = source.info_hash_hex() {
+            let sidecar = bt.parts_sidecar_path(task_id);
+            let dirs = (Path::new(&task.save_dir), stage.as_path());
+            let wait = Some(super::snapshot::RENAME_LOCK_TIMEOUT);
+            bt_downloader::restore_unfinished_completion(
+                &self.db, task_id, dirs, sidecar, &hash, wait,
+            )
+            .await
+            .map_err(|error| BtTaskOpError::StateConflict(error.to_string()))?;
+        }
         let handle = bt
             .add_paused_for_check(
                 task_id,
@@ -423,8 +464,10 @@ impl DownloadManager {
         });
     }
 
-    /// 开始把 BT 任务的数据移动到 `save_dir`（`daemon.task.moveStorage`）。`resume_after` 首次
-    /// 调用传 `false`，收到 [`BtMoveStart::Wait`] 后原样带回。
+    /// 开始把 BT 任务的数据移动到 `save_dir`（`daemon.task.moveStorage`）。
+    ///
+    /// 为搬移暂停的下载记在 `edit_resumes` 里，搬完自动继续：期间用户暂停会撤销它，停机时写回
+    /// 等待，下次启动继续。
     ///
     /// 下载中的任务先暂停，等下载循环退出（返回 `Wait`）；做种中的先停止做种。随后把任务摘出
     /// BT 会话、写下搬移日志，返回在 actor 之外执行的作业。目标与当前目录相同为 `Unchanged`。
@@ -438,10 +481,9 @@ impl DownloadManager {
         &mut self,
         task_id: &str,
         save_dir: &str,
-        resume_after: bool,
     ) -> Result<BtMoveStart, BtTaskOpError> {
         let started = self
-            .begin_bt_move_inner(task_id, save_dir, resume_after, |to| {
+            .begin_bt_move_inner(task_id, save_dir, |to| {
                 prepare_move_destination(
                     to,
                     #[cfg(not(windows))]
@@ -450,17 +492,52 @@ impl DownloadManager {
             })
             .await;
         // 为这次搬移暂停的下载，搬移没开始就恢复原状。
-        if resume_after && matches!(started, Ok(BtMoveStart::Unchanged) | Err(_)) {
-            self.resume_task_inner(task_id).await;
+        if matches!(started, Ok(BtMoveStart::Unchanged) | Err(_)) {
+            self.abandon_bt_move(task_id).await;
         }
         started
+    }
+
+    /// 放弃等待中的搬移：为它暂停的下载恢复原状。搬移或改属性已在进行时不动。
+    pub async fn abandon_bt_move(&mut self, task_id: &str) {
+        if !self.bt_move_running(task_id) && self.edit_resumes.remove(task_id).is_some() {
+            self.resume_interrupted_by_move(task_id).await;
+            // 旧 writer 还在退出时，恢复请求转挂到它的结束回执上，仍要留在名单里。
+            if !self.runs.is_resuming(task_id) {
+                self.forget_startup_resume(task_id).await;
+            }
+            self.reconcile_priority().await;
+        }
+    }
+
+    /// 恢复被搬移打断的下载。打断时恰好完成的按「完成后做种」的设置处理，不当作用户手动做种。
+    async fn resume_interrupted_by_move(&mut self, task_id: &str) {
+        match self.db.load_task_by_id(task_id).await {
+            // 装箱：接回做种的失败路径会绕回搬移收尾。
+            Ok(Some(task)) if task.status == 3 => {
+                Box::pin(self.seed_after_reconnect(task_id)).await;
+            }
+            // 搬移期间点的继续同样用掉定时。
+            Ok(_) => self.resume_task(task_id).await,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "load moved task", &error);
+            }
+        }
+    }
+
+    /// 为搬移停下在途的下载，搬完再恢复。它仍算占着队列，Boost 也不因此结束。
+    async fn interrupt_for_bt_move(&mut self, task_id: &str, queue_id: String) {
+        self.pause_task_for_reconnect(task_id).await;
+        self.runs.withdraw_resume(task_id);
+        self.hold_resume(task_id, queue_id).await;
+        self.drain_queue().await;
+        self.sync_queue_occupancy();
     }
 
     async fn begin_bt_move_inner(
         &mut self,
         task_id: &str,
         save_dir: &str,
-        resume_after: bool,
         prepare_destination: SyncDir,
     ) -> Result<BtMoveStart, BtTaskOpError> {
         let task = self.load_bt_task_for_op(task_id).await?;
@@ -485,6 +562,10 @@ impl DownloadManager {
                 "a previous Properties relocation has not finished".to_owned(),
             ));
         }
+        // 启动清理正在删它的暂存目录：搬移会带上这个目录，等它删完。
+        if !self.stage_gate.reserve(task_id) {
+            return Ok(BtMoveStart::Wait);
+        }
         let key = bt_move::journal_key(task_id);
         if let Some(journal) = self
             .db
@@ -500,6 +581,9 @@ impl DownloadManager {
                 )));
             }
             let guard = self.begin_move_guard(task_id)?;
+            if reseeds_after_interruption(&journal, &task) {
+                self.mark_moving_seeder(task_id).await?;
+            }
             log_info!(
                 "[manager] BT task {} finishing an interrupted move to {}",
                 task_id,
@@ -509,7 +593,6 @@ impl DownloadManager {
                 self.db.clone(),
                 task_id.to_owned(),
                 journal,
-                resume_after,
                 guard,
                 true,
             )));
@@ -517,10 +600,31 @@ impl DownloadManager {
         if !bt_downloader::save_dirs_differ(&task.save_dir, &to).await {
             return Ok(BtMoveStart::Unchanged);
         }
+        let queued = self.queue.pending.iter().any(|q| q.task_id == task_id);
+        // 旧会话还占着文件，重建收尾也会按当前位置挂载做种：等它结束。
+        if self.bt_rebuild.is_some() {
+            // 先撤下排队与挂着的恢复，否则重建收尾会在搬移前启动它。
+            if queued || self.runs.is_resuming(task_id) {
+                self.interrupt_for_bt_move(task_id, task.queue_id).await;
+            }
+            return Ok(BtMoveStart::Wait);
+        }
+        // 完成状态等待补写。
+        if self.uncommitted.contains_key(task_id) {
+            return Ok(BtMoveStart::Wait);
+        }
         if !matches!(task.status, 1..=4) {
             return Err(BtTaskOpError::StateConflict(
                 "the download has not started yet".to_owned(),
             ));
+        }
+        // 刚完成、正在后台清理 staging：稍后再试。
+        if self
+            .after_commits
+            .get(task_id)
+            .is_some_and(|done| !done.is_cancelled())
+        {
+            return Ok(BtMoveStart::Wait);
         }
         if let Some(bt) = &self.bt_session
             && (bt.is_finishing(task_id) || bt.is_reseeding(task_id))
@@ -541,13 +645,12 @@ impl DownloadManager {
         check_linked_sources(&self.db, &from, &names).await?;
         self.check_bt_move_target(&from, &to_path, &names).await?;
         // 下载中 / 排队中：先静默暂停，等下载循环退出（它的 TaskDone 结束暂停流程）。
-        let queued = self.pending_queue.iter().any(|q| q.task_id == task_id);
-        if self.active_tasks.contains_key(task_id) || queued {
-            self.pause_task_silent(task_id).await;
-            return Ok(BtMoveStart::Wait { resume_after: true });
+        if self.runs.is_active(task_id) || queued {
+            self.interrupt_for_bt_move(task_id, task.queue_id).await;
+            return Ok(BtMoveStart::Wait);
         }
-        if self.pending_pauses.contains_key(task_id) {
-            return Ok(BtMoveStart::Wait { resume_after });
+        if self.runs.is_stopping(task_id) {
+            return Ok(BtMoveStart::Wait);
         }
 
         // 下载循环已退出：此刻的条目才是最终要搬的，再查一遍后建目标目录。
@@ -575,31 +678,6 @@ impl DownloadManager {
         let reseed = task.status == 3
             && (task.seeding_status == SEEDING_STATUS_ACTIVE
                 || task.seeding_status == SEEDING_STATUS_QUEUED);
-        if let Some(bt) = self.bt_session.clone() {
-            // 先摘出会话（失败时做种照旧），再注销做种者。
-            bt.evict(task_id, true)
-                .await
-                .map_err(|error| BtTaskOpError::Operation(error.to_string()))?;
-            if reseed {
-                if let Some(seed) = bt.unregister_seeder(task_id).await
-                    && let Err(error) = self
-                        .db
-                        .set_task_seeding_time(task_id, seed.seed_time_secs)
-                        .await
-                {
-                    crate::logger::report_error("download-manager", "persist seeding time", &error);
-                }
-                // 让出的做种槽位立即给排队中的下一个。
-                self.reconcile_seeding_slots().await;
-            }
-        }
-        if reseed {
-            self.db
-                .update_task_seeding_status(task_id, SEEDING_STATUS_QUEUED, MOVING_MESSAGE)
-                .await?;
-            self.emit_progress_from_db(task_id, 3, SEEDING_STATUS_QUEUED, MOVING_MESSAGE, 0)
-                .await;
-        }
         let journal = MoveJournal {
             from: task.save_dir.clone(),
             to,
@@ -608,7 +686,34 @@ impl DownloadManager {
             track_flat: Some(track_flat),
         };
         // The worker may durably move data out of the recorded location.
-        self.db.set_config_durable(&key, &journal.encode()).await?;
+        // 先写日志再停做种：库写不进时做种照旧。报错的写入可能已落库，撤下它。
+        if let Err(error) = self.db.set_config_durable(&key, &journal.encode()).await {
+            self.drop_move_journal(&key).await;
+            return Err(error.into());
+        }
+        if let Some(bt) = self.bt_session.clone() {
+            // 先摘出会话（失败时做种照旧），再注销做种者。
+            if let Err(error) = bt.evict(task_id, true).await {
+                self.drop_move_journal(&key).await;
+                return Err(BtTaskOpError::Operation(error.to_string()));
+            }
+            if reseed {
+                if let Some(seed) = bt.unregister_seeder(task_id).await
+                    && let Err(error) = self
+                        .db
+                        .settle_seeding(task_id, seed.seed_time_secs, seed.unpersisted_upload)
+                        .await
+                {
+                    crate::logger::report_error("download-manager", "persist seeding time", &error);
+                }
+                // 让出的做种槽位立即给排队中的下一个。
+                self.reconcile_seeding_slots().await;
+            }
+        }
+        // 只影响显示：搬完时「做种中」与「排队做种」都会接回。
+        if reseed && let Err(error) = self.mark_moving_seeder(task_id).await {
+            crate::logger::report_error("download-manager", "persist task state", &error);
+        }
         log_info!(
             "[manager] BT task {} moving {:?} from {} to {}",
             task_id,
@@ -620,10 +725,22 @@ impl DownloadManager {
             self.db.clone(),
             task_id.to_owned(),
             journal,
-            resume_after,
             guard,
             false,
         )))
+    }
+
+    /// 搬移期间显示为排队做种；搬完仍是这个状态就接回做种。
+    pub(super) async fn mark_moving_seeder(
+        &mut self,
+        task_id: &str,
+    ) -> Result<(), crate::error::DbError> {
+        self.db
+            .update_task_seeding_status(task_id, SEEDING_STATUS_QUEUED, MOVING_MESSAGE)
+            .await?;
+        self.emit_progress_from_db(task_id, 3, SEEDING_STATUS_QUEUED, MOVING_MESSAGE, 0)
+            .await;
+        Ok(())
     }
 
     async fn check_bt_move_target(
@@ -727,13 +844,29 @@ impl DownloadManager {
     /// # Errors
     /// 搬移失败（`Operation`），或新位置落库失败（`Operation`，日志保留，下次启动补齐）。
     pub async fn finish_bt_move(&mut self, outcome: BtMoveOutcome) -> Result<(), BtTaskOpError> {
+        let task_id = outcome.task_id.clone();
+        let result = self.settle_bt_move(outcome).await;
+        // 落库失败时不恢复下载：登记留着会让 Boost 与队列一直等它。
+        self.edit_resumes.remove(&task_id);
+        self.forget_startup_resume(&task_id).await;
+        self.reconcile_priority().await;
+        self.sync_queue_occupancy();
+        result
+    }
+
+    async fn settle_bt_move(&mut self, outcome: BtMoveOutcome) -> Result<(), BtTaskOpError> {
         let BtMoveOutcome {
             task_id,
             journal,
-            resume_after,
             result,
             guard,
         } = outcome;
+        // 停机打断：日志还在，下次启动续搬，不能记成搬移失败。
+        if guard.token().is_cancelled()
+            && let Err(MoveError::Split(message)) = result
+        {
+            return Err(BtTaskOpError::Operation(message));
+        }
         let key = bt_move::journal_key(&task_id);
         let Some(task) = self.db.load_task_by_id(&task_id).await? else {
             if let Err(error) = self.db.delete_config(&key).await {
@@ -781,6 +914,21 @@ impl DownloadManager {
                     task_id,
                     message
                 );
+                // 下面的失败原因会盖掉搬移期间用户对做种的停止或恢复，先记进日志，续搬时照它办。
+                let reseed = super::bt_rebuild::wants_seeding(&task);
+                if journal.reseed != reseed {
+                    let latest = MoveJournal {
+                        reseed,
+                        ..journal.clone()
+                    };
+                    if let Err(error) = self.db.set_config_durable(&key, &latest.encode()).await {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "save move journal",
+                            &error,
+                        );
+                    }
+                }
                 let marked = if task.status == 3 {
                     self.db
                         .update_task_seeding_status(
@@ -800,11 +948,23 @@ impl DownloadManager {
         };
         drop(guard);
         bt_downloader::publish_bt_location(&self.db, self.sink.as_ref(), &task_id).await;
+        let resume_after = self.edit_resumes.remove(&task_id).is_some();
         if restore {
-            self.restore_after_move(&task_id, journal.reseed, resume_after)
+            // 搬移期间用户可能停止或恢复了做种：以库为准。
+            let reseed = super::bt_rebuild::wants_seeding(&task);
+            self.restore_after_move(&task_id, reseed, resume_after)
                 .await;
+            if journal.reseed && !reseed {
+                self.settle_stopped_seeder(&task_id).await;
+            }
         }
         result
+    }
+
+    /// 搬移或改属性期间停止的做种，结束后才能按保留期清理。
+    pub(super) async fn settle_stopped_seeder(&mut self, task_id: &str) {
+        self.hold_retention_grace([task_id]);
+        self.purge_after_seeding_stopped().await;
     }
 
     async fn drop_move_journal(&self, key: &str) {
@@ -829,6 +989,9 @@ impl DownloadManager {
                     return;
                 }
             };
+            if self.defer_seeding_to_rebuild(task_id).await {
+                return;
+            }
             // 挂载失败时回落到「已停止」并附原因，而不是停在「移动中」。
             let stopped = SeedingStopReason::UserStopped;
             task.seeding_status = stopped.as_i32();
@@ -866,13 +1029,19 @@ impl DownloadManager {
                 self.purge_after_seeding_stopped().await;
             }
         } else if resume_after {
-            self.resume_task_inner(task_id).await;
+            self.resume_interrupted_by_move(task_id).await;
         }
     }
 
     /// 启动时把上次中断的 BT 数据搬移做完（见 [`crate::bt_move`]），须在扫描 staging 与续种
-    /// 之前调用。做不完的保留日志，任务标为出错。
+    /// 之前调用。做不完的保留日志，任务标为出错；[`STARTUP_MOVE_WAIT`] 内没搬完的转到后台，
+    /// 结果经 [`Self::finish_startup_move`] 收尾，期间任务按「搬移中」处理。
     pub(super) async fn recover_bt_moves(&self) {
+        self.recover_bt_moves_within(STARTUP_MOVE_WAIT).await;
+    }
+
+    pub(super) async fn recover_bt_moves_within(&self, wait: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
         let journals = match self
             .db
             .list_config_with_prefix(bt_move::JOURNAL_PREFIX)
@@ -903,13 +1072,42 @@ impl DownloadManager {
                 self.drop_move_journal(&key).await;
                 continue;
             };
-            let result = execute_move(&self.db, task_id, &journal, true, None).await;
+            let Some(guard) = self.bt_moves.begin(task_id) else {
+                continue;
+            };
+            let mut job = move_job(
+                self.db.clone(),
+                task_id.to_owned(),
+                journal.clone(),
+                guard,
+                true,
+            );
+            let Ok(outcome) = tokio::time::timeout_at(deadline, &mut job).await else {
+                self.continue_move_in_background(&task, &journal, job).await;
+                continue;
+            };
+            // 登记占到新位置落库为止。
+            let BtMoveOutcome {
+                result,
+                guard: _guard,
+                ..
+            } = outcome;
             match result {
                 Ok((moved, _paths)) => {
                     if let Err(error) = commit_move_journal(&self.db, task_id, &journal, true).await
                     {
                         crate::logger::report_error("download-manager", "save moved task", &error);
                         continue;
+                    }
+                    // 写回排队做种，由随后的自动续种接回，旧的失败原因一并清掉。
+                    if reseeds_after_interruption(&journal, &task)
+                        && let Err(error) = self.db.set_task_seeding_queued(task_id).await
+                    {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "persist seeding state",
+                            &error,
+                        );
                     }
                     log_info!(
                         "[manager] startup: finished moving BT task {} to {} ({} item(s))",
@@ -940,6 +1138,51 @@ impl DownloadManager {
         #[cfg(windows)]
         bt_downloader::recover_flat_output_cleanups(&self.db).await;
     }
+
+    async fn continue_move_in_background(
+        &self,
+        task: &TaskInfo,
+        journal: &MoveJournal,
+        job: BtMoveJob,
+    ) {
+        log_info!(
+            "[manager] startup: BT task {} keeps moving to {} in the background",
+            task.task_id,
+            journal.to
+        );
+        // 先派出去再写库：作业可能正占着数据库连接，不推进它会互相等。
+        let settled = self.startup_move_tx.clone();
+        tokio::spawn(async move {
+            if settled.send(job.await).is_err() {
+                tracing::debug!("startup move receiver closed; its journal is kept");
+            }
+        });
+        // 写回排队：自动续种见日志未清会保持排队，搬完再接回。
+        if reseeds_after_interruption(journal, task)
+            && let Err(error) = self.db.set_task_seeding_queued(&task.task_id).await
+        {
+            crate::logger::report_error("download-manager", "persist seeding state", &error);
+        }
+    }
+
+    pub(crate) fn take_startup_move_rx(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<BtMoveOutcome>> {
+        self.startup_move_rx.take()
+    }
+
+    pub(crate) async fn finish_startup_move(&mut self, outcome: BtMoveOutcome) {
+        if let Err(error) = self.finish_bt_move(outcome).await {
+            crate::logger::report_warning("download-manager", "finish interrupted move", &error);
+        }
+    }
+}
+
+/// 续完中断的搬移后是否接回做种：搬移失败时标成了停止并附失败原因，用户自己停止的不接回。
+fn reseeds_after_interruption(journal: &MoveJournal, task: &TaskInfo) -> bool {
+    journal.reseed
+        && task.status == 3
+        && task.seeding_message != SeedingStopReason::UserStopped.message()
 }
 
 /// librqbit 的重命名表：落库表的下标与 `/` 分隔路径转成 `usize` 与 `PathBuf`。
@@ -956,7 +1199,6 @@ fn move_job(
     db: Db,
     task_id: String,
     journal: MoveJournal,
-    resume_after: bool,
     guard: TaskJobGuard,
     resume: bool,
 ) -> BtMoveJob {
@@ -966,7 +1208,6 @@ fn move_job(
         BtMoveOutcome {
             task_id,
             journal,
-            resume_after,
             result,
             guard,
         }
@@ -1122,7 +1363,7 @@ async fn execute_move(
     let legacy_without_ownership = journal.track_flat.is_none() && flat.is_none();
     let from = PathBuf::from(&journal.from);
     let to = PathBuf::from(&journal.to);
-    let paths = acquire_move_paths(db, &from, &to, &journal.names)
+    let paths = acquire_move_paths(db, &from, &to, &journal.names, resume)
         .await
         .map_err(|message| {
             if resume {
@@ -1136,6 +1377,7 @@ async fn execute_move(
     let db = db.clone();
     let task_id = task_id.to_owned();
     let runtime = tokio::runtime::Handle::current();
+    let cancel = job.as_ref().map(|job| job.token()).unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         // The disk worker can outlive the awaiting future. Keep the task guard
         // here, and return the path leases to guard the durable location commit.
@@ -1143,6 +1385,11 @@ async fn execute_move(
         let directories = bt_downloader::FlatMoveDirs::read(&from, &to)
             .map_err(|error| MoveError::Split(format!("check storage directories: {error}")))?;
         let save = |paths: &bt_downloader::FlatCompletionPaths| {
+            // Every publish and removal is preceded by a save. After a stop the
+            // next process owns the journal, so this one must not advance it.
+            if cancel.is_cancelled() {
+                return Err(std::io::Error::other("the move was stopped"));
+            }
             runtime
                 .block_on(paths.save_durable(&db, &task_id))
                 .map_err(std::io::Error::other)
@@ -1161,6 +1408,7 @@ async fn execute_move(
                 #[cfg(test)]
                 force_copy: false,
             }),
+            &cancel,
         )?;
         if flat.is_some()
             && bt_downloader::FlatMoveDirs::read(&from, &to)
@@ -1182,6 +1430,7 @@ async fn acquire_move_paths(
     from: &Path,
     to: &Path,
     names: &[String],
+    resume: bool,
 ) -> Result<Vec<Arc<Path>>, String> {
     // Lease both endpoints atomically against reuse and other mutators.
     // Unrelated paths can still publish during the disk move.
@@ -1202,8 +1451,7 @@ async fn acquire_move_paths(
             .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
             .collect()
     };
-    db.ensure_no_path_edits(paths.iter().map(PathBuf::as_path))
-        .await?;
+    crate::publication::ensure_no_path_edits(db, paths.iter().map(PathBuf::as_path)).await?;
     for path in &paths {
         if db.is_bt_move_path(path).await || db.intermediate_outputs.overlaps(path).await {
             return Err(format!("file operations are busy at {}", path.display()));
@@ -1216,7 +1464,49 @@ async fn acquire_move_paths(
             return Err(linked_move_message(path));
         }
     }
+    // 续搬时文件可能已分散在两处，拒绝会锁住任务；日志在，也不会再有新的认领。
+    if !resume && let Some(path) = skipped_source(db, from, names).await? {
+        return Err(linked_move_message(&path));
+    }
     Ok(db.moving_outputs.protect_many(paths))
+}
+
+/// `from` 下要搬的条目里，仍被别的任务按「跳过」认领着的文件。文件已不在的认领不算。
+async fn skipped_source(db: &Db, from: &Path, names: &[String]) -> Result<Option<PathBuf>, String> {
+    let adopted = db
+        .skipped_file_paths()
+        .await
+        .map_err(|error| format!("cannot check BT move references: {error:#}"))?;
+    if adopted.is_empty() {
+        return Ok(None);
+    }
+    let from = from.to_owned();
+    let names = names.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let root = std::fs::canonicalize(&from).ok()?;
+        let entries: HashSet<PathBuf> = names
+            .iter()
+            .filter_map(|name| std::fs::canonicalize(from.join(name)).ok())
+            .collect();
+        // 每个目录只解析一次：认领记录可能很多，也可能在别的慢盘上。
+        let mut inside: HashMap<&str, bool> = HashMap::new();
+        adopted.iter().find_map(|(dir, name)| {
+            let near = *inside.entry(dir).or_insert_with(|| {
+                std::fs::canonicalize(dir).is_ok_and(|dir| dir.starts_with(&root))
+            });
+            if !near {
+                return None;
+            }
+            let path = crate::path_guard::task_target_path(dir, name)?;
+            let resolved = std::fs::canonicalize(&path).ok()?;
+            resolved
+                .ancestors()
+                .any(|entry| entries.contains(entry))
+                .then_some(path)
+        })
+    })
+    .await
+    .map_err(|error| format!("cannot check BT move references: {error}"))
 }
 
 async fn check_linked_sources(db: &Db, from: &Path, names: &[String]) -> Result<(), BtTaskOpError> {
@@ -1341,21 +1631,64 @@ mod tests {
                 db.completion_hook_outputs.protect(hook_path)
             };
             assert!(matches!(
-                acquire_move_paths(&db, &from, &to, &names).await,
+                acquire_move_paths(&db, &from, &to, &names, false).await,
                 Err(error) if error.contains("file operations are busy")
             ));
+            let other = root.path().join("other");
             let unrelated =
-                acquire_move_paths(&db, &from, &root.path().join("other"), &["sibling".into()])
-                    .await;
+                acquire_move_paths(&db, &from, &other, &["sibling".into()], false).await;
             assert!(unrelated.is_ok(), "an unrelated move must not be blocked");
             drop(hook);
-            assert!(acquire_move_paths(&db, &from, &to, &names).await.is_ok());
+            assert!(
+                acquire_move_paths(&db, &from, &to, &names, false)
+                    .await
+                    .is_ok()
+            );
+        }
+    }
+
+    /// 只有按「跳过」认领、且文件还在的任务挡住首次搬移；普通同名旧记录和续搬都放行。
+    #[tokio::test]
+    async fn bt_move_refuses_only_files_adopted_by_a_skip() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("from");
+        let to = root.path().join("to");
+        std::fs::create_dir_all(from.join("tree")).unwrap();
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(from.join("tree/a.bin"), b"payload").unwrap();
+        for (decision, status, name, resume, refused) in [
+            ("skip", 3, "a.bin", false, true),
+            ("skip", 5, "a.bin", false, true),
+            ("skip", 3, "a.bin", true, false),
+            ("skip", 2, "a.bin", false, false),
+            ("skip", 3, "gone.bin", false, false),
+            ("overwrite", 3, "a.bin", false, false),
+        ] {
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.insert_task(
+                "other",
+                "https://example.com/a.bin",
+                name,
+                &format!("{}/", from.join("tree").display()),
+                1,
+                7,
+                "",
+                "",
+                "",
+                0,
+            )
+            .await
+            .unwrap();
+            db.update_task_status("other", status, "").await.unwrap();
+            db.set_exists_decision("other", decision).await.unwrap();
+            let paths = acquire_move_paths(&db, &from, &to, &["tree".into()], resume).await;
+            assert_eq!(paths.is_err(), refused, "{decision} {status} {name}");
         }
     }
 
     #[tokio::test]
     async fn bt_move_leases_allow_unrelated_publication_but_protect_both_trees() {
-        use crate::download_manager::content_reuse::ReusePublication;
+        use crate::publication::ReusePublication;
 
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("from");
@@ -1363,7 +1696,7 @@ mod tests {
         std::fs::create_dir_all(from.join("tree")).unwrap();
         std::fs::create_dir_all(to.join("tree")).unwrap();
         let db = Db::connect("sqlite::memory:").await.unwrap();
-        let _paths = acquire_move_paths(&db, &from, &to, &["tree".into()])
+        let _paths = acquire_move_paths(&db, &from, &to, &["tree".into()], false)
             .await
             .unwrap();
         let staged = root.path().join("incoming.part");
@@ -1378,7 +1711,7 @@ mod tests {
         let avoid = std::collections::HashSet::new();
         for dir in [&from, &to] {
             assert!(matches!(
-                crate::downloader::claim_output_name_locked(
+                crate::output::claim_output_name_locked(
                     &publication,
                     &staged,
                     &dir.join("tree"),
@@ -1388,7 +1721,7 @@ mod tests {
                     false,
                 )
                 .await,
-                Err(crate::downloader::DownloadError::Io(error))
+                Err(crate::error::DownloadError::Io(error))
                     if error.kind() == std::io::ErrorKind::WouldBlock
             ));
         }
@@ -1397,7 +1730,7 @@ mod tests {
             let alias = root.path().join("alias");
             std::os::unix::fs::symlink(&to, &alias).unwrap();
             assert!(matches!(
-                crate::downloader::claim_output_name_locked(
+                crate::output::claim_output_name_locked(
                     &publication,
                     &staged,
                     &alias.join("tree"),
@@ -1407,11 +1740,11 @@ mod tests {
                     false,
                 )
                 .await,
-                Err(crate::downloader::DownloadError::Io(error))
+                Err(crate::error::DownloadError::Io(error))
                     if error.kind() == std::io::ErrorKind::WouldBlock
             ));
         }
-        let name = crate::downloader::claim_output_name_locked(
+        let name = crate::output::claim_output_name_locked(
             &publication,
             &staged,
             &to,
@@ -1694,7 +2027,7 @@ mod tests {
             // still require the ancestor barrier despite the existing leaf.
             for _ in 0..2 {
                 let result = manager
-                    .begin_bt_move_inner(task_id, to_path, false, |to| {
+                    .begin_bt_move_inner(task_id, to_path, |to| {
                         prepare_move_destination(to, reject_parent)
                     })
                     .await;
@@ -1709,10 +2042,7 @@ mod tests {
                 );
             }
         }
-        let BtMoveStart::Started(job) = manager
-            .begin_bt_move(task_id, to_path, false)
-            .await
-            .unwrap()
+        let BtMoveStart::Started(job) = manager.begin_bt_move(task_id, to_path).await.unwrap()
         else {
             panic!("the paused task should allow changing its save directory");
         };
@@ -1778,7 +2108,7 @@ mod tests {
             )
             .unwrap();
             let BtMoveStart::Started(job) = manager
-                .begin_bt_move_inner(task_id, to_path, false, |_| {
+                .begin_bt_move_inner(task_id, to_path, |_| {
                     Err(std::io::ErrorKind::Unsupported.into())
                 })
                 .await
@@ -1918,7 +2248,7 @@ mod tests {
         .execute(db.pool())
         .await
         .unwrap();
-        let failure = manager.begin_bt_move(task_id, to_path, false).await;
+        let failure = manager.begin_bt_move(task_id, to_path).await;
         assert!(
             matches!(failure, Err(error) if error.to_string().contains("injected move intent failure"))
         );
@@ -1929,10 +2259,7 @@ mod tests {
             .await
             .unwrap();
 
-        let BtMoveStart::Started(job) = manager
-            .begin_bt_move(task_id, to_path, false)
-            .await
-            .unwrap()
+        let BtMoveStart::Started(job) = manager.begin_bt_move(task_id, to_path).await.unwrap()
         else {
             panic!("the paused task should record a move immediately");
         };
@@ -1942,12 +2269,13 @@ mod tests {
         let blocked = db.load_task_by_id(task_id).await.unwrap().unwrap();
         assert_eq!(blocked.status, 4);
         assert!(blocked.error_message.contains("extra.bin"));
-        let generation = manager.generation;
+        let generation = manager.runs.last_generation();
         manager.resume_task(task_id).await;
         manager.resume_task_auto(task_id).await;
         manager.batch_resume(&[task_id.to_owned()]).await;
         assert_eq!(
-            manager.generation, generation,
+            manager.runs.last_generation(),
+            generation,
             "retry started despite the move"
         );
 

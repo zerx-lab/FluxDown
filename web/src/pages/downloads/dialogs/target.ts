@@ -17,7 +17,7 @@ import type {
   PathStyle,
   PendingCaptureDto,
   RemoteDispatchParams,
-} from '../../../lib/rpc'
+} from '../../../lib/rpc/protocol'
 import { mergeDevices } from '../model/devices'
 
 export const LOCAL_TARGET = 'local'

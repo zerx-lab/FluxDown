@@ -33,6 +33,9 @@ jobs:
     outputs:
       rust: ${{ steps.f.outputs.rust }}
       web: ${{ steps.f.outputs.web }}
+      app: ${{ steps.f.outputs.app }}
+      app_android: ${{ steps.f.outputs.app_android }}
+      app_ios: ${{ steps.f.outputs.app_ios }}
       website: ${{ steps.f.outputs.website }}
       extension: ${{ steps.f.outputs.extension }}
       android: ${{ steps.f.outputs.android }}
@@ -76,6 +79,43 @@ jobs:
               - 'native/protocol/src/plugin_view_tones.json'
               - 'crates/extensions/tests/fixtures/consent_cases.json'
               - 'native/engine/src/fixtures/category_route_cases.json'
+              - '.github/workflows/ci.yml'
+            app:
+              - 'app/**'
+              - 'web/src/**'
+              # 内置浏览器的资源评分直接引用扩展的纯模块（app/src/shared/sniffing.ts）。
+              - 'fluxDown/background/resource-policy.ts'
+              - 'fluxDown/utils/**'
+              - 'assets/i18n/**'
+              - 'assets/icon-packs/**'
+              - '.github/workflows/ci.yml'
+            # 界面本身由 app 触发；这里只看外壳、构建脚本与 Rust 核心。
+            app_android:
+              - 'app/android/**'
+              - 'app/scripts/**'
+              - 'app/nsh.json'
+              # 内置浏览器注入的网页脚本由扩展的嗅探钩子与规则打包而成（app/scripts/build-sniffer.ts）。
+              - 'fluxDown/page/**'
+              - 'fluxDown/rules/**'
+              - 'fluxDown/utils/**'
+              - 'native/**'
+              - 'crates/i18n/**'
+              - 'crates/downloads/tests/fixtures/bt_selection_cases.json'
+              - 'third_party/**'
+              - 'assets/logo/**'
+              - 'assets/i18n/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'examples/plugins/ytdlp/manifest.json'
+              - '.github/actions/setup-nsh/**'
+              - '.github/workflows/ci.yml'
+            # 外壳只依赖核心的 FFI 导出面；引擎在 iOS 上的条件编译由 ios 触发。
+            app_ios:
+              - 'app/ios/**'
+              - 'app/scripts/**'
+              - 'app/nsh.json'
+              - 'native/mobile/**'
+              - 'assets/i18n/**'
               - '.github/workflows/ci.yml'
             website:
               - 'website-v2/**'
@@ -144,6 +184,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: go-task/setup-task@v1
       - run: task check:ci-paths
+      # 引擎分层棘轮：新增反向依赖或同层环即失败（只读源码，秒级）。
+      - run: task check:engine-layers
+      # 发版后才跑的 CNB 镜像脚本：清理旧版与比对规则（秒级）。
+      - run: task check:cnb-mirror
 
   memory:
     name: Project memory structure
@@ -320,7 +364,7 @@ jobs:
           - name: mobile
             packages: "-p fluxdown_mobile"
           - name: gpui
-            packages: "-p fluxdown_ui_account -p fluxdown_ui_app -p fluxdown_ui_command_palette -p fluxdown_ui_components -p fluxdown_ui_downloads -p fluxdown_ui_extensions -p fluxdown_ui_i18n -p fluxdown_ui_offline -p fluxdown_ui_plugin_ui -p fluxdown_ui_rss -p fluxdown_ui_settings -p fluxdown_ui_shell -p fluxdown_ui_theme"
+            packages: "-p fluxdown_ui_account -p fluxdown_ui_app -p fluxdown_ui_command_palette -p fluxdown_ui_components -p fluxdown_ui_downloads -p fluxdown_ui_extensions -p fluxdown_ui_i18n -p fluxdown_ui_offline -p fluxdown_ui_onboarding -p fluxdown_ui_plugin_ui -p fluxdown_ui_rss -p fluxdown_ui_settings -p fluxdown_ui_shell -p fluxdown_ui_theme"
     steps:
       - uses: actions/checkout@v4
 
@@ -370,6 +414,86 @@ jobs:
       - run: bun run lint
       - run: bun run test
       - run: bun run build
+
+  # 移动端界面（NSH TSX，`app/`）：类型检查、无头测试，再按两种 flavor 各构建一次发布产物。
+  # 原生外壳见 app-android 与 app-ios。
+  app-ui:
+    name: Mobile UI (check + test + build)
+    needs: changes
+    if: needs.changes.outputs.app == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-nsh
+      - run: bun scripts/sync-i18n.ts
+      - run: nsh check
+      - run: nsh test
+      - name: Release bundles (full + store)
+        run: |
+          bun scripts/build-ui.ts --flavor full --out "${RUNNER_TEMP}/ui-full"
+          bun scripts/build-ui.ts --flavor store --out "${RUNNER_TEMP}/ui-store"
+
+  # Android 外壳（`app/android`）。Gradle 会先构建界面包，所以要 bun 与 NSH CLI。
+  # runner 与 cargo-ndk、NDK、Maven 镜像的取舍同下方 android 任务。
+  app-android:
+    name: Mobile Android shell (test + assemble + lint)
+    needs: changes
+    if: needs.changes.outputs.app_android == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-nsh
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-app-android
+          cache-on-failure: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Gradle test + assemble + lint
+        run: >-
+          ./gradlew --no-daemon -Pfluxdown.abis=arm64-v8a -Pfluxdown.ciMavenCentralMirror=true
+          :core:testDebugUnitTest :bridge:testDebugUnitTest :app:testDebugUnitTest
+          :app:assembleDebug :app:lintDebug
+
+  # iOS 外壳（`app/ios`）：由宿主库生成 Swift 绑定，把两种 flavor 编译到 SIL 阶段，再跑 ShellKit 单测。
+  # 不链接、不启动模拟器；引擎在 iOS 上的条件编译由 ios-core 检查。Xcode 版本同打包流水线。
+  app-ios:
+    name: Mobile iOS shell (typecheck + test)
+    needs: changes
+    if: needs.changes.outputs.app_ios == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-app-ios
+          cache-on-failure: true
+      - name: Shell strings (full + store)
+        run: |
+          bun app/scripts/sync-i18n.ts
+          bun app/ios/scripts/shell-strings.ts --flavor full --out "${RUNNER_TEMP}/strings-full"
+          bun app/ios/scripts/shell-strings.ts --flavor store --out "${RUNNER_TEMP}/strings-store"
+      - run: bash app/ios/scripts/build-bindings.sh
+      - run: bash app/ios/scripts/typecheck.sh
+      - run: swift test --package-path app/ios/ShellKit
 
   website-v2:
     name: Website v2 tests

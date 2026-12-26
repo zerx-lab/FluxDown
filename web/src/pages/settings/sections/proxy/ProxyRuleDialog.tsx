@@ -9,15 +9,8 @@ import { useT } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
 import { rpc } from '../../../../lib/rpc'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
-import {
-  RULE_ACTIONS,
-  encodeProxyRules,
-  issueText,
-  manualEndpoint,
-  removeRule,
-  upsertRule,
-  upserted,
-} from '../../../../lib/proxyRules'
+import { RULE_ACTIONS, encodeProxyRules, issueText, manualEndpoint, upserted } from '../../../../lib/proxyRules'
+import { removeRule, upsertRule } from '../../../../lib/proxyRulesWriter'
 import type { ProxyRule, RuleAction, RuleMatch } from '../../../../lib/proxyRules'
 import { Button, ConfirmFooter, Dialog, FieldHint, FormField, Icon, Input, InputWithAction, SegmentedTabs, confirmDialog } from '../../../../ui'
 import { useDaemonValue } from '../../kit'

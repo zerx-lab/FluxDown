@@ -34,7 +34,8 @@ import { mergeDevices } from '../model/devices'
 import type { DeviceEntry } from '../model/devices'
 import { LOCAL_DEVICE, SIDEBAR_SECTION_PREFS, STATUS_FILTERS, sameSelection } from '../model/filters'
 import type { DownloadFilter, DownloadStatusFilter, SidebarSelection } from '../model/filters'
-import { categoryLabel, useDownloads } from '../state'
+import { useDownloads } from '../state'
+import { categoryLabel } from '../model/categories'
 import { RenameLinkDialog, confirmRemoveLinkDevice } from '../../settings/sections/account/PairedDevicesCard'
 
 type Section = 'status' | 'queues' | 'devices'
@@ -223,7 +224,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
   const openCategoryEditor = () => {
     onNavigate?.()
-    void navigate({ to: '/settings/$category', params: { category: 'general' } })
+    void navigate({ to: '/settings/$category', params: { category: 'files' }, search: { tab: 'categories' } })
   }
 
   const categoryMenu = (dto: CustomCategoryDto): MenuEntry[] => {

@@ -171,6 +171,7 @@ const zhTW = {
   "notify.deliveryReport": "{failed} 項失敗，{uncertain} 項未確認。請在重試前檢查 FluxDown 或目標裝置。",
   "notify.deliveryPending": "{count} 項下載正在 FluxDown 中等待確認。",
   "notify.deliveryUncertain": "下載派送未確認",
+  "notify.deliveryUncertainKept": "FluxDown did not confirm this download, so the browser is continuing it. If the same task also appears in FluxDown, remove either one.",
   "notify.deliveryUncertainDetail": "重試前請先檢查所選裝置上的 FluxDown。瀏覽器未重新下載。",
   "notify.connectionFailed": "無法連線至 FluxDown 應用程式：{message}",
   "notify.androidUnsupported": "此下載無法交給 FluxDown Android 應用程式（影音分軌、表單提交與 FTP 連結需要桌面或遠端通道）",
@@ -184,6 +185,9 @@ const zhTW = {
   "notify.browserDownloadDoneTitle": "瀏覽器已完成下載",
   "notify.browserDownloadDoneDetail":
     "{name} 已由瀏覽器儲存（FluxDown 隱藏了瀏覽器下載列），點選在資料夾中顯示",
+  "notify.browserDownloadUiRestoreFailed": "Browser download UI could not be restored",
+  "notify.browserDownloadUiRestoreFailedDetail":
+    "Another extension may be hiding the download UI. Open Downloads from the browser menu to view your downloads.",
   "browserNotice.hint": "此檔案由瀏覽器下載（FluxDown 隱藏了瀏覽器下載列）",
   "browserNotice.showInFolder": "在資料夾中顯示",
   "notify.videoSourceUnavailableTitle": "無法下載此影片/音訊",
@@ -569,6 +573,10 @@ const zhTW = {
   "options.intercept.hintSmart": "綜合檔名、類型、大小智慧判斷",
   "options.intercept.hintAll": "攔截所有下載（設為「不接管」的站點除外）",
   "options.intercept.localDownloadHint": "網頁本機產生的 blob:/data: 檔案不支援接管，將由瀏覽器下載",
+  "options.intercept.archiveBlobData": "Automatically archive blob: and data: downloads",
+  "options.intercept.archiveBlobDataDesc": "The local desktop app moves these files to the FluxDown save folder and removes them from browser download history. Turn off to keep the files where the browser saved them and retain their history.",
+  "options.intercept.keepBrowserUi": "Keep the browser download UI visible",
+  "options.intercept.keepBrowserUiDesc": "Keep the browser’s download button and prompts visible during interception so you can review warnings, including those for non-HTTPS downloads.",
   "options.intercept.magnet": "接管磁力連結",
   "options.intercept.magnetHint": "關閉後點擊磁力連結會交給系統預設程式（如 qBittorrent）",
   "options.intercept.bypassKey": "略過接管按鍵",

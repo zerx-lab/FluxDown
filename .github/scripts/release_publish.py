@@ -96,7 +96,7 @@ def install_sections(present: list[str], version: str, repo: str, owner: str) ->
 
 ```bash
 docker pull ghcr.io/{owner}/fluxdown-server:{version}
-docker run -d -p 17800:17800 -v fluxdown-data:/data \\
+docker run -d --stop-timeout 100 -p 17800:17800 -v fluxdown-data:/data \\
   ghcr.io/{owner}/fluxdown-server:{version}
 ```
 

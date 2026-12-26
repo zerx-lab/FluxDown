@@ -1,7 +1,7 @@
 // 过滤规则实时预览：用与引擎 `filter.rs` 逐条对齐的前端副本（./filter.ts）对样本条目整轮试跑。
 
 import { useMemo } from 'react'
-import { useFileSizeUnits } from '../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../lib/useFileSizeUnits'
 import { useT } from '../../i18n'
 import type { RssItemDto } from '../../lib/rpc'
 import { Badge } from '../../ui'

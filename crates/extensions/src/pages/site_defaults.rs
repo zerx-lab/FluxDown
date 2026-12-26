@@ -2,25 +2,21 @@
 //! 待确认的）插件。读 / 改均走 `daemon.plugin.siteDefaults` / `daemon.plugin.setSiteDefault`；
 //! 每次进入子页重新读取。
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use fluxdown_protocol::{ApplicationErrorCode, PluginDto, PluginSiteDefaultDto, RpcErrorData};
-use fluxdown_ui_components::{BusyExt as _, ControlExt as _, FluxIcon};
+use fluxdown_ui_components::{
+    ButtonVariant, FluxIcon, loading_button, loading_icon_button, tooltip_view,
+};
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Context, IntoElement, ParentElement, SharedString, Styled, Window, prelude::FluentBuilder as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{
-    Disableable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
-};
+use gpui_component::{Disableable as _, Icon, Sizable as _, button::Button, h_flex, v_flex};
 
-use super::{
-    Frame,
-    plugins::{list_card, list_row},
-};
-use crate::{ExtensionsView, error_text, ui};
+use super::Frame;
+use crate::{ExtensionsView, error_text, list_motion::ListMotion, ui};
 
 /// 站点默认插件子页的视图状态。
 #[derive(Default)]
@@ -37,6 +33,8 @@ pub(crate) struct SiteDefaultsUi {
     pub removing: HashSet<String>,
     /// 上次读取因断连失败；重连后重新读取一次。
     pub retry_on_reconnect: bool,
+    /// 记录增减动画（按站点）。
+    motion: ListMotion<PluginSiteDefaultDto>,
 }
 
 /// 候选插件展示名：优先插件列表中的名称，缺失（已卸载 / 未加载）时回退 identity。
@@ -162,13 +160,21 @@ impl ExtensionsView {
         .detach();
     }
 
-    /// 「站点默认插件」子页：标题说明 + 记录列表（为空时空状态）。
+    /// 「默认插件」子页：说明 + 记录列表（为空时空状态）。
     pub(crate) fn render_site_defaults(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.ensure_site_defaults_loaded(window, cx);
+        let now = Instant::now();
+        let state = &mut self.plugins.site_defaults;
+        if state.loaded {
+            state
+                .motion
+                .sync(&state.entries, |entry| &entry.site, Clone::clone, now);
+            state.motion.tick(now, window, cx);
+        }
         let theme = active_theme(cx);
         let frame = Frame {
             translator: self.translator.read(cx),
@@ -179,8 +185,20 @@ impl ExtensionsView {
         };
         let translator = frame.translator;
         let state = &self.plugins.site_defaults;
-        let body = if !state.entries.is_empty() {
-            Some(list_card(self.site_default_rows(frame, cx), frame, cx).into_any_element())
+        let live = state.entries.iter().map(|entry| {
+            (
+                SharedString::from(entry.site.clone()),
+                self.site_default_row(entry, frame, cx),
+            )
+        });
+        let rows = state.motion.compose(
+            live,
+            |entry| departed_row(entry, self.controller.plugins(), frame),
+            now,
+            cx,
+        );
+        let body = if !rows.is_empty() {
+            Some(ui::list_card(rows, frame, cx).into_any_element())
         } else if !state.loaded {
             // 尚未成功读取（在途 / 断连 / 失败）：不谎称「暂无记录」。
             None
@@ -198,24 +216,19 @@ impl ExtensionsView {
         v_flex()
             .w_full()
             .gap(frame.tokens.spacing.md)
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap(frame.tokens.spacing.xxs)
-                    .child(ui::title_text(
-                        translator.text("pluginSiteDefaultsTitle").to_owned(),
-                        frame,
-                    ))
-                    .child(ui::meta_text(
-                        translator.text("pluginSiteDefaultsDesc").to_owned(),
-                        frame,
-                    )),
-            )
+            .child(ui::meta_text(
+                translator.text("pluginSiteDefaultsDesc").to_owned(),
+                frame,
+            ))
             .children(body)
     }
 
-    fn site_default_rows(&self, frame: Frame<'_>, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
-        let entries = &self.plugins.site_defaults.entries;
+    fn site_default_row(
+        &self,
+        entry: &PluginSiteDefaultDto,
+        frame: Frame<'_>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let Frame {
             translator,
             tokens,
@@ -224,115 +237,147 @@ impl ExtensionsView {
         } = frame;
         let plugins = self.controller.plugins();
         let view = cx.entity();
-        entries
+        let site_busy = self.plugins.site_defaults.busy.contains(&entry.site);
+        let removing = self.plugins.site_defaults.removing.contains(&entry.site);
+        let busy = stale || site_busy;
+        let current_name =
+            SharedString::from(plugin_display_name(plugins, &entry.identity).to_owned());
+        let options = entry
+            .candidates
             .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let site_busy = self.plugins.site_defaults.busy.contains(&entry.site);
-                let removing = self.plugins.site_defaults.removing.contains(&entry.site);
-                let busy = stale || site_busy;
-                let current_name =
-                    SharedString::from(plugin_display_name(plugins, &entry.identity).to_owned());
-                let options = entry
-                    .candidates
-                    .iter()
-                    .map(|identity| {
-                        (
-                            identity.clone(),
-                            SharedString::from(plugin_display_name(plugins, identity).to_owned()),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let site = entry.site.clone();
-                let current = entry.identity.clone();
-                let automatic = entry.automatic;
-                let picker = ui::select_button(
-                    Button::new(("site-default-pick", index))
-                        .label(current_name)
-                        .disabled(busy),
-                    options,
-                    Some(current.clone()),
-                    {
-                        let view = view.clone();
-                        let site = site.clone();
-                        move |target, window, cx| {
-                            // 已确认的默认项再选一次是空操作；自动项选同一个等同于确认。
-                            if target == current && !automatic {
-                                return;
-                            }
-                            let site = site.clone();
-                            view.update(cx, |this, cx| {
-                                this.set_site_default(site, Some(target), Vec::new(), window, cx);
-                            });
-                        }
-                    },
-                    cx,
-                );
-                list_row(frame)
+            .map(|identity| {
+                (
+                    identity.clone(),
+                    SharedString::from(plugin_display_name(plugins, identity).to_owned()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let site = entry.site.clone();
+        let current = entry.identity.clone();
+        let automatic = entry.automatic;
+        let picker = ui::select_button(
+            Button::new("site-default-pick").disabled(busy),
+            current_name,
+            options,
+            Some(current.clone()),
+            {
+                let view = view.clone();
+                let site = site.clone();
+                move |target, window, cx| {
+                    // 已确认的默认项再选一次是空操作；自动项选同一个等同于确认。
+                    if target == current && !automatic {
+                        return;
+                    }
+                    let site = site.clone();
+                    view.update(cx, |this, cx| {
+                        this.set_site_default(site, Some(target), Vec::new(), window, cx);
+                    });
+                }
+            },
+            cx,
+        );
+        let remove_label =
+            SharedString::from(translator.text("pluginSiteDefaultRemove").to_owned());
+        let remove_hint = remove_label.clone();
+        div()
+            .id(SharedString::from(format!("site-default:{}", entry.site)))
+            .relative()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(tokens.spacing.sm)
+            .px(tokens.spacing.md)
+            .py(tokens.spacing.sm)
+            .child(ui::row_layer(frame))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(tokens.spacing.xxs)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(tokens.spacing.xxs)
-                            .child(
-                                h_flex()
-                                    .gap(tokens.spacing.sm)
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(ui::title_text(entry.site.clone(), frame))
-                                    .when(automatic, |this| {
-                                        this.child(ui::tone_pill(
-                                            translator
-                                                .text("pluginSiteDefaultAutomatic")
-                                                .to_owned(),
-                                            frame.extended.colors.warning,
-                                            frame,
-                                        ))
-                                    }),
-                            )
+                        h_flex()
+                            .gap(tokens.spacing.sm)
+                            .items_center()
+                            .flex_wrap()
+                            .child(ui::title_text(entry.site.clone(), frame))
                             .when(automatic, |this| {
-                                this.child(ui::meta_text(
-                                    translator.text("pluginSiteDefaultAutomaticHint").to_owned(),
+                                this.child(ui::tone_pill(
+                                    translator.text("pluginSiteDefaultAutomatic").to_owned(),
+                                    frame.extended.colors.warning,
                                     frame,
                                 ))
                             }),
                     )
-                    .child(picker)
                     .when(automatic, |this| {
-                        let site = site.clone();
-                        let identity = entry.identity.clone();
-                        this.child(
-                            Button::new(("site-default-confirm", index))
-                                .primary()
-                                .control(cx)
-                                .label(translator.text("pluginSiteDefaultConfirm").to_owned())
-                                .busy(site_busy && !removing)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.set_site_default(
-                                        site.clone(),
-                                        Some(identity.clone()),
-                                        Vec::new(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                    })
-                    .child({
-                        let site = site.clone();
-                        Button::new(("site-default-remove", index))
-                            .ghost()
-                            .control(cx)
-                            .label(translator.text("pluginSiteDefaultRemove").to_owned())
-                            .busy(removing)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_site_default(site.clone(), None, Vec::new(), window, cx);
-                            }))
-                    })
-                    .into_any_element()
+                        this.child(ui::meta_text(
+                            translator.text("pluginSiteDefaultAutomaticHint").to_owned(),
+                            frame,
+                        ))
+                    }),
+            )
+            .child(picker)
+            .when(automatic, |this| {
+                let site = site.clone();
+                let identity = entry.identity.clone();
+                this.child(
+                    loading_button(
+                        "site-default-confirm",
+                        translator.text("pluginSiteDefaultConfirm").to_owned(),
+                        ButtonVariant::Primary,
+                        site_busy && !removing,
+                        cx,
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_site_default(
+                            site.clone(),
+                            Some(identity.clone()),
+                            Vec::new(),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
             })
-            .collect()
+            .child({
+                let site = site.clone();
+                loading_icon_button(
+                    "site-default-remove",
+                    remove_label,
+                    Icon::new(FluxIcon::Trash2)
+                        .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                        .text_color(tokens.colors.muted_foreground),
+                    ButtonVariant::Ghost,
+                    removing,
+                    cx,
+                )
+                .tooltip(move |window, cx| tooltip_view(remove_hint.clone(), window, cx))
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_site_default(site.clone(), None, Vec::new(), window, cx);
+                }))
+            })
+            .into_any_element()
     }
+}
+
+/// 移除后收起中的行：只有站点与当时的默认插件，不可交互。
+fn departed_row(
+    entry: &PluginSiteDefaultDto,
+    plugins: &[PluginDto],
+    frame: Frame<'_>,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap(frame.tokens.spacing.sm)
+        .items_center()
+        .px(frame.tokens.spacing.md)
+        .py(frame.tokens.spacing.sm)
+        .child(ui::title_text(entry.site.clone(), frame).flex_1().min_w_0())
+        .child(ui::meta_text(
+            plugin_display_name(plugins, &entry.identity).to_owned(),
+            frame,
+        ))
+        .into_any_element()
 }

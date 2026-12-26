@@ -14,6 +14,7 @@ mod dash_track_pair_progress;
 mod dash_track_pair_resume;
 mod dash_track_pair_server_time;
 mod delete_foreign_file_guard;
+mod driver;
 mod egress_routing;
 mod example_plugins;
 mod fxplug_install;

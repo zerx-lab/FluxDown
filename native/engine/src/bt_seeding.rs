@@ -12,6 +12,7 @@
 //! [`SEED_TIME_FALLBACK_PERSIST_INTERVAL`] 兜底时发生，见
 //! [`seed_times_persist_due`]。
 
+use crate::model::SeedingLimitOperator;
 #[cfg(feature = "bt")]
 use std::collections::{HashMap, VecDeque};
 #[cfg(feature = "bt")]
@@ -25,21 +26,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 #[cfg(feature = "bt")]
-use crate::bt_downloader::BtHandle;
+use crate::bt_types::BtHandle;
 #[cfg(feature = "bt")]
 use crate::logger::log_info;
 #[cfg(feature = "bt")]
 use crate::speed_meter::CounterRate;
-
-/// Numeric code indicating an active seeder (not a stop reason).
-pub const SEEDING_STATUS_ACTIVE: i32 = 1;
-
-/// Numeric code indicating a completed torrent waiting for a free seeding
-/// slot (`seed_max_active` reached). Not a stop reason.
-pub const SEEDING_STATUS_QUEUED: i32 = 8;
-
-/// Auxiliary message persisted alongside [`SEEDING_STATUS_QUEUED`].
-pub const SEEDING_QUEUED_MESSAGE: &str = "queued for seeding";
 
 /// Interval between periodic evaluations of BT seeding ratio/time limits.
 pub const SEEDING_EVAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -131,16 +122,6 @@ impl SeedingStopReason {
             Self::SessionReleased => "BT session released",
         }
     }
-}
-
-/// Logical operator used to combine multiple seeding limit conditions.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SeedingLimitOperator {
-    /// Stop seeding only when all enabled conditions are reached.
-    And,
-    /// Stop seeding when any enabled condition is reached.
-    #[default]
-    Or,
 }
 
 /// What to do once a seeding limit is reached.
@@ -375,6 +356,8 @@ pub struct UnregisteredSeed {
     /// Final cumulative seeding seconds (base + current stint for active
     /// entries). The caller should persist this value.
     pub seed_time_secs: i64,
+    /// Sampled upload bytes that no tick has persisted yet. The caller adds them.
+    pub unpersisted_upload: i64,
 }
 
 #[cfg(feature = "bt")]
@@ -505,11 +488,11 @@ impl SeedingManager {
     /// folded into the cumulative base; they re-enter the queue front).
     /// Returns `(activated_ids, demoted)`——demoted 项附带结算后的累计做种
     /// 秒数供调用方落库；调用方还需 unpause/pause torrent 并持久化状态迁移。
-    pub async fn reconcile(&self) -> (Vec<String>, Vec<(String, i64)>) {
+    pub async fn reconcile(&self) -> (Vec<String>, Vec<(String, UnregisteredSeed)>) {
         let mut guard = self.state.lock().await;
         let cap = self.cap();
         let mut activated = Vec::new();
-        let mut demoted: Vec<(String, i64)> = Vec::new();
+        let mut demoted = Vec::new();
 
         // Promote while there is room.
         while self.has_free_slot(guard.active.len()) {
@@ -571,7 +554,14 @@ impl SeedingManager {
                     short_id(&task_id),
                     cap
                 );
-                demoted.push((task_id, folded));
+                demoted.push((
+                    task_id,
+                    UnregisteredSeed {
+                        was_active: true,
+                        seed_time_secs: folded,
+                        unpersisted_upload: entry.unpersisted_upload,
+                    },
+                ));
             }
         }
 
@@ -648,6 +638,7 @@ impl SeedingManager {
             return Some(UnregisteredSeed {
                 was_active: true,
                 seed_time_secs: entry.effective_seed_time_secs(Instant::now()),
+                unpersisted_upload: entry.unpersisted_upload,
             });
         }
         let pos = guard.queued.iter().position(|(id, _)| id == task_id)?;
@@ -655,6 +646,7 @@ impl SeedingManager {
         Some(UnregisteredSeed {
             was_active: false,
             seed_time_secs: queued.seed_time_base_secs,
+            unpersisted_upload: 0,
         })
     }
 
@@ -683,6 +675,16 @@ impl SeedingManager {
     pub async fn active_task_ids(&self) -> Vec<String> {
         let guard = self.state.lock().await;
         guard.active.keys().cloned().collect()
+    }
+
+    /// 各活动做种者本次开始做种的时刻。
+    pub(crate) async fn active_since(&self) -> std::collections::HashMap<String, Instant> {
+        let guard = self.state.lock().await;
+        guard
+            .active
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.stint_started))
+            .collect()
     }
 
     /// Snapshot of every registered task ID (active first, then queued).

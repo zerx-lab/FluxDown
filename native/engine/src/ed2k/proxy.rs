@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 use crate::protocol_proxy::{DownloadProtocol, parse};
 use crate::proxy_config::{ProxyConfig, ProxyMode};
 

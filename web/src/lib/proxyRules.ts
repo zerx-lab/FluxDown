@@ -2,9 +2,10 @@
 // 解析行为与 engine / protocol / Android / iOS 的宽松解析逐条一致；匹配只在 engine 里做，
 // 这里不做任何本地匹配，只通过 `daemon.config.proxyRoute` 询问。
 
-import type { TFunction } from '../i18n'
+import type { TFunction } from '../i18n/types'
 import { createConfigListPatcher } from './configList'
-import type { ProxyRouteResponse, ProxyRuleIssue } from './rpc'
+import type { ConfigListDeps } from './configList'
+import type { ProxyRouteResponse, ProxyRuleIssue } from './rpc/protocol'
 
 export const PROXY_RULES_KEY = 'proxy_rules'
 
@@ -115,19 +116,20 @@ export function moved(list: readonly ProxyRule[], id: string, delta: -1 | 1): Pr
   return next
 }
 
-export const patchProxyRules = createConfigListPatcher(PROXY_RULES_KEY, parseProxyRules, encodeProxyRules, 'proxy.rules')
-
-export const upsertRule = (draft: ProxyRule) => patchProxyRules((list) => upserted(list, draft))
-
-export const setRuleEnabled = (id: string, enabled: boolean) =>
-  patchProxyRules((list) => {
-    if (!list.some((rule) => rule.id === id)) return null
-    return list.map((rule) => (rule.id === id ? { ...rule, enabled } : rule))
-  })
-
-export const removeRule = (id: string) => patchProxyRules((list) => list.filter((rule) => rule.id !== id))
-
-export const moveRule = (id: string, delta: -1 | 1) => patchProxyRules((list) => moved(list, id, delta))
+/** 规则列表写入器；一个宿主只创建一个（写入串行化）。 */
+export function createProxyRulesWriter(deps: ConfigListDeps) {
+  const patch = createConfigListPatcher(deps, PROXY_RULES_KEY, parseProxyRules, encodeProxyRules, 'proxy.rules')
+  return {
+    upsertRule: (draft: ProxyRule) => patch((list) => upserted(list, draft)),
+    setRuleEnabled: (id: string, enabled: boolean) =>
+      patch((list) => {
+        if (!list.some((rule) => rule.id === id)) return null
+        return list.map((rule) => (rule.id === id ? { ...rule, enabled } : rule))
+      }),
+    removeRule: (id: string) => patch((list) => list.filter((rule) => rule.id !== id)),
+    moveRule: (id: string, delta: -1 | 1) => patch((list) => moved(list, id, delta)),
+  }
+}
 
 export interface RouteLines {
   title?: { text: string; tone: 'accent' | 'normal' }

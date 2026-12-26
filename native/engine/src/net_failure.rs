@@ -130,6 +130,19 @@ pub fn append_tag(msg: String, failure: Option<NetFailure>) -> String {
     }
 }
 
+/// 去掉分类标签，供活动记录等直接给用户看的文案使用。
+#[must_use]
+pub(crate) fn without_tag(msg: String) -> String {
+    let Some(start) = msg.find(TAG_OPEN) else {
+        return msg;
+    };
+    let (head, tail) = msg.split_at(start);
+    match tail.split_once(']') {
+        Some((_, rest)) => format!("{}{rest}", head.trim_end()),
+        None => msg,
+    }
+}
+
 /// 沿 source 链分类一个错误。链上越深的具体信号优先（`io::Error` 的 kind
 /// 比外层 reqwest 标志更精确）；全链都无具体信号时回退 reqwest 的
 /// `is_timeout` / `is_connect`。非传输失败 → `None`。
@@ -166,8 +179,8 @@ pub fn classify(err: &(dyn StdError + 'static)) -> Option<NetFailure> {
 /// 下载错误的分类。`Io` 是本地磁盘 / 文件错误，永不视为传输失败；字符串型
 /// 错误只认已有标签与引擎自身的停滞文案（引擎写死的英文，非 OS 文本）。
 #[must_use]
-pub fn classify_download_error(e: &crate::downloader::DownloadError) -> Option<NetFailure> {
-    use crate::downloader::DownloadError;
+pub fn classify_download_error(e: &crate::error::DownloadError) -> Option<NetFailure> {
+    use crate::error::DownloadError;
     match e {
         DownloadError::Request(r) => classify(r),
         DownloadError::Other(msg) | DownloadError::CdnNodeFailed(msg) => {
@@ -176,6 +189,31 @@ pub fn classify_download_error(e: &crate::downloader::DownloadError) -> Option<N
         DownloadError::RangeRestartFailed(inner) => classify_download_error(inner),
         _ => None,
     }
+}
+
+/// 阻塞套接字（FTP、代理握手）的失败分类。Unix 上读写超时报 `WouldBlock`。
+#[must_use]
+pub(crate) fn classify_socket(error: &io::Error) -> Option<NetFailure> {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return Some(NetFailure::Timeout);
+    }
+    classify(error)
+}
+
+/// 阻塞套接字的错误转成文案。`io::Error` 变成字符串后只剩本地化文本，标签要在这里加。
+pub(crate) fn socket_error(context: &str, error: &io::Error) -> crate::error::DownloadError {
+    crate::error::DownloadError::Other(append_tag(
+        format!("{context}: {error}"),
+        classify_socket(error),
+    ))
+}
+
+/// 域名解析失败。Windows 上的错误码没有对应的 `ErrorKind`，只能由调用方指明。
+pub(crate) fn dns_error(context: &str, error: &io::Error) -> crate::error::DownloadError {
+    crate::error::DownloadError::Other(append_tag(
+        format!("{context}: {error}"),
+        Some(NetFailure::Dns),
+    ))
 }
 
 /// 引擎自身停滞判定的固定文案（`download stalled: …` / `segment N stalled: …`
@@ -295,10 +333,119 @@ impl fmt::Write for PrefixBuf {
     }
 }
 
+/// 从错误信息里提取 reqwest 的 HTTP 状态码。匹配 reqwest 的固定措辞
+/// `HTTP status client/server error (NNN ...)`（大小写不敏感查找 `http status`
+/// 定位，随后在其后文本中扫描首个三位数字串）。未命中该措辞或数字串返回
+/// `None`——不会误伤消息中其他偶然出现的三位数字（如文件大小）。
+pub(crate) fn extract_http_status(msg: &str) -> Option<u16> {
+    let lower = msg.to_lowercase();
+    let idx = lower.find("http status")?;
+    // 在 lower 上继续扫描：to_lowercase 可能改变非 ASCII 字符的字节长度，
+    // 把 lower 的下标套回 msg 会错位；数字串不受大小写影响。
+    let rest = lower.get(idx..)?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start == 3 {
+                return rest.get(start..i)?.parse::<u16>().ok();
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 判断 HTTP 状态码是否属于可自动重试的瞬时错误。仅 500/502/504（服务端
+/// 故障，通常自愈）与 503（服务不可用，常带临时限流语义）、408（请求超时）
+/// 放行；501（未实现）/505（HTTP 版本不支持）是永久性错误，重试无意义。
+/// 429（限流）过一阵即恢复，任务级重试的间隔远长于段内重试。403/404 不在此列：
+/// 403 由 `is_server_rejection` 以降速 / 换链路处理，404 是资源永久不存在。
+pub(crate) fn is_retriable_http_status(status: u16) -> bool {
+    matches!(status, 500 | 502 | 503 | 504 | 408 | 429)
+}
+
+/// 去掉消息里的 URL 词元（任何含 `://` 的以空白分隔的片段，含括号包裹者）。
+/// reqwest 的状态错误形如 `HTTP status client error (404 Not Found) for url (https://…)`，
+/// URL 里恰好含 `eof` / `timeout` 之类字样时，不能因此改变可重试判定。
+pub(crate) fn without_urls(msg: &str) -> String {
+    msg.split_inclusive(char::is_whitespace)
+        .filter(|token| !token.contains("://"))
+        .collect()
+}
+
+/// 成品已发布、完成状态却写不进库时的失败文案前缀。后面跟着数据库错误，其中的
+/// `timed out` 之类不是线路故障：自动重试或换路会把成品重新下一遍。
+pub(crate) const COMPLETION_NOT_RECORDED_PREFIX: &str =
+    "the finished download could not be recorded: ";
+
+/// 只能由用户处理的失败：整文件 GET 回退中断后无法续传；成品已在盘上，只是没能记录完成；
+/// 请求只存在于发起它的浏览器里，引擎再试多少次都一样。
+pub(crate) fn requires_manual_resume(msg: &str) -> bool {
+    msg.starts_with(crate::error::RANGE_RESTART_FAILED_PREFIX)
+        || msg.starts_with(COMPLETION_NOT_RECORDED_PREFIX)
+        || msg == crate::error::POST_ONLY_RESUME_MESSAGE
+        || msg == crate::error::BROWSER_ONLY_RESUME_MESSAGE
+}
+
+/// 判断错误信息是否属于可自动重试的瞬时网络错误。
+/// 排除永久性错误（404、403、checksum 等），仅重试网络层问题。HTTP 下载器
+/// 的文案带类型化分类标签（平台 / 语言无关），有标签即以标签为准；无标签
+/// 的文案（其余协议、旧库存量）回退英文关键词。
+pub(crate) fn is_retriable_error(msg: &str) -> bool {
+    if requires_manual_resume(msg) {
+        return false;
+    }
+    if let Some(failure) = crate::net_failure::tag_of(msg) {
+        return failure.retriable_same_path();
+    }
+    // 单 IP 连接数超限，等别的任务空出连接。530 也表示密码错误，不能算。
+    if msg.starts_with("FTP ") && msg.contains("[421]") {
+        return true;
+    }
+    if let Some(status) = extract_http_status(msg)
+        && is_retriable_http_status(status)
+    {
+        return true;
+    }
+    let lower = without_urls(msg).to_lowercase();
+    lower.contains("stalled")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("broken pipe")
+        || lower.contains("network unreachable")
+        || lower.contains("network is unreachable")
+        || lower.contains("failed to lookup address")
+        || lower.contains("network is down")
+        || lower.contains("no route to host")
+        || lower.contains("eof")
+        || lower.contains("connection closed")
+        || lower.contains("connection abort")
+        || lower.contains("incomplete download")
+        // reqwest Kind::Decode：TCP 连接在 body 传输中途被服务端/中间节点切断，大文件尤其常见
+        || lower.contains("error decoding response body")
+        // Content-Encoding on Range response — retry will use single-stream mode
+        || lower.contains("content-encoding")
+        // BT 完成前逐 piece 校验失败（BUG-BT-PHANTOM-PIECES）：重试会重新
+        // add_torrent，触发 librqbit 全量校验并只补齐损坏的 piece。
+        || lower.contains("piece verification failed")
+        // 轨对 resume 时的轨长探测失败（dash_downloader::download_track_best_effort
+        // 的 fail-loud 保留段行路径）：多为 ephemeral 直链过期/瞬时网络错，自动
+        // 重试会重新 resolve 拿新直链后自愈——不重试就只能等用户手动恢复。
+        || lower.contains("track probe failed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
 
     /// 绑定后立即释放的回环端口：连接必被拒绝（确定性，不依赖外网）。
     fn closed_port() -> std::io::Result<u16> {
@@ -387,6 +534,31 @@ mod tests {
         );
     }
 
+    /// 断网类失败与限流要能自动重试：FTP 的套接字错误、分片重试用尽后的文案。
+    #[test]
+    fn outages_and_rate_limits_are_retriable() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::NetworkUnreachable,
+        ] {
+            let error = socket_error("FTP connect error", &io::Error::new(kind, "本地化文本"));
+            assert!(is_retriable_error(&error.to_string()), "{error}");
+        }
+        assert!(is_retriable_error(
+            "HTTP status client error (429 Too Many Requests)"
+        ));
+        assert!(!is_retriable_error(
+            "HTTP status client error (403 Forbidden)"
+        ));
+        assert!(is_retriable_error(
+            "FTP login error: Invalid response: [421] busy"
+        ));
+        assert!(!is_retriable_error(
+            "FTP login error: Invalid response: [530] denied"
+        ));
+    }
+
     #[test]
     fn tag_round_trips_and_is_idempotent() {
         for failure in [
@@ -408,6 +580,11 @@ mod tests {
             assert_eq!(tag_of(&msg), Some(failure), "{msg}");
             assert_eq!(append_tag(msg.clone(), Some(NetFailure::Dns)), msg);
         }
+        assert_eq!(
+            without_tag("分片失败 [net:refused]；已跳过".into()),
+            "分片失败；已跳过"
+        );
+        assert_eq!(without_tag("no tag".into()), "no tag");
         assert_eq!(tag_of("[net:quantum-tunnel]"), None);
         assert_eq!(tag_of("[net:refused"), None);
     }

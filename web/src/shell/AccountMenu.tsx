@@ -15,7 +15,7 @@ import { rpc, useAgent, useConnection } from '../lib/rpc'
 import type { SyncStatusDto } from '../lib/rpc'
 import { LoginDialog, RegisterDialog } from '../pages/settings/sections/account/AuthDialogs'
 import { AddDeviceDialog } from '../pages/settings/sections/account/AddDeviceDialog'
-import { useSyncSubtitle } from '../pages/settings/sections/account/syncSubtitle'
+import { syncSubtitle } from '../pages/settings/sections/account/syncSubtitle'
 import { accountErrorKey } from '../pages/settings/sections/account/errorText'
 import { PlanBadge } from '../pages/settings/sections/account/PlanBadge'
 import { Button, Icon, Popover, Switch, toast } from '../ui'
@@ -58,7 +58,7 @@ function AccountCard({ avatar, close, openDialog }: { avatar: AccountAvatarState
   const sync = useAgent((snapshot) => snapshot.sync, NO_SYNC)
   const connection = useAgent((snapshot) => snapshot.cloudConnection, undefined)
   const disabled = useConnection().phase !== 'ready'
-  const syncSubtitle = useSyncSubtitle(session !== null, sync)
+  const syncText = syncSubtitle(t, session !== null, sync)
   const act = (then: () => void) => () => {
     close()
     then()
@@ -111,7 +111,7 @@ function AccountCard({ avatar, close, openDialog }: { avatar: AccountAvatarState
       <div className="flex items-center gap-2">
         <div className="flex min-w-0 flex-1 flex-col">
           <span className="text-sm text-foreground">{t('cloudSyncTitle')}</span>
-          <span className="text-xs text-muted-foreground">{syncSubtitle}</span>
+          <span className="text-xs text-muted-foreground">{syncText}</span>
         </div>
         <Switch
           checked={sync.enabled}

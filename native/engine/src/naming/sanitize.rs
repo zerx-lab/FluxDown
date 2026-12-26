@@ -7,7 +7,14 @@
 /// `" (NN)"` 后缀留出余量。超长的 Content-Disposition / URL 段若原样放行，
 /// `save_dir.join(name) + ".fdownloading"` 会触顶导致 create 报 ENAMETOOLONG，
 /// 下载以晦涩 OS 错误失败。多字节 CJK 约 66 字即可触及 200 字节。
-const MAX_FILENAME_BYTES: usize = 200;
+pub(crate) const MAX_FILENAME_BYTES: usize = 200;
+
+pub(crate) const FLAT_STORAGE_ANCHOR: &str = ".fluxdown-bt-storage-anchor";
+
+// Finder 元数据可被空目录清理移除；BT 存储锚点由引擎独占。二者沿用旧版去点名。
+pub(crate) fn is_reserved_dotfile(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".DS_Store") || name.eq_ignore_ascii_case(FLAT_STORAGE_ANCHOR)
+}
 
 /// Windows 保留设备名（不区分大小写，比较时取扩展名前的 stem）。
 ///
@@ -59,13 +66,13 @@ pub fn is_safe_filename_component(name: &str) -> bool {
     if name.is_empty() || name.len() > FS_MAX_COMPONENT_BYTES {
         return false;
     }
-    if name.starts_with(['.', ' ']) || name.ends_with(['.', ' ']) {
+    if name.starts_with(' ') || name.starts_with("..") || name.ends_with(['.', ' ']) {
         return false;
     }
     if name.chars().any(is_illegal_or_invisible_char) {
         return false;
     }
-    !is_windows_reserved_stem(name)
+    !is_reserved_dotfile(name) && !is_windows_reserved_stem(name)
 }
 
 /// 单个路径组件是否会被文件系统解析成「当前 / 上级目录」。
@@ -85,7 +92,16 @@ pub fn is_dot_directory_component(name: &str) -> bool {
 ///   - 把结果按字节截断到 [`MAX_FILENAME_BYTES`]，截断在 char 边界进行，避免
 ///     切断多字节 CJK 字符。
 pub fn sanitize_filename(name: &str) -> String {
-    let s: String = name
+    sanitize_component(name, true)
+}
+
+// 子目录仍剥离前导点，不能因允许下载点文件而把文件写入隐藏目录。
+pub(crate) fn sanitize_directory_name(name: &str) -> String {
+    sanitize_component(name, false)
+}
+
+fn sanitize_component(name: &str, allow_dotfile: bool) -> String {
+    let mut s: String = name
         .chars()
         .filter_map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => Some('_'),
@@ -101,40 +117,48 @@ pub fn sanitize_filename(name: &str) -> String {
             c => Some(c),
         })
         .collect();
-    let s = s.trim_matches(|c: char| c == '.' || c == ' ');
+    s.truncate(s.trim_end_matches(['.', ' ']).len());
+    let trimmed = s.trim_start_matches(' ');
+    let trimmed = if allow_dotfile && super::is_dotfile(trimmed) {
+        trimmed
+    } else {
+        trimmed.trim_start_matches(['.', ' '])
+    };
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    let start = s.len() - trimmed.len();
+    if start > 0 {
+        s.replace_range(..start, "");
+    }
+    truncate_component(&mut s);
     if s.is_empty() {
         return "download".to_string();
     }
-
-    // --- F051(1): Windows 保留设备名规避 ---
-    // 取扩展名前的 stem（首个 '.' 之前的部分）做大小写无关比较。
-    let s = if is_windows_reserved_stem(s) {
-        format!("_{}", s)
-    } else {
-        s.to_string()
-    };
-    // --- F051(2): 字节长度截断（在 char 边界） ---
-    if s.len() <= MAX_FILENAME_BYTES {
-        return s;
+    if is_reserved_dotfile(&s) {
+        s.remove(0);
     }
-    // 保留扩展名（最后一个 '.' 起的部分），从 stem 尾部按 char 边界裁剪。
-    let ext_start = s.rfind('.').unwrap_or(s.len());
-    let (stem, ext) = s.split_at(ext_start);
-    let budget = MAX_FILENAME_BYTES.saturating_sub(ext.len());
-    // 找到 <= budget 的最大 char 边界。
-    let cut = stem
-        .char_indices()
-        .map(|(i, _)| i)
-        .take_while(|&i| i <= budget)
-        .last()
-        .unwrap_or(0);
-    let truncated = format!("{}{}", &stem[..cut], ext);
-    // 截断后再次 trim 尾部 '.'/' '（避免裁出以点/空格结尾的名）；若整体为空则兜底。
-    let truncated = truncated.trim_matches(|c: char| c == '.' || c == ' ');
-    if truncated.is_empty() {
-        "download".to_string()
-    } else {
-        truncated.to_string()
+    // 截断也可能令原本合法的 stem 恰好变成 CON、COM1 等设备名。
+    if is_windows_reserved_stem(&s) {
+        s.insert(0, '_');
+        truncate_component(&mut s);
+    }
+    s
+}
+
+fn truncate_component(s: &mut String) {
+    if s.len() > MAX_FILENAME_BYTES {
+        // 点文件的首点不是扩展名分隔符。后缀过长、连首个正文字符都放不下时，
+        // 按整体截断，不能只留下扩展名或把普通文件变成点文件。
+        let ext_start = s.rfind('.').unwrap_or(s.len());
+        let budget = MAX_FILENAME_BYTES.saturating_sub(s.len() - ext_start);
+        let cut = s.floor_char_boundary(budget);
+        if cut > usize::from(s.starts_with('.')) {
+            s.replace_range(cut..ext_start, "");
+        } else {
+            s.truncate(s.floor_char_boundary(MAX_FILENAME_BYTES));
+        }
+        s.truncate(s.trim_end_matches(['.', ' ']).len());
     }
 }
 
@@ -161,10 +185,61 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_leading_trailing_dots_and_spaces() {
+    fn sanitize_strips_multiple_leading_dots_and_trailing_dots_and_spaces() {
         assert_eq!(sanitize_filename("...file..."), "file");
         assert_eq!(sanitize_filename("  file  "), "file");
         assert_eq!(sanitize_filename("..file.."), "file");
+    }
+
+    #[test]
+    fn dotfiles_survive_sanitizing_and_validation() {
+        for name in [".gitattributes", ".env.local", ".配置", ".gitignore"] {
+            assert_eq!(sanitize_filename(name), name);
+            assert!(super::is_safe_filename_component(name));
+        }
+        assert_eq!(sanitize_filename(" .env. "), ".env");
+        for name in [".", "..", ". .", "..file"] {
+            assert!(!super::is_safe_filename_component(name));
+            assert!(!sanitize_filename(name).starts_with('.'));
+        }
+    }
+
+    #[test]
+    fn long_dotfiles_keep_their_stem_and_fit_the_byte_budget() {
+        for suffix in ["", ".json"] {
+            let name = format!(".{}{suffix}", "永".repeat(100));
+            let clean = sanitize_filename(&name);
+            assert!(clean.starts_with(".永") && clean.ends_with(suffix));
+            assert!(clean.len() <= super::MAX_FILENAME_BYTES);
+            assert_eq!(sanitize_filename(&clean), clean);
+        }
+        let huge_suffix = format!("a.{}", "b".repeat(250));
+        assert_eq!(
+            sanitize_filename(&huge_suffix),
+            format!("a.{}", "b".repeat(198))
+        );
+    }
+
+    #[test]
+    fn dotfiles_cannot_claim_metadata_or_collapse_to_invalid_names() {
+        for reserved in [".DS_Store", ".FLUXDOWN-BT-STORAGE-ANCHOR"] {
+            assert!(!super::is_safe_filename_component(reserved));
+            assert_eq!(
+                sanitize_filename(reserved),
+                reserved.trim_start_matches('.')
+            );
+        }
+        for input in [
+            format!(".{}永", " ".repeat(197)),
+            format!(".{}x", " ".repeat(199)),
+            format!("CONx.{}", "a".repeat(196)),
+            format!("Com1x.{}", "b".repeat(195)),
+        ] {
+            let clean = sanitize_filename(&input);
+            assert!(super::is_safe_filename_component(&clean), "{clean:?}");
+            assert!(clean.len() <= super::MAX_FILENAME_BYTES);
+            assert_eq!(sanitize_filename(&clean), clean);
+        }
     }
 
     #[test]

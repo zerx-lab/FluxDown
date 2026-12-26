@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { DAEMON_SYNC_KEYS, daemonSyncKey, prefSyncKey, resolveDaemonOverlay, SYNCED_PREF_KEYS } from './writeStore'
+import { DAEMON_SYNC_KEYS, daemonSyncKey, prefSyncKey, resolveDaemonOverlay, SYNCED_PREF_KEYS } from '../../../lib/settingsCatalog'
 
 // tsconfig 未引入 Bun 类型，仅声明测试用到的最小接口。
 declare const Bun: { file(path: URL): { text(): Promise<string> } }

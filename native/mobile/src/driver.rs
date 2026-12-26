@@ -24,6 +24,10 @@ use crate::link::{
     Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
 };
 use crate::projection::{FrameOutcome, Projection};
+use crate::wire::WireHub;
+
+/// 一次连接尝试至少进行这么久，才会因为「立即重连」而放弃重来。
+const MIN_ATTEMPT: Duration = Duration::from_secs(1);
 
 /// 当前连接对命令可见的状态。
 pub(crate) enum LinkState {
@@ -153,6 +157,10 @@ pub(crate) struct Driver {
     pub timing: Timing,
     /// 主机当前偏好 `custom_categories` 构建的分类路由，供 `HostSession::create_task` 读取。
     pub routes: watch::Sender<Option<CategoryRouteDto>>,
+    /// 同一份状态的另一个出口：TSX 界面的事件流。
+    pub wire: Arc<WireHub>,
+    /// 要求立即重连：放弃退避等待或迟迟没有结果的连接尝试。
+    pub retry: watch::Receiver<()>,
 }
 
 /// 驱动的可变运行状态。
@@ -175,6 +183,11 @@ impl Driver {
             stale_sent: false,
         };
         let stop = self.run_loop(&mut state).await;
+        // 先于 `signals`：下面的发送会等待慢消费者，不能连带拖住界面事件流。
+        if let Stop::Fatal(error) = &stop {
+            self.wire.fatal(error);
+        }
+        self.wire.end();
         match stop {
             Stop::Fatal(error) => {
                 if let Some(first) = self.first.take() {
@@ -258,15 +271,48 @@ impl Driver {
         &mut self,
         state: &mut State,
     ) -> Result<Result<Established, ConnectFailure>, Stop> {
-        let connector = Arc::clone(&self.connector);
-        let hello = self.hello.clone();
-        self.race(state, async move { connector.connect(hello).await })
-            .await
+        loop {
+            let connector = Arc::clone(&self.connector);
+            let hello = self.hello.clone();
+            let mut retry = self.retry.clone();
+            // 换了网络之后，旧网络上的尝试要等到超时才失败，所以允许放弃重来；
+            // 但刚开始的不放弃，免得接连的请求让它永远连不完。
+            let abandoned = async move {
+                sleep(MIN_ATTEMPT).await;
+                retry_requested(&mut retry).await;
+            };
+            let attempt = self
+                .race(state, async move {
+                    tokio::select! {
+                        result = connector.connect(hello) => Some(result),
+                        () = abandoned => None,
+                    }
+                })
+                .await?;
+            self.retry.mark_unchanged();
+            if let Some(result) = attempt {
+                return Ok(result);
+            }
+            state.backoff.reset();
+        }
     }
 
     async fn backoff_sleep(&mut self, state: &mut State) -> Result<(), Stop> {
         let delay = state.backoff.next_delay(jitter());
-        self.race(state, sleep(delay)).await
+        let mut retry = self.retry.clone();
+        let requested = self
+            .race(state, async move {
+                tokio::select! {
+                    () = retry_requested(&mut retry) => true,
+                    () = sleep(delay) => false,
+                }
+            })
+            .await?;
+        if requested {
+            self.retry.mark_unchanged();
+            state.backoff.reset();
+        }
+        Ok(())
     }
 
     /// 等待 `future`，期间离线宽限到期则先发 `Stale`；会话关闭立即返回。
@@ -284,6 +330,7 @@ impl Driver {
                 () = sleep_until(stale_at.unwrap_or_else(Instant::now)), if stale_at.is_some() => {
                     state.stale_sent = true;
                     state.stale_at = None;
+                    self.wire.stale();
                     self.emit(HostSignalDto::Stale).await?;
                 }
             }
@@ -332,6 +379,7 @@ impl Driver {
             )));
         }
         let info = HostInfoDto::from(&hello);
+        self.wire.connected(hello);
         self.link
             .send_replace(LinkState::Ready(Arc::clone(&caller)));
 
@@ -358,6 +406,7 @@ impl Driver {
                 continue;
             };
             self.publish_route(&projection);
+            self.wire.restarted(projection.tables_complete());
 
             let snapshot_signal = HostSignalDto::Snapshot {
                 snapshot: projection.snapshot_dto(),
@@ -374,6 +423,7 @@ impl Driver {
                 Ok(()) => self.live(&caller, &mut projection, events.as_mut()).await,
                 Err(end) => end,
             };
+            self.wire.park(projection.into_agent_snapshot());
             match live {
                 LiveEnd::End(end) => return end,
                 LiveEnd::Resync => {}
@@ -470,6 +520,10 @@ impl Driver {
                 () = self.cancel.cancelled() => {
                     return LiveEnd::End(SessionEnd::Stop(Stop::Cancelled));
                 }
+                () = self.wire.snapshot_wanted() => {
+                    self.wire.provide(projection.agent_snapshot());
+                    continue;
+                }
                 event = events.next() => event,
             };
             match event {
@@ -561,6 +615,8 @@ impl Driver {
         projection: &mut Projection,
         frame: EventFrame,
     ) -> Result<Option<TableSync>, LiveEnd> {
+        // 投影会消费这一帧，先取出文本；被接受之后才下发。
+        let text = self.wire.encode_event(&frame.event);
         match projection.accept(frame) {
             FrameOutcome::Skip => Ok(None),
             FrameOutcome::Resync(reason) => {
@@ -569,6 +625,9 @@ impl Driver {
             }
             FrameOutcome::Applied(signals) => {
                 self.publish_route(projection);
+                if let Some(text) = &text {
+                    self.wire.event(text);
+                }
                 for signal in signals {
                     self.emit(signal)
                         .await
@@ -622,6 +681,9 @@ impl Driver {
                         return Err(reconnect_end(false, "task table load timed out".to_owned()));
                     }
                     result = &mut call => break result,
+                    () = self.wire.snapshot_wanted() => {
+                        self.wire.provide(projection.agent_snapshot());
+                    }
                     event = events.next() => match event {
                         LinkEvent::Frame(frame) => {
                             if frame.epoch != sync.epoch() {
@@ -668,10 +730,18 @@ impl Driver {
             }
         }
         let (signal, backlog) = projection.finish_load(sync);
+        self.wire.restarted(projection.tables_complete());
         self.emit(signal)
             .await
             .map_err(|stop| LiveEnd::End(SessionEnd::Stop(stop)))?;
         Ok(backlog)
+    }
+}
+
+/// 等到有人要求立即重连；会话句柄已释放时不会再有。
+async fn retry_requested(retry: &mut watch::Receiver<()>) {
+    if retry.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

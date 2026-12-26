@@ -100,7 +100,7 @@ pub struct BtConfig {
     /// Stop seeding after this many minutes of zero upload speed (0 = unlimited).
     pub seed_inactive_time_limit_minutes: u64,
     /// How to combine the ratio, seed-time and inactive-time limits.
-    pub seed_limit_operator: crate::bt_seeding::SeedingLimitOperator,
+    pub seed_limit_operator: crate::model::SeedingLimitOperator,
     /// What to do once a seeding limit is reached.
     pub seed_then_action: String,
     /// Max simultaneously active seeders (0 = unlimited). Completed torrents
@@ -227,7 +227,7 @@ impl BtConfig {
     /// ```
     #[must_use]
     pub fn session_route(&self, proxy_url: Option<&str>) -> (&'static str, String) {
-        use crate::auto_proxy::route;
+        use crate::route;
         let Some(proxy_url) = proxy_url else {
             return (route::BT_DIRECT, "direct".to_owned());
         };
@@ -272,7 +272,7 @@ impl Default for BtConfig {
             seed_post_ratio_limit: 0.0,
             seed_time_limit_minutes: 0,
             seed_inactive_time_limit_minutes: 0,
-            seed_limit_operator: crate::bt_seeding::SeedingLimitOperator::Or,
+            seed_limit_operator: crate::model::SeedingLimitOperator::Or,
             seed_then_action: "stop".to_string(),
             seed_max_active: 0,
             mse_mode: BtMseMode::Enabled,
@@ -296,6 +296,10 @@ impl Default for BtConfig {
         }
     }
 }
+
+/// 一个种子最多写入的 HTTP 源（与 librqbit 相同）。
+#[cfg(feature = "bt")]
+pub(crate) const MAX_WEB_SEEDS: usize = 64;
 
 #[cfg(test)]
 mod tests {

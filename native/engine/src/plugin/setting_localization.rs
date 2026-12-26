@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-use super::{manifest::SettingField, runtime::PluginError};
+use super::runtime::PluginError;
+use crate::model::SettingField;
 
 pub(super) fn validate(field: &SettingField) -> Result<(), PluginError> {
     let invalid = |reason: &str| {

@@ -32,7 +32,8 @@ use crate::shortcut_record::{
 };
 use crate::store::SettingsStore;
 use crate::ui::{
-    Control, SettingsPage, SettingsRow, SettingsSection, SettingsTab, meta_text, row_button,
+    Control, NavGroup, SettingsPage, SettingsRow, SettingsSection, SettingsTab, meta_text,
+    row_button,
 };
 
 const OPEN_ACCESSIBILITY_URL: &str =
@@ -49,29 +50,43 @@ fn is_symbol_cap(cap: &str) -> bool {
 }
 
 pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
-    SettingsPage::new(
-        "shortcuts",
-        ctx.t("settingsCatShortcuts"),
-        ctx.t("settingsCatShortcutsDesc"),
-        FluxIcon::Keyboard,
-    )
-    .tab(
-        SettingsTab::new("app", ctx.t("shortcutTabApp")).sections(scope_sections(
-            ctx,
-            ShortcutScope::App,
-            cx,
-        )),
-    )
-    .tab(
-        SettingsTab::new("global", ctx.t("shortcutTabGlobal")).sections(scope_sections(
-            ctx,
-            ShortcutScope::Global,
-            cx,
-        )),
-    )
+    let store = ctx.store();
+    let label = ctx.t("shortcutResetAll");
+    let customized = [ShortcutScope::Global, ShortcutScope::App]
+        .into_iter()
+        .any(|scope| {
+            let overrides = ctx.store.read(cx).pref(shortcuts_pref_key(scope));
+            resolve_shortcuts(scope, overrides)
+                .iter()
+                .any(|entry| entry.customized)
+        });
+    ctx.page("shortcuts", NavGroup::App, "Shortcuts", FluxIcon::Keyboard)
+        .tab(
+            SettingsTab::new("", SharedString::default())
+                .sections(scope_sections(ctx, ShortcutScope::Global, cx))
+                .sections(scope_sections(ctx, ShortcutScope::App, cx))
+                .action(move |cx| {
+                    let store = store.clone();
+                    row_button(
+                        "shortcuts-reset-all",
+                        label.clone(),
+                        ButtonVariant::Secondary,
+                        cx,
+                    )
+                    .disabled(!customized)
+                    .on_click(move |_, _, cx| {
+                        store.update(cx, |store, cx| {
+                            for scope in [ShortcutScope::Global, ShortcutScope::App] {
+                                store.set_pref(shortcuts_pref_key(scope), Value::Null, cx);
+                            }
+                        });
+                    })
+                    .into_any_element()
+                }),
+        )
 }
 
-/// 一个 Tab 内所有行共享的只读环境（页面每帧重建，快照随之刷新）。
+/// 一个作用域内所有行共享的只读环境（页面每帧重建，快照随之刷新）。
 struct RowEnv {
     scope: ShortcutScope,
     store: gpui::Entity<SettingsStore>,
@@ -94,7 +109,6 @@ fn scope_sections(ctx: &SectionContext, scope: ShortcutScope, cx: &App) -> Vec<S
     let other_overrides = store.pref(shortcuts_pref_key(other));
     let shell = store.shell().global_shortcuts.clone();
     let resolved = resolve_shortcuts(scope, overrides.as_ref());
-    let any_customized = resolved.iter().any(|entry| entry.customized);
     let env = Rc::new(RowEnv {
         scope,
         store: ctx.store(),
@@ -116,27 +130,22 @@ fn scope_sections(ctx: &SectionContext, scope: ShortcutScope, cx: &App) -> Vec<S
                 (ShortcutDomain::Everywhere, "shortcutGroupEverywhere"),
                 (ShortcutDomain::DownloadList, "shortcutGroupDownloadList"),
             ];
-            for (index, (domain, title_key)) in groups.into_iter().enumerate() {
+            for (domain, title_key) in groups {
                 let entries: Vec<&ResolvedShortcut> = resolved
                     .iter()
                     .filter(|entry| entry.spec.domain == domain)
                     .collect();
-                let mut section = rows_section(ctx, &env, entries).title(ctx.t(title_key));
-                if index == 0 {
-                    section = section.subtitle(ctx.t("shortcutAppDesc"));
-                }
-                sections.push(section);
+                sections.push(rows_section(ctx, &env, entries).title(ctx.t(title_key)));
             }
         }
         ShortcutScope::Global => {
             sections.push(
                 rows_section(ctx, &env, resolved.iter().collect())
                     .title(ctx.t("shortcutGroupGlobal"))
-                    .subtitle(ctx.t("shortcutGlobalDesc")),
+                    .subtitle(ctx.t("setShortcutGlobalNote")),
             );
         }
     }
-    sections.push(reset_all_section(ctx, scope, any_customized));
     sections
 }
 
@@ -163,31 +172,7 @@ fn rows_section(
     section
 }
 
-fn reset_all_section(ctx: &SectionContext, scope: ShortcutScope, enabled: bool) -> SettingsSection {
-    let store = ctx.store();
-    let label = ctx.t("shortcutResetAll");
-    SettingsSection::new().row(SettingsRow::custom(
-        move |_disabled, key: &SharedString, _window, cx: &mut App| {
-            let store = store.clone();
-            h_flex().w_full().justify_end().child(
-                row_button(
-                    ElementId::from(SharedString::from(format!("{key}-reset-all"))),
-                    label.clone(),
-                    ButtonVariant::Secondary,
-                    cx,
-                )
-                .disabled(!enabled)
-                .on_click(move |_, _, cx| {
-                    store.update(cx, |store, cx| {
-                        store.set_pref(shortcuts_pref_key(scope), Value::Null, cx);
-                    });
-                }),
-            )
-        },
-    ))
-}
-
-/// 全局 Tab 顶部的环境提示：后端不可用 / Wayland portal / macOS 辅助功能授权。
+/// 全局快捷键上方的环境提示：后端不可用 / Wayland portal / macOS 辅助功能授权。
 fn global_status_sections(ctx: &SectionContext, env: &Rc<RowEnv>) -> Vec<SettingsSection> {
     let mut sections = Vec::new();
     match env.backend {
@@ -239,7 +224,7 @@ fn callout_section(
 ) -> SettingsSection {
     let title = ctx.t(title_key);
     let desc = ctx.t(desc_key);
-    SettingsSection::new().row(SettingsRow::custom(
+    SettingsSection::new().bare().row(SettingsRow::custom(
         move |_disabled, key: &SharedString, _window, cx: &mut App| {
             let spacing = active_theme(cx).tokens().spacing;
             v_flex()

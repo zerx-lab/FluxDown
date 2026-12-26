@@ -257,7 +257,8 @@ describe('RPC connection lifecycle', () => {
   test('re-download still accepts a recreation receipt after the normal RPC deadline', async () => {
     const ws = start()
     await ready(ws)
-    const pending = rpc.daemon.task.restartFile({ taskId: 'completed', recreateIfPresent: true })
+    const recreate = { request: { url: 'https://example.test/a.bin' } }
+    const pending = rpc.daemon.task.restartFile({ taskId: 'completed', recreateIfPresent: true, recreate })
       .catch((error: unknown) => error)
     jest.advanceTimersByTime(31_000)
     ws.reply(METHOD.DAEMON_TASK_RESTART_FILE, true)

@@ -1,4 +1,4 @@
-//! eD2K 网络探测：「常规」页的 HighID / LowID 检测（选目标）与「Kad 节点」页的引导面板。
+//! eD2K 网络探测：主页面的 HighID / LowID 检测（选目标）与「Kad 节点」子页的引导面板。
 //!
 //! 单选项存在设置 store 的 transient 里，输入框是窗口按行键保存的 `InputState` 实体（与「测试
 //! 网址」同一模式）；检测 / 引导结果同样只存 transient（内存），不落配置。参数拼装、校验与
@@ -9,7 +9,9 @@ use fluxdown_protocol::{
     Ed2kKadBootstrapSource, Ed2kKadNodeDto, Ed2kKadNodeOrigin, Ed2kKadNodeState, Ed2kNetworkDto,
     Ed2kUpnpStatus, method,
 };
-use fluxdown_ui_components::{ButtonVariant, loading_button, tabular_numbers};
+use fluxdown_ui_components::{
+    ButtonVariant, Reveal, level_transition, loading_button, tabular_numbers,
+};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
@@ -27,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::SectionContext;
 use crate::store::{SettingsStore, rpc_error_text};
-use crate::ui::{INPUT_WIDTH, NUMBER_WIDTH, SettingsRow, body_text, meta_text};
+use crate::ui::{SettingsRow, body_text, meta_text};
 
 /// 未知 / 无。
 const DASH: &str = "—";
@@ -64,6 +66,10 @@ const COL_ADDR: f32 = 170.;
 const COL_STATE: f32 = 84.;
 const COL_ORIGIN: f32 = 76.;
 const COL_VERSION: f32 = 52.;
+// 单选项后输入框宽度（界面缩放前的 px）。
+const HOST_INPUT_WIDTH: f32 = 168.;
+const PORT_INPUT_WIDTH: f32 = 80.;
+const URL_INPUT_WIDTH: f32 = 320.;
 
 // ───────────────────────── 纯函数 ─────────────────────────
 
@@ -508,11 +514,49 @@ fn result_lines(
         }))
 }
 
-fn row_header(title: &SharedString, description: &SharedString, cx: &App) -> gpui::Div {
-    v_flex()
-        .gap(active_theme(cx).tokens().spacing.xxs)
-        .child(body_text(cx).child(title.clone()))
-        .child(meta_text(cx).child(description.clone()))
+/// 行内标题、说明与右侧操作按钮（自渲染行不会自动画标题）。
+fn row_header(
+    title: &SharedString,
+    description: &SharedString,
+    action: impl IntoElement,
+    cx: &App,
+) -> gpui::Div {
+    let tokens = active_theme(cx).tokens();
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(tokens.spacing.xl)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(tokens.spacing.xxs)
+                .child(body_text(cx).child(title.clone()))
+                .child(meta_text(cx).child(description.clone())),
+        )
+        .child(div().flex_none().child(action))
+}
+
+/// 结果出现时向下展开；没有结果时占零高度。
+fn reveal_result(
+    id: String,
+    content: Option<gpui::Div>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Reveal {
+    let level = level_transition(
+        SharedString::from(format!("{id}-level")),
+        if content.is_some() { 1. } else { 0. },
+        window,
+        cx,
+    );
+    let gap = active_theme(cx).tokens().spacing.sm;
+    Reveal::new(
+        SharedString::from(id),
+        level,
+        div().w_full().pt(gap).opacity(level).children(content),
+    )
 }
 
 fn run_id_check(
@@ -555,102 +599,98 @@ fn run_id_check(
     });
 }
 
-/// 「常规」页：HighID / LowID 检测行（选目标 + 按钮 + 结果）。
+/// HighID / LowID 检测行（选目标 + 按钮 + 结果）。
 pub(crate) fn id_check_item(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let title = ctx.t("ed2kIdCheck");
-    let description = ctx.t("ed2kIdCheckDesc");
+    let title = ctx.t("setEd2kIdCheck");
+    let description = ctx.t("setEd2kIdCheckDesc");
     let labels = [
         ctx.t("ed2kIdCheckTargetServer"),
         ctx.t("ed2kIdCheckTargetList"),
         ctx.t("ed2kIdCheckTargetSession"),
     ];
     let placeholders = [ctx.t("ed2kHostPlaceholder"), ctx.t("ed2kPortPlaceholder")];
-    let run = ctx.t("ed2kIdCheckRun");
+    let run = ctx.t("setEd2kIdCheckRun");
     let running = ctx.t("ed2kIdCheckRunning");
-    let render_title = title.clone();
-    let render_description = description.clone();
-    let mut row =
-        SettingsRow::custom(
-            move |disabled: bool, key: &SharedString, window: &mut Window, cx: &mut App| {
-                let inputs = inputs_slot(key, &placeholders, window, cx);
-                let (busy, connected, selected, stored) = {
-                    let state = store.read(cx);
-                    (
-                        state.is_busy(ID_CHECK_ACTION),
-                        state.daemon_connected(),
-                        selected_index(
-                            state.transient(ID_TARGET_KEY),
-                            ID_TARGETS.len(),
-                            ID_TARGET_DEFAULT,
-                        ),
-                        state.transient(ID_CHECK_ACTION).cloned(),
-                    )
-                };
-                let disabled = disabled || !connected;
-                let theme = active_theme(cx);
-                let tokens = theme.tokens().clone();
-                let warning = theme.extended().colors.warning;
-                let server_inputs: Vec<gpui::AnyElement> = inputs
-                    .iter()
-                    .zip([INPUT_WIDTH * 0.75, NUMBER_WIDTH * 0.7])
-                    .map(|(input, width)| {
-                        Input::new(input)
-                            .w(active_theme(cx).text_extent(width))
-                            .disabled(disabled || busy || selected != 0)
-                            .into_any_element()
-                    })
-                    .collect();
-                let mut extras = [server_inputs, Vec::new(), Vec::new()].into_iter();
-                let options = v_flex().w_full().gap(tokens.spacing.xs).children(
-                    labels.iter().enumerate().map(|(index, label)| {
-                        radio_option(
-                            SharedString::from(format!("{key}-target-{index}")),
-                            label.clone(),
-                            selected == index,
-                            disabled || busy,
-                            pick(&store, ID_TARGET_KEY, index),
-                            extras.next().unwrap_or_default(),
-                            cx,
-                        )
-                    }),
-                );
-                let click_store = store.clone();
-                let click_translator = translator.clone();
-                let click_inputs = inputs.clone();
-                let button = loading_button(
-                    "ed2k-id-check-run",
-                    if busy { running.clone() } else { run.clone() },
-                    ButtonVariant::Secondary,
-                    busy,
-                    cx,
+    let row = SettingsRow::custom(
+        move |disabled: bool, key: &SharedString, window: &mut Window, cx: &mut App| {
+            let inputs = inputs_slot(key, &placeholders, window, cx);
+            let (busy, connected, selected, stored) = {
+                let state = store.read(cx);
+                (
+                    state.is_busy(ID_CHECK_ACTION),
+                    state.daemon_connected(),
+                    selected_index(
+                        state.transient(ID_TARGET_KEY),
+                        ID_TARGETS.len(),
+                        ID_TARGET_DEFAULT,
+                    ),
+                    state.transient(ID_CHECK_ACTION).cloned(),
                 )
-                .disabled(busy || disabled)
-                .on_click(move |_, _, cx| {
-                    let target = ID_TARGETS.get(selected).copied().unwrap_or_default();
-                    let host = input_value(click_inputs.first(), cx);
-                    let port = input_value(click_inputs.get(1), cx);
-                    let params = id_check_params(target, &host, &port);
-                    run_id_check(&click_store, &click_translator, params, cx);
-                });
-                let result = stored.map(|stored| {
-                    let (line, hint, failed) = id_check_lines(&translator, &id_check_view(&stored));
-                    result_lines(line, hint, failed, warning, cx)
-                });
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap(tokens.spacing.sm)
-                    .child(row_header(&render_title, &render_description, cx))
-                    .child(options)
-                    .child(h_flex().child(button))
-                    .children(result)
-                    .into_any_element()
-            },
-        );
-    row.title = title;
-    row.description(description)
+            };
+            let disabled = disabled || !connected;
+            let theme = active_theme(cx);
+            let tokens = theme.tokens().clone();
+            let warning = theme.extended().colors.warning;
+            let server_inputs: Vec<gpui::AnyElement> = inputs
+                .iter()
+                .zip([HOST_INPUT_WIDTH, PORT_INPUT_WIDTH])
+                .map(|(input, width)| {
+                    Input::new(input)
+                        .w(active_theme(cx).text_extent(width))
+                        .disabled(disabled || busy || selected != 0)
+                        .into_any_element()
+                })
+                .collect();
+            let mut extras = [server_inputs, Vec::new(), Vec::new()].into_iter();
+            let options = v_flex()
+                .w_full()
+                .py(tokens.spacing.sm)
+                .gap(tokens.spacing.sm)
+                .children(labels.iter().enumerate().map(|(index, label)| {
+                    radio_option(
+                        SharedString::from(format!("{key}-target-{index}")),
+                        label.clone(),
+                        selected == index,
+                        disabled || busy,
+                        pick(&store, ID_TARGET_KEY, index),
+                        extras.next().unwrap_or_default(),
+                        cx,
+                    )
+                }));
+            let click_store = store.clone();
+            let click_translator = translator.clone();
+            let click_inputs = inputs.clone();
+            let button = loading_button(
+                "ed2k-id-check-run",
+                if busy { running.clone() } else { run.clone() },
+                ButtonVariant::Secondary,
+                busy,
+                cx,
+            )
+            .disabled(busy || disabled)
+            .on_click(move |_, _, cx| {
+                let target = ID_TARGETS.get(selected).copied().unwrap_or_default();
+                let host = input_value(click_inputs.first(), cx);
+                let port = input_value(click_inputs.get(1), cx);
+                let params = id_check_params(target, &host, &port);
+                run_id_check(&click_store, &click_translator, params, cx);
+            });
+            let result = stored.map(|stored| {
+                let (line, hint, failed) = id_check_lines(&translator, &id_check_view(&stored));
+                result_lines(line, hint, failed, warning, cx)
+            });
+            let header = row_header(&title, &description, button, cx);
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .child(header)
+                .child(options)
+                .child(reveal_result(format!("{key}-result"), result, window, cx))
+        },
+    );
+    ctx.describe("Ed2kIdCheck", row)
 }
 
 fn run_bootstrap(
@@ -786,22 +826,25 @@ fn node_table(nodes: &[Ed2kKadNodeDto], translator: &Translator, cx: &App) -> gp
         .into_any_element()
 }
 
-/// 「Kad 节点」页：引导面板（来源单选 + 输入 + 按钮 + 结果 + 节点表）。
-pub(crate) fn bootstrap_item(ctx: &SectionContext) -> SettingsRow {
+/// 「Kad 节点」子页：引导面板（来源单选 + 输入 + 按钮 + 结果 + 节点表）。
+pub(crate) fn bootstrap_item(ctx: &SectionContext, kad_enabled: bool) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let title = ctx.t("ed2kKadBootstrap");
-    let description = ctx.t("ed2kKadBootstrapDesc");
+    let title = ctx.t("setEd2kKadBootstrap");
+    // 停用时在说明位置写原因。
+    let description = if kad_enabled {
+        ctx.t("ed2kKadBootstrapDesc")
+    } else {
+        ctx.needs_on("Ed2kEnableKad")
+    };
     let placeholders = [
         ctx.t("ed2kHostPlaceholder"),
         ctx.t("ed2kPortPlaceholder"),
         ctx.t("ed2kKadBootstrapUrlPlaceholder"),
     ];
-    let run = ctx.t("ed2kKadBootstrapRun");
-    let running = ctx.t("ed2kKadBootstrapRunning");
-    let render_title = title.clone();
-    let render_description = description.clone();
-    let mut row = SettingsRow::custom(
+    let run = ctx.t("setEd2kKadBootstrapRun");
+    let running = ctx.t("ed2kIdCheckRunning");
+    let row = SettingsRow::custom(
         move |disabled: bool, key: &SharedString, window: &mut Window, cx: &mut App| {
             let inputs = inputs_slot(key, &placeholders, window, cx);
             let (busy, connected, selected, known, stored) = {
@@ -831,16 +874,15 @@ pub(crate) fn bootstrap_item(ctx: &SectionContext) -> SettingsRow {
                 })
             };
             let node_inputs: Vec<gpui::AnyElement> = [
-                input_el(0, INPUT_WIDTH * 0.75, selected == 0, cx),
-                input_el(1, NUMBER_WIDTH * 0.7, selected == 0, cx),
+                input_el(0, HOST_INPUT_WIDTH, selected == 0, cx),
+                input_el(1, PORT_INPUT_WIDTH, selected == 0, cx),
             ]
             .into_iter()
             .flatten()
             .collect();
-            let url_inputs: Vec<gpui::AnyElement> =
-                input_el(2, INPUT_WIDTH * 1.5, selected == 1, cx)
-                    .into_iter()
-                    .collect();
+            let url_inputs: Vec<gpui::AnyElement> = input_el(2, URL_INPUT_WIDTH, selected == 1, cx)
+                .into_iter()
+                .collect();
             let labels = [
                 SharedString::from(translator.text("ed2kKadBootstrapFromNode").to_owned()),
                 SharedString::from(translator.text("ed2kKadBootstrapFromUrl").to_owned()),
@@ -849,8 +891,11 @@ pub(crate) fn bootstrap_item(ctx: &SectionContext) -> SettingsRow {
                 ),
             ];
             let mut extras = [node_inputs, url_inputs, Vec::new()].into_iter();
-            let options = v_flex().w_full().gap(tokens.spacing.xs).children(
-                labels.into_iter().enumerate().map(|(index, label)| {
+            let options = v_flex()
+                .w_full()
+                .py(tokens.spacing.sm)
+                .gap(tokens.spacing.sm)
+                .children(labels.into_iter().enumerate().map(|(index, label)| {
                     radio_option(
                         SharedString::from(format!("{key}-source-{index}")),
                         label,
@@ -860,8 +905,7 @@ pub(crate) fn bootstrap_item(ctx: &SectionContext) -> SettingsRow {
                         extras.next().unwrap_or_default(),
                         cx,
                     )
-                }),
-            );
+                }));
             let click_store = store.clone();
             let click_translator = translator.clone();
             let click_inputs = inputs.clone();
@@ -881,33 +925,31 @@ pub(crate) fn bootstrap_item(ctx: &SectionContext) -> SettingsRow {
                 let params = bootstrap_params(source, &host, &port, &url);
                 run_bootstrap(&click_store, &click_translator, params, cx);
             });
-            let (result, table) = match stored.map(|stored| bootstrap_view(&stored)) {
-                Some(view) => {
-                    let (line, hint, failed) = bootstrap_lines(&translator, &view);
-                    let table = match &view {
-                        BootstrapView::Done { nodes, .. } if !nodes.is_empty() => {
-                            Some(node_table(nodes, &translator, cx))
-                        }
-                        _ => None,
-                    };
-                    (Some(result_lines(line, hint, failed, warning, cx)), table)
-                }
-                None => (None, None),
-            };
+            let result = stored.map(|stored| {
+                let view = bootstrap_view(&stored);
+                let (line, hint, failed) = bootstrap_lines(&translator, &view);
+                let table = match &view {
+                    BootstrapView::Done { nodes, .. } if !nodes.is_empty() => {
+                        Some(node_table(nodes, &translator, cx))
+                    }
+                    _ => None,
+                };
+                v_flex()
+                    .w_full()
+                    .gap(tokens.spacing.sm)
+                    .child(result_lines(line, hint, failed, warning, cx))
+                    .children(table)
+            });
+            let header = row_header(&title, &description, button, cx);
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(tokens.spacing.sm)
-                .child(row_header(&render_title, &render_description, cx))
+                .child(header)
                 .child(options)
-                .child(h_flex().child(button))
-                .children(result)
-                .children(table)
-                .into_any_element()
+                .child(reveal_result(format!("{key}-result"), result, window, cx))
         },
     );
-    row.title = title;
-    row.description(description)
+    ctx.describe("Ed2kKadBootstrap", row)
 }
 
 #[cfg(test)]

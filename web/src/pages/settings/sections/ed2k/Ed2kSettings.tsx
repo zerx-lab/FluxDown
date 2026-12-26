@@ -1,54 +1,76 @@
-// eD2K：基础（Kad/UPnP/端口/ID 检测）、服务器（列表 + server.met 订阅）、Kad 节点（nodes.dat 订阅）（GPUI `sections/ed2k.rs`）。
+// eD2K（crates/settings/src/sections/ed2k.rs）：主页面为查找文件（服务器入口、Kad 网络与节点入口）与连接（端口、UPnP、HighID 检测）；
+// 服务器（列表 + server.met 订阅）、Kad 节点（nodes.dat 订阅 + 引导）各为一个子页。
 
 import { useT } from '../../../../i18n'
-import { DaemonNumberRow, DaemonSwitchRow, SettingsPage, SettingsSection, useDaemonBool } from '../../kit'
-import { ListEditorRow, SubscriptionStatusRow } from '../subscription'
+import {
+  DaemonNumberRow,
+  DaemonSwitchRow,
+  SettingsKids,
+  SettingsPage,
+  SettingsSection,
+  SubpageRow,
+  subpageTitle,
+  useDaemonBool,
+  useDaemonValue,
+} from '../../kit'
+import { ListEditorRow, SubscriptionStatusRow, listEntries } from '../subscription'
 import { IdCheckRow, KadBootstrapRow } from './Ed2kProbes'
 
-function BasicTab() {
+function MainSections() {
   const t = useT()
+  const kadEnabled = useDaemonBool('ed2k_enable_kad')
+  const subscribed = useDaemonBool('ed2k_server_sub_enabled')
+  const custom = useDaemonValue('ed2k_server_list')
+  const cached = useDaemonValue('ed2k_server_sub_cache')
+  const nodeUrls = useDaemonValue('ed2k_nodes_dat_url')
+  // 手填与订阅缓存去重后的服务器数，订阅开启时注明。
+  const servers = new Set([...listEntries('comma', custom), ...(subscribed ? listEntries('comma', cached) : [])]).size
+  const serverCount = t('setValueServers', { n: servers })
+  const nodeSources = listEntries('lines', nodeUrls).filter((line) => !line.startsWith('#')).length
   return (
-    <SettingsSection title={t('settingsTabGeneral')}>
-      <DaemonSwitchRow configKey="ed2k_enable_kad" titleKey="ed2kEnableKad" descKey="ed2kEnableKadDesc" />
-      <DaemonSwitchRow configKey="ed2k_enable_upnp" titleKey="ed2kEnableUpnp" descKey="ed2kEnableUpnpDesc" />
-      <DaemonNumberRow configKey="ed2k_listen_port" titleKey="ed2kListenPort" descKey="ed2kListenPortDesc" />
-      <IdCheckRow />
-    </SettingsSection>
+    <>
+      <SettingsSection title={t('setSecFindFiles')}>
+        <SubpageRow tab="servers" name="Ed2kServers" value={subscribed ? `${serverCount} · ${t('setValueSubscribed')}` : serverCount} />
+        <SettingsKids open={kadEnabled} row={<DaemonSwitchRow configKey="ed2k_enable_kad" name="Ed2kEnableKad" />}>
+          <SubpageRow tab="nodes" name="Ed2kNodes" value={t('setValueSubscriptions', { n: nodeSources })} />
+        </SettingsKids>
+      </SettingsSection>
+      <SettingsSection title={t('setSecConnection')}>
+        <DaemonNumberRow configKey="ed2k_listen_port" name="Ed2kListenPort" />
+        <DaemonSwitchRow configKey="ed2k_enable_upnp" name="Ed2kEnableUpnp" />
+        <IdCheckRow />
+      </SettingsSection>
+    </>
   )
 }
 
-function ServersTab() {
-  const t = useT()
+function ServersSection() {
   const subEnabled = useDaemonBool('ed2k_server_sub_enabled')
   return (
-    <SettingsSection title={t('settingsTabServers')}>
-      <ListEditorRow configKey="ed2k_server_list" titleKey="ed2kServerList" descKey="ed2kServerListDesc" placeholderKey="ed2kServerPlaceholder" format="comma" />
-      <DaemonSwitchRow configKey="ed2k_server_sub_enabled" titleKey="ed2kServerSub" descKey="ed2kServerSubDesc" />
-      <ListEditorRow
-        configKey="ed2k_server_sub_urls"
-        titleKey="ed2kServerSubUrls"
-        descKey="ed2kServerSubUrlsDesc"
-        placeholderKey="ed2kServerSubPlaceholder"
-        format="lines"
-        disabled={!subEnabled}
-      />
-      <SubscriptionStatusRow kind="ed2kServers" />
+    <SettingsSection>
+      <ListEditorRow configKey="ed2k_server_list" titleKey="setEd2kServerList" descKey="setEd2kServerListDesc" placeholderKey="ed2kServerPlaceholder" format="comma" />
+      <SettingsKids open={subEnabled} row={<DaemonSwitchRow configKey="ed2k_server_sub_enabled" name="Ed2kServerSub" />}>
+        <ListEditorRow configKey="ed2k_server_sub_urls" titleKey="setEd2kServerSubUrls" descKey="setEd2kServerSubUrlsDesc" placeholderKey="ed2kServerSubPlaceholder" format="lines" />
+        <SubscriptionStatusRow kind="ed2kServers" />
+      </SettingsKids>
     </SettingsSection>
   )
 }
 
-function KadNodesTab() {
+function NodesSection() {
   const t = useT()
   const kadEnabled = useDaemonBool('ed2k_enable_kad')
   return (
-    <SettingsSection title={t('settingsTabKadNodes')}>
+    <SettingsSection>
       <ListEditorRow
         configKey="ed2k_nodes_dat_url"
-        titleKey="ed2kNodesSubUrls"
-        descKey="ed2kNodesSubUrlsDesc"
+        titleKey="setEd2kNodesSubUrls"
+        descKey="setEd2kNodesSubUrlsDesc"
         placeholderKey="ed2kNodesSubPlaceholder"
         format="lines"
         disabled={!kadEnabled}
+        // 停用时在说明位置写原因。
+        description={kadEnabled ? undefined : t('setNeedsOn', { name: t('setEd2kEnableKad') })}
       />
       <SubscriptionStatusRow kind="ed2kNodes" />
       <KadBootstrapRow disabled={!kadEnabled} />
@@ -60,13 +82,13 @@ export function Ed2kSettings() {
   const t = useT()
   return (
     <SettingsPage
-      title={t('settingsCatEd2k')}
-      description={t('settingsCatEd2kDesc')}
-      tabs={[
-        { id: 'basic', label: t('settingsTabGeneral'), content: <BasicTab /> },
-        { id: 'servers', label: t('settingsTabServers'), content: <ServersTab /> },
-        { id: 'kad', label: t('settingsTabKadNodes'), content: <KadNodesTab /> },
+      title={t('setPageEd2k')}
+      subpages={[
+        { id: 'servers', label: subpageTitle(t, 'Ed2kServers'), content: <ServersSection /> },
+        { id: 'nodes', label: subpageTitle(t, 'Ed2kNodes'), content: <NodesSection /> },
       ]}
-    />
+    >
+      <MainSections />
+    </SettingsPage>
   )
 }

@@ -4,6 +4,7 @@
 //! 所有键名、范围、枚举值以 `fluxdown_protocol` 目录为准。
 
 pub(crate) mod about;
+pub(crate) mod account;
 pub(crate) mod api;
 mod app_icon;
 pub(crate) mod appearance;
@@ -17,6 +18,7 @@ mod bt_guard_bans;
 mod bt_guard_client_rule_dialog;
 mod bt_guard_client_rules;
 mod bt_guard_events;
+pub(crate) mod capture;
 mod capture_device_rules;
 pub(crate) mod categories;
 pub(crate) mod category_dialog;
@@ -26,12 +28,14 @@ pub(crate) mod cloud_push;
 mod cloud_theme_dialog;
 mod cloud_theme_share;
 pub(crate) mod doctor;
-pub(crate) mod download;
 pub(crate) mod ed2k;
 mod ed2k_probe;
+pub(crate) mod extensions;
+pub(crate) mod files;
 mod font_family;
 pub(crate) mod general;
 mod icon_pack;
+mod layout;
 pub(crate) mod notify;
 pub(crate) mod proxy;
 pub(crate) mod proxy_rule_dialog;
@@ -42,9 +46,12 @@ pub(crate) mod shortcuts;
 pub(crate) mod site_auth;
 mod site_request_headers;
 mod site_user_agent_rules;
+pub(crate) mod sites;
 mod sound;
+pub(crate) mod speed;
 pub(crate) mod subscription;
 mod sync_mark;
+pub(crate) mod tasks;
 pub(crate) mod user_agent;
 mod user_agent_presets_dialog;
 pub(crate) mod webhook;
@@ -53,12 +60,16 @@ mod webhook_sync;
 
 use fluxdown_protocol::{DaemonConfigKind, daemon_config_field};
 use fluxdown_ui_i18n::Translator;
-use gpui::{AnyView, App, Entity, ParentElement as _, SharedString};
+use gpui::{App, Entity, SharedString, Window};
 use gpui_component::Icon;
 
 use crate::push_view::WindowAction;
+use crate::search::SettingsTarget;
 use crate::store::SettingsStore;
-use crate::ui::{Control, SettingsPage, SettingsRow, SettingsSection, SettingsTab, meta_text};
+use crate::ui::{Control, NavGroup, SettingsPage, SettingsRow, SettingsSection, SettingsTab};
+
+/// 切换到设置窗口内的另一页。
+pub(crate) type Navigate = std::rc::Rc<dyn Fn(&SettingsTarget, &mut Window, &mut App)>;
 
 /// 分区构建上下文：存储实体 + 当前语言的翻译快照 + 宿主动作。
 pub(crate) struct SectionContext<'a> {
@@ -68,6 +79,8 @@ pub(crate) struct SectionContext<'a> {
     pub open_update_prompt: Option<crate::version_button::VersionHostAction>,
     /// 跳转到账户页（登录）；账户页未注入或搜索索引等无宿主场景为 `None`。
     pub open_account: Option<WindowAction>,
+    /// 页内跳转（子页入口行）；搜索索引等无宿主场景为 `None`。
+    pub navigate: Option<Navigate>,
 }
 
 impl SectionContext<'_> {
@@ -252,20 +265,110 @@ impl SectionContext<'_> {
 
     // ───────────────────────── 条目 ─────────────────────────
 
-    /// 标题 + 可选描述的标准行；描述键不存在时不显示描述。
-    pub(crate) fn item(
-        &self,
-        title_key: &str,
-        desc_key: Option<&str>,
-        control: Control,
-    ) -> SettingsRow {
-        let mut row = SettingsRow::new(self.t(title_key), control);
-        if let Some(desc_key) = desc_key
-            && self.translator.text(desc_key) != desc_key
-        {
-            row = row.description(self.t(desc_key));
+    /// 可缺省的文案：键不存在时为 `None`。
+    fn optional(&self, key: &str) -> Option<SharedString> {
+        let text = self.translator.text(key);
+        (text != key).then(|| SharedString::from(text.to_owned()))
+    }
+
+    /// 带占位符的文案。
+    pub(crate) fn t_with(&self, key: &str, values: &[(&str, &str)]) -> SharedString {
+        SharedString::from(self.translator.text_with(key, values))
+    }
+
+    /// 带 `{n}` 占位符的文案。
+    pub(crate) fn t_count(&self, key: &str, count: usize) -> SharedString {
+        self.t_with(key, &[("n", &count.to_string())])
+    }
+
+    /// 标准设置行。文案键按 `name` 约定：标题 `set{name}`，可缺省的说明 `…Desc`、
+    /// 补充说明 `…Help`、搜索同义词 `…Keywords`。
+    pub(crate) fn setting(&self, name: &str, control: Control) -> SettingsRow {
+        self.describe(name, SettingsRow::new(SharedString::default(), control))
+    }
+
+    /// 给自渲染行补上与 [`Self::setting`] 相同约定的文案（搜索与直达靠它定位）。
+    pub(crate) fn describe(&self, name: &str, mut row: SettingsRow) -> SettingsRow {
+        row.title = self.t(&format!("set{name}"));
+        if let Some(text) = self.optional(&format!("set{name}Desc")) {
+            row = row.description(text);
         }
-        row
+        if let Some(text) = self.optional(&format!("set{name}Help")) {
+            row = row.help(text);
+        }
+        row.keywords(self.optional(&format!("set{name}Keywords")))
+    }
+
+    /// 带标题的分组：标题 `setSec{name}`，可缺省的说明 `…Desc`。
+    pub(crate) fn section(&self, name: &str) -> SettingsSection {
+        let section = SettingsSection::new().title(self.t(&format!("setSec{name}")));
+        match self.optional(&format!("setSec{name}Desc")) {
+            Some(text) => section.subtitle(text),
+            None => section,
+        }
+    }
+
+    /// 分类页：标题 `setPage{name}`，可缺省的搜索同义词 `…Keywords`。
+    pub(crate) fn page(
+        &self,
+        key: &'static str,
+        group: NavGroup,
+        name: &str,
+        icon: impl Into<Icon>,
+    ) -> SettingsPage {
+        SettingsPage::new(key, group, self.t(&format!("setPage{name}")), icon).keywords(
+            self.optional(&format!("setPage{name}Keywords"))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// 子页：标题 `setSub{name}Title`，缺省时与入口行同名（`setSub{name}`）。
+    pub(crate) fn subtab(&self, id: &'static str, name: &str) -> SettingsTab {
+        let title = self
+            .optional(&format!("setSub{name}Title"))
+            .unwrap_or_else(|| self.t(&format!("setSub{name}")));
+        SettingsTab::new(id, title)
+    }
+
+    /// 子页入口行：右侧显示当前值，整行点击进入 `page` 的子页 `tab`。
+    pub(crate) fn subpage(
+        &self,
+        page: &'static str,
+        tab: &'static str,
+        name: &str,
+        value: impl Into<SharedString>,
+    ) -> SettingsRow {
+        let navigate = self.navigate.clone();
+        let target = SettingsTarget::tab(page, tab);
+        let row = SettingsRow::new(
+            self.t(&format!("setSub{name}")),
+            Control::link(value, move |window, cx| {
+                if let Some(navigate) = &navigate {
+                    navigate(&target, window, cx);
+                }
+            }),
+        )
+        .subpage();
+        match self.optional(&format!("setSub{name}Desc")) {
+            Some(text) => row.description(text),
+            None => row,
+        }
+    }
+
+    /// 从属行未展开的原因：主项 `name` 尚未开启。
+    pub(crate) fn needs_on(&self, name: &str) -> SharedString {
+        self.t_with("setNeedsOn", &[("name", &self.t(&format!("set{name}")))])
+    }
+
+    /// 从属行未展开的原因：主项 `name` 须先选为某值。
+    pub(crate) fn needs_value(&self, name: &str, value: &str) -> SharedString {
+        let title = self.t(&format!("set{name}"));
+        self.t_with("setNeedsValue", &[("name", &title), ("value", value)])
+    }
+
+    /// 「已开启 / 未开启」。
+    pub(crate) fn on_off(&self, on: bool) -> SharedString {
+        self.t(if on { "setValueOn" } else { "setValueOff" })
     }
 }
 
@@ -281,25 +384,4 @@ pub(crate) fn camel(value: &str) -> String {
             }
         })
         .collect()
-}
-
-/// 由外部 capability 提供内容的整页（账户 / 扩展）；槽位为空时显示分类描述。
-pub(crate) fn slot_page(
-    ctx: &SectionContext,
-    key: &'static str,
-    title_key: &str,
-    desc_key: &str,
-    icon: impl Into<Icon>,
-    view: Option<AnyView>,
-) -> SettingsPage {
-    let page = SettingsPage::new(key, ctx.t(title_key), ctx.t(desc_key), icon);
-    match view {
-        Some(view) => page.tab(SettingsTab::new("", SharedString::default()).view(view)),
-        None => {
-            let description = ctx.t(desc_key);
-            page.sections([SettingsSection::new().row(SettingsRow::custom(
-                move |_, _, _, cx: &mut App| meta_text(cx).child(description.clone()),
-            ))])
-        }
-    }
 }

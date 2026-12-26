@@ -23,6 +23,8 @@ pub mod upnp;
 #[cfg(test)]
 pub mod testutil;
 
+use crate::Db;
+use crate::DbError;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,9 +33,8 @@ use std::time::Duration;
 
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
-use crate::download_manager::content_reuse::ReusePublication;
-use crate::downloader::{DownloadError, DownloadParams, ProgressUpdate, SegmentProgressInfo};
 use crate::ed2k::client::{ClientConfig, Ed2kClient, Source, shared_client};
 use crate::ed2k::link::{Ed2kLink, parse_ed2k_link};
 use crate::ed2k::peer::PeerSession;
@@ -41,9 +42,13 @@ use crate::ed2k::server::{PeerAddr, parse_server_list};
 use crate::ed2k::status::{
     NetworkView, PeerCoarse, PeerLive, PeerOrigin, PeerSlot, ServerOrigin, TaskPhase,
 };
+use crate::error::DownloadError;
+use crate::job::ProgressSender;
+use crate::job::{DownloadParams, ProgressUpdate, SegmentProgressInfo};
 use crate::logger::log_info;
-use crate::output;
-use crate::transfer_activity::{TaskRuntime, TaskSegment, TransferTracker};
+use crate::model::{TaskRuntime, TaskSegment};
+use crate::publication::ReusePublication;
+use crate::transfer_activity::TransferTracker;
 
 /// 块下载失败时携带失败 peer 身份的错误，供调度层区分"投毒/越界 → 拉黑"
 /// 与"纯网络失败 → 退避"。`download_block_from_peer` 的所有 `Err` 路径一律
@@ -133,6 +138,14 @@ const REASK_INTERVAL: Duration = Duration::from_secs(11 * 60);
 /// 旁路进度上报周期。
 const PROGRESS_TICK: Duration = Duration::from_millis(200);
 
+/// 连不上的源第 `failures` 次失败后隔多久再试：逐次翻倍，封顶 [`REASK_INTERVAL`]。
+/// 每次重试前都要重新找源，不等待就会反复登录服务器。
+fn unreachable_delay(failures: u32) -> Duration {
+    SOURCE_RETRY_DELAY
+        .saturating_mul(1 << failures.saturating_sub(1).min(4))
+        .min(REASK_INTERVAL)
+}
+
 /// 块完成标记在数据同步并提交数据库之后发布给内存快照。
 struct BlockSnapshot {
     verified: Vec<bool>,
@@ -204,7 +217,9 @@ async fn persist_verified_blocks(
         .open(temp)
         .await
         .map_err(DownloadError::Io)?;
-    file.sync_data().await.map_err(DownloadError::Io)?;
+    crate::output::flush_data(&file)
+        .await
+        .map_err(DownloadError::Io)?;
     if let Some(hashset) = hashset {
         let blob: Vec<u8> = hashset.iter().flatten().copied().collect();
         db.save_ed2k_hashset(task_id, &blob).await?;
@@ -225,7 +240,7 @@ async fn prepare_temp_and_blocks(
     part_size: u64,
     available: Option<u64>,
 ) -> Result<BlockSnapshot, DownloadError> {
-    let temp_ok = matches!(tokio::fs::metadata(temp).await, Ok(m) if m.len() == total_bytes);
+    let temp_ok = crate::output::existing_len(temp).await? == Some(total_bytes);
     let resume_rows = if temp_ok {
         db.load_ed2k_blocks(task_id).await?
     } else {
@@ -290,7 +305,7 @@ async fn prepare_temp_and_blocks(
 /// # Errors
 ///
 /// 读库失败。
-pub async fn load_client_config(db: &crate::db::Db) -> Result<ClientConfig, crate::db::DbError> {
+pub async fn load_client_config(db: &crate::db::Db) -> Result<ClientConfig, crate::error::DbError> {
     let flag = |value: Option<String>| value.is_none_or(|value| value == "true");
     let mut servers =
         parse_server_list(&db.get_config("ed2k_server_list").await?.unwrap_or_default());
@@ -327,7 +342,7 @@ pub async fn load_client_config(db: &crate::db::Db) -> Result<ClientConfig, crat
 async fn refresh_client_config(
     db: &crate::db::Db,
     client: &Arc<Ed2kClient>,
-) -> Result<ClientConfig, crate::db::DbError> {
+) -> Result<ClientConfig, crate::error::DbError> {
     let mut config = load_client_config(db).await?;
     if config.servers.is_empty() {
         let current = client.config_snapshot();
@@ -343,7 +358,7 @@ async fn refresh_client_config(
 /// # Errors
 ///
 /// 读库失败。
-pub async fn load_nodes_dat(db: &crate::db::Db) -> Result<Vec<u8>, crate::db::DbError> {
+pub async fn load_nodes_dat(db: &crate::db::Db) -> Result<Vec<u8>, crate::error::DbError> {
     use base64::Engine as _;
     let Some(cached) = db
         .get_config("ed2k_nodes_dat_cache")
@@ -361,8 +376,44 @@ pub async fn load_nodes_dat(db: &crate::db::Db) -> Result<Vec<u8>, crate::db::Db
     }
 }
 
+/// `ed2k_nodes_dat_count` 晚于 `ed2k_nodes_dat_cache` 引入：已有缓存而条数仍为 0 时按缓存
+/// 内容补上，否则订阅刷新成功之前界面会把可用的引导节点显示成 0 个。
+///
+/// 在构造引擎之前就读取配置快照的宿主须先调用；[`crate::Engine`] 构造时会再执行一次。
+///
+/// # Errors
+///
+/// 读写配置失败时返回 [`DbError`]。
+pub async fn backfill_nodes_count(db: &Db) -> Result<(), DbError> {
+    use base64::Engine as _;
+    let count = db
+        .get_config("ed2k_nodes_dat_count")
+        .await?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if count > 0 {
+        return Ok(());
+    }
+    let Some(cache) = db
+        .get_config("ed2k_nodes_dat_cache")
+        .await?
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cache) else {
+        return Ok(());
+    };
+    let cached = kad::proto::parse_nodes_dat(&bytes).len();
+    if cached > 0 {
+        db.set_config("ed2k_nodes_dat_count", &cached.to_string())
+            .await?;
+    }
+    Ok(())
+}
+
 /// 缓存里的 Kad 引导节点数（宿主刷新订阅时写入 `ed2k_nodes_dat_count`）。
-async fn cached_node_count(db: &crate::db::Db) -> Result<u32, crate::db::DbError> {
+async fn cached_node_count(db: &crate::db::Db) -> Result<u32, crate::error::DbError> {
     Ok(db
         .get_config("ed2k_nodes_dat_count")
         .await?
@@ -376,7 +427,7 @@ async fn cached_node_count(db: &crate::db::Db) -> Result<u32, crate::db::DbError
 /// # Errors
 ///
 /// 读库失败。
-pub async fn network_view(db: &crate::db::Db) -> Result<NetworkView, crate::db::DbError> {
+pub async fn network_view(db: &crate::db::Db) -> Result<NetworkView, crate::error::DbError> {
     let config = load_client_config(db).await?;
     let kad_nodes = cached_node_count(db).await?;
     Ok(NetworkView::compose(
@@ -424,7 +475,7 @@ pub async fn check_id(
 /// # Errors
 ///
 /// 读库失败。
-pub async fn apply_live_settings(db: &crate::db::Db) -> Result<(), crate::db::DbError> {
+pub async fn apply_live_settings(db: &crate::db::Db) -> Result<(), crate::error::DbError> {
     refresh_client_config(db, &shared_client()).await?;
     Ok(())
 }
@@ -441,7 +492,7 @@ pub async fn task_status(
     task: &crate::model::TaskInfo,
 ) -> Result<status::Ed2kStatusView, status::StatusError> {
     use status::StatusError;
-    let db_error = |error: crate::db::DbError| StatusError::Operation(format!("{error:#}"));
+    let db_error = |error: crate::error::DbError| StatusError::Operation(format!("{error:#}"));
     if !link::is_ed2k_url(&task.url) {
         return Err(StatusError::InvalidArgument("not an eD2K task".to_owned()));
     }
@@ -547,74 +598,27 @@ impl SourceBoard<'_> {
 /// 流程：解析链接 → 磁盘余量预检 → 恢复/初始化块快照 → 起旁路进度任务 →
 /// 外层调度状态机（找源 / 并发拉块 / 逐块 MD4 / 完整性拉黑）→ 终验读盘
 /// 重算锚定 root → `sync_all`+`rename`。旁路进度任务在任一退出路径 `abort()`。
-pub async fn run_ed2k_download(params: DownloadParams) {
-    let task_id_log = params.task_id.clone();
-    let result = async {
-        let (total, final_name, _landed) = run_ed2k_download_inner(&params).await?;
-        params.db.update_task_status(&params.task_id, 3, "").await?;
-        Ok::<_, DownloadError>((total, final_name))
-    }
-    .await;
-    match result {
-        Ok((total, final_name)) => {
+pub(crate) async fn run_ed2k_download(
+    params: DownloadParams,
+) -> crate::downloader::outcome::WorkerOutcome {
+    use crate::downloader::outcome::WorkerOutcome;
+
+    match run_ed2k_download_inner(&params).await {
+        Ok((total, final_name, _landed)) => {
             log_info!(
-                "[ed2k-download] task {} completed, total={}",
-                task_id_log,
+                "[ed2k-download] task {} published, total={}",
+                params.task_id,
                 total
             );
-
-            if params
-                .progress_tx
-                .send(ProgressUpdate {
-                    task_id: params.task_id,
-                    downloaded_bytes: total,
-                    total_bytes: total,
-                    status: 3,
-                    error_message: String::new(),
-                    file_name: final_name,
-                    segment_details: None,
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-            {
-                tracing::debug!("ED2K completion receiver closed during shutdown");
-            }
+            WorkerOutcome::completed(params.task_id, total, final_name)
         }
-        Err(DownloadError::Cancelled) => {
-            log_info!("[ed2k-download] task {} cancelled", task_id_log);
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            crate::logger::report_error("ed2k-download", "run task", &e);
-            if let Err(db_error) = params.db.update_task_status(&params.task_id, 4, &msg).await {
-                crate::logger::report_error(
-                    "ed2k-download",
-                    "persist terminal error status",
-                    &db_error,
-                );
+        Err(error) => {
+            if matches!(error, DownloadError::Cancelled) {
+                log_info!("[ed2k-download] task {} cancelled", params.task_id);
+            } else {
+                crate::logger::report_error("ed2k-download", "run task", &error);
             }
-            let (dl, total) = match params.db.load_task_by_id(&params.task_id).await {
-                Ok(Some(t)) => (t.downloaded_bytes, t.total_bytes),
-                _ => (0, 0),
-            };
-            if params
-                .progress_tx
-                .send(ProgressUpdate {
-                    task_id: params.task_id,
-                    downloaded_bytes: dl,
-                    total_bytes: total,
-                    status: 4,
-                    error_message: msg,
-                    file_name: String::new(),
-                    segment_details: None,
-                    ..Default::default()
-                })
-                .await
-                .is_err()
-            {
-                tracing::debug!("ED2K error receiver closed during shutdown");
-            }
+            WorkerOutcome::from_error(&error)
         }
     }
 }
@@ -630,7 +634,7 @@ async fn run_ed2k_download_inner(
     let is_single = hash::is_single_block(total_bytes, part_size);
     let task_id = params.task_id.clone();
 
-    params.db.update_task_status(&task_id, 5, "").await?;
+    crate::downloader::enter_run_phase(&params.db, &task_id, 5).await?;
 
     let save_dir = Path::new(&params.save_dir);
     // manager 传入的名字已做 dedup / 用户自定义 / 预订临时路径，必须沿用，
@@ -655,9 +659,9 @@ async fn run_ed2k_download_inner(
         )
         .await?;
     }
-    let temp_path = save_dir.join(format!("{file_name}{}", crate::downloader::TEMP_EXT));
+    let temp_path = save_dir.join(format!("{file_name}{}", crate::path_guard::TEMP_EXT));
 
-    output::ensure_parent(&temp_path).await?;
+    crate::path_guard::ensure_parent(&temp_path).await?;
     let available = crate::disk_space::available_space_checked(save_dir.to_path_buf()).await;
     let blocks = Arc::new(StdMutex::new(
         prepare_temp_and_blocks(
@@ -732,6 +736,7 @@ async fn run_ed2k_download_inner(
     }
     let mut sources: Vec<Source> = Vec::new();
     let mut source_retries: u32 = 0;
+    let mut proxy_changes = client.proxy_changes();
     let mut backoff: HashSet<Source> = HashSet::new();
     let mut lacks: HashSet<(Source, u64)> = HashSet::new();
     let mut integrity_bl: HashSet<Source> = HashSet::new();
@@ -743,6 +748,8 @@ async fn run_ed2k_download_inner(
     let mut idle: HashMap<Source, PeerSession> = HashMap::new();
     // 各源最近一次申请上传槽的时刻（见 [`REASK_INTERVAL`]）。
     let mut asked_at: HashMap<Source, tokio::time::Instant> = HashMap::new();
+    // 连不上的源：连续失败次数与最早重试时刻（见 [`unreachable_delay`]）。
+    let mut unreachable: HashMap<Source, (u32, tokio::time::Instant)> = HashMap::new();
     // 详情页用：各源的发现途径、连接实况与最近一次失败原因（不参与调度判定）。
     let mut origins: HashMap<Source, PeerOrigin> = HashMap::new();
     let mut peer_live: HashMap<Source, Arc<PeerLive>> = HashMap::new();
@@ -757,8 +764,15 @@ async fn run_ed2k_download_inner(
             live.set_phase(TaskPhase::Verifying, 0);
             let _local_work = crate::transfer_activity::LocalWorkGuard::new(params.sink.clone());
             let started = tokio::time::Instant::now();
-            let verification =
-                finalize_and_verify(&params.db, &task_id, &temp_path, &link, part_size).await;
+            let verification = finalize_and_verify(
+                &params.db,
+                &task_id,
+                &temp_path,
+                &link,
+                part_size,
+                &params.cancel_token,
+            )
+            .await;
             tracing::info!(
                 %task_id,
                 total_bytes,
@@ -766,6 +780,7 @@ async fn run_ed2k_download_inner(
                 outcome = match &verification {
                     Ok(()) => "verified",
                     Err(DownloadError::Ed2kIntegrity(_)) => "integrity_failure",
+                    Err(DownloadError::Cancelled) => "cancelled",
                     Err(_) => "verification_error",
                 },
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -823,26 +838,38 @@ async fn run_ed2k_download_inner(
                     })
                     .map(|(src, _)| *src),
             );
-            while join.len() < concurrency && !pending.is_empty() {
+            while join.len() < concurrency
+                && !pending.is_empty()
+                && sources.iter().any(|src| {
+                    !unavailable.contains(src)
+                        && !backoff.contains(src)
+                        && !integrity_bl.contains(src)
+                })
+            {
                 // 在队列头部窗口内找第一个存在可用源的块：队首块可能只有被
-                // 声明缺该块的源，不应阻塞后面的块。
-                let picked =
-                    pending
-                        .iter()
-                        .take(PICK_WINDOW)
-                        .enumerate()
-                        .find_map(|(pos, &block)| {
-                            pick_source(
-                                &sources,
-                                &backoff,
-                                &integrity_bl,
-                                &unavailable,
-                                &lacks,
-                                block,
-                                &mut round_robin,
-                            )
-                            .map(|src| (pos, src))
-                        });
+                // 声明缺该块的源，不应阻塞后面的块。没有在途块时看完整个队列，
+                // 确认空闲连接都无块可下才去找源。
+                let window = if join.is_empty() {
+                    pending.len()
+                } else {
+                    PICK_WINDOW
+                };
+                let picked = pending
+                    .iter()
+                    .take(window)
+                    .enumerate()
+                    .find_map(|(pos, &block)| {
+                        pick_source(
+                            &sources,
+                            &backoff,
+                            &integrity_bl,
+                            &unavailable,
+                            &lacks,
+                            block,
+                            &mut round_robin,
+                        )
+                        .map(|src| (pos, src))
+                    });
                 let Some((pos, src)) = picked else { break };
                 let Some(bi) = pending.remove(pos) else { break };
                 busy.insert(src);
@@ -978,6 +1005,16 @@ async fn run_ed2k_download_inner(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "eD2K server discovery finished"
                 );
+                // 一台服务器都没应答是断网或代理不通，不是「没有源」。
+                let servers_unreachable = server_res.as_ref().is_ok_and(|query| {
+                    !query.servers.is_empty()
+                        && query.servers.iter().all(|server| {
+                            server
+                                .result
+                                .as_ref()
+                                .is_err_and(|reason| !reason.contains(client::GETSOURCES_TIMED_OUT))
+                        })
+                });
                 let mut merged: Vec<Source> = match server_res {
                     Ok(query) => {
                         live.servers_answered(&query.servers);
@@ -1059,10 +1096,20 @@ async fn run_ed2k_download_inner(
                 );
                 if !merged.is_empty() {
                     sources = merged;
-                    backoff.clear();
+                    // 空闲连接的对端都没有剩下的块，否则不会走到找源；它们的位图只在重新
+                    // 握手时更新，留着只会原地空转。
+                    idle.clear();
                     lacks.clear();
+                    let now = tokio::time::Instant::now();
+                    backoff.retain(|source| {
+                        unreachable
+                            .get(source)
+                            .is_some_and(|(_, retry)| *retry > now)
+                    });
                     source_retries = 0;
-                    last_error.retain(|source, _| integrity_bl.contains(source));
+                    last_error.retain(|source, _| {
+                        integrity_bl.contains(source) || backoff.contains(source)
+                    });
                     live.publish_peers(
                         SourceBoard {
                             sources: &sources,
@@ -1077,21 +1124,21 @@ async fn run_ed2k_download_inner(
                         }
                         .slots(),
                     );
-                    // 所有源都在重询冷却期内：等到最早一个到期再继续，不反复
+                    // 所有源都在重询冷却期内或刚连接失败：等到最早一个到期再继续，不反复
                     // 登录服务器 / 查 Kad 空转。
-                    let now = tokio::time::Instant::now();
                     let wake = sources
                         .iter()
-                        .map(|src| match asked_at.get(src) {
-                            Some(at) if !idle.contains_key(src) => *at + REASK_INTERVAL,
-                            _ => now,
+                        .map(|src| {
+                            let ask = asked_at.get(src).map(|at| *at + REASK_INTERVAL);
+                            let retry = unreachable.get(src).map(|(_, retry)| *retry);
+                            ask.max(retry).unwrap_or(now)
                         })
                         .min();
                     if let Some(wake) = wake
                         && wake > now
                     {
                         log_info!(
-                            "[ed2k] task {} all {} sources asked recently; next slot request in {}s",
+                            "[ed2k] task {} all {} sources cooling down; next attempt in {}s",
                             task_id,
                             sources.len(),
                             (wake - now).as_secs()
@@ -1106,8 +1153,15 @@ async fn run_ed2k_download_inner(
                             () = params.cancel_token.cancelled() => {
                                 break 'outer Err(DownloadError::Cancelled)
                             }
+                            Ok(()) = proxy_changes.changed() => unreachable.clear(),
                             () = tokio::time::sleep_until(wake) => {}
                         }
+                        let now = tokio::time::Instant::now();
+                        backoff.retain(|source| {
+                            unreachable
+                                .get(source)
+                                .is_some_and(|(_, retry)| *retry > now)
+                        });
                     }
                 } else {
                     source_retries += 1;
@@ -1135,12 +1189,19 @@ async fn run_ed2k_download_inner(
                             DownloadError::Ed2kIntegrity(
                                 "all available sources served corrupt data".into(),
                             )
+                        } else if servers_unreachable {
+                            DownloadError::Ed2k(crate::net_failure::append_tag(
+                                "no ed2k server could be reached".into(),
+                                Some(crate::net_failure::NetFailure::Connect),
+                            ))
                         } else {
                             DownloadError::Ed2k("no sources found for this ed2k file".into())
                         });
                     }
-                    if let Err(error) = params.db.update_task_status(&task_id, 5, "").await {
-                        break 'outer Err(error.into());
+                    if let Err(error) =
+                        crate::downloader::enter_run_phase(&params.db, &task_id, 5).await
+                    {
+                        break 'outer Err(error);
                     }
                     let jitter_ms = (u64::from(source_retries) * 137)
                         % (SOURCE_RETRY_JITTER.as_millis() as u64).max(1);
@@ -1156,6 +1217,7 @@ async fn run_ed2k_download_inner(
                         () = params.cancel_token.cancelled() => {
                             break 'outer Err(DownloadError::Cancelled)
                         }
+                        Ok(()) = proxy_changes.changed() => unreachable.clear(),
                         () = tokio::time::sleep(retry_delay) => {}
                     }
                 }
@@ -1228,6 +1290,10 @@ async fn run_ed2k_download_inner(
                 if asked {
                     asked_at.insert(src, tokio::time::Instant::now());
                 }
+                let contacted = asked || session.is_some();
+                if contacted {
+                    unreachable.remove(&src);
+                }
                 if let Some(peer) = peer_live.get(&src) {
                     let verified = if matches!(res, Ok(true)) {
                         let (start, end) = hash::part_span(bi, total_bytes, part_size);
@@ -1292,6 +1358,10 @@ async fn run_ed2k_download_inner(
                         if matches!(source, DownloadError::Cancelled) {
                             break 'download Err(DownloadError::Cancelled);
                         }
+                        // 写本地文件失败换源也没用：直接报错，不占着名额重试。
+                        if let DownloadError::LocalFile(error) = source {
+                            break 'download Err(DownloadError::Io(error));
+                        }
                         // 未校验的部分数据不作为恢复状态，不重复写入 missing。
                         pending.push_back(bi);
                         // 对端位图声明缺该块：只对（源, 块）退避，不牵连其它块，
@@ -1324,6 +1394,13 @@ async fn run_ed2k_download_inner(
                         } else {
                             tracing::debug!(%task_id, part = bi, "eD2K part transfer failed; source in backoff");
                             backoff.insert(src);
+                            if !contacted {
+                                let failures =
+                                    unreachable.get(&src).map_or(0, |(count, _)| *count) + 1;
+                                let retry =
+                                    tokio::time::Instant::now() + unreachable_delay(failures);
+                                unreachable.insert(src, (failures, retry));
+                            }
                         }
                     }
                 }
@@ -1339,6 +1416,9 @@ async fn run_ed2k_download_inner(
 
     match outcome {
         Ok(total) => {
+            if params.cancel_token.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
             let (final_name, landed) =
                 publish_output(params, &temp_path, &file_name, total).await?;
             Ok((total, final_name, landed))
@@ -1363,7 +1443,7 @@ async fn publish_output(
         .collect();
     let save_dir = Path::new(&params.save_dir);
     let file = tokio::fs::OpenOptions::new().write(true).open(temp).await?;
-    file.sync_all().await?;
+    crate::output::flush_all(&file).await?;
     drop(file);
     let publication = ReusePublication::lock(&params.db).await;
     let final_name = finalize_rename(
@@ -1381,7 +1461,7 @@ async fn publish_output(
         .update_task_file_info(&params.task_id, &final_name, total_bytes)
         .await
     {
-        if let Err(rollback) = crate::downloader::claim_rename(&landed, temp).await {
+        if let Err(rollback) = crate::output::claim_rename(&landed, temp).await {
             crate::logger::report_error("ed2k-download", "roll back output publication", &rollback);
         }
         return Err(error.into());
@@ -1464,7 +1544,7 @@ fn snapshot_progress(
 
 struct ProgressReporterContext {
     blocks: Arc<StdMutex<BlockSnapshot>>,
-    progress_tx: tokio::sync::mpsc::Sender<ProgressUpdate>,
+    progress_tx: ProgressSender,
     task_id: String,
     total_bytes: u64,
     part_size: u64,
@@ -1552,13 +1632,15 @@ fn spawn_progress_reporter(context: ProgressReporterContext) -> tokio::task::Joi
 /// # Errors
 ///
 /// 任一坏块（已置 missing）→ [`DownloadError::Ed2kIntegrity`]；hashset 缺失 →
-/// [`DownloadError::Ed2k`]；I/O 失败 → [`DownloadError::Io`]。
+/// [`DownloadError::Ed2k`]；I/O 失败 → [`DownloadError::Io`]；`cancel` 触发 →
+/// [`DownloadError::Cancelled`]（读完当前块即停）。
 pub async fn finalize_and_verify(
     db: &crate::db::Db,
     task_id: &str,
     temp: &Path,
     link: &Ed2kLink,
     part_size: u64,
+    cancel: &CancellationToken,
 ) -> Result<(), DownloadError> {
     let total_bytes = link.total_bytes;
     let part_count = hash::part_count(total_bytes, part_size);
@@ -1566,11 +1648,15 @@ pub async fn finalize_and_verify(
 
     let disk_hashes: Vec<[u8; 16]> = {
         let temp = temp.clone();
-        tokio::task::spawn_blocking(move || -> Result<Vec<[u8; 16]>, std::io::Error> {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<[u8; 16]>, DownloadError> {
             use std::io::{Read, Seek, SeekFrom};
             let mut file = std::fs::File::open(&temp)?;
             let mut out = Vec::with_capacity(part_count as usize);
             for i in 0..part_count {
+                if cancel.is_cancelled() {
+                    return Err(DownloadError::Cancelled);
+                }
                 let (start, end) = hash::part_span(i, total_bytes, part_size);
                 let len = (end - start) as usize;
                 file.seek(SeekFrom::Start(start))?;
@@ -1581,8 +1667,7 @@ pub async fn finalize_and_verify(
             Ok(out)
         })
         .await
-        .map_err(|e| DownloadError::Ed2k(format!("finalize join error: {e}")))?
-        .map_err(DownloadError::Io)?
+        .map_err(|e| DownloadError::Ed2k(format!("finalize join error: {e}")))??
     };
 
     if hash::is_single_block(total_bytes, part_size) {
@@ -1646,7 +1731,7 @@ async fn finalize_rename(
     overwrite: &crate::file_exists::OverwritePolicy,
     avoid: &HashSet<String>,
 ) -> Result<String, DownloadError> {
-    crate::downloader::claim_output_name_locked(
+    crate::output::claim_output_name_locked(
         publication,
         temp,
         save_dir,
@@ -1683,8 +1768,8 @@ async fn adopt_legacy_temp(
     if name == link_name || sibling_names.contains(&link_name.to_lowercase()) {
         return Ok(());
     }
-    let new_temp = save_dir.join(format!("{name}{}", crate::downloader::TEMP_EXT));
-    let legacy_temp = save_dir.join(format!("{link_name}{}", crate::downloader::TEMP_EXT));
+    let new_temp = save_dir.join(format!("{name}{}", crate::path_guard::TEMP_EXT));
+    let legacy_temp = save_dir.join(format!("{link_name}{}", crate::path_guard::TEMP_EXT));
     match tokio::fs::metadata(&new_temp).await {
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1807,7 +1892,7 @@ mod tests {
         tokio::fs::write(dir.join("movie.iso"), b"user data")
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
-        let temp = dir.join(format!("movie.iso{}", crate::downloader::TEMP_EXT));
+        let temp = dir.join(format!("movie.iso{}", crate::path_guard::TEMP_EXT));
         tokio::fs::write(&temp, b"downloaded")
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
@@ -1841,7 +1926,7 @@ mod tests {
         );
 
         // overwrite 模式：原名被替换。
-        let temp2 = dir.join(format!("movie.iso{}", crate::downloader::TEMP_EXT));
+        let temp2 = dir.join(format!("movie.iso{}", crate::path_guard::TEMP_EXT));
         tokio::fs::write(&temp2, b"second")
             .await
             .unwrap_or_else(|error| panic!("test fixture write failed: {error}"));
@@ -1893,12 +1978,12 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::db::Db;
-    use crate::downloader::DownloadError;
     use crate::ed2k::hash;
     use crate::ed2k::link::parse_ed2k_link;
     use crate::ed2k::peer::download_block_from_peer;
     use crate::ed2k::server::{PeerAddr, find_sources};
     use crate::ed2k::testutil::{MockPeer, MockServer, PeerFault, ed2k_link, root_hash};
+    use crate::error::DownloadError;
     use crate::speed_limiter::SpeedLimiter;
 
     static IT_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -2700,7 +2785,8 @@ mod tests {
             panic!("write temp failed: {e}");
         }
 
-        let result = finalize_and_verify(&db, task_id, &temp, &link, part_size).await;
+        let result =
+            finalize_and_verify(&db, task_id, &temp, &link, part_size, &new_cancel()).await;
         if let Err(e) = result {
             panic!("finalize_and_verify must succeed on clean data: {e:?}");
         }
@@ -2759,7 +2845,8 @@ mod tests {
             panic!("write temp failed: {e}");
         }
 
-        let result = finalize_and_verify(&db, task_id, &temp, &link, part_size).await;
+        let result =
+            finalize_and_verify(&db, task_id, &temp, &link, part_size, &new_cancel()).await;
         let Err(err) = result else {
             panic!("corrupted disk block must fail finalize");
         };
@@ -2829,7 +2916,8 @@ mod tests {
             panic!("write temp failed: {e}");
         }
 
-        let result = finalize_and_verify(&db, task_id, &temp, &link, part_size).await;
+        let result =
+            finalize_and_verify(&db, task_id, &temp, &link, part_size, &new_cancel()).await;
         let Err(err) = result else {
             panic!("missing hashset must fail finalize");
         };
@@ -2878,7 +2966,9 @@ mod tests {
         }
 
         // 单块 happy：正确字节 → Ok。
-        if let Err(e) = finalize_and_verify(&db, task_id, &temp, &link, part_size).await {
+        if let Err(e) =
+            finalize_and_verify(&db, task_id, &temp, &link, part_size, &new_cancel()).await
+        {
             panic!("finalize_and_verify must succeed on clean single block: {e:?}");
         }
 
@@ -2897,7 +2987,8 @@ mod tests {
             panic!("write corrupted temp failed: {e}");
         }
 
-        let result = finalize_and_verify(&db, task_id, &temp, &link, part_size).await;
+        let result =
+            finalize_and_verify(&db, task_id, &temp, &link, part_size, &new_cancel()).await;
         let Err(err) = result else {
             panic!("corrupted single block must fail finalize");
         };
@@ -2942,6 +3033,105 @@ mod tests {
         assert!(super::check_download_space(Some(threshold), required).is_ok());
         assert!(super::check_download_space(None, required).is_ok());
         assert!(super::check_download_space(Some(0), 0).is_ok());
+    }
+
+    /// 终验读盘期间暂停或删除：立即以取消结束，已校验的块不受影响。
+    #[tokio::test]
+    async fn cancelling_final_verification_keeps_verified_blocks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (db, dir) = open_it_db("verify_cancel").await;
+        let data = vec![7u8; 96];
+        let link = parse_ed2k_link(&ed2k_link("v.bin", &data, 32))?;
+        insert_it_task(&db, "verify-cancel", 96).await;
+        let temp = dir.join("v.part");
+        super::prepare_temp_and_blocks(&db, "verify-cancel", &temp, 96, 32, None).await?;
+        tokio::fs::write(&temp, &data).await?;
+        let cancel = new_cancel();
+        cancel.cancel();
+        let result = finalize_and_verify(&db, "verify-cancel", &temp, &link, 32, &cancel).await;
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert!(
+            db.load_ed2k_blocks("verify-cancel")
+                .await?
+                .iter()
+                .all(|(_, _, _, strikes)| *strikes == 0)
+        );
+        db.close().await;
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn unreachable_sources_back_off_up_to_the_reask_interval() {
+        let delays: Vec<u64> = (1..=6)
+            .map(|failures| super::unreachable_delay(failures).as_secs())
+            .collect();
+        assert_eq!(delays, [60, 120, 240, 480, 660, 660]);
+    }
+
+    /// 服务器只给出一个已下线的源：等一段时间再找，不能不停地登录服务器。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_source_does_not_hammer_the_server() -> Result<(), Box<dyn std::error::Error>> {
+        let dead = {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            PeerAddr {
+                ip: Ipv4Addr::LOCALHOST,
+                port: listener.local_addr()?.port(),
+            }
+        };
+        let server = MockServer::spawn(vec![dead]).await?;
+        let dir = it_scratch_dir("dead_source");
+        let save_dir = dir.to_string_lossy().into_owned();
+        let mut engine = crate::Engine::new(
+            crate::EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: crate::bt_config::BtConfig::default(),
+                proxy_config: crate::proxy_config::ProxyConfig::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: Some(crate::db::sqlite_url(&dir.join("dead.db"))),
+            },
+            Arc::new(crate::NoopSink),
+            Arc::new(crate::NoopSelection),
+        )
+        .await?;
+        for (key, value) in [
+            ("ed2k_server_list", server.server_string().as_str()),
+            ("ed2k_server_sub_cache", ""),
+            ("ed2k_enable_upnp", "false"),
+            ("ed2k_enable_kad", "false"),
+            ("ed2k_listen_port", "0"),
+        ] {
+            engine.db.set_config(key, value).await?;
+        }
+        let _frames = engine.manager.take_progress_rx();
+        engine
+            .manager
+            .create_task(crate::download_manager::NewTaskSpec {
+                url: ed2k_link("dead.bin", b"unreachable payload", hash::PART_SIZE),
+                save_dir,
+                ..Default::default()
+            })
+            .await
+            .ok_or("create eD2K task")?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while server.source_queries.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let queries = server.source_queries.load(Ordering::Relaxed);
+        assert!(queries <= 2, "server queried {queries} times");
+        engine.manager.shutdown().await;
+        engine.db.close().await;
+        drop(engine);
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -3025,6 +3215,18 @@ mod tests {
             .expect("present");
         assert_eq!(blob.as_chunks::<16>().0, &hashes);
 
+        // 读不到（权限、网络盘故障）不等于文件没了：报错，已校验的块不能清。
+        #[cfg(unix)]
+        {
+            let unreadable = temp.join("child");
+            let failed =
+                super::prepare_temp_and_blocks(&db, task_id, &unreadable, total, part_size, None)
+                    .await;
+            assert!(failed.is_err());
+            let rows = db.load_ed2k_blocks(task_id).await.expect("blocks kept");
+            assert!(rows.iter().any(|(_, state, ..)| *state == BLOCK_VERIFIED));
+        }
+
         tokio::fs::write(&temp, b"invalid-size")
             .await
             .expect("replace temp");
@@ -3099,7 +3301,7 @@ mod tests {
         let guard = super::AbortOnDrop(super::spawn_progress_reporter(
             super::ProgressReporterContext {
                 blocks: Arc::clone(&blocks),
-                progress_tx: tx,
+                progress_tx: tx.into(),
                 task_id: "memory-only".into(),
                 total_bytes,
                 part_size,

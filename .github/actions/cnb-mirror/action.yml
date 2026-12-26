@@ -1,0 +1,40 @@
+# 把已发布的 GitHub Release 镜像到 CNB（https://cnb.cool/zerx-lab/FluxDown/-/releases），大陆访客的首选下载源。
+# release.yml（转正后）、cws-crx.yml（补商店签名 CRX）与 cnb-mirror.yml（手动补传）共用。
+# 逻辑与保留策略见 .github/scripts/cnb_mirror.ts；官网侧见 website-v2/src/lib/cnb.ts。
+#
+# 凭据只走 secrets.CNB_TOKEN（仅该仓库的 repo-code:rw + repo-release:rw）；未配置时整步跳过。
+# CNB 缺版本或缺文件时官网自动回落 dl-cn（OSS）→ GitHub，镜像失败不影响发布。
+name: Mirror release to CNB
+description: 推送 tag / main / stable 到 CNB，并把 GitHub Release 资产按 sha256 差异同步过去
+
+inputs:
+  tag:
+    description: 已发布的 GitHub Release tag；留空 = 最新正式版
+    required: false
+    default: ""
+  cnb-token:
+    description: CNB 访问令牌（secrets.CNB_TOKEN）
+    required: true
+  github-token:
+    description: 读取 GitHub Release 的令牌
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+
+    - name: Mirror to CNB
+      shell: bash
+      env:
+        CNB_TOKEN: ${{ inputs.cnb-token }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        if [ -z "$CNB_TOKEN" ]; then
+          echo "::warning::CNB_TOKEN not configured, skipping CNB mirror"
+          exit 0
+        fi
+        bun .github/scripts/cnb_mirror.ts "$TAG"

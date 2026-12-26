@@ -5,18 +5,22 @@ use fluxdown_protocol::{
     ApplicationErrorCode, ComponentKind, ComponentStatusDto, ComponentVersions,
     DaemonConfigSnapshot, RpcErrorData,
 };
+use std::rc::Rc;
+
 use fluxdown_ui_components::{
-    BusyExt as _, BusyHold, ControlExt as _, FluxIcon, IconControlExt as _, card,
-    input_with_action, tabular_numbers,
+    BusyHold, ButtonVariant, ControlExt as _, FluxIcon, SlideFrom, StateLayer, card,
+    dropdown_trigger, input_with_action, loading_button, loading_icon_button, slide_in,
+    tabular_numbers, tooltip_view,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _,
+    Anchor, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    Disableable as _, Icon, Sizable as _,
+    button::Button,
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -28,6 +32,7 @@ use gpui_component::{
 use super::Frame;
 use crate::{
     ExtensionsView,
+    components::confirm_button::ConfirmButton,
     controller::{
         COMPONENT_KINDS, COMPONENT_MIRROR_KEY, ComponentSummary, component_slot, component_summary,
     },
@@ -74,14 +79,6 @@ fn install_desc_key(kind: ComponentKind) -> &'static str {
     }
 }
 
-fn source_key(source: &str) -> &'static str {
-    match source {
-        "manual" => "componentsSourceManual",
-        "managed" => "componentsSourceManaged",
-        _ => "componentsSourceSystem",
-    }
-}
-
 /// 1024 进制的人类可读字节数（`0 B` / `1.5 KB` / `12.3 MB` / `1.0 GB`）。
 pub fn format_bytes(bytes: i64) -> String {
     fluxdown_ui_components::size_units::format_bytes(bytes.max(0) as u64, 3)
@@ -113,7 +110,43 @@ pub(crate) struct ComponentUi {
     pub path_input: Option<Entity<InputState>>,
     /// 最近一次同步进输入框的配置值；配置变更且输入框未聚焦时才覆盖用户输入。
     pub path_synced: String,
+    /// 用户点选的来源列；未点选时跟随正在使用的来源。
+    view: Option<SourceView>,
 }
+
+/// 组件的三种来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceView {
+    Manual,
+    Managed,
+    System,
+}
+
+impl SourceView {
+    const ALL: [Self; 3] = [Self::Manual, Self::Managed, Self::System];
+
+    /// `ComponentStatusDto.source`；`none` 等返回 `None`。
+    fn from_wire(source: &str) -> Option<Self> {
+        match source {
+            "manual" => Some(Self::Manual),
+            "managed" => Some(Self::Managed),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Manual => "componentsSourceManual",
+            Self::Managed => "componentsSourceManaged",
+            Self::System => "componentsSourceSystem",
+        }
+    }
+}
+
+/// 组件图标块边长与来源列最小宽度（随字号缩放的基准值）。
+const TILE_SIZE: f32 = 34.;
+const SOURCE_MIN_WIDTH: f32 = 140.;
 
 #[derive(Default)]
 pub(crate) struct ComponentMirrorUi {
@@ -149,9 +182,9 @@ impl ExtensionsView {
             .collect::<Vec<_>>();
         v_flex()
             .w_full()
-            .gap(frame.tokens.spacing.lg)
-            .child(self.render_component_mirror(frame, cx))
+            .gap(frame.tokens.spacing.md)
             .children(cards)
+            .child(self.render_component_mirror(frame, cx))
     }
 
     fn prepare_component_mirror(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -210,15 +243,17 @@ impl ExtensionsView {
                         .as_ref()
                         .map(|input| Input::new(input).control(cx).w_full().disabled(busy)),
                 ),
-                Button::new("component-mirror-save")
-                    .outline()
-                    .control(cx)
-                    .label(translator.text("componentsManualPathSave").to_owned())
-                    .busy(ui.saving)
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.save_component_mirror(window, cx);
-                    })),
+                loading_button(
+                    "component-mirror-save",
+                    translator.text("componentsManualPathSave").to_owned(),
+                    ButtonVariant::Secondary,
+                    ui.saving,
+                    cx,
+                )
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.save_component_mirror(window, cx);
+                })),
                 cx,
             ))
     }
@@ -321,49 +356,12 @@ impl ExtensionsView {
         }
     }
 
+    /// 一个组件：状态行、三种来源并排（标出正在使用的）、所选来源的操作与安装进度。
     fn render_component_card(
         &self,
         kind: ComponentKind,
         frame: Frame<'_>,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let Frame {
-            translator, tokens, ..
-        } = frame;
-        let slot = component_slot(kind);
-        let ui = &self.components[slot];
-        let status = self.controller.component(kind).map(component_summary);
-        let title = translator.text(title_key(kind)).to_owned();
-        card(cx)
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(tokens.spacing.md)
-            .p(tokens.spacing.lg)
-            .child(
-                v_flex()
-                    .gap(tokens.spacing.xxs)
-                    .child(ui::title_text(title.clone(), frame))
-                    .child(ui::meta_text(
-                        translator.text(desc_key(kind)).to_owned(),
-                        frame,
-                    )),
-            )
-            .child(self.render_status_row(&title, status, frame))
-            .when_some(status, |this, status| {
-                this.child(self.render_system_path_row(status, frame))
-            })
-            .child(ui::divider(frame))
-            .child(self.render_manual_path(kind, ui, &title, frame, cx))
-            .child(ui::divider(frame))
-            .child(self.render_install_section(kind, ui, status, &title, frame, cx))
-    }
-
-    fn render_status_row(
-        &self,
-        title: &str,
-        status: Option<ComponentSummary<'_>>,
-        frame: Frame<'_>,
     ) -> impl IntoElement {
         let Frame {
             translator,
@@ -372,17 +370,53 @@ impl ExtensionsView {
             stale,
             ..
         } = frame;
-        let Some(status) = status else {
+        let slot = component_slot(kind);
+        let ui = &self.components[slot];
+        let status = self.controller.component(kind).map(component_summary);
+        let title = translator.text(title_key(kind)).to_owned();
+        let available = status.is_some_and(|status| status.source != "none");
+        let in_use = status.and_then(|status| SourceView::from_wire(status.source));
+        let view = ui.view.or(in_use).unwrap_or(SourceView::Managed);
+        let glyph = match kind {
+            ComponentKind::Ffmpeg => FluxIcon::Film,
+            ComponentKind::Ytdlp => FluxIcon::SquareTerminal,
+        };
+        let size = active_theme(cx).text_extent(TILE_SIZE);
+        let state = match status {
+            Some(_) if available => Some((extended.colors.success, "componentsAvailable")),
+            Some(_) => Some((extended.colors.warning, "componentsSystemPathNotFound")),
+            None => None,
+        };
+        let header =
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(tokens.spacing.md)
+                .child(ui::tile(glyph, size, !available, frame))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(tokens.spacing.xxs)
+                        .child(ui::title_text(title.clone(), frame))
+                        .child(ui::meta_text(
+                            translator.text(desc_key(kind)).to_owned(),
+                            frame,
+                        )),
+                )
+                .children(state.map(|(color, key)| {
+                    ui::status_dot(color, translator.text(key).to_owned(), frame)
+                }));
+        let summary = match status {
             // 快照已到但没有该组件：daemon 未编译组件支持（或当前平台不可用）。
-            if !stale {
-                return ui::status_line(
-                    FluxIcon::CircleAlert,
-                    extended.colors.warning,
-                    translator.text("settingsUnsupportedOnPlatform").to_owned(),
-                    frame,
-                );
-            }
-            return h_flex()
+            None if !stale => ui::status_line(
+                FluxIcon::CircleAlert,
+                extended.colors.warning,
+                translator.text("settingsUnsupportedOnPlatform").to_owned(),
+                frame,
+            )
+            .into_any_element(),
+            None => h_flex()
                 .gap(tokens.spacing.sm)
                 .items_center()
                 .child(
@@ -393,84 +427,179 @@ impl ExtensionsView {
                 .child(ui::meta_text(
                     translator.text("componentsStatusLoading").to_owned(),
                     frame,
-                ));
-        };
-        if status.source == "none" {
-            let key = if status.managed_supported {
-                "componentsStatusNotFound"
-            } else {
-                "componentsStatusNotFoundUnsupported"
-            };
-            return ui::status_line(
-                FluxIcon::CircleAlert,
-                extended.colors.warning,
-                translator.text_with(key, &[("name", title)]),
-                frame,
-            );
-        }
-        ui::status_line(
-            FluxIcon::CircleCheck,
-            extended.colors.success,
-            v_flex()
-                .gap(tokens.spacing.xs)
-                .child(
-                    h_flex()
-                        .gap(tokens.spacing.sm)
-                        .items_center()
-                        .flex_wrap()
-                        .child(ui::neutral_pill(
-                            translator.text(source_key(status.source)).to_owned(),
-                            frame,
-                        ))
-                        .when(!status.version.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .font_features(tabular_numbers())
-                                    .child(format!("v{}", status.version)),
-                            )
-                        }),
+                ))
+                .into_any_element(),
+            Some(status) if !available => {
+                let key = if status.managed_supported {
+                    "componentsStatusNotFound"
+                } else {
+                    "componentsStatusNotFoundUnsupported"
+                };
+                ui::status_line(
+                    FluxIcon::CircleAlert,
+                    extended.colors.warning,
+                    translator.text_with(key, &[("name", &title)]),
+                    frame,
                 )
-                .child(div().w_full().truncate().child(status.path.to_owned())),
-            frame,
-        )
+                .into_any_element()
+            }
+            Some(status) => {
+                let location = if status.version.is_empty() {
+                    status.path.to_owned()
+                } else {
+                    format!("v{} · {}", status.version, status.path)
+                };
+                ui::truncated_meta(("component-location", slot), location, frame).into_any_element()
+            }
+        };
+        card(cx)
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(tokens.spacing.md)
+            .p(tokens.spacing.lg)
+            .child(header)
+            .child(summary)
+            .children(status.map(|status| self.render_sources(kind, status, view, frame, cx)))
+            .child(slide_in(
+                SharedString::from(format!("component-view:{slot}:{}", view.label_key())),
+                SlideFrom::Below,
+                v_flex().w_full().child(match view {
+                    SourceView::Manual => self
+                        .render_manual_path(kind, &title, frame, cx)
+                        .into_any_element(),
+                    SourceView::Managed => self
+                        .render_install_section(kind, status, &title, frame, cx)
+                        .into_any_element(),
+                    SourceView::System => self
+                        .render_system_path(status, &title, frame)
+                        .into_any_element(),
+                }),
+                cx,
+            ))
+            .when(ui.installing, |this| {
+                this.child(self.render_progress(kind, frame))
+            })
     }
 
-    fn render_system_path_row(
+    /// 手动指定 / 组件安装 / 系统 PATH 三列；点击切换下方操作区。
+    fn render_sources(
         &self,
+        kind: ComponentKind,
         status: ComponentSummary<'_>,
+        selected: SourceView,
         frame: Frame<'_>,
-    ) -> impl IntoElement {
+        cx: &Context<Self>,
+    ) -> Div {
         let Frame {
-            translator, tokens, ..
+            translator,
+            tokens,
+            extended,
+            ..
         } = frame;
-        let found = !status.system_path.is_empty();
-        ui::status_line(
-            FluxIcon::SquareTerminal,
-            tokens.colors.muted_foreground,
-            h_flex()
-                .gap(tokens.spacing.xs)
-                .child(
-                    div()
-                        .flex_none()
-                        .child(translator.text("componentsSystemPathLabel").to_owned()),
-                )
-                .child(div().flex_1().min_w_0().truncate().child(if found {
-                    status.system_path.to_owned()
-                } else {
-                    translator.text("componentsSystemPathNotFound").to_owned()
-                })),
-            frame,
-        )
+        let slot = component_slot(kind);
+        let manual = self.controller.manual_path(kind);
+        let min_width = active_theme(cx).text_extent(SOURCE_MIN_WIDTH);
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(tokens.spacing.sm)
+            .children(SourceView::ALL.map(|source| {
+                let value = match source {
+                    SourceView::Manual if manual.is_empty() => {
+                        translator.text("componentsManualNotSet").to_owned()
+                    }
+                    SourceView::Manual => manual.to_owned(),
+                    SourceView::Managed if status.has_managed() => {
+                        format!("v{}", status.managed_version)
+                    }
+                    SourceView::Managed => {
+                        translator.text("componentsManagedNotInstalled").to_owned()
+                    }
+                    SourceView::System if status.system_path.is_empty() => {
+                        translator.text("componentsSystemPathNotFound").to_owned()
+                    }
+                    SourceView::System => status.system_path.to_owned(),
+                };
+                let is_selected = source == selected;
+                div()
+                    .id((
+                        "component-source",
+                        slot * SourceView::ALL.len() + source as usize,
+                    ))
+                    .relative()
+                    .flex_1()
+                    .min_w(min_width)
+                    .flex()
+                    .flex_col()
+                    .gap(tokens.spacing.xxs)
+                    .p(tokens.spacing.sm)
+                    .rounded(tokens.radius.md)
+                    .border(extended.stroke.thin)
+                    .border_color(if is_selected {
+                        tokens.colors.primary
+                    } else {
+                        extended.colors.hairline
+                    })
+                    .cursor_pointer()
+                    .child(
+                        StateLayer::new(tokens.radius.md)
+                            .hover(extended.colors.row_hover)
+                            .selected(extended.colors.nav_selected, is_selected),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(tokens.spacing.xs)
+                            .items_center()
+                            .flex_wrap()
+                            .child(ui::title_text(
+                                translator.text(source.label_key()).to_owned(),
+                                frame,
+                            ))
+                            .when(
+                                SourceView::from_wire(status.source) == Some(source),
+                                |this| {
+                                    this.child(ui::tone_pill(
+                                        translator.text("componentsSourceInUse").to_owned(),
+                                        extended.colors.success,
+                                        frame,
+                                    ))
+                                },
+                            ),
+                    )
+                    .child(ui::truncated_meta("value", value, frame))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.components[slot].view = Some(source);
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    fn render_system_path(
+        &self,
+        status: Option<ComponentSummary<'_>>,
+        title: &str,
+        frame: Frame<'_>,
+    ) -> Div {
+        let translator = frame.translator;
+        let found = status
+            .map(|status| status.system_path)
+            .filter(|path| !path.is_empty());
+        let text = match found {
+            Some(path) => path.to_owned(),
+            None => translator.text_with("componentsSystemPathMissingHint", &[("name", title)]),
+        };
+        ui::meta_text(text, frame).w_full()
     }
 
     fn render_manual_path(
         &self,
         kind: ComponentKind,
-        ui: &ComponentUi,
         title: &str,
         frame: Frame<'_>,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let Frame {
             translator,
             tokens,
@@ -478,29 +607,16 @@ impl ExtensionsView {
             ..
         } = frame;
         let slot = component_slot(kind);
+        let ui = &self.components[slot];
         let busy = stale || ui.saving_path;
+        let has_path = !self.controller.manual_path(kind).is_empty();
         v_flex()
             .w_full()
             .gap(tokens.spacing.sm)
-            .child(
-                v_flex()
-                    .gap(tokens.spacing.xxs)
-                    .child(ui::title_text(
-                        translator.text("componentsManualPathLabel").to_owned(),
-                        frame,
-                    ))
-                    .child(ui::meta_text(
-                        translator.text_with("componentsManualPathDesc", &[("name", title)]),
-                        frame,
-                    )),
-            )
-            .child(
-                Button::new(("component-release", slot))
-                    .outline()
-                    .control(cx)
-                    .label(translator.text("componentsOfficialReleases").to_owned())
-                    .on_click(move |_, _, cx| cx.open_url(release_url(kind))),
-            )
+            .child(ui::meta_text(
+                translator.text_with("componentsManualPathDesc", &[("name", title)]),
+                frame,
+            ))
             .child(input_with_action(
                 div().w_full().children(
                     ui.path_input
@@ -511,28 +627,45 @@ impl ExtensionsView {
                     .gap(tokens.spacing.sm)
                     .items_center()
                     .child(
-                        Button::new(("component-path-save", slot))
-                            .outline()
-                            .control(cx)
-                            .label(translator.text("componentsManualPathSave").to_owned())
-                            .busy(ui.saving_path && !ui.clearing_path)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        loading_button(
+                            ("component-path-save", slot),
+                            translator.text("componentsManualPathSave").to_owned(),
+                            ButtonVariant::Secondary,
+                            ui.saving_path && !ui.clearing_path,
+                            cx,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.save_manual_path_from_input(kind, window, cx);
-                            })),
+                            },
+                        )),
                     )
-                    .child(
-                        Button::new(("component-path-clear", slot))
-                            .ghost()
-                            .control_icon(cx)
-                            .icon(FluxIcon::X)
-                            .tooltip(translator.text("componentsManualPathClear").to_owned())
-                            .busy(ui.clearing_path)
+                    .when(has_path || ui.clearing_path, |this| {
+                        let label = SharedString::from(
+                            translator.text("componentsManualPathClear").to_owned(),
+                        );
+                        let hint = label.clone();
+                        this.child(
+                            loading_icon_button(
+                                ("component-path-clear", slot),
+                                label,
+                                Icon::new(FluxIcon::X)
+                                    .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                                    .text_color(tokens.colors.muted_foreground),
+                                ButtonVariant::Ghost,
+                                ui.clearing_path,
+                                cx,
+                            )
+                            .tooltip(move |window, cx| tooltip_view(hint.clone(), window, cx))
                             .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.clear_manual_path(kind, window, cx);
-                            })),
-                    ),
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.clear_manual_path(kind, window, cx);
+                                },
+                            )),
+                        )
+                    }),
                 cx,
             ))
     }
@@ -540,28 +673,44 @@ impl ExtensionsView {
     fn render_install_section(
         &self,
         kind: ComponentKind,
-        ui: &ComponentUi,
         status: Option<ComponentSummary<'_>>,
         title: &str,
         frame: Frame<'_>,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let Frame {
             translator,
             tokens,
-            extended,
             stale,
             ..
         } = frame;
         let slot = component_slot(kind);
+        let ui = &self.components[slot];
+        let releases = ui::action_icon(
+            ("component-release", slot),
+            FluxIcon::ExternalLink,
+            translator.text("componentsOfficialReleases").to_owned(),
+            frame,
+            cx,
+        )
+        .on_click(move |_, _, cx| cx.open_url(release_url(kind)));
         let supported = status.is_none_or(|status| status.managed_supported);
         if !supported {
-            return ui::status_line(
-                FluxIcon::Info,
-                tokens.colors.muted_foreground,
-                translator.text_with("componentsManagedUnsupported", &[("name", title)]),
-                frame,
-            );
+            return h_flex()
+                .w_full()
+                .items_center()
+                .gap(tokens.spacing.sm)
+                .child(
+                    ui::status_line(
+                        FluxIcon::Info,
+                        tokens.colors.muted_foreground,
+                        translator.text_with("componentsManagedUnsupported", &[("name", title)]),
+                        frame,
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                )
+                .child(releases);
         }
         let has_managed = status.is_some_and(|status| status.has_managed());
         let managed_version = status.map(|status| status.managed_version.to_owned());
@@ -580,31 +729,46 @@ impl ExtensionsView {
         let selected = ui.selected_version.clone();
         let view = cx.entity().downgrade();
         let menu_max_h = active_theme(cx).density().control * 8.;
+        let refresh_label =
+            SharedString::from(translator.text("componentsFetchVersionsButton").to_owned());
+        let refresh_hint = refresh_label.clone();
+        let refresh = loading_icon_button(
+            ("component-versions-refresh", slot),
+            refresh_label,
+            Icon::new(FluxIcon::RotateCw)
+                .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                .text_color(tokens.colors.muted_foreground),
+            ButtonVariant::Ghost,
+            versions_busy,
+            cx,
+        )
+        .tooltip(move |window, cx| tooltip_view(refresh_hint.clone(), window, cx))
+        .disabled(versions_busy || stale)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.components[slot].versions_hold.start(cx);
+            this.fetch_versions(kind, window, cx);
+        }));
+        let uninstall = has_managed.then(|| {
+            let view = cx.entity().downgrade();
+            ConfirmButton::new(
+                ("component-uninstall", slot),
+                translator.text("componentsUninstallButton").to_owned(),
+                translator.text("componentsUninstallArmed").to_owned(),
+                Rc::new(move |window, cx| {
+                    let Ok(()) = view.update(cx, |this, cx| {
+                        this.uninstall_component(kind, window, cx);
+                    }) else {
+                        // 页面已释放，卸载未提交。
+                        return;
+                    };
+                }),
+            )
+            .busy(ui.uninstalling)
+            .disabled(busy)
+        });
         v_flex()
             .w_full()
             .gap(tokens.spacing.sm)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(ui::title_text(
-                        translator.text("componentsInstallSectionTitle").to_owned(),
-                        frame,
-                    ))
-                    .child(
-                        Button::new(("component-versions-refresh", slot))
-                            .ghost()
-                            .control(cx)
-                            .label(translator.text("componentsFetchVersionsButton").to_owned())
-                            .busy(versions_busy)
-                            .disabled(versions_busy || stale)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.components[slot].versions_hold.start(cx);
-                                this.fetch_versions(kind, window, cx);
-                            })),
-                    ),
-            )
             .child(ui::meta_text(
                 translator.text(install_desc_key(kind)).to_owned(),
                 frame,
@@ -634,123 +798,139 @@ impl ExtensionsView {
                             .min_w_0(),
                         )
                         .child(
-                            Button::new(("component-versions-retry", slot))
-                                .outline()
-                                .control(cx)
-                                .label(translator.text("componentsRetryVersions").to_owned())
-                                .busy(versions_busy)
-                                .disabled(versions_busy || stale)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            loading_button(
+                                ("component-versions-retry", slot),
+                                translator.text("componentsRetryVersions").to_owned(),
+                                ButtonVariant::Secondary,
+                                versions_busy,
+                                cx,
+                            )
+                            .disabled(versions_busy || stale)
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.components[slot].versions_hold.start(cx);
                                     this.fetch_versions(kind, window, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
             })
-            // 版本下拉吃满剩余宽度，安装 / 卸载与之同行、同为统一控件档。
+            // 版本下拉吃满剩余宽度，刷新 / 安装 / 卸载与之同行、同为统一控件档。
             .child(input_with_action(
-                Button::new(("component-version-select", slot))
-                    .outline()
-                    .label(version_label)
-                    .dropdown_caret(true)
-                    .control(cx)
-                    .w_full()
-                    .disabled(versions.is_empty() || busy)
-                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                        let menu = versions.iter().fold(menu, |menu, version| {
-                            let checked = selected.as_deref() == Some(version.as_str());
-                            let view = view.clone();
-                            let version = version.clone();
-                            menu.item(
-                                PopupMenuItem::new(version.clone())
-                                    .checked(checked)
-                                    .on_click(move |_, _, cx| {
-                                        let Ok(()) = view.update(cx, |this, cx| {
-                                            this.components[slot].selected_version =
-                                                Some(version.clone());
-                                            cx.notify();
-                                        }) else {
-                                            // 扩展视图已释放，结束回调，不再更新状态。
-                                            return;
-                                        };
-                                    }),
-                            )
-                        });
-                        menu.scrollable(true).max_h(menu_max_h)
-                    }),
+                dropdown_trigger(
+                    Button::new(("component-version-select", slot))
+                        .outline()
+                        .control(cx),
+                    version_label,
+                    cx,
+                )
+                .w_full()
+                .disabled(versions.is_empty() || busy)
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                    let menu = versions.iter().fold(menu, |menu, version| {
+                        let checked = selected.as_deref() == Some(version.as_str());
+                        let view = view.clone();
+                        let version = version.clone();
+                        menu.item(
+                            PopupMenuItem::new(version.clone())
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    let Ok(()) = view.update(cx, |this, cx| {
+                                        this.components[slot].selected_version =
+                                            Some(version.clone());
+                                        cx.notify();
+                                    }) else {
+                                        // 扩展视图已释放，结束回调，不再更新状态。
+                                        return;
+                                    };
+                                }),
+                        )
+                    });
+                    menu.scrollable(true).max_h(menu_max_h)
+                }),
                 h_flex()
                     .gap(tokens.spacing.sm)
                     .items_center()
+                    .child(refresh)
                     .child(
-                        Button::new(("component-install", slot))
-                            .primary()
-                            .control(cx)
-                            .label(
-                                translator
-                                    .text(if ui.installing {
-                                        "componentsInstalling"
-                                    } else if has_managed {
-                                        "componentsReinstallButton"
-                                    } else {
-                                        "componentsInstallButton"
-                                    })
-                                    .to_owned(),
-                            )
-                            .busy(ui.installing)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.install_component(kind, window, cx);
-                            })),
-                    )
-                    .when(has_managed, |this| {
-                        this.child(
-                            Button::new(("component-uninstall", slot))
-                                .outline()
-                                .control(cx)
-                                .label(translator.text("componentsUninstallButton").to_owned())
-                                .busy(ui.uninstalling)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_uninstall_component(kind, window, cx);
-                                })),
+                        loading_button(
+                            ("component-install", slot),
+                            translator
+                                .text(if ui.installing {
+                                    "componentsInstalling"
+                                } else if has_managed {
+                                    "componentsReinstallButton"
+                                } else {
+                                    "componentsInstallButton"
+                                })
+                                .to_owned(),
+                            ButtonVariant::Primary,
+                            ui.installing,
+                            cx,
                         )
-                    }),
+                        .disabled(busy)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.install_component(kind, window, cx);
+                            },
+                        )),
+                    )
+                    .children(uninstall.map(|button| {
+                        // 确认态只换按钮文字，卸载范围在悬停提示里说明。
+                        let hint = SharedString::from(
+                            translator
+                                .text_with("componentsUninstallConfirmMsg", &[("name", title)]),
+                        );
+                        div()
+                            .id(("component-uninstall-hint", slot))
+                            .tooltip(move |window, cx| tooltip_view(hint.clone(), window, cx))
+                            .child(button)
+                    }))
+                    .child(releases),
                 cx,
             ))
-            .when(ui.installing, |this| {
-                let fraction = (ui.total_bytes > 0)
-                    .then(|| (ui.downloaded_bytes as f64 / ui.total_bytes as f64).clamp(0., 1.));
-                let text = match fraction {
-                    Some(fraction) => format!(
-                        "{:.1}%  {} / {}",
-                        fraction * 100.,
-                        format_bytes(ui.downloaded_bytes),
-                        format_bytes(ui.total_bytes)
-                    ),
-                    None => format!(
-                        "{} · {}",
-                        format_bytes(ui.downloaded_bytes),
-                        translator.text("componentsInstallUnknownSize")
-                    ),
-                };
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .gap(tokens.spacing.xs)
-                        .child(
-                            Progress::new(("component-progress", slot))
-                                .w_full()
-                                .color(tokens.colors.primary)
-                                .loading(fraction.is_none())
-                                .value(fraction.map_or(0., |fraction| (fraction * 100.) as f32)),
-                        )
-                        .child(
-                            ui::meta_text(text, frame)
-                                .font_features(tabular_numbers())
-                                .text_size(extended.caption.size),
-                        ),
-                )
-            })
+    }
+
+    /// 下载进度：切换来源时仍然可见。
+    fn render_progress(&self, kind: ComponentKind, frame: Frame<'_>) -> Div {
+        let Frame {
+            translator,
+            tokens,
+            extended,
+            ..
+        } = frame;
+        let slot = component_slot(kind);
+        let ui = &self.components[slot];
+        let fraction = (ui.total_bytes > 0)
+            .then(|| (ui.downloaded_bytes as f64 / ui.total_bytes as f64).clamp(0., 1.));
+        let text = match fraction {
+            Some(fraction) => format!(
+                "{:.1}%  {} / {}",
+                fraction * 100.,
+                format_bytes(ui.downloaded_bytes),
+                format_bytes(ui.total_bytes)
+            ),
+            None => format!(
+                "{} · {}",
+                format_bytes(ui.downloaded_bytes),
+                translator.text("componentsInstallUnknownSize")
+            ),
+        };
+        v_flex()
+            .w_full()
+            .gap(tokens.spacing.xs)
+            .child(
+                Progress::new(("component-progress", slot))
+                    .w_full()
+                    .color(tokens.colors.primary)
+                    .loading(fraction.is_none())
+                    .value(fraction.map_or(0., |fraction| (fraction * 100.) as f32)),
+            )
+            .child(
+                ui::meta_text(text, frame)
+                    .font_features(tabular_numbers())
+                    .text_size(extended.caption.size),
+            )
     }
 
     fn fetch_versions(&mut self, kind: ComponentKind, window: &mut Window, cx: &mut Context<Self>) {
@@ -840,42 +1020,6 @@ impl ExtensionsView {
             };
         })
         .detach();
-    }
-
-    fn confirm_uninstall_component(
-        &self,
-        kind: ComponentKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let translator = self.translator.read(cx);
-        let name = translator.text(title_key(kind)).to_owned();
-        let title = SharedString::from(
-            translator.text_with("componentsUninstallConfirmTitle", &[("name", &name)]),
-        );
-        let body = SharedString::from(
-            translator.text_with("componentsUninstallConfirmMsg", &[("name", &name)]),
-        );
-        let ok = SharedString::from(translator.text("componentsUninstallButton").to_owned());
-        let cancel = SharedString::from(translator.text("cancel").to_owned());
-        let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let view = view.clone();
-            alert
-                .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
-                .description(body.clone())
-                .footer(fluxdown_ui_components::dialog_footer(
-                    Some(cancel.clone()),
-                    ok.clone(),
-                    fluxdown_ui_components::DialogIntent::Destructive,
-                    cx,
-                ))
-                .on_ok(move |_, window, cx| {
-                    // 页面已释放时未提交卸载，不能报告确认成功。
-                    view.update(cx, |this, cx| this.uninstall_component(kind, window, cx))
-                        .is_ok()
-                })
-        });
     }
 
     fn uninstall_component(

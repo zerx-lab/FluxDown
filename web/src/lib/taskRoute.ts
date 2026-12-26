@@ -1,6 +1,6 @@
 // 任务链路标签 → 文案（Auto 路由、站点规则、全局 / 任务级代理与 BT 会话出口）；未知值原样返回。
 
-import type { TFunction } from '../i18n'
+import type { TFunction } from '../i18n/types'
 
 const EXACT_KEYS: Readonly<Record<string, string>> = {
   'rule:direct': 'taskRouteRuleDirect',
@@ -16,6 +16,9 @@ const EXACT_KEYS: Readonly<Record<string, string>> = {
   'task:direct': 'taskRouteTaskDirect',
   'protocol:direct': 'taskRouteProtocolDirect',
   'protocol:proxy': 'taskRouteProtocolProxy',
+}
+
+const BT_KEYS: Readonly<Record<string, string>> = {
   'bt:direct': 'taskRouteBtDirect',
   'bt:trackers:manual': 'taskRouteBtTrackersManual',
   'bt:trackers:system': 'taskRouteBtTrackersSystem',
@@ -33,8 +36,16 @@ const BASE_KEYS: Readonly<Record<string, string>> = {
   'proxy:failover': 'taskRouteProxyFailover',
 }
 
-export function routeLabel(t: TFunction, route: string): string {
-  // 整串精确匹配必须先于后缀拆分，否则 `rule:system`、`bt:all:manual` 会被误拆。
+/** BT 会话的出口；其他出口为 `null`。 */
+export function btRouteLabel(t: TFunction, route: string): string | null {
+  const key = BT_KEYS[route]
+  return key ? t(key) : null
+}
+
+/** BT 会话以外的出口；BT 会话的为 `null`。移动端的商店版不含 BT，公共页面只用这一个。 */
+export function transferRouteLabel(t: TFunction, route: string): string | null {
+  if (route.startsWith('bt:')) return null
+  // 整串精确匹配必须先于后缀拆分，否则 `rule:system` 会被误拆。
   const exactKey = EXACT_KEYS[route]
   if (exactKey) return t(exactKey)
   let base = route
@@ -49,4 +60,8 @@ export function routeLabel(t: TFunction, route: string): string {
   const key = BASE_KEYS[base]
   const label = key ? t(key) : route
   return via === null ? label : `${label} · ${via}`
+}
+
+export function routeLabel(t: TFunction, route: string): string {
+  return btRouteLabel(t, route) ?? transferRouteLabel(t, route) ?? route
 }

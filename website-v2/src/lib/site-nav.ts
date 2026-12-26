@@ -4,6 +4,7 @@
  */
 import {
   Activity,
+  Box,
   Braces,
   HeartHandshake,
   Heart,
@@ -51,6 +52,7 @@ export const PRODUCT_LINKS: NavLink[] = [
 export const COMMUNITY_LINKS: NavLink[] = [
   { label: "announcements", desc: "announcementsDesc", path: "/announcements", icon: Megaphone },
   { label: "activity", desc: "activityDesc", path: "/activity", icon: Activity },
+  { label: "room", desc: "roomDesc", path: "/room", icon: Box },
   { label: "feedback", desc: "feedbackDesc", path: "/feedback", icon: MessageSquare },
   { label: "featureVote", desc: "featureVoteDesc", path: "/feature-vote", icon: Vote },
   { label: "contribute", desc: "contributeDesc", path: `/${CONTRIBUTE_OVERVIEW}`, docs: true, icon: HeartHandshake },

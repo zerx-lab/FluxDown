@@ -44,6 +44,7 @@ pub mod manifest;
 pub mod market;
 mod package_revision;
 pub mod page_scripts;
+mod payload_rewrite;
 #[cfg(test)]
 mod private_install_tests;
 pub mod quickjs;
@@ -56,13 +57,12 @@ pub mod sniff_pack;
 #[cfg(test)]
 mod sync_state_tests;
 mod tool_path;
-pub use diagnostic::PluginFailureDiagnostic;
 pub use manager::routing;
 pub use manager::{
-    DisabledReason, LoadedPlugin, PluginInfo, PluginLoadStatus, PluginManager, PluginOrigin,
+    DisabledReason, LoadedPlugin, PluginLoadStatus, PluginManager, PluginOrigin,
     REMOVAL_KEY_PREFIX, SOURCE_PRIVATE,
 };
-pub use manifest::{PluginManifest, SettingField, SettingType, SettingWidget, SubscriptionDecl};
+pub use manifest::{PluginManifest, SubscriptionDecl};
 pub use market::{MarketClient, MarketEntry, MarketError, MarketIndex, install_private_package};
 pub use runtime::{
     AuthRequest, AuthResult, CancelReason, ExecutionBudget, HostCall, HostEvents, HostFuture,

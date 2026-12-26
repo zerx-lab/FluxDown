@@ -54,10 +54,11 @@ start_server() {
 stop_server() {
 	is_running || return 0
 	pid=$(head -n 1 "$PID_FILE" | tr -d '[:space:]')
-	# SIGTERM → agent 优雅退出并关停 fluxdownd；最多等 10s，超时强杀。
+	# SIGTERM → agent 优雅退出并关停 fluxdownd；最多等 100s，超时强杀。
+	# agent 自身的退出上限约 90 秒；提前强杀会丢进度并留下孤儿 daemon。
 	kill -TERM "$pid" 2>/dev/null
 	i=0
-	while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 10 ]; do
+	while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
 		sleep 1
 		i=$((i + 1))
 	done

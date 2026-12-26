@@ -43,6 +43,11 @@ pub type AgentFuture<T> = Pin<Box<dyn Future<Output = Result<T, RpcErrorData>> +
 /// 超限才放弃本次握手重连。
 const HANDSHAKE_EVENT_BUFFER_LIMIT: usize = 65_536;
 
+/// 等被替换的旧 agent 完全退出的上限。须大于 agent 自己的退出上限（在途捕获 24 秒 + 请求
+/// daemon 关停 5 秒 + 另建连接重发 10 秒 + 等 daemon 释放租约 50 秒），否则会重新连上正在
+/// 退出的旧 agent，随它一起退出。
+const AGENT_EXIT_WAIT: Duration = Duration::from_secs(105);
+
 /// 任务表分页载入里单页请求的超时：每收到一页即重新计时，所以载入总时长随表大小自然伸缩
 /// （23 万任务约 115 页，不会被握手的 15s 总时限误杀），只有「一页迟迟不来」才判定失败并
 /// 整体重连重新载入。
@@ -991,8 +996,7 @@ async fn run_client(
                     fluxdown_protocol::APP_VERSION
                 );
                 if request_shutdown(&config, &rpc_url).await {
-                    crate::service_bootstrap::wait_until_stopped(&rpc_url, Duration::from_secs(30))
-                        .await;
+                    crate::service_bootstrap::wait_until_stopped(&rpc_url, AGENT_EXIT_WAIT).await;
                 }
                 // 关停失败也照常重连：下一轮不再比较版本，沿用正在运行的 agent。
                 attempt = 0;
@@ -1003,8 +1007,7 @@ async fn run_client(
                 log::warn!("running agent speaks an incompatible protocol; asking it to shut down");
                 if request_shutdown(&config, &rpc_url).await {
                     // 旧 agent 关停 daemon 后退出；连接被拒时由 bootstrap 拉起同级新版本。
-                    crate::service_bootstrap::wait_until_stopped(&rpc_url, Duration::from_secs(30))
-                        .await;
+                    crate::service_bootstrap::wait_until_stopped(&rpc_url, AGENT_EXIT_WAIT).await;
                     attempt = 0;
                     continue;
                 }

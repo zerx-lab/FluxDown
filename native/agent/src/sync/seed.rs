@@ -170,7 +170,7 @@ pub(super) fn absent_theme_tombstones(
         .collect()
 }
 
-/// 待推送条目：仅目录内、非本机专属的脏键。
+/// 待推送条目：仅目录内、非本机专属的脏键，加上仅为清掉云端凭据而推的本机专属成员。
 pub(super) fn dirty_entries(state: &AgentState) -> BTreeMap<String, PersistedSyncEntry> {
     state
         .sync_entries
@@ -182,6 +182,7 @@ pub(super) fn dirty_entries(state: &AgentState) -> BTreeMap<String, PersistedSyn
                 && !fluxdown_protocol::is_device_value(key, &entry.value)
                 && !entry_too_large(entry)
         })
+        .chain(&state.sync_collections.purges)
         .map(|(key, entry)| (key.clone(), entry.clone()))
         .collect()
 }

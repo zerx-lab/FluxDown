@@ -15,11 +15,11 @@ globs:
   - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/WebhookTemplate.kt'
   - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/WebhookTemplate.swift'
   - '**/native/protocol/src/daemon_config.rs'
-  - '**/native/engine/src/segment_coordinator.rs'
+  - '**/native/engine/src/segment_advisor.rs'
   - '**/web/src/lib/threadsRisk.ts'
   - '**/native/engine/src/proxy_config.rs'
   - '**/native/agent/src/system_proxy.rs'
-  - '**/native/engine/src/proxy_rules.rs'
+  - '**/native/engine/src/proxy_config/rules.rs'
   - '**/native/protocol/src/proxy_rules.rs'
   - '**/web/src/lib/{proxyRules,taskRoute}{,.test}.ts'
   - '**/crates/downloads/src/model/task_route.rs'
@@ -64,15 +64,15 @@ interruptMode: never
 
 ## 线程数上限与风险档（`native/protocol/src/daemon_config.rs`：`MAX_TASK_SEGMENTS` = 512 / `HIGH_SEGMENTS_WARN_ABOVE` = 64 / `SEVERE_SEGMENTS_WARN_ABOVE` = 256）
 
-→ 引擎 `segment_coordinator::MAX_SEGMENTS`（显式线程数硬上限；Auto 仍由 advisor / `HINT_UNCAP_MAX` 封顶 64）+ `web/src/lib/threadsRisk.ts` + Web `config.ts` 与移动端 `SettingsCatalog` 的 `default_segments` 范围；GPUI / Web 在设置、队列、新建下载三处 > 64 动态展示风险提示（`RevealCallout`）
+→ 引擎 `segment_advisor::SEGMENT_HARD_CAP`（显式线程数硬上限；Auto 仍由 advisor / `HINT_UNCAP_MAX` 封顶 64）+ `web/src/lib/threadsRisk.ts` + Web `config.ts` 与移动端 `SettingsCatalog` 的 `default_segments` 范围；GPUI / Web 在设置、队列、新建下载三处 > 64 动态展示风险提示（`RevealCallout`）
 
 ## `native/engine/src/proxy_config.rs::normalize_no_proxy` 与 `parse_scutil_exceptions`（直连名单归一化、macOS `ExceptionsList`）
 
 → `native/agent/src/system_proxy.rs`（`normalize_no_proxy` / `parse_scutil`；agent 不依赖引擎，故各持一份）：`*.x` → `.x`、`a.b.*` 与缩写网段 `169.254/16` → CIDR、`<local>` → 环回 + 私网段近似，两侧写法与用例逐条对齐；环回恒直连两侧都保留
 
-## `native/engine/src/proxy_rules.rs` 的站点代理规则宽松解析与 wire 码（配置键 `proxy_rules`）
+## `native/engine/src/proxy_config/rules.rs` 的站点代理规则宽松解析与 wire 码（配置键 `proxy_rules`）
 
-→ `native/protocol/src/proxy_rules.rs::parse_proxy_rules`（GPUI）+ Web `web/src/lib/proxyRules.ts` + Android `core/.../protocol/ProxyRules.kt` + iOS `FluxDomain/Protocol/ProxyRules.swift`：空串 / 非法 JSON / 非数组 → 空列表，非对象元素跳过，字段缺失或类型错误回退默认值（`enabled=true`、`match=domain`、`action=direct`、其余空串），编码写全 7 个字段（字段顺序不作要求，测试只比较解析后的值）。匹配只在引擎；客户端经 `daemon.config.proxyRoute` 询问，issue `code` / `reason` 与展示映射四端逐条一致（单条「试一试」草稿强制 `enabled=true`，保存检测用 `upsert(当前列表, draft)`）。任务「链路」标签（事实源 `native/engine/src/auto_proxy.rs::route`）先整串匹配精确标签（`rule:direct|system|manual|custom`、`global:direct|bypass|manual|system|pac`、`task:proxy|direct`、`protocol:direct|proxy`、`bt:direct|trackers:manual|trackers:system|all:manual|all:system`）再走 `:system`/`:manual` 后缀拆分，新增标签四端同回合加映射与 en/zh 键：GPUI `crates/downloads/src/model/task_route.rs`、Web `web/src/lib/taskRoute.ts`、Android `TaskDetailFormat.kt::routeLabel`、iOS `TaskDetailText.swift::routeLabel`
+→ `native/protocol/src/proxy_rules.rs::parse_proxy_rules`（GPUI）+ Web `web/src/lib/proxyRules.ts` + Android `core/.../protocol/ProxyRules.kt` + iOS `FluxDomain/Protocol/ProxyRules.swift`：空串 / 非法 JSON / 非数组 → 空列表，非对象元素跳过，字段缺失或类型错误回退默认值（`enabled=true`、`match=domain`、`action=direct`、其余空串），编码写全 7 个字段（字段顺序不作要求，测试只比较解析后的值）。匹配只在引擎；客户端经 `daemon.config.proxyRoute` 询问，issue `code` / `reason` 与展示映射四端逐条一致（单条「试一试」草稿强制 `enabled=true`，保存检测用 `upsert(当前列表, draft)`）。任务「链路」标签（事实源 `native/engine/src/route.rs`）先整串匹配精确标签（`rule:direct|system|manual|custom`、`global:direct|bypass|manual|system|pac`、`task:proxy|direct`、`protocol:direct|proxy`、`bt:direct|trackers:manual|trackers:system|all:manual|all:system`）再走 `:system`/`:manual` 后缀拆分，新增标签四端同回合加映射与 en/zh 键：GPUI `crates/downloads/src/model/task_route.rs`、Web `web/src/lib/taskRoute.ts`、Android `TaskDetailFormat.kt::routeLabel`、iOS `TaskDetailText.swift::routeLabel`
 
 ## `native/engine/src/site_user_agent.rs` 的站点 User-Agent 规则（`site_user_agent_rules`）
 

@@ -87,7 +87,7 @@ gh workflow run release.yml --ref stable -f rehearsal=true -f tag="$V" -f compon
 sleep 10
 CI=$(gh run list --workflow ci.yml --commit "$SHA" --event workflow_dispatch --limit 1 --json databaseId -q '.[0].databaseId')
 RH=$(gh run list --workflow release.yml --commit "$SHA" --event workflow_dispatch --limit 1 --json databaseId,displayTitle -q ".[] | select(.displayTitle == \"Release 演练 $V（不发布）\") | .databaseId")
-# 2) 等两者结束（演练动辄 30–60 分钟：bash 用 timeout: 0 / 后台任务等，不要轮询）
+# 2) 等两者结束（演练动辄 30–60 分钟：bash 用 timeout: 0 / 后台任务等，不要轮询）；其间 sign-windows 会停下等用户批准（见下）
 gh run watch "$CI" --exit-status; gh run watch "$RH" --exit-status
 # 3) 都 success → 直接发布，不问用户（字面 tag 名，guard 据此校验后放行）
 git tag -a v0.6.4 -m v0.6.4
@@ -97,6 +97,7 @@ gh run watch "$(gh run list --workflow release.yml --branch v0.6.4 --event push 
 gh release view v0.6.4 --json isDraft,isPrerelease,url
 ```
 
+- **Windows 签名须用户本人批准**：Windows 构建完成后 `sign-windows` 停在 `signpath-release` 环境审批。触发演练后就把运行页链接发给用户，请其点 “Review deployments” 批准（每个运行一次；`Re-run` 重跑到该 job 须再批）。**agent 不得代批**（`gh api …/pending_deployments`、SignPath `/Approve` 都不行）：这是 SignPath 条款要求的人工关卡。tag 推送复用演练产物时不再审批。
 - **演练 / CI 失败 → 不打 tag**。偶发失败（网络、签名时间戳、ASC 5xx 等，`release-auto-rerun` 已自动重跑过一次仍红）→ `gh run rerun <id> --failed` 后回到第 2 步继续等；确定性失败（编译 / 测试 / 打包脚本错误）→ 停下，向用户报告失败 job 与日志要点，修复属于新的代码改动。
 - 演练与 tag 之间分支又前进了 → tag 提交 ≠ 演练提交，guard 不会放行，须在新提交上重跑 CI + 演练。
 - 推 tag 后运行失败：按 4b 处理；结束时向用户汇报 release 链接、是否转正、各组件哨兵（第 1 节命令）。

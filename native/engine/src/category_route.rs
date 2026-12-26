@@ -40,10 +40,12 @@ use serde::{Deserialize, Serialize};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::download_manager::content_reuse::ReusePublication;
-use crate::downloader::{DownloadError, DownloadParams, claim_output_name_locked, claim_rename};
+use crate::error::DownloadError;
 use crate::events::EngineEvent;
+use crate::job::DownloadParams;
 use crate::logger::{log_info, log_warn};
+use crate::output::{claim_output_name_locked, claim_rename};
+use crate::publication::ReusePublication;
 
 /// 任务的分类目录路由（持久化于 `tasks.category_route`，JSON；空串 = 不路由）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +200,7 @@ pub(crate) async fn persist_archive_metadata(
     db: &crate::db::Db,
     task_id: &str,
     metadata: &crate::model::ArchiveMetadata,
-) -> Result<(), crate::db::DbError> {
+) -> Result<(), crate::error::DbError> {
     let column = db.load_task_category_route(task_id).await?;
     let mut route = match CategoryRoute::from_column(task_id, &column) {
         Some(route) => route,
@@ -207,7 +209,9 @@ pub(crate) async fn persist_archive_metadata(
     };
     route.archive_metadata = Some(metadata.clone());
     let column = route.to_column().map_err(|error| {
-        crate::db::DbError::InvalidConfig(format!("category route serialization failed: {error}"))
+        crate::error::DbError::InvalidConfig(format!(
+            "category route serialization failed: {error}"
+        ))
     })?;
     db.set_task_category_route(task_id, &column).await
 }
@@ -223,7 +227,7 @@ pub(crate) async fn archive_group_root(
     source_url: &str,
     metadata: Option<&crate::model::ArchiveMetadata>,
     route: &CategoryRoute,
-    interceptor: &dyn crate::intercept::TaskInterceptor,
+    interceptor: &dyn crate::intercept_port::TaskInterceptor,
 ) -> String {
     let mut categories = item_names
         .iter()
@@ -516,7 +520,7 @@ pub(crate) async fn relocate_completed(
             return None;
         }
     }
-    let sidecar = crate::dash_downloader::build_audio_path(&src);
+    let sidecar = crate::output::build_audio_path(&src);
     let has_artifacts = match p.db.load_task_artifacts(&p.task_id).await {
         Ok(names) => !names.is_empty(),
         Err(error) => {
@@ -536,6 +540,8 @@ pub(crate) async fn relocate_completed(
         crate::file_exists::OverwritePolicy::Any => crate::file_exists::OverwritePolicy::Any,
         _ => crate::file_exists::OverwritePolicy::Never,
     };
+    // 跨盘复制可能很久。
+    crate::landed_output::note(p, &src).await;
     let disk_move = match move_into(
         &p.db,
         &src,
@@ -573,6 +579,7 @@ pub(crate) async fn relocate_completed(
         }
     };
     let moved = target_dir.join(&chosen);
+    crate::landed_output::note(p, &moved).await;
     log_info!(
         "[category-route] task {} moved into category dir {}",
         p.task_id,
@@ -605,8 +612,8 @@ async fn publish_location(p: &DownloadParams) {
 /// 分类判断用的成品名：HLS 一律转封装为 MP4，DASH 的空名 / `.mpd` 名合流为 MP4（与启动
 /// 序幕的命名归一化一致），按 `<stem>.mp4` 预判；其余返回 `None`（用原名）。
 pub(crate) fn output_name(file_name: &str, url: &str, hls_hint: bool) -> Option<String> {
-    let hls = hls_hint || crate::hls_downloader::is_hls_url(url);
-    let dash = crate::dash_downloader::is_dash_url(url)
+    let hls = hls_hint || crate::url_kind::is_hls_url(url);
+    let dash = crate::url_kind::is_dash_url(url)
         && (file_name.is_empty() || file_name.to_ascii_lowercase().ends_with(".mpd"));
     if !hls && !dash {
         return None;
@@ -625,7 +632,9 @@ pub(crate) fn output_name(file_name: &str, url: &str, hls_hint: bool) -> Option<
 /// 之前调用，只改任务记录，不移动任何文件。HLS 按转封装后的 `.mp4` 预判；未命中任何
 /// 分类时回到基准目录。路由选中分类目录（命中的分类或「其他」兜底）时经
 /// [`archive_target`] 叠加归档插件选定的子目录，并持久化选择以便续传与完成收尾复用。
-pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), crate::db::DbError> {
+pub(crate) async fn route_before_start(
+    p: &mut DownloadParams,
+) -> Result<(), crate::error::DbError> {
     if p.file_name.is_empty() {
         return Ok(());
     }
@@ -751,9 +760,11 @@ pub(crate) async fn route_before_start(p: &mut DownloadParams) -> Result<(), cra
 async fn persist_route(
     p: &DownloadParams,
     route: &CategoryRoute,
-) -> Result<(), crate::db::DbError> {
+) -> Result<(), crate::error::DbError> {
     let column = route.to_column().map_err(|error| {
-        crate::db::DbError::InvalidConfig(format!("category route serialization failed: {error}"))
+        crate::error::DbError::InvalidConfig(format!(
+            "category route serialization failed: {error}"
+        ))
     })?;
     p.db.set_task_category_route(&p.task_id, &column).await
 }
@@ -795,8 +806,7 @@ fn archive_target(archive: &ArchiveRoute) -> String {
 pub(crate) fn valid_archive_folder(folder: &str) -> bool {
     !folder.is_empty()
         && folder.len() <= 180
-        && folder != "."
-        && folder != ".."
+        && !folder.starts_with('.')
         && !folder.contains(['/', '\\', ':'])
         && !folder.chars().any(char::is_control)
         && crate::naming::sanitize_filename(folder) == folder
@@ -819,6 +829,9 @@ pub(crate) async fn same_dir(a: &str, b: &str) -> bool {
 
 /// Rename directly or copy to a private file on the destination volume.
 /// Return the publication gate with the result for the location update and rollback.
+///
+/// `cancel` only interrupts a cross-volume copy. Stopping a live recording cancels its run and
+/// still completes the task, so the finished file must move whenever a rename is enough.
 pub(crate) async fn move_into<'a>(
     db: &'a crate::db::Db,
     src: &Path,
@@ -829,6 +842,47 @@ pub(crate) async fn move_into<'a>(
     source_lease: Option<Arc<Path>>,
 ) -> Result<CategoryMove<'a>, DownloadError> {
     let publication = ReusePublication::lock(db).await;
+    move_locked(
+        db,
+        publication,
+        src,
+        dir,
+        name,
+        overwrite,
+        cancel,
+        source_lease,
+    )
+    .await
+}
+
+/// [`move_into`] without replacing anything, and without touching the source once `cancel` fired
+/// before the publication gate was acquired.
+pub(crate) async fn move_unless_cancelled<'a>(
+    db: &'a crate::db::Db,
+    src: &Path,
+    dir: &Path,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Result<CategoryMove<'a>, DownloadError> {
+    let publication = ReusePublication::lock(db).await;
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    let overwrite = crate::file_exists::OverwritePolicy::Never;
+    move_locked(db, publication, src, dir, name, &overwrite, cancel, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_locked<'a>(
+    db: &'a crate::db::Db,
+    publication: ReusePublication<'a>,
+    src: &Path,
+    dir: &Path,
+    name: &str,
+    overwrite: &crate::file_exists::OverwritePolicy,
+    cancel: &CancellationToken,
+    source_lease: Option<Arc<Path>>,
+) -> Result<CategoryMove<'a>, DownloadError> {
     // Ignore only our own lease. A reuse search may still hold a snapshot of it.
     if publication
         .is_protected_except(src, source_lease.as_ref())
@@ -840,7 +894,7 @@ pub(crate) async fn move_into<'a>(
         )
         .into());
     }
-    crate::output::ensure_parent(&dir.join(name)).await?;
+    crate::path_guard::ensure_parent(&dir.join(name)).await?;
     match rename_output(&publication, src, dir, name, overwrite).await {
         Ok(name) => {
             return Ok(CategoryMove {
@@ -869,8 +923,25 @@ impl CategoryMove<'_> {
         task_id: &str,
         src: &Path,
         target: &str,
-    ) -> Result<String, crate::db::DbError> {
-        if let Err(error) = db.set_task_location(task_id, target, &self.name).await {
+    ) -> Result<String, crate::error::DbError> {
+        self.record_location(db, task_id, src, target).await?;
+        Ok(self.name)
+    }
+
+    /// 写入新位置并继续持有发布锁；写库失败或任务行已删除时把文件还原到 `src`。
+    pub(crate) async fn record_location(
+        &self,
+        db: &crate::db::Db,
+        task_id: &str,
+        src: &Path,
+        target: &str,
+    ) -> Result<(), crate::error::DbError> {
+        let stored = match db.set_task_location(task_id, target, &self.name).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(sqlx::Error::RowNotFound.into()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = stored {
             let moved = Path::new(target).join(&self.name);
             // A cross-volume move leaves the authoritative source in place
             // until commit. Roll back by deleting only our copy, not recopying.
@@ -889,7 +960,7 @@ impl CategoryMove<'_> {
         {
             crate::logger::report_warning("category-route", "remove moved source", &error);
         }
-        Ok(self.name)
+        Ok(())
     }
 }
 
@@ -980,7 +1051,7 @@ async fn prepare_cross_volume_copy(
     dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<StagedCopy, DownloadError> {
-    db.ensure_no_path_edits(std::iter::once(src))
+    crate::publication::ensure_no_path_edits(db, std::iter::once(src))
         .await
         .map_err(DownloadError::Other)?;
     let source = db.moving_outputs.protect(src.to_owned());
@@ -1096,7 +1167,7 @@ fn copy_cancellable(
     if let Some(modified) = modified {
         writer.set_modified(modified)?;
     }
-    writer.sync_all()?;
+    crate::output::flush_all_blocking(writer)?;
     Ok(())
 }
 
@@ -1119,7 +1190,7 @@ pub(crate) async fn bt_archive_target(
     row: &crate::model::TaskInfo,
     route: &CategoryRoute,
     path: std::path::PathBuf,
-    interceptor: &dyn crate::intercept::TaskInterceptor,
+    interceptor: &dyn crate::intercept_port::TaskInterceptor,
     cancel: CancellationToken,
 ) -> Result<Option<String>, String> {
     let name = path
@@ -1184,7 +1255,8 @@ async fn completed_archive_context(
         ..Default::default()
     };
     #[cfg(feature = "plugins")]
-    match content::inspect(path, p.cancel_token.clone()).await {
+    // 停止直播录制也走到这里，任务令牌已取消；读取自带字节与时间上限，不靠它打断。
+    match content::inspect(path, tokio_util::sync::CancellationToken::new()).await {
         Ok(facts) => {
             context.header_hex = facts.header_hex;
             context.detected_type = facts.detected_type;
@@ -1226,6 +1298,118 @@ async fn read_archive_header_hex(path: &Path) -> Result<Option<String>, std::io:
         write!(header, "{byte:02x}").map_err(std::io::Error::other)?;
     }
     Ok(Some(header))
+}
+
+pub(crate) async fn record_audio_output(
+    p: &DownloadParams,
+    audio: &Path,
+) -> Result<(), DownloadError> {
+    let name = audio
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            DownloadError::Other(format!("invalid audio output: {}", audio.display()))
+        })?;
+    p.db.add_task_artifact(&p.task_id, name).await?;
+    Ok(())
+}
+
+/// 完成前的插件后处理（`finalize` 阶段）。产物位于任务行的 `save_dir/file_name`；
+/// 返回插件替换后的 `(文件名, 大小)`，未替换为 `None`。插件 `fail` 或
+/// `onFailure: "fail"` 的出错返回错误，任务随之失败。
+pub(crate) async fn finalize_with_interceptors(
+    p: &DownloadParams,
+    protocol: crate::url_kind::ProtocolKind,
+    lease: &mut Option<Arc<Path>>,
+) -> Result<Option<(String, i64)>, DownloadError> {
+    use crate::intercept::{ActivityNotes, ctx, drive, wants};
+    use crate::intercept_port::InterceptStage;
+
+    if !wants(p.interceptor.as_ref(), InterceptStage::Finalize) {
+        return Ok(None);
+    }
+    let notes = ActivityNotes::of(p);
+    let row = match p.db.load_task_by_id(&p.task_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            log_warn!(
+                "[intercept] task {} finalize skipped, failed to load task row: {e}",
+                p.task_id
+            );
+            notes
+                .add("插件后处理已跳过：读取任务信息失败".to_string())
+                .await;
+            return Ok(None);
+        }
+    };
+    let save_dir = PathBuf::from(&row.save_dir);
+    let path = save_dir.join(&row.file_name);
+    let total_bytes = match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.is_file() => i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        _ => {
+            notes
+                .add("插件后处理已跳过：找不到下载文件".to_string())
+                .await;
+            return Ok(None);
+        }
+    };
+    crate::landed_output::note(p, &path).await;
+    let audio_path = if p.audio_url.is_some() {
+        let audio = crate::output::build_audio_path(&path);
+        tokio::fs::try_exists(&audio)
+            .await
+            .unwrap_or(false)
+            .then(|| audio.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    notes.add("正在执行插件下载后处理".to_string()).await;
+    let task = ctx::task_ctx(p, protocol);
+    drive::run_finalize(
+        p.interceptor.as_ref(),
+        &notes,
+        &p.cancel_token,
+        drive::FinalizeInput {
+            task: &task,
+            db: &p.db,
+            task_id: &p.task_id,
+            save_dir,
+            file_name: row.file_name,
+            total_bytes,
+            audio_path,
+        },
+        lease,
+    )
+    .await
+    .map_err(DownloadError::from)
+}
+
+/// 完成前收尾（写状态 3 之前）：插件后处理（[`finalize_with_interceptors`]）→ 按最终
+/// 文件名复核分类目录（[`crate::category_route::relocate_completed`]）。返回需随完成帧
+/// 上报的 `(文件名, 大小)`——插件替换了产物，或移入分类目录时因占名改名；`None` = 不变。
+pub(crate) async fn finalize_output(
+    p: &DownloadParams,
+    protocol: crate::url_kind::ProtocolKind,
+    lease: Option<Arc<Path>>,
+) -> Result<Option<(String, i64)>, DownloadError> {
+    let mut lease = lease;
+    let replaced = match finalize_with_interceptors(p, protocol, &mut lease).await {
+        Ok(replaced) => replaced,
+        Err(error) => {
+            // 插件判定成品无效：重试要重新下载，不能反复处理同一份文件。
+            if !matches!(error, DownloadError::Cancelled) {
+                crate::landed_output::forget(&p.db, &p.task_id).await;
+            }
+            return Err(error);
+        }
+    };
+    Ok(
+        match crate::category_route::relocate_completed(p, lease).await {
+            Some(relocated) => Some(relocated),
+            None => replaced,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1379,6 +1563,7 @@ mod tests {
         assert!(!valid_archive_folder(""));
         assert!(!valid_archive_folder("."));
         assert!(!valid_archive_folder(".."));
+        assert!(!valid_archive_folder(".git"));
         assert!(!valid_archive_folder("../outside"));
         assert!(!valid_archive_folder("a\\b"));
         assert!(!valid_archive_folder("a:b"));
@@ -1720,6 +1905,50 @@ mod tests {
             b"payload"
         );
         tokio::fs::remove_dir_all(root).await.expect("cleanup");
+    }
+
+    /// 停机取消归档后不会再有人把任务记为完成：同卷搬移也不得再落位。
+    #[tokio::test]
+    async fn a_cancelled_move_leaves_the_source_in_place() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("a.bin");
+        std::fs::write(&source, b"payload")?;
+        let target = root.path().join("target");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let moved = super::move_unless_cancelled(&db, &source, &target, "a.bin", &cancel).await;
+        assert!(matches!(moved, Err(super::DownloadError::Cancelled)));
+        assert!(source.exists());
+        assert!(!target.join("a.bin").exists());
+        Ok(())
+    }
+
+    /// 停止直播录制会取消本次运行，录好的文件仍要移入分类目录。
+    #[tokio::test]
+    async fn a_stopped_recording_is_still_filed() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("live.ts");
+        std::fs::write(&source, b"payload")?;
+        let target = root.path().join("target");
+        let db = crate::db::Db::connect("sqlite::memory:").await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let moved = super::move_into(
+            &db,
+            &source,
+            &target,
+            "live.ts",
+            &crate::file_exists::OverwritePolicy::Never,
+            &cancel,
+            None,
+        )
+        .await?;
+        assert_eq!(moved.name, "live.ts");
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(target.join("live.ts"))?, b"payload");
+        Ok(())
     }
 
     #[tokio::test]

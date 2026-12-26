@@ -1459,6 +1459,7 @@ mod tests {
             file_name: file_name.to_owned(),
             mime: String::new(),
             total_bytes,
+            http_status: None,
         };
         assert_eq!(
             status_from(&result(LinkProbeVerdict::Resource, " a.iso ", 2048)),

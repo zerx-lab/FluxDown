@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::SectionContext;
 use crate::store::SettingsStore;
-use crate::ui::{Control, SettingsSection, meta_text, row_button};
+use crate::ui::{Control, SettingsSection, SettingsTab, meta_text, row_button};
 
 /// 背景图片文件名文字的最大宽度档位（超出省略，完整路径在悬浮提示里）。
 const FILE_NAME_MAX_WIDTH: f32 = 180.;
@@ -34,37 +34,40 @@ const IMAGE_BLUR_PRESETS: [(u8, &str); 4] = [
     (24, "backdropImageBlurStrong"),
 ];
 
-pub(super) fn section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+pub(super) fn tab(ctx: &SectionContext, id: &'static str, cx: &App) -> SettingsTab {
     let prefs = current(ctx.store, cx);
-    // 模糊只在窗口半透明时可见；它作用于所有窗口，背景图片只让主窗口忽略它。
-    let blur_disabled = !prefs.is_translucent();
-    let image_blur_disabled = prefs.image.is_none();
-    SettingsSection::new()
-        .title(ctx.t("settingsGroupBackdrop"))
-        .row(
-            ctx.item(
-                "backdropOpacity",
-                Some("backdropOpacityDesc"),
-                opacity_field(ctx, prefs.opacity),
-            )
-            .keywords([ctx.t("searchKeywordsBackdrop")]),
-        )
-        .row(
-            ctx.item("backdropBlur", Some("backdropBlurDesc"), blur_field(ctx))
-                .disabled(blur_disabled),
-        )
-        .row(
-            ctx.item("backdropImage", Some("backdropImageDesc"), image_field(ctx))
-                .keywords([ctx.t("searchKeywordsBackdrop")]),
-        )
-        .row(
-            ctx.item(
-                "backdropImageBlur",
-                Some("backdropImageBlurDesc"),
-                image_blur_field(ctx, prefs.image_blur),
-            )
-            .disabled(image_blur_disabled),
-        )
+    let keywords = ctx.t("searchKeywordsBackdrop");
+    ctx.subtab(id, "Backdrop").sections([
+        SettingsSection::new().row(
+            // 模糊只在窗口半透明时可见；它作用于所有窗口，背景图片只让主窗口忽略它。
+            ctx.setting("BackdropOpacity", opacity_field(ctx, prefs.opacity))
+                .keywords([keywords.clone()])
+                .kids(
+                    prefs.is_translucent(),
+                    ctx.t("setBackdropNeedsTranslucent"),
+                    [ctx.setting("BackdropBlur", blur_field(ctx))],
+                ),
+        ),
+        ctx.section("BackdropImage").row(
+            ctx.setting("BackdropImage", image_field(ctx))
+                .keywords([keywords])
+                .kids(
+                    prefs.image.is_some(),
+                    ctx.t("setBackdropNeedsImage"),
+                    [ctx.setting("BackdropImageBlur", image_blur_field(ctx, prefs.image_blur))],
+                ),
+        ),
+    ])
+}
+
+/// 入口行显示的当前值：不透明度，不透明时为「不透明」。
+pub(super) fn summary(ctx: &SectionContext, cx: &App) -> SharedString {
+    let prefs = current(ctx.store, cx);
+    if prefs.is_translucent() {
+        SharedString::from(format!("{}%", prefs.opacity))
+    } else {
+        ctx.t("setBackdropOpaque")
+    }
 }
 
 /// 设置存储里的偏好视图解析出的背景偏好。

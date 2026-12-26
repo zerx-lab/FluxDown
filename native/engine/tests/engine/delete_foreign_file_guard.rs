@@ -17,7 +17,8 @@
 use std::sync::Arc;
 
 use fluxdown_engine::bt_config::BtConfig;
-use fluxdown_engine::download_manager::{FileExistsBehavior, NewTaskSpec};
+use fluxdown_engine::download_manager::NewTaskSpec;
+use fluxdown_engine::file_exists::FileExistsBehavior;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
@@ -61,17 +62,9 @@ async fn make_engine(work: &std::path::Path) -> Engine {
         data_dir_override: Some(work.to_path_buf()),
         database_url: None,
     };
-    let mut engine = Engine::new(cfg, Arc::new(NoopSink), Arc::new(NoopSelection))
+    Engine::new(cfg, Arc::new(NoopSink), Arc::new(NoopSelection))
         .await
-        .expect("engine");
-    // 排空进度/完成通道，防止删除路径的合成 TaskProgress 因通道满而阻塞。
-    if let Some(mut rx) = engine.manager.take_progress_rx() {
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    }
-    if let Some(mut done_rx) = engine.manager.take_done_rx() {
-        tokio::spawn(async move { while done_rx.recv().await.is_some() {} });
-    }
-    engine
+        .expect("engine")
 }
 
 /// 建一个「稍后下载」任务（paused 落库，从未启动，file_name 未 dedup）。
@@ -230,23 +223,20 @@ async fn deleting_and_recreating_a_never_started_task_keeps_foreign_file() {
     let recreated = create_later_task(&mut engine, &save_dir, "r.bin").await;
     assert_ne!(recreated, id);
     engine.manager.resume_task(&recreated).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let task = engine
-                .db
-                .load_task_by_id(&recreated)
-                .await
-                .expect("load task")
-                .expect("recreated task");
-            if task.status == 4 {
-                assert_eq!(task.file_name, "r (1).bin");
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the renamed download fails on the closed port");
+    crate::driver::until_status(
+        &mut engine,
+        &recreated,
+        std::time::Duration::from_secs(10),
+        |status| status == 4,
+    )
+    .await;
+    let task = engine
+        .db
+        .load_task_by_id(&recreated)
+        .await
+        .expect("load task")
+        .expect("recreated task");
+    assert_eq!(task.file_name, "r (1).bin");
 
     let content = tokio::fs::read(&existing)
         .await
@@ -261,7 +251,7 @@ async fn deleting_and_recreating_a_never_started_task_keeps_foreign_file() {
 }
 
 /// 两条任务的 `file_name` 指向同一磁盘名：删除其中已完成的一条（含文件）时，
-/// 不得带走另一条任务登记的同名文件；另一条删除后该文件才归它自己处置。
+/// 不得带走另一条起跑过的任务的同名文件；另一条删除后该文件才归它自己处置。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_files_keeps_file_named_by_another_task() {
     let work = std::env::temp_dir().join(format!("fluxdown-delguard-shared-{}", uniq()));
@@ -284,6 +274,11 @@ async fn delete_files_keeps_file_named_by_another_task() {
             .expect("row");
         assert_eq!(row.file_name, "e.bin", "precondition: names must collide");
     }
+    engine
+        .db
+        .update_task_progress(&other, 1)
+        .await
+        .expect("mark as already run");
     engine
         .db
         .update_task_status(&completed, 3, "")

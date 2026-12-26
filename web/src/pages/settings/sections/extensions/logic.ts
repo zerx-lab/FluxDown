@@ -251,6 +251,25 @@ export function marketAction(entry: MarketEntryDto, installed: PluginDto | undef
   return 'installed'
 }
 
+/** 已安装插件的可用更新：私有商店安装的只看私有目录条目，其余只看公开目录条目（GPUI `available_update`）。 */
+export function availableUpdate(
+  plugin: PluginDto,
+  publicEntry: MarketEntryDto | undefined,
+  privateEntry: MarketEntryDto | undefined,
+): MarketEntryDto | undefined {
+  const candidate = plugin.source === 'private' ? privateEntry : publicEntry
+  return candidate !== undefined && marketAction(candidate, plugin) === 'update' ? candidate : undefined
+}
+
+/** 本地化短日期；locale 不被 Intl 接受时退回浏览器默认。 */
+export function shortDate(locale: string, date: Date): string {
+  try {
+    return date.toLocaleDateString(locale, { dateStyle: 'medium' })
+  } catch {
+    return date.toLocaleDateString()
+  }
+}
+
 /** 需要用户确认的权限：新装取条目全部权限，更新只取已安装版本没有的新增权限。 */
 export function permissionsToConfirm(entry: MarketEntryDto, installed: PluginDto | undefined): string[] {
   const granted = installed?.permissions ?? []

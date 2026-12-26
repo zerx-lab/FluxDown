@@ -1,11 +1,12 @@
 // 分类匹配索引（移植 crates/downloads/src/model/categories.rs）：
 // 由偏好 `custom_categories` 构建，按扩展名 / 正则 / 网址通配符把任务归类。
 
-import type { CustomCategoryDto } from '../../../lib/rpc'
+import type { CustomCategoryDto } from '../../../lib/rpc/protocol'
 import { compileWildcard } from '../../../lib/categoryRoute'
 import { compileEngineRegex } from '../../rss/filter'
 import { extensionOf, shareUrl } from './task'
 import type { DownloadTaskView } from './task'
+import type { TFunction } from '../../../i18n/types'
 
 type Matcher =
   | { type: 'all' }
@@ -210,4 +211,21 @@ export class CategoryIndex {
       for (const id of otherIds) emit(id)
     }
   }
+}
+
+const BUILTIN_LABEL_KEY: Record<string, string> = {
+  all: 'tabAll',
+  video: 'categoryVideo',
+  audio: 'categoryAudio',
+  document: 'categoryDocument',
+  image: 'categoryImage',
+  program: 'categoryProgram',
+  archive: 'categoryArchive',
+  other: 'categoryOther',
+}
+
+/** 分类显示名：内置项走 i18n（categoryVideo…），自定义项用 name。 */
+export function categoryLabel(t: TFunction, dto: { builtinType: string | null; name: string }): string {
+  const key = dto.builtinType ? BUILTIN_LABEL_KEY[dto.builtinType] : undefined
+  return key ? t(key) : dto.name
 }

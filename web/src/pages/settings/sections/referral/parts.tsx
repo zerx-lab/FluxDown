@@ -1,34 +1,45 @@
-// 推介页共用小部件：提示卡 / 加载失败 / 分页条。
+// 推介页共用小部件（GPUI referral/render.rs）：加载骨架 / 加载失败 / 空状态 / 分页条。
 
-import { ChevronLeft, ChevronRight, Info } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Gift } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useT } from '../../../../i18n'
-import { Button, Card, Icon, Spinner } from '../../../../ui'
+import { Button, Icon } from '../../../../ui'
+import { SettingsCustomRow, SettingsSection } from '../../kit'
 import { pageCount, REFERRAL_PAGE_SIZE } from '../account/billing'
+import { Notice } from '../account/parts'
 
-export function NoticeCard({ children }: { children: ReactNode }) {
-  return (
-    <Card className="flex items-start gap-2 border-warning/30 bg-warning/8 px-3 py-2.5 text-xs text-warning">
-      <Icon icon={Info} className="mt-px shrink-0" />
-      <span className="min-w-0 flex-1 break-words">{children}</span>
-    </Card>
-  )
-}
+const SKELETON_ROWS = [0, 1, 2]
 
 export function LoadingBlock() {
   return (
-    <div className="flex items-center justify-center py-12">
-      <Spinner />
-    </div>
+    <SettingsSection>
+      {SKELETON_ROWS.map((row) => (
+        <SettingsCustomRow key={row} className="py-2">
+          <div className="flex flex-col gap-1">
+            <div className="h-5 w-36 animate-pulse rounded-sm bg-muted" />
+            <div className="h-4 w-56 max-w-full animate-pulse rounded-sm bg-muted" />
+          </div>
+        </SettingsCustomRow>
+      ))}
+    </SettingsSection>
   )
 }
 
 export function LoadFailed({ message, onRetry }: { message: string; onRetry: () => void }) {
   const t = useT()
   return (
-    <div className="flex flex-col items-center gap-2 py-10 text-center">
-      <div className="text-sm text-muted-foreground">{message}</div>
+    <div className="flex flex-col items-center gap-3 py-4">
+      <Notice tone="destructive">{message}</Notice>
       <Button onClick={onRetry}>{t('accountDevicesRetry')}</Button>
+    </div>
+  )
+}
+
+export function ReferralEmpty({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex flex-col items-center gap-2 py-8 text-center">
+      <Gift strokeWidth={1.5} className="size-8 text-text-tertiary" aria-hidden />
+      <div className="text-sm text-muted-foreground">{children}</div>
     </div>
   )
 }
@@ -39,7 +50,7 @@ export function Pager({ page, total, onPage }: { page: number; total: number; on
   const pages = pageCount(total, REFERRAL_PAGE_SIZE)
   if (pages <= 1) return null
   return (
-    <div className="flex items-center justify-center gap-3 pt-1">
+    <div className="flex items-center justify-center gap-3">
       <Button variant="ghost" iconOnly aria-label={t('progressWindowPrevious')} disabled={page <= 1} onClick={() => onPage(page - 1)}>
         <Icon icon={ChevronLeft} />
       </Button>

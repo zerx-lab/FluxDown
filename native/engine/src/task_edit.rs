@@ -1,81 +1,16 @@
 //! Validated, non-secret task properties and write-only request credentials.
 
-use crate::{
-    auth,
-    db::{Db, DbError},
-    file_exists::ExistsDecision,
-    model::TaskInfo,
-};
+use crate::credential_scope::secret_header;
+use crate::db::insert_inline_credential;
+use crate::error::DbError;
+use crate::model::TaskProperties;
+use crate::{auth, db::Db, file_exists::ExistsDecision, model::TaskInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 
 pub(crate) mod storage;
-
-/// Browser provenance is display-only; it never becomes a request header or credentials.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct BrowserSource {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub page_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_url: Option<String>,
-}
-
-impl BrowserSource {
-    /// Accept only browser navigation URLs usable as HTTP(S) links, never inline credentials.
-    pub fn from_urls(page_url: Option<&str>, first_url: Option<&str>) -> Option<Self> {
-        fn clean(raw: &str) -> Option<String> {
-            if raw.len() > 8192 {
-                return None;
-            }
-            let mut url = reqwest::Url::parse(raw).ok()?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return None;
-            }
-            url.set_fragment(None);
-            (url.as_str().len() <= 8192).then(|| url.into())
-        }
-        let page_url = page_url.and_then(clean);
-        let first_url = first_url.and_then(clean);
-        (page_url.is_some() || first_url.is_some()).then_some(Self {
-            page_url,
-            first_url,
-        })
-    }
-}
-
-/// Per-task overrides. No passwords, cookies or header values belong here.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TaskProperties {
-    pub download_limit_bps: i64,
-    pub user_agent: String,
-    pub auth_ref: String,
-    pub category: String,
-    pub tags: Vec<String>,
-    pub scheduled_at: i64,
-    /// Reference to this task's own protected request material (never projected).
-    pub(crate) credential_ref: String,
-    /// An explicit Re-download must not adopt any local artifact, including after a restart.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) fresh_download: bool,
-    /// A resolver can complete the extension but cannot replace a user's own basename.
-    pub(crate) name_explicit: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_source: Option<BrowserSource>,
-}
-
-impl TaskProperties {
-    /// Whether the user explicitly chose the basename.
-    pub fn name_explicit(&self) -> bool {
-        self.name_explicit
-    }
-}
 
 /// A validated partial update; omitted fields retain their existing values.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -128,24 +63,6 @@ pub struct EditSnapshot {
 
 pub(crate) const SECRET_MASK: &str = "********";
 
-pub(crate) fn secret_header(name: &str) -> bool {
-    [
-        "authorization",
-        "cookie",
-        "token",
-        "secret",
-        "password",
-        "api-key",
-        "api_key",
-    ]
-    .iter()
-    .any(|part| {
-        name.as_bytes()
-            .windows(part.len())
-            .any(|bytes| bytes.eq_ignore_ascii_case(part.as_bytes()))
-    })
-}
-
 fn inline_ref(task: &TaskInfo) -> Option<String> {
     (!task.properties.credential_ref.is_empty()).then(|| task.properties.credential_ref.clone())
 }
@@ -181,7 +98,8 @@ pub(crate) async fn request_context(
     task: &TaskInfo,
 ) -> Result<(String, String, HashMap<String, String>), DbError> {
     let (mut cookies, referrer, mut headers) = stored_context(db, task).await?;
-    if !task.properties.auth_ref.is_empty() {
+    // BT 不发 HTTP 请求：解析成磁力的任务仍带着原站点的凭据引用，不能因它失效而失败。
+    if !task.properties.auth_ref.is_empty() && !is_bt(&task.url) {
         let profile = auth::load(db, &task.properties.auth_ref)
             .await?
             .ok_or_else(|| DbError::InvalidConfig("task credential reference is missing".into()))?;
@@ -226,7 +144,7 @@ pub(crate) fn revision(
 
 /// BT tasks: `magnet:` links or `torrent-file://` sentinels.
 fn is_bt(url: &str) -> bool {
-    url.starts_with("magnet:") || url.starts_with("torrent-file://")
+    crate::bt_config::is_magnet_url(url) || url.starts_with("torrent-file://")
 }
 
 /// Storage-only save for `daemon.task.moveStorage` on a non-BT task, guarded by the
@@ -304,7 +222,7 @@ pub(crate) fn protect_request_context(
     task: &TaskInfo,
     cookies: &mut String,
     headers: &mut HashMap<String, String>,
-) -> Option<auth::AuthProfile> {
+) -> Option<crate::model::AuthProfile> {
     let site = auth::site_key(&task.url)?;
     let mut secrets = HashMap::new();
     headers.retain(|name, value| {
@@ -319,7 +237,7 @@ pub(crate) fn protect_request_context(
         return None;
     }
     let plugin_id = format!("task-{}@fluxdown", task.task_id);
-    Some(auth::AuthProfile {
+    Some(crate::model::AuthProfile {
         auth_ref: format!("{plugin_id}::{site}"),
         plugin_id,
         site,
@@ -336,7 +254,7 @@ pub(crate) struct PreparedEdit {
     pub cookies: String,
     pub referrer: String,
     pub headers: HashMap<String, String>,
-    pub profile: Option<auth::AuthProfile>,
+    pub profile: Option<crate::model::AuthProfile>,
     pub reconnect: bool,
     pub relocate: bool,
 }
@@ -657,7 +575,7 @@ impl Db {
                 let source = dir.join(format!(
                     "{}{}",
                     edit.original.file_name,
-                    crate::downloader::TEMP_EXT
+                    crate::path_guard::TEMP_EXT
                 ));
                 !edit.original.file_name.is_empty() && pairs.iter().any(|(old, _)| *old == source)
             } else {
@@ -722,36 +640,6 @@ impl Db {
         }
         Ok(())
     }
-}
-
-pub(crate) async fn insert_inline_credential(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    profile: &auth::AuthProfile,
-) -> Result<(), DbError> {
-    let key = format!("plugin.{}.auth.{}", profile.plugin_id, profile.site);
-    let value = serde_json::to_string(profile)
-        .map_err(|_| DbError::InvalidConfig("task credentials encoding failed".into()))?;
-    sqlx::query("INSERT INTO config (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-        .bind(key)
-        .bind(value)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-pub(crate) async fn delete_inline_credential(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    properties: &str,
-) -> Result<(), DbError> {
-    let properties: TaskProperties = serde_json::from_str(properties)
-        .map_err(|_| DbError::InvalidConfig("invalid stored task properties".into()))?;
-    if let Some((id, site)) = properties.credential_ref.split_once("::") {
-        sqlx::query("DELETE FROM config WHERE key = $1")
-            .bind(format!("plugin.{id}.auth.{site}"))
-            .execute(&mut **tx)
-            .await?;
-    }
-    Ok(())
 }
 
 pub(crate) async fn load_properties(db: &Db, id: &str) -> Result<TaskProperties, DbError> {

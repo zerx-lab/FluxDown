@@ -21,6 +21,7 @@ use crate::{
     app::Desktop,
     capability_ports::{AgentAssistantPort, AgentOfflinePort, AgentRssPort},
     downloads_port::AgentDownloadsPort,
+    onboarding::MainView,
     session::attach,
     windows::{RememberedWindow, WindowKey, WindowRegistry, bring_to_front, confirm_active_tasks},
 };
@@ -446,7 +447,10 @@ fn open_with(
             }
             crate::plugin_contributions::attach_main_window(cx);
 
-            let root = cx.new(|cx| Root::new(shell.clone(), window, cx));
+            let view =
+                cx.new(|cx| MainView::new(shell.clone(), translator, settings_store, window, cx));
+            Desktop::global_mut(cx).main_view = Some(view.downgrade());
+            let root = cx.new(|cx| Root::new(view, window, cx));
             if cfg!(windows) {
                 let failures = downloads.update(cx, |view, cx| view.watch_visible_failed_tasks(cx));
                 watch_tray_downloads(&root, &shell, &session, &failures, window, cx);
@@ -597,6 +601,7 @@ fn tray_downloads_visible(
     cx: &App,
 ) -> bool {
     window.is_window_active()
+        && !crate::onboarding::is_active(cx)
         && shell.read(cx).active_route() == Some(&crate::activity::DOWNLOADS_ROUTE)
         && session.read(cx).tray_downloads_ready()
 }

@@ -15,20 +15,6 @@ use std::time::Duration;
 
 use crate::logger::{log_error, log_info};
 
-/// Default community subscription sources.
-///
-/// Both serve curated "best" lists (~20-60 trackers, auto-updated, heavy
-/// overlap — hence the dedup in [`merge_dedup`]):
-/// - `trackerslist.com` — XIU2/TrackersListCollection official CDN, the most
-///   popular list in the CN community and reachable from mainland China.
-/// - `ngosang.github.io` — ngosang/trackerslist (52.9k stars, updated daily,
-///   ranked by latency) via GitHub Pages, which is more reachable than
-///   `raw.githubusercontent.com`.
-const DEFAULT_SUBSCRIPTION_URLS: &[&str] = &[
-    "https://trackerslist.com/best.txt",
-    "https://ngosang.github.io/trackerslist/trackers_best.txt",
-];
-
 /// Re-fetch subscriptions when the cache is older than this (24 hours).
 pub const REFRESH_INTERVAL_SECS: i64 = 24 * 3600;
 
@@ -38,12 +24,6 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// HTTP timeout for fetching a single subscription source.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Return the built-in subscription URL list as a newline-separated string.
-/// Used to populate the default config value on first launch.
-pub fn default_subscription_urls() -> String {
-    DEFAULT_SUBSCRIPTION_URLS.join("\n")
-}
 
 /// Normalize a tracker URL into its canonical form used as the dedup key.
 ///
@@ -237,7 +217,8 @@ fn parse_source_body(body: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_subscription_urls, merge_dedup, normalize_tracker, parse_source_body};
+    use super::{merge_dedup, normalize_tracker, parse_source_body};
+    use crate::config_defaults::default_subscription_urls;
 
     #[test]
     fn source_without_valid_tracker_is_an_error() {

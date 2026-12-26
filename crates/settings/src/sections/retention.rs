@@ -6,15 +6,11 @@
 use std::rc::Rc;
 
 use fluxdown_protocol::{DaemonConfigKind, daemon_config_field};
-use fluxdown_ui_theme::active_theme;
-use gpui::{App, ParentElement as _, SharedString, Styled as _, Window};
-use gpui_component::h_flex;
+use fluxdown_ui_components::level_transition;
+use gpui::{App, SharedString, Window};
 
 use super::SectionContext;
-use crate::ui::{
-    Control, DROPDOWN_MIN_WIDTH, Getter, NUMBER_WIDTH, Setter, dropdown_button, meta_text,
-    render_number,
-};
+use crate::ui::{Control, Getter, Setter, dropdown_button, mode_field, render_number_unit};
 
 const KEY: &str = "completed_record_retention_days";
 /// 会话内「处于自定义模式」标记（transient，不落库）。
@@ -62,7 +58,6 @@ pub(super) fn control(ctx: &SectionContext) -> Control {
     ];
     let unit = ctx.t("retentionDaysUnit");
     Control::field(
-        DROPDOWN_MIN_WIDTH,
         move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
             let current = store.read(cx).daemon_i64(KEY);
             let custom_flag = store
@@ -77,7 +72,7 @@ pub(super) fn control(ctx: &SectionContext) -> Control {
                 &options,
                 SharedString::from(mode.clone()),
                 disabled,
-                width,
+                None,
                 Rc::new(move |choice: SharedString, cx: &mut App| {
                     if disabled {
                         return;
@@ -102,11 +97,14 @@ pub(super) fn control(ctx: &SectionContext) -> Control {
                 }),
                 cx,
             );
-            let mut controls = h_flex()
-                .gap(active_theme(cx).tokens().spacing.sm)
-                .items_center()
-                .child(dropdown);
-            if mode == CUSTOM_ID {
+            let level = level_transition(
+                SharedString::from(format!("{row_key}-custom-level")),
+                if mode == CUSTOM_ID { 1. } else { 0. },
+                window,
+                cx,
+            );
+            // 切回预设时数字框收起完才移除。
+            let number = (level > 0.).then(|| {
                 let get_store = store.clone();
                 let set_store = store.clone();
                 let get: Getter<f64> =
@@ -116,26 +114,29 @@ pub(super) fn control(ctx: &SectionContext) -> Control {
                         return;
                     }
                     set_store.update(cx, |store, cx| {
+                        // 收起动画期间排队的输入不能把刚选的预设改回自定义天数。
+                        if store.transient(CUSTOM_MODE_KEY) == Some(&serde_json::json!(false)) {
+                            return;
+                        }
                         // 自定义态下最少 1 天：0 只能经下拉选「从不」。
                         store.set_daemon_i64(KEY, (value.round() as i64).clamp(1, max), cx);
                     });
                 });
-                controls = controls
-                    .child(render_number(
-                        1.0,
-                        max as f64,
-                        1.0,
-                        &get,
-                        &set,
-                        disabled,
-                        &SharedString::from(format!("{row_key}-{KEY}-custom")),
-                        Some(active_theme(cx).text_extent(NUMBER_WIDTH)),
-                        window,
-                        cx,
-                    ))
-                    .child(meta_text(cx).flex_shrink_0().child(unit.clone()));
-            }
-            controls
+                render_number_unit(
+                    1.0,
+                    max as f64,
+                    1.0,
+                    &get,
+                    &set,
+                    disabled,
+                    &SharedString::from(format!("{row_key}-{KEY}-custom")),
+                    None,
+                    Some(unit.clone()),
+                    window,
+                    cx,
+                )
+            });
+            mode_field(width, level, dropdown, number, cx)
         },
     )
 }

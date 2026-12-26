@@ -21,9 +21,9 @@ use rand::seq::SliceRandom;
 use tokio_util::sync::CancellationToken;
 
 use super::proto::{self, Contact, KadId};
-use crate::downloader::DownloadError;
 use crate::ed2k::server::PeerAddr;
 use crate::ed2k::status::{KadLive, KadNodeOrigin, KadNodeRow, KadNodeState, KadPhase, KadView};
+use crate::error::DownloadError;
 
 /// 每轮 FindNode 并发查询的节点数。
 const BRANCH: usize = 5;
@@ -831,9 +831,6 @@ mod tests {
             "",
         )
         .await;
-        assert!(matches!(
-            res,
-            Err(crate::downloader::DownloadError::Cancelled)
-        ));
+        assert!(matches!(res, Err(crate::error::DownloadError::Cancelled)));
     }
 }

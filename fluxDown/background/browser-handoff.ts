@@ -43,6 +43,7 @@ import {
 import type { FluxDownSettings } from "@/utils/settings";
 import { isAppKnownDown } from "./breaker";
 import { notify } from "./notify";
+import { getCachedSettings, peekCachedSettings } from "./settings-cache";
 
 const PROGRESS_POLL_INTERVAL_MS = 400;
 const PENDING_CONFIRM_TIMEOUT_MS = 10 * 60_000;
@@ -57,23 +58,31 @@ export interface BrowserHandoffStartInput {
   requestMethod?: string;
 }
 
+interface HandoffOwnership {
+  requiresBlobDataArchive: boolean;
+  released: boolean;
+}
+
 interface PendingHandoff {
   input: BrowserHandoffStartInput;
+  ownership: HandoffOwnership;
   timeoutTimer: number;
 }
 
 interface TrackedHandoff {
   downloadId: number;
   taskId: string;
+  ownership: HandoffOwnership;
   lastDownloadedBytes: number;
   lastTotalBytes: number;
   pollTimer: number | null;
   settling: boolean;
+  completionRequested: boolean;
 }
 
 const pendingHandoffs = new Map<number, PendingHandoff>();
 const activeHandoffs = new Map<number, TrackedHandoff>();
-const startingHandoffs = new Set<number>();
+const startingHandoffs = new Map<number, HandoffOwnership>();
 let changeListenerInstalled = false;
 const ARCHIVED_MEMORY_MS = 15_000;
 const archivedHandoffs = new Set<number>();
@@ -110,7 +119,17 @@ export function isTrackedBrowserDownload(downloadId: number): boolean {
  * 避免与 FluxDown 自身的进度窗、完成小窗与系统通知重复。
  */
 export function isHandoffOwnedDownload(downloadId: number): boolean {
-  return isTrackedBrowserDownload(downloadId) || archivedHandoffs.has(downloadId);
+  const active = activeHandoffs.get(downloadId);
+  if (archivedHandoffs.has(downloadId) || active?.completionRequested) return true;
+  const ownership = active?.ownership ?? startingHandoffs.get(downloadId) ??
+    pendingHandoffs.get(downloadId)?.ownership;
+  if (!ownership) return false;
+  // 浏览器 onChanged 可能先于 start RPC 回包或桌面取消回包。此时必须交回提示权，
+  // 且不能因用户再次开启归档而抢回同一下载。
+  if (ownership.requiresBlobDataArchive && peekCachedSettings()?.archiveBlobDataDownloads === false) {
+    ownership.released = true;
+  }
+  return !ownership.released;
 }
 
 function clearPending(downloadId: number): PendingHandoff | undefined {
@@ -179,6 +198,8 @@ async function settleComplete(
   const finalFilename = basenameFromBrowserPath(sourcePath) || undefined;
 
   try {
+    // 已发出的归档 RPC 不可撤回，完成提示仍由桌面端负责。
+    entry.completionRequested = true;
     const res = await nmhBrowserDownloadComplete({
       taskId: entry.taskId,
       sourcePath,
@@ -264,6 +285,14 @@ async function inspectAndSync(downloadId: number): Promise<void> {
   try {
     const items = await browser.downloads.search({ id: downloadId });
     const item = items[0];
+    // 归档开关也约束已建任务；关闭时只取消桌面镜像，不动浏览器文件/历史。
+    if (entry.ownership.requiresBlobDataArchive &&
+        (!(await getCachedSettings()).archiveBlobDataDownloads || entry.ownership.released)) {
+      entry.ownership.released = true;
+      await settleInterrupted(entry, "USER_CANCELED");
+      return;
+    }
+    if (entry.settling) return;
     if (!item) {
       await settleInterrupted(entry, "USER_CANCELED");
       return;
@@ -301,18 +330,25 @@ async function inspectAndSync(downloadId: number): Promise<void> {
 
 async function promoteToActive(
   input: BrowserHandoffStartInput,
+  ownership: HandoffOwnership,
   confirmedPath?: string,
 ): Promise<boolean> {
   if (activeHandoffs.has(input.downloadId) || startingHandoffs.has(input.downloadId)) {
     return true;
   }
-  startingHandoffs.add(input.downloadId);
+  startingHandoffs.set(input.downloadId, ownership);
 
   const confirmedName =
     (confirmedPath ? basenameFromBrowserPath(confirmedPath) : "") ||
     input.filename;
 
   try {
+    // 等待另存为期间可能已关闭归档。POST 等非本地 scheme 不受此开关影响。
+    if (ownership.requiresBlobDataArchive &&
+        (!(await getCachedSettings()).archiveBlobDataDownloads || ownership.released)) {
+      ownership.released = true;
+      return false;
+    }
     const startRes = await nmhBrowserDownloadStart({
       url: input.url,
       fileName: confirmedName,
@@ -337,6 +373,7 @@ async function promoteToActive(
     const entry: TrackedHandoff = {
       downloadId: input.downloadId,
       taskId,
+      ownership,
       lastDownloadedBytes: 0,
       lastTotalBytes:
         input.totalBytes && input.totalBytes > 0
@@ -344,6 +381,7 @@ async function promoteToActive(
           : 0,
       pollTimer: null,
       settling: false,
+      completionRequested: false,
     };
     activeHandoffs.set(input.downloadId, entry);
 
@@ -387,7 +425,7 @@ function ensureChangeListener(): void {
         nextState === "complete"
       ) {
         clearPending(delta.id);
-        void promoteToActive(pending.input, nextFilename);
+        void promoteToActive(pending.input, pending.ownership, nextFilename);
         return;
       }
       return;
@@ -425,7 +463,11 @@ export async function trackBrowserDownload(
       clearPending(input.downloadId);
     }, PENDING_CONFIRM_TIMEOUT_MS),
   );
-  pendingHandoffs.set(input.downloadId, { input, timeoutTimer });
+  const ownership: HandoffOwnership = {
+    requiresBlobDataArchive: isBrowserOnlyScheme(input.url),
+    released: false,
+  };
+  pendingHandoffs.set(input.downloadId, { input, ownership, timeoutTimer });
 
   try {
     const items = await browser.downloads.search({ id: input.downloadId });
@@ -437,7 +479,7 @@ export async function trackBrowserDownload(
     if (isBrowserDownloadReadyToStart(item)) {
       const popped = clearPending(input.downloadId);
       if (!popped) return true;
-      return await promoteToActive(popped.input, item.filename);
+      return await promoteToActive(popped.input, popped.ownership, item.filename);
     }
     // 浏览器正等待用户确认 Save As；留在 pendingHandoffs 等待 onChanged 唤醒。
     return true;

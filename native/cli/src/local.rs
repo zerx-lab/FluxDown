@@ -5,7 +5,7 @@
 //!
 //! 结构照 `native/engine/examples/headless_download.rs`：直接 `&mut Engine` 顺序调用，
 //! 不搭 actor（一次性进程仅单一调用方）。HLS/BT 走 [`NoopSelection`]（HLS 取最高码率、
-//! BT 下全部文件）；进度经 [`progress_reporter`] 排空并落 DB（不排空会因通道背压卡死）。
+//! BT 下全部文件）；进度由引擎事件循环排空并落 DB。
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,16 +14,44 @@ use std::sync::Arc;
 use fluxdown_cli::client::ClientError;
 use fluxdown_cli::exit::ExitCode;
 use fluxdown_engine::bt_config::BtConfig;
-use fluxdown_engine::db::{Db, DbError};
-use fluxdown_engine::download_manager::{NewTaskSpec, progress_reporter};
+use fluxdown_engine::db::Db;
+use fluxdown_engine::download_manager::NewTaskSpec;
+use fluxdown_engine::error::DbError;
 use fluxdown_engine::events::EventSink;
 use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+use fluxdown_engine::{Engine, EngineConfig, LoopOptions, NoopSelection, NoopSink};
 
 use crate::AddArgs;
 
+/// 暂停 `unfinished`（保留续传）并停机落盘；期间收到 `interrupt` 则不再等待，直接退出进程。
+async fn stop_engine(
+    engine: &mut Engine,
+    unfinished: &HashSet<String>,
+    interrupt: impl Future<Output = std::io::Result<()>>,
+) {
+    let stopping = async {
+        for id in unfinished {
+            engine.manager.pause_task(id).await;
+        }
+        engine.stop().await
+    };
+    tokio::select! {
+        biased;
+        report = stopping => {
+            for error in report.errors {
+                eprintln!("fluxdown: {error}");
+            }
+        }
+        Ok(()) = interrupt => {
+            eprintln!("fluxdown: interrupted; exiting without waiting for shutdown");
+            // 正常返回还要等运行时里卡住的阻塞任务。
+            std::process::exit(ExitCode::Unfinished.code());
+        }
+    }
+}
+
 /// 在本进程内嵌引擎完成 `add --local` 下载：收集 URL → 解析数据目录/落盘目录 →
-/// 构造 [`Engine`] → 排空进度通道 → 逐 URL `create_task` → 等待全部终态或 Ctrl-C →
+/// 构造 [`Engine`] → 启动事件循环 → 逐 URL `create_task` → 等待全部终态或 Ctrl-C → 停机落盘 →
 /// 按终态 DB 状态映射 aria2 退出码。返回的 [`ClientError`] 携带退出码，由 `run()` 打印。
 pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result<(), ClientError> {
     // `--pause` 建的是暂停任务，永远到不了终态；与「阻塞至完成」的
@@ -83,32 +111,18 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
     let mut engine = Engine::from_db(cfg, db, write_guard, sink.clone(), Arc::new(NoopSelection))
         .await
         .map_err(|e| ClientError::new(e.to_string(), ExitCode::Unknown))?;
-    // This one-shot host exits after the first finished attempt and has no
-    // task retry consumer. Do not schedule recovery that cannot run.
-    engine.manager.set_max_auto_retries(0);
-
-    // 排空进度通道：段协调器每 ~200ms 阻塞 send，通道满（容量 8192）会卡死下载。
-    // 接入 progress_reporter，并把 downloaded_bytes 落 DB。
-    if let Some(prx) = engine.manager.take_progress_rx() {
-        tokio::spawn(progress_reporter(
-            prx,
-            engine.db.clone(),
-            engine.activity_sink.clone(),
-        ));
-    }
-    let mut done_rx = engine
-        .manager
-        .take_done_rx()
-        .ok_or_else(|| ClientError::new("engine done channel unavailable", ExitCode::Unknown))?;
+    // 首次尝试结束即退出，不排程自动重试。`--queue` 的并发与限速来自队列记录。
+    engine.start(LoopOptions::ONE_SHOT).await;
 
     // 4) 逐 URL 建任务；仅成功者（create_task 返 Some）进入等待集合。
     let multi = urls.len() > 1;
     let mut created_ids: Vec<String> = Vec::with_capacity(urls.len());
+    let mut remaining: HashSet<String> = HashSet::with_capacity(urls.len());
     let mut first_err: Option<ClientError> = None;
     for url in &urls {
         let id = engine
             .manager
-            .create_task(NewTaskSpec {
+            .create_task_with_receipt(NewTaskSpec {
                 url: url.clone(),
                 save_dir: save_dir.clone(),
                 file_name: if multi {
@@ -130,7 +144,16 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
             })
             .await;
         match id {
-            Some(id) => created_ids.push(id),
+            Some((id, created)) => {
+                // 去重命中的旧任务多半停着，没人恢复它就永远等不到结束。
+                if !created {
+                    engine.manager.resume_task(&id).await;
+                }
+                if created || is_unfinished(&engine.db, &id).await? {
+                    remaining.insert(id.clone());
+                }
+                created_ids.push(id);
+            }
             None => {
                 eprintln!("fluxdown: failed to create task for {url}");
                 if first_err.is_none() {
@@ -159,20 +182,27 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
     }
 
     // 5) 等待全部终态或 Ctrl-C（无墙钟超时：跑到完成/中断，引擎内部超时处理卡顿）。
-    let mut remaining: HashSet<String> = created_ids.iter().cloned().collect();
+    // 整个循环共用一个监听：每轮新建会漏掉处理事件期间到达的信号。
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     while !remaining.is_empty() {
         tokio::select! {
-            maybe_done = done_rx.recv() => {
-                let Some(done) = maybe_done else { break };
-                engine.manager.on_task_done(&done).await; // 内部 drain_queue 推进排队任务
-                if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished) {
-                    remaining.remove(&done.task_id);
+            wake = engine.next() => {
+                let handled = engine.handle(wake).await;
+                if let Some(run) = handled.finished {
+                    remaining.remove(&run.task_id);
+                }
+                // 排队的任务轮到时可能直接失败或停下（如浏览器请求体已丢失），没有结束回执。
+                if handled.active {
+                    for id in remaining.clone() {
+                        if !is_unfinished(&engine.db, &id).await? {
+                            remaining.remove(&id);
+                        }
+                    }
                 }
             }
-            signal = tokio::signal::ctrl_c() => {
-                for id in &remaining {
-                    engine.manager.pause_task(id).await; // pause 保留续传语义（非 cancel）
-                }
+            signal = &mut interrupt => {
+                stop_engine(&mut engine, &remaining, tokio::signal::ctrl_c()).await;
                 if let Err(error) = engine.db.wal_checkpoint().await {
                     eprintln!("fluxdown: checkpoint after interruption failed: {error}");
                 }
@@ -184,6 +214,8 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
         }
     }
 
+    stop_engine(&mut engine, &remaining, interrupt).await;
+
     // 6) 按终态 DB 状态映射退出码；取首个非成功（若创建阶段已有错误则沿用）。
     for id in &created_ids {
         let task = engine
@@ -192,13 +224,18 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
             .await
             .map_err(|e| ClientError::new(e.to_string(), ExitCode::Unknown))?;
         if let Some(t) = task
-            && t.status == 4
+            && t.status != 3
             && first_err.is_none()
         {
-            first_err = Some(ClientError::new(
-                t.error_message.clone(),
-                classify_error(&t.error_message),
-            ));
+            first_err = Some(if t.status == 4 {
+                ClientError::new(t.error_message.clone(), classify_error(&t.error_message))
+            } else {
+                // 收尾状态没能写进数据库（如磁盘写满）：不能当成功退出。
+                ClientError::new(
+                    format!("download {id} ended without a saved result"),
+                    ExitCode::Unfinished,
+                )
+            });
         }
     }
     match first_err {
@@ -207,8 +244,16 @@ pub async fn run_add_local(args: AddArgs, json: bool, data_dir: &Path) -> Result
     }
 }
 
+/// 任务正在排队或下载，之后会有结束回执。
+async fn is_unfinished(db: &Db, id: &str) -> Result<bool, ClientError> {
+    let task = db
+        .load_task_by_id(id)
+        .await
+        .map_err(|e| ClientError::new(e.to_string(), ExitCode::Unknown))?;
+    Ok(task.is_some_and(|task| matches!(task.status, 0 | 1 | 5)))
+}
+
 /// Resolve the engine's default directory independently of the task's `-d` override.
-/// Untracked files may be reused from this root, not from arbitrary destinations.
 ///
 /// `db` 必须是已持有写入者租约的句柄，避免在别的引擎正在使用的库上执行 schema 初始化。
 async fn resolve_default_save_dir(
@@ -226,7 +271,7 @@ async fn resolve_default_save_dir(
     }
     match std::env::current_dir() {
         Ok(dir) => Ok(dir.to_string_lossy().into_owned()),
-        // An absolute destination can work without a default untracked-file reuse root.
+        // An absolute destination can work without a default directory.
         Err(_) if explicit_dir.is_some_and(|dir| Path::new(dir).is_absolute()) => Ok(String::new()),
         Err(e) => Err(ClientError::new(
             format!("cannot resolve current dir: {e}"),
@@ -271,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_add_uses_configured_reuse_root_with_custom_destination() {
+    async fn local_add_keeps_name_and_destination_when_identical_files_exist() {
         let root = TestDir(std::env::temp_dir().join(format!(
             "fluxdown-cli-reuse-{}-{}",
             std::process::id(),
@@ -289,45 +334,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let original = configured.join("original.bin");
-        std::fs::write(&original, b"abc").unwrap();
+        std::fs::write(configured.join("original.bin"), b"abc").unwrap();
         std::fs::write(destination.join("untracked-cached.bin"), b"abc").unwrap();
         std::fs::write(destination.join("untracked-fresh.bin"), b"a").unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                if socket.read_line(&mut line).await.unwrap() == 0 {
-                    continue;
-                }
-                let head = line.starts_with("HEAD ");
-                let body: &[u8] = if line.contains("/cached.bin ") {
-                    b"abc"
-                } else {
-                    b"a"
-                };
-                loop {
-                    line.clear();
-                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                if let Err(error) = socket.write_all(response.as_bytes()).await {
-                    eprintln!("CLI fixture response headers could not be sent: {error}");
-                    continue;
-                }
-                if !head && let Err(error) = socket.write_all(body).await {
-                    eprintln!("CLI fixture response body could not be sent: {error}");
-                }
-            }
-        });
+        let (address, server) = serve().await;
 
         for (file, digest) in [
             (
@@ -371,23 +382,134 @@ mod tests {
 
         let (db, _lease) = Db::open_exclusive(&data_dir).await.unwrap();
         let tasks = db.load_all_tasks().await.unwrap();
-        let reused = tasks
-            .iter()
-            .find(|task| task.url.ends_with("/cached.bin"))
+        for (name, bytes) in [("cached.bin", &b"abc"[..]), ("fresh.bin", b"a")] {
+            let task = tasks.iter().find(|task| task.url.ends_with(name)).unwrap();
+            assert!(!task.duplicate_download);
+            let path = Path::new(&task.save_dir).join(&task.file_name);
+            assert_eq!(path, destination.join(name));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    /// 开着「相同链接去重」时再次添加已暂停的任务：接着下完，而不是永远等待。
+    #[tokio::test]
+    async fn local_add_finishes_a_deduplicated_paused_task() {
+        let root = TestDir(std::env::temp_dir().join(format!(
+            "fluxdown-cli-dedup-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let (address, server) = serve().await;
+        let url = format!("http://{address}/fresh.bin");
+        let save_dir = root.0.to_str().unwrap();
+        {
+            let (db, _lease) = Db::open_exclusive(&root.0).await.unwrap();
+            db.set_config("dedup_same_url", "true").await.unwrap();
+            db.insert_task("old", &url, "fresh.bin", save_dir, 1, 0, "", "", "", 0)
+                .await
+                .unwrap();
+            db.update_task_status("old", 2, "").await.unwrap();
+        }
+        let cli =
+            Cli::try_parse_from(["fluxdown", "add", "--local", "-d", save_dir, &url]).unwrap();
+        let Command::Add(args) = cli.command else {
+            unreachable!();
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_add_local(*args, false, &root.0),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        let (db, _lease) = Db::open_exclusive(&root.0).await.unwrap();
+        let tasks = db.load_all_tasks().await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!((tasks[0].task_id.as_str(), tasks[0].status), ("old", 3));
+    }
+
+    /// 去重命中的任务先排队、轮到时直接失败（只能由浏览器发起）：没有结束回执也要退出并报错。
+    #[tokio::test]
+    async fn local_add_reports_a_queued_duplicate_that_cannot_start() {
+        let root = TestDir(std::env::temp_dir().join(format!(
+            "fluxdown-cli-queued-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        let (address, server) = serve().await;
+        let fresh = format!("http://{address}/fresh.bin");
+        let blob = "blob:https://example.com/1f0c";
+        let save_dir = root.0.to_str().unwrap();
+        let main = fluxdown_engine::model::MAIN_QUEUE_ID;
+        {
+            let (db, _lease) = Db::open_exclusive(&root.0).await.unwrap();
+            db.set_config("dedup_same_url", "true").await.unwrap();
+            db.seed_builtin_queues().await.unwrap();
+            db.update_queue(main, "main", 0, 0, 1, "", 0, "")
+                .await
+                .unwrap();
+            db.insert_task("old", blob, "old.bin", save_dir, 1, 0, "", main, "", 0)
+                .await
+                .unwrap();
+            db.update_task_status("old", 2, "").await.unwrap();
+        }
+        let cli = Cli::try_parse_from(["fluxdown", "add", "--local", "-d", save_dir, &fresh, blob])
             .unwrap();
-        assert!(reused.duplicate_download);
-        assert_eq!(
-            Path::new(&reused.save_dir).join(&reused.file_name),
-            original
-        );
-        assert!(!destination.join("cached.bin").exists());
-        let fresh = tasks
-            .iter()
-            .find(|task| task.url.ends_with("/fresh.bin"))
-            .unwrap();
-        assert!(!fresh.duplicate_download);
-        let path = Path::new(&fresh.save_dir).join(&fresh.file_name);
-        assert_eq!(path, destination.join("fresh.bin"));
-        assert_eq!(std::fs::read(path).unwrap(), b"a");
+        let Command::Add(args) = cli.command else {
+            unreachable!();
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_add_local(*args, false, &root.0),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        server.abort();
+        let (db, _lease) = Db::open_exclusive(&root.0).await.unwrap();
+        let old = db.load_task_by_id("old").await.unwrap().unwrap();
+        assert_eq!(old.status, 4);
+    }
+
+    /// `/cached.bin` 返回 `abc`，其余路径返回 `a`。
+    async fn serve() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                if socket.read_line(&mut line).await.unwrap() == 0 {
+                    continue;
+                }
+                let head = line.starts_with("HEAD ");
+                let body: &[u8] = if line.contains("/cached.bin ") {
+                    b"abc"
+                } else {
+                    b"a"
+                };
+                loop {
+                    line.clear();
+                    if socket.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if let Err(error) = socket.write_all(response.as_bytes()).await {
+                    eprintln!("CLI fixture response headers could not be sent: {error}");
+                    continue;
+                }
+                if !head && let Err(error) = socket.write_all(body).await {
+                    eprintln!("CLI fixture response body could not be sent: {error}");
+                }
+            }
+        });
+        (address, server)
     }
 }

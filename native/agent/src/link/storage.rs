@@ -185,6 +185,7 @@ pub fn device_info(record: &PeerRecord, online: bool) -> LinkDeviceInfo {
         path_style: record.path_style.as_deref().and_then(path_style_from_text),
         custom_name: record.custom_name.clone().filter(|name| !name.is_empty()),
         app_version: record.app_version.clone(),
+        address: record.direct_address().map(str::to_owned),
         cloud_device_id: record.cloud_device_id.clone(),
         revoked: record.revoked,
         grants_control: record.grants_control,

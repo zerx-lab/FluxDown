@@ -14,20 +14,38 @@
 //! （`packages/plugin-sdk/src/manifest.ts::validatePackage`）做准入，市场收录的包必须能在客户端
 //! 安装：改字段、权限、事件、设置矩阵或安装限制时同步 SDK 并发版，索引仓自动同步。
 
-use std::collections::{BTreeMap, HashSet};
+use crate::model::ContributesDecl;
+use crate::model::DesktopEntryDecl;
+use crate::model::PageScriptDecl;
+use crate::model::PageScriptRunAt;
+use crate::model::PageScriptWorld;
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+#[cfg(feature = "plugins")]
+use crate::model::PluginRisk;
+use crate::model::SettingField;
+use crate::model::SettingType;
+use crate::model::SettingWidget;
+use crate::model::ViewDecl;
+use crate::model::ViewLocation;
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
 use super::runtime::PluginError;
-
-/// 设置项数据类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SettingType {
-    String,
-    Number,
-    Boolean,
-}
 
 impl SettingType {
     fn as_str(self) -> &'static str {
@@ -37,19 +55,6 @@ impl SettingType {
             SettingType::Boolean => "boolean",
         }
     }
-}
-
-/// 设置项 UI 控件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SettingWidget {
-    Text,
-    Password,
-    Textarea,
-    Select,
-    Toggle,
-    Number,
-    Folder,
 }
 
 impl SettingWidget {
@@ -64,82 +69,6 @@ impl SettingWidget {
             SettingWidget::Folder => "folder",
         }
     }
-}
-
-/// select 控件的选项。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettingOption {
-    pub value: String,
-    pub label: String,
-}
-
-/// Optional display-text overrides for one client locale; setting values never change.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SettingLocalization {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub helper_label: Option<String>,
-    /// Existing option value → translated label.
-    #[serde(default)]
-    pub options: BTreeMap<String, String>,
-}
-
-/// 声明式设置项。engine 侧唯一校验语义源。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SettingField {
-    pub key: String,
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(rename = "type")]
-    pub ty: SettingType,
-    /// 缺省按 type 推导（string→text、number→number、boolean→toggle）。
-    #[serde(default)]
-    pub widget: Option<SettingWidget>,
-    #[serde(default)]
-    pub options: Vec<SettingOption>,
-    /// 默认值（跨端一律字符串序列化）。
-    #[serde(default)]
-    pub default: Option<String>,
-    #[serde(default)]
-    pub required: bool,
-    /// 仅 number 有效，闭区间下界。
-    #[serde(default)]
-    pub min: Option<f64>,
-    /// 仅 number 有效，闭区间上界。
-    #[serde(default)]
-    pub max: Option<f64>,
-    /// 仅 string 有效，JS RegExp 语法（见模块文档）。
-    #[serde(default)]
-    pub pattern: Option<String>,
-    /// 可选「辅助脚本」：非空时宿主在该字段旁渲染一个复制按钮，把脚本原文
-    /// 复制到剪贴板，供用户粘贴到浏览器开发者工具 Console 执行（典型用途：
-    /// 在目标站点上提取 document.cookie 填入 cookie 设置）。宿主绝不执行该
-    /// 脚本，仅复制文本。仅 string 类型字段有效。
-    #[serde(default)]
-    pub helper_script: Option<String>,
-    /// 辅助脚本按钮文案（空则宿主用默认文案「复制获取脚本」）。
-    #[serde(default)]
-    pub helper_label: Option<String>,
-    /// 是否随云同步上云。缺省（未写）按凭据启发式推导：带 `helper_script`，或 key / 标题里有
-    /// 凭据类**整词**（cookie / token / secret / passkey / apikey / auth / session / password 等，
-    /// 按驼峰 / 下划线 / 空格拆词比较，`author` 这类只是前缀相同的词不算）或中文凭据词的字段不同步，
-    /// 其余同步；作者可显式写 `true` / `false` 覆盖启发式。`password` / `folder` 控件无论此字段
-    /// 如何都不同步，见 [`SettingField::is_synced`]。
-    #[serde(
-        default,
-        deserialize_with = "deserialize_explicit_sync",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub sync: Option<bool>,
-    /// Client-local display text; absent translations fall back to the original text.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub localizations: BTreeMap<String, SettingLocalization>,
 }
 
 /// key / 标题里出现即视为凭据的整词（小写；比较时也接受复数 `-s`，相邻两词拼接后同样参与比较，
@@ -209,14 +138,6 @@ fn mentions_credential(text: &str) -> bool {
         || words
             .windows(2)
             .any(|pair| is_credential_word(&format!("{}{}", pair[0], pair[1])))
-}
-
-/// 写出的 `sync` 必须是布尔：显式 `null` 不等于「缺省」，与 SDK 校验一致地拒绝。
-fn deserialize_explicit_sync<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    bool::deserialize(deserializer).map(Some)
 }
 
 impl SettingField {
@@ -368,18 +289,6 @@ pub struct MainDecl {
     pub image_hosts: Vec<String>,
 }
 
-/// 视图放置位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ViewLocation {
-    Activity,
-    Settings,
-    TaskDetail,
-    Window,
-    /// 登录弹窗承载的视图（至多 1 个，要求声明 `auth`）。
-    Auth,
-}
-
 impl ViewLocation {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -392,70 +301,11 @@ impl ViewLocation {
     }
 }
 
-/// 视图的桌面增强实现。`entry` 是由 GPUI Shell 在桌面进程内执行的 ESM 脚本
-/// （`import` 自 "gpui-kit"/"gpui-base"/"gpui-component"），引擎只校验路径与存在性，
-/// 从不编译或执行它；daemon 亦不执行。需要 `desktop` 权限。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DesktopEntryDecl {
-    pub entry: String,
-    /// 脚本允许访问的网络主机（小写 DNS 主机名或 IP 字面量）。
-    #[serde(default)]
-    pub network_hosts: Vec<String>,
-    /// 初始窗口宽度（仅 `location == window`）。
-    #[serde(default)]
-    pub width: Option<f32>,
-    /// 初始窗口高度（仅 `location == window`）。
-    #[serde(default)]
-    pub height: Option<f32>,
-}
-
-/// 视图贡献。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ViewDecl {
-    pub id: String,
-    pub title: String,
-    pub location: ViewLocation,
-    #[serde(default)]
-    pub desktop: Option<DesktopEntryDecl>,
-    /// 声明了 `desktop` 的 view 是否同时由 `main` 提供可移植实现（Web / 移动端可用）。
-    /// 仅允许与 `desktop` 同时出现；未声明 `desktop` 的 view 恒为可移植。
-    #[serde(default)]
-    pub portable: bool,
-    /// 视图图标：包内相对路径的 `.svg` 文件（单色，按宿主主题着色）。加载期读入并随
-    /// 插件 DTO 内联下发；未声明时宿主用默认图标。
-    #[serde(default)]
-    pub icon: Option<String>,
-}
-
 impl ViewDecl {
     /// 是否有可移植实现（daemon 经 `main` 渲染）：无 `desktop`，或显式 `portable: true`。
     pub fn is_portable(&self) -> bool {
         self.desktop.is_none() || self.portable
     }
-}
-
-/// 命令贡献。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CommandDecl {
-    pub id: String,
-    pub title: String,
-    #[serde(default)]
-    pub palette: bool,
-    #[serde(default)]
-    pub task_menu: bool,
-}
-
-/// 页面脚本运行时机（对应浏览器 `userScripts` 的 `runAt`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PageScriptRunAt {
-    DocumentStart,
-    DocumentEnd,
-    #[default]
-    DocumentIdle,
 }
 
 impl PageScriptRunAt {
@@ -468,15 +318,6 @@ impl PageScriptRunAt {
     }
 }
 
-/// 页面脚本运行世界：`isolated` 有 `fluxdown` 桥，`main` 为页面 world（无桥）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PageScriptWorld {
-    #[default]
-    Isolated,
-    Main,
-}
-
 impl PageScriptWorld {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -484,64 +325,6 @@ impl PageScriptWorld {
             PageScriptWorld::Main => "main",
         }
     }
-}
-
-/// 页面脚本贡献：由浏览器扩展经 `userScripts` API 注册到匹配网页。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PageScriptDecl {
-    pub id: String,
-    pub title: String,
-    pub matches: Vec<String>,
-    #[serde(default)]
-    pub exclude_matches: Vec<String>,
-    pub js: Vec<String>,
-    #[serde(default)]
-    pub run_at: PageScriptRunAt,
-    #[serde(default)]
-    pub world: PageScriptWorld,
-    #[serde(default)]
-    pub all_frames: bool,
-}
-
-/// Signed archive classification rules; requires the existing `archive` permission.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ArchiveRulesDecl {
-    pub entry: String,
-    pub public_key: String,
-    #[serde(default)]
-    pub update_url: Option<String>,
-}
-
-/// Contributions. Empty arrays are equivalent to absent declarations.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContributesDecl {
-    #[serde(default)]
-    pub views: Vec<ViewDecl>,
-    #[serde(default)]
-    pub commands: Vec<CommandDecl>,
-    /// 浏览器扩展嗅探规则包（相对路径，`.json`），需 `browserRules` 权限。
-    #[serde(default)]
-    pub sniff_rules: Option<String>,
-    /// 浏览器页面脚本（0..=16 条），需 `pageScripts` 权限。
-    #[serde(default)]
-    pub page_scripts: Vec<PageScriptDecl>,
-    /// 归档脚本（相对路径，`.js`），需 `archive` 权限。
-    #[serde(default)]
-    pub archive: Option<String>,
-    /// Independently updateable, publisher-signed archive classification rules.
-    #[serde(default)]
-    pub archive_rules: Option<ArchiveRulesDecl>,
-}
-
-/// 插件风险等级（由权限推导）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginRisk {
-    Standard,
-    Elevated,
-    Full,
 }
 
 impl PluginRisk {
@@ -745,7 +528,7 @@ impl PluginManifest {
                     s.provider_id
                 )));
             }
-            if s.provider_id == crate::rss::RSS_PROVIDER_ID {
+            if s.provider_id == crate::model::RSS_PROVIDER_ID {
                 return Err(PluginError::ManifestInvalid(format!(
                     "subscription providerId '{}' 为内置 provider 保留字",
                     s.provider_id
@@ -832,10 +615,10 @@ impl PluginManifest {
             }
             let mut seen_stages: HashSet<&str> = HashSet::new();
             for s in &i.stages {
-                if !crate::intercept::STAGE_NAMES.contains(&s.as_str()) {
+                if !crate::intercept_port::STAGE_NAMES.contains(&s.as_str()) {
                     return Err(PluginError::ManifestInvalid(format!(
                         "未知拦截阶段 '{s}'，合法：{:?}",
-                        crate::intercept::STAGE_NAMES
+                        crate::intercept_port::STAGE_NAMES
                     )));
                 }
                 if !seen_stages.insert(s.as_str()) {
@@ -2093,7 +1876,7 @@ mod tests {
             m.settings
                 .iter()
                 .find(|field| field.key == key)
-                .map(super::SettingField::is_synced)
+                .map(crate::model::SettingField::is_synced)
         };
         for key in [
             "cookiesYoutube",
@@ -2145,7 +1928,8 @@ mod tests {
 
     #[test]
     fn page_script_concat_limits() {
-        use super::{PageScriptDecl, PageScriptRunAt, PageScriptWorld, concat_page_script};
+        use super::concat_page_script;
+        use crate::model::{PageScriptDecl, PageScriptRunAt, PageScriptWorld};
         let script = |js: &[&str]| PageScriptDecl {
             id: "s".into(),
             title: "T".into(),

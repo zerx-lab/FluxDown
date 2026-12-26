@@ -1,5 +1,5 @@
-//! 外观：语言、明暗模式、主题（内置 + 已导入，含导入 / 导出 / 删除）、强调色、界面缩放、字体与字体大小，
-//! 以及主窗口背景（透明度、系统模糊、背景图片，见 [`super::backdrop`]）。
+//! 外观：明暗模式、主题（内置 + 已导入，含导入 / 导出 / 删除）、主题色、界面缩放与字体；
+//! 界面布局、图标、窗口背景各为一个子页（[`super::layout`] / [`super::backdrop`]）。
 //!
 //! 控件只写偏好（走 `agent.preferences.patch`），不直接改主题 / 语言：app 观察设置存储的偏好
 //! 视图（含未回执的本地编辑），经 `fluxdown_ui_theme::apply_appearance_preferences` 与语言切换
@@ -9,15 +9,16 @@ use fluxdown_ui_components::toast;
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{
     AccentScheme, AppearancePreferences, BuiltinThemeId, COLOR_SCHEME_KEY, CUSTOM_COLOR_KEY,
-    ColorTokens, DARK_THEME_KEY, ExportMode, ExtendedTokens, FONT_SIZE_KEY, FONT_SIZE_RANGE,
-    FONT_SIZES, FONT_WEIGHT_KEY, LIGHT_THEME_KEY, THEME_MODE_KEY, ThemeMode, ThemePreference,
-    ThemeSelection, UI_SCALE_KEY, UI_SCALE_PERCENTS, active_theme, argb_color, color_argb,
-    foreground_for, normalize_ui_scale_percent,
+    ColorTokens, DARK_THEME_KEY, ExportMode, FONT_SIZE_KEY, FONT_SIZE_RANGE, FONT_SIZES,
+    FONT_WEIGHT_KEY, LIGHT_THEME_KEY, THEME_MODE_KEY, ThemeMode, ThemePreference, ThemeSelection,
+    UI_SCALE_KEY, UI_SCALE_PERCENTS, active_theme, argb_color, color_argb, foreground_for,
+    normalize_ui_scale_percent,
 };
 use gpui::{
-    Anchor, App, AppContext as _, Entity, Hsla, InteractiveElement as _, IntoElement as _,
-    ParentElement, PathPromptOptions, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, AppContext as _, Entity, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement, PathPromptOptions, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     Disableable as _, Icon, WindowExt as _,
@@ -30,14 +31,20 @@ use gpui_component::{
 };
 
 use super::{SectionContext, cloud_theme_dialog, cloud_theme_share};
+use crate::ActivityBarToggle;
 use crate::push_view::WindowAction;
 use crate::store::SettingsStore;
 use crate::theme_library::{
     self, ImportError, ParsedImport, delete_theme, diagnostic_counts, export_document,
     export_file_name, parse_import, store_import,
 };
-use crate::ui::{Control, SettingsPage, SettingsSection, meta_text, row_button};
-use fluxdown_ui_components::{ButtonVariant, ControlExt as _, FluxIcon, tooltip_view};
+use crate::ui::{
+    Control, NavGroup, SettingsPage, SettingsRow, SettingsSection, choice_card, choice_mark,
+    meta_text, row_button,
+};
+use fluxdown_ui_components::{
+    ButtonVariant, ControlExt as _, FluxIcon, color_transition, dropdown_trigger, tooltip_view,
+};
 
 pub(crate) const LOCALE_KEY: &str = "general.locale";
 
@@ -57,63 +64,70 @@ const THEME_PREVIEW_SIDEBAR_WIDTH: f32 = 28.;
 const THEME_PREVIEW_BAR_HEIGHT: f32 = 3.;
 const COLOR_DOT_SIZE: f32 = 28.;
 
-pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
-    SettingsPage::new(
-        "appearance",
-        ctx.t("settingsCatAppearance"),
-        ctx.t("settingsCatAppearanceDesc"),
-        FluxIcon::Palette,
-    )
-    .sections([
-        SettingsSection::new().row(ctx.item("language", Some("languageDesc"), language_field(ctx))),
-        SettingsSection::new()
-            .title(ctx.t("settingsGroupTheme"))
-            .row(ctx.item("themeMode", Some("themeModeDesc"), theme_mode_field(ctx)))
-            .row(
-                ctx.item(
-                    "themeSelection",
-                    Some("themeSelectionDesc"),
-                    theme_cards_field(ctx),
+const PAGE: &str = "appearance";
+const LAYOUT_TAB: &str = "layout";
+const ICONS_TAB: &str = "icons";
+const BACKDROP_TAB: &str = "backdrop";
+
+pub(crate) fn page(
+    ctx: &SectionContext,
+    activity_bar: &[ActivityBarToggle],
+    cx: &mut App,
+) -> SettingsPage {
+    let custom_color = active_theme(cx).appearance().color_scheme == AccentScheme::Custom;
+    let custom_label = ctx.t("colorCustom");
+    let icons = SharedString::from(format!(
+        "{} · {}",
+        super::app_icon::current_label(ctx, cx),
+        super::icon_pack::current_label(ctx, cx),
+    ));
+    ctx.page(PAGE, NavGroup::App, "Appearance", FluxIcon::Palette)
+        .sections([
+            ctx.section("Theme")
+                .row(ctx.setting("ThemeMode", theme_mode_field(ctx)))
+                .row(
+                    ctx.setting("ThemeSelection", theme_cards_field(ctx))
+                        .vertical(),
                 )
-                .vertical(),
-            )
-            .row(
-                ctx.item(
-                    "themeColor",
-                    Some("themeColorDesc"),
-                    color_scheme_field(ctx),
-                )
-                .vertical(),
-            )
-            .row(super::icon_pack::item(ctx)),
-        SettingsSection::new()
-            .title(ctx.t("settingsGroupInterface"))
-            .row(ctx.item(
-                "fileSizeUnits",
-                Some("fileSizeUnitsDesc"),
-                ctx.pref_dropdown(
-                    fluxdown_ui_components::size_units::PREF_KEY,
-                    "legacy",
-                    vec![
-                        ("legacy".into(), ctx.t("fileSizeUnitsLegacy")),
-                        ("iec".into(), ctx.t("fileSizeUnitsIec")),
-                    ],
+                .row(ctx.setting("ThemeColor", color_scheme_field(ctx)).kids(
+                    custom_color,
+                    ctx.needs_value("ThemeColor", &custom_label),
+                    [SettingsRow::new(
+                        custom_label.clone(),
+                        custom_color_field(ctx),
+                    )],
+                ))
+                .row(
+                    ctx.setting("ThemeMore", theme_actions_field(ctx))
+                        .keywords([ctx.t("themeBuilder")]),
                 ),
-            ))
-            .row(ctx.item("uiScale", Some("uiScaleDesc"), ui_scale_field(ctx)))
-            .row(ctx.item(
-                "fontFamily",
-                Some("fontFamilyDesktopHint"),
-                super::font_family::field(ctx),
-            ))
-            .row(ctx.item("fontWeight", Some("fontWeightDesc"), font_weight_field(ctx)))
-            .row(ctx.item("fontSize", Some("fontSizeDesc"), font_size_field(ctx)))
-            .row(super::app_icon::item(ctx)),
-        super::backdrop::section(ctx, cx),
-    ])
+            ctx.section("Text")
+                .row(ctx.setting("UiScale", ui_scale_field(ctx)))
+                .row(ctx.setting("FontFamily", super::font_family::field(ctx)))
+                .row(ctx.setting("FontSize", font_size_field(ctx)))
+                .row(ctx.setting("FontWeight", font_weight_field(ctx))),
+            SettingsSection::new()
+                .row(ctx.subpage(PAGE, LAYOUT_TAB, "Layout", ""))
+                .row(ctx.subpage(PAGE, ICONS_TAB, "Icons", icons))
+                .row(ctx.subpage(
+                    PAGE,
+                    BACKDROP_TAB,
+                    "Backdrop",
+                    super::backdrop::summary(ctx, cx),
+                )),
+        ])
+        .tab(super::layout::tab(ctx, LAYOUT_TAB, activity_bar))
+        .tab(
+            ctx.subtab(ICONS_TAB, "Icons").section(
+                SettingsSection::new()
+                    .row(super::app_icon::item(ctx))
+                    .row(super::icon_pack::item(ctx)),
+            ),
+        )
+        .tab(super::backdrop::tab(ctx, BACKDROP_TAB, cx))
 }
 
-fn language_field(ctx: &SectionContext) -> Control {
+pub(super) fn language_field(ctx: &SectionContext) -> Control {
     let mut options = vec![(SharedString::from("system"), ctx.t("languageSystem"))];
     options.extend(ctx.translator.available_locales().iter().map(|locale| {
         (
@@ -146,7 +160,7 @@ fn theme_mode_field(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     ctx.synced(
         THEME_MODE_KEY,
-        Control::dropdown(
+        Control::segmented(
             options,
             move |cx: &App| SharedString::from(active_theme(cx).preference().wire_name()),
             move |value: SharedString, cx: &mut App| {
@@ -173,7 +187,7 @@ pub fn theme_preference(value: &str) -> ThemePreference {
 
 /// 只展示可放进当前明暗槽位的卡片——同外观的内置预设，
 /// 以及按 [`theme_library::theme_available_in`] 判定可用的已导入主题（当前选中的导入主题
-/// 即使不匹配也显示，便于切走或删除）。卡片下方为导入 / 导出 / 更多主题操作。
+/// 即使不匹配也显示，便于切走或删除）。
 fn theme_cards_field(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     let translator = ctx.translator.clone();
@@ -187,12 +201,11 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
         .map(|id| (id, ctx.t(id.label_key())))
         .collect();
     Control::custom(
-        move |disabled: bool, _key: &SharedString, _window: &mut Window, cx: &mut App| {
+        move |disabled: bool, _key: &SharedString, window: &mut Window, cx: &mut App| {
             let state = active_theme(cx);
             let mode = state.mode();
             let selected = state.appearance().theme(mode).clone();
             let tokens = state.tokens().clone();
-            let extended = state.extended().clone();
             let card_width = state.text_extent(THEME_CARD_WIDTH);
             let group_label = if mode.is_dark() {
                 dark_label.clone()
@@ -200,7 +213,8 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                 light_label.clone()
             };
 
-            let builtin_cards = BuiltinThemeId::presets_for(mode).map(|id| {
+            let mut cards = Vec::new();
+            for id in BuiltinThemeId::presets_for(mode) {
                 let label = labels
                     .iter()
                     .find(|(candidate, _)| *candidate == id)
@@ -209,7 +223,7 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                         |(_, label)| label.clone(),
                     );
                 let store = store.clone();
-                theme_card(
+                cards.push(theme_card(
                     ThemeCard {
                         element_id: SharedString::from(format!("theme-card-{}", id.wire_name())),
                         label,
@@ -217,18 +231,15 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                         selected: selected == ThemeSelection::Builtin(id),
                     },
                     disabled,
-                    &tokens,
-                    &extended,
                     card_width,
                     move |cx| select_theme(ThemeSelection::Builtin(id), &store, cx),
                     CardActions::default(),
-                )
-                .into_any_element()
-            });
-            let custom_cards = theme_library::imported_themes(cx)
-                .into_iter()
-                .filter(|theme| theme.available_in(mode) || selected.custom_id() == Some(&theme.id))
-                .map(|theme| {
+                    window,
+                    cx,
+                ));
+            }
+            for theme in theme_library::imported_themes(cx) {
+                if theme.available_in(mode) || selected.custom_id() == Some(&theme.id) {
                     let selection = ThemeSelection::Custom(theme.id.clone());
                     let select_store = store.clone();
                     let delete_store = store.clone();
@@ -239,7 +250,7 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                     let share_name = theme.name.clone();
                     let share_translator = translator.clone();
                     let share_open_account = open_account.clone();
-                    theme_card(
+                    let card = theme_card(
                         ThemeCard {
                             element_id: SharedString::from(format!(
                                 "theme-card-custom-{}",
@@ -250,8 +261,6 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                             selected: selected == selection,
                         },
                         disabled,
-                        &tokens,
-                        &extended,
                         card_width,
                         move |cx| select_theme(selection.clone(), &select_store, cx),
                         CardActions {
@@ -282,28 +291,18 @@ fn theme_cards_field(ctx: &SectionContext) -> Control {
                                 }),
                             }),
                         },
-                    )
-                    .into_any_element()
-                });
+                        window,
+                        cx,
+                    );
+                    cards.push(card);
+                }
+            }
 
             v_flex()
                 .w_full()
                 .gap(tokens.spacing.xs)
                 .child(meta_text(cx).child(group_label))
-                .child(
-                    h_flex()
-                        .gap(tokens.spacing.sm)
-                        .flex_wrap()
-                        .children(builtin_cards)
-                        .children(custom_cards),
-                )
-                .child(theme_actions(
-                    &store,
-                    &translator,
-                    open_account.clone(),
-                    disabled,
-                    cx,
-                ))
+                .child(h_flex().gap(tokens.spacing.sm).flex_wrap().children(cards))
                 .into_any_element()
         },
     )
@@ -383,21 +382,24 @@ struct CardActions {
 fn theme_card(
     card: ThemeCard,
     disabled: bool,
-    tokens: &fluxdown_ui_theme::SemanticThemeTokens,
-    extended: &ExtendedTokens,
     width: gpui::Pixels,
     on_select: impl Fn(&mut App) + 'static,
     actions: CardActions,
-) -> impl gpui::IntoElement {
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let ThemeCard {
         element_id,
         label,
         preview,
         selected,
     } = card;
+    let mark = choice_mark(&element_id, selected, window, cx);
+    let frame = choice_card(element_id.clone(), selected, disabled, width, window, cx);
+    let theme = active_theme(cx);
+    let tokens = theme.tokens();
     let colors = tokens.colors;
-    let row_hover = extended.colors.row_hover;
-    let check_size = extended.icon.sm;
+    let check_size = theme.extended().icon.sm;
     let preview_element = theme_preview(preview, tokens, px(THEME_PREVIEW_HEIGHT));
     let action_button = |suffix: &str, icon: FluxIcon, hover: Hsla, action: CardAction| {
         let CardAction { label, on_click } = action;
@@ -423,24 +425,9 @@ fn theme_card(
         .filter(|_| !disabled)
         .map(|delete| action_button("delete", FluxIcon::X, colors.destructive, delete));
 
-    div()
-        .id(element_id)
-        .w(width)
-        .p(tokens.spacing.sm)
-        .rounded(tokens.radius.lg)
-        .border_1()
-        .border_color(if selected {
-            colors.primary
-        } else {
-            colors.border
-        })
-        .bg(gpui::transparent_black())
+    frame
         .when(!disabled, |this| {
-            this.cursor_pointer()
-                .when(!selected, |this| {
-                    this.hover(move |style| style.bg(row_hover))
-                })
-                .on_click(move |_, _, cx| on_select(cx))
+            this.on_click(move |_, _, cx| on_select(cx))
         })
         .child(preview_element)
         .child(
@@ -458,17 +445,12 @@ fn theme_card(
                         .flex_shrink_0()
                         .gap(tokens.spacing.xxs)
                         .items_center()
-                        .when(selected, |this| {
-                            this.child(
-                                Icon::new(FluxIcon::Check)
-                                    .size(check_size)
-                                    .text_color(colors.primary),
-                            )
-                        })
+                        .child(mark)
                         .children(share_button)
                         .children(delete_button),
                 ),
         )
+        .into_any_element()
 }
 
 /// 主题的迷你界面预览（侧栏 + 内容区色条），按 `preview` 的配色绘制；宽度占满父元素。
@@ -526,14 +508,23 @@ pub(super) fn theme_preview(
 
 // ───────────────────────── 导入 / 导出 / 云端主题 ─────────────────────────
 
-/// 「导入」「导出 ▾（仅差异 / 完整主题）」「云端主题」「制作主题」（官网主题编辑器）。
+fn theme_actions_field(ctx: &SectionContext) -> Control {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
+    let open_account = ctx.open_account.clone();
+    Control::custom(move |disabled, _, _, cx| {
+        theme_actions(&store, &translator, open_account.clone(), disabled, cx)
+    })
+}
+
+/// 「制作主题」（官网主题编辑器）「主题市场」「导入」「导出 ▾（仅差异 / 完整主题）」。
 fn theme_actions(
     store: &Entity<SettingsStore>,
     translator: &Translator,
     open_account: Option<WindowAction>,
     disabled: bool,
     cx: &App,
-) -> impl gpui::IntoElement {
+) -> gpui::Div {
     let tokens = active_theme(cx).tokens();
     let import_store = store.clone();
     let import_translator = translator.clone();
@@ -549,46 +540,23 @@ fn theme_actions(
         )
     });
     h_flex()
-        .mt(tokens.spacing.xs)
         .gap(tokens.spacing.sm)
         .flex_wrap()
-        .child(
+        .justify_end()
+        .child({
+            let url = theme_builder_url(translator.locale());
             row_button(
-                "appearance-theme-import",
-                translator.text("themeImport").to_owned(),
-                ButtonVariant::Secondary,
+                "appearance-theme-builder",
+                translator.text("themeBuilder").to_owned(),
+                ButtonVariant::Link,
                 cx,
             )
-            .disabled(disabled)
-            .on_click(move |_, window, cx| {
-                import_themes(import_store.clone(), import_translator.clone(), window, cx)
-            }),
-        )
-        .child(
-            Button::new("appearance-theme-export")
-                .outline()
-                .control(cx)
-                .label(translator.text("themeExport").to_owned())
-                .dropdown_caret(true)
-                .disabled(disabled)
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                    export_items
-                        .iter()
-                        .fold(menu, |menu, (mode, label, translator)| {
-                            let mode = *mode;
-                            let translator = translator.clone();
-                            menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                move |_, window, cx| {
-                                    export_theme(mode, translator.clone(), window, cx)
-                                },
-                            ))
-                        })
-                }),
-        )
+            .on_click(move |_, _, cx| cx.open_url(&url))
+        })
         .child(
             row_button(
                 "appearance-theme-cloud",
-                translator.text("themeMore").to_owned(),
+                translator.text("setThemeMarket").to_owned(),
                 ButtonVariant::Secondary,
                 cx,
             )
@@ -607,16 +575,37 @@ fn theme_actions(
                 }
             }),
         )
-        .child({
-            let url = theme_builder_url(translator.locale());
+        .child(
             row_button(
-                "appearance-theme-builder",
-                translator.text("themeBuilder").to_owned(),
-                ButtonVariant::Link,
+                "appearance-theme-import",
+                translator.text("themeImport").to_owned(),
+                ButtonVariant::Secondary,
                 cx,
             )
-            .on_click(move |_, _, cx| cx.open_url(&url))
-        })
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                import_themes(import_store.clone(), import_translator.clone(), window, cx)
+            }),
+        )
+        .child(
+            dropdown_trigger(
+                Button::new("appearance-theme-export").outline().control(cx),
+                translator.text("themeExport").to_owned(),
+                cx,
+            )
+            .disabled(disabled)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                export_items
+                    .iter()
+                    .fold(menu, |menu, (mode, label, translator)| {
+                        let mode = *mode;
+                        let translator = translator.clone();
+                        menu.item(PopupMenuItem::new(label.clone()).on_click(
+                            move |_, window, cx| export_theme(mode, translator.clone(), window, cx),
+                        ))
+                    })
+            }),
+        )
 }
 
 /// 选择一个或多个主题文件（本格式 / v1 / Flutter FluxThemeJson），逐个解析后把原文原样写入
@@ -779,62 +768,57 @@ struct CustomColorSlot {
     _subscription: Subscription,
 }
 
-/// 4 个预设色点 + 自定义；选中自定义时展开取色器。
+/// 4 个预设色点 + 自定义。
 fn color_scheme_field(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     let labels: Vec<(AccentScheme, SharedString)> = AccentScheme::ALL
         .into_iter()
         .map(|scheme| (scheme, ctx.t(scheme.label_key())))
         .collect();
-    let custom_label = ctx.t("colorCustom");
     Control::custom(
         move |disabled: bool, _key: &SharedString, window: &mut Window, cx: &mut App| {
-            let state = active_theme(cx);
-            let appearance = state.appearance().clone();
-            let tokens = state.tokens().clone();
-            let icon_size = state.extended().icon.md;
-
-            let dots = h_flex()
-                .gap(tokens.spacing.sm)
-                .flex_wrap()
-                .children(labels.iter().map(|(scheme, label)| {
+            let appearance = active_theme(cx).appearance().clone();
+            let dots: Vec<AnyElement> = labels
+                .iter()
+                .map(|(scheme, label)| {
                     color_dot(
                         *scheme,
                         label.clone(),
-                        appearance.clone(),
+                        &appearance,
                         disabled,
-                        &tokens,
-                        icon_size,
                         store.clone(),
+                        window,
+                        cx,
                     )
-                }));
-
-            let mut column = v_flex().w_full().gap(tokens.spacing.md).child(dots);
-            if appearance.color_scheme == AccentScheme::Custom {
-                column = column.child(custom_color_picker(
-                    appearance.custom_color,
-                    custom_label.clone(),
-                    disabled,
-                    store.clone(),
-                    window,
-                    cx,
-                ));
-            }
-            column.into_any_element()
+                })
+                .collect();
+            h_flex()
+                .gap(active_theme(cx).tokens().spacing.sm)
+                .children(dots)
         },
     )
+}
+
+/// 自定义主题色的取色器（「主题色」选中自定义时展开的从属行）。
+fn custom_color_field(ctx: &SectionContext) -> Control {
+    let store = ctx.store();
+    Control::custom(move |disabled, _, window, cx| {
+        let color = active_theme(cx).appearance().custom_color;
+        custom_color_picker(color, disabled, store.clone(), window, cx)
+    })
 }
 
 fn color_dot(
     scheme: AccentScheme,
     label: SharedString,
-    appearance: AppearancePreferences,
+    appearance: &AppearancePreferences,
     disabled: bool,
-    tokens: &fluxdown_ui_theme::SemanticThemeTokens,
-    icon_size: Pixels,
     store: Entity<SettingsStore>,
-) -> impl gpui::IntoElement {
-    let colors = tokens.colors;
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let colors = active_theme(cx).tokens().colors;
+    let icon_size = active_theme(cx).extended().icon.md;
     let selected = appearance.color_scheme == scheme;
     let color = scheme.color(appearance.custom_color);
     let icon: Option<Icon> = if selected {
@@ -845,16 +829,20 @@ fn color_dot(
         None
     };
     let tooltip_label = label;
+    let id = SharedString::from(format!("accent-dot-{}", scheme.wire_name()));
+    let ring = color_transition(
+        SharedString::from(format!("{id}-ring")),
+        if selected { colors.foreground } else { color },
+        window,
+        cx,
+    );
     div()
-        .id(SharedString::from(format!(
-            "accent-dot-{}",
-            scheme.wire_name()
-        )))
+        .id(id)
         .size(px(COLOR_DOT_SIZE))
         .rounded_full()
         .bg(color)
         .border_2()
-        .border_color(if selected { colors.foreground } else { color })
+        .border_color(ring)
         .flex()
         .items_center()
         .justify_center()
@@ -876,17 +864,17 @@ fn color_dot(
         .when_some(icon, |this, icon| {
             this.child(icon.size(icon_size).text_color(foreground_for(color)))
         })
+        .into_any_element()
 }
 
 /// gpui-component 取色器：色板 + HSLA 滑块 + 十六进制输入，提交即生效并写入偏好。
 fn custom_color_picker(
     custom_color: u32,
-    label: SharedString,
     disabled: bool,
     store: Entity<SettingsStore>,
     window: &mut Window,
     cx: &mut App,
-) -> impl gpui::IntoElement {
+) -> gpui::Div {
     let slot = window.use_keyed_state(SharedString::from("settings-accent-custom"), cx, {
         let store = store.clone();
         move |window, cx| {
@@ -931,11 +919,9 @@ fn custom_color_picker(
     // 不传 featured colors：gpui-component 用 `color-{hex}` 作为色块 ElementId，且特色行与
     // 调色板行同处一个无 id 的父级；预设色（如 #3b82f6 / #22c55e）与调色板色重复时会产生
     // 重复的 a11y 节点 id，调试构建直接 panic。预设色已由上方色点提供，这里只保留调色板。
-    div().when(disabled, |this| this.opacity(0.5)).child(
-        ColorPicker::new(&picker)
-            .label(label)
-            .featured_colors(Vec::new()),
-    )
+    div()
+        .when(disabled, |this| this.opacity(0.5))
+        .child(ColorPicker::new(&picker).featured_colors(Vec::new()))
 }
 
 // ───────────────────────── 界面缩放 / 字体大小 ─────────────────────────

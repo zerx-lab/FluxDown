@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- DESIGN.md §2.1 的 background（深色） -->
+    <color name="window_background">#FF0B0D11</color>
+</resources>

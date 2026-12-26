@@ -135,7 +135,7 @@ impl Drop for SparseFsStorage {
 
 #[cfg(feature = "bt")]
 pub(crate) fn switch_to_seed_files(
-    handle: &crate::bt_downloader::BtHandle,
+    handle: &crate::bt_types::BtHandle,
     sidecar: Option<crate::bt_partfile::PartsSeedStorageFactory>,
 ) -> anyhow::Result<()> {
     let shared = handle.shared();

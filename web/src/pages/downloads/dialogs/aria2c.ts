@@ -41,13 +41,21 @@ export function hintsEqual(a: RequestHints, b: RequestHints): boolean {
 const WS = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'
 const WS_CHAR = new RegExp(`[${WS}]`)
 const WS_START = new RegExp(`^[${WS}]`)
-const WS_END = new RegExp(`[${WS}]+$`)
-const WS_TRIM = new RegExp(`^[${WS}]+|[${WS}]+$`, 'g')
 
 const isWhitespace = (c: string): boolean => WS_CHAR.test(c)
-const trimEnd = (s: string): string => s.replace(WS_END, '')
+// 逐字从末尾去空白：`[ws]+$` 遇到中间的长串空白会反复回溯，耗时按平方增长。
+function trimEnd(s: string): string {
+  let end = s.length
+  while (end > 0 && isWhitespace(s[end - 1])) end--
+  return s.slice(0, end)
+}
 /** Rust `str::trim`。 */
-export const rustTrim = (s: string): string => s.replace(WS_TRIM, '')
+export function rustTrim(s: string): string {
+  const text = trimEnd(s)
+  let start = 0
+  while (start < text.length && isWhitespace(text[start])) start++
+  return text.slice(start)
+}
 
 const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase())
 

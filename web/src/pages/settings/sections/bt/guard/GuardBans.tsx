@@ -1,39 +1,42 @@
-// 设置 › BT › 封禁名单：分层 / 规则筛选、搜索、剩余时长、批量解除、手动添加、加白、导出。
+// 设置 › BT › 封禁名单（crates/settings/src/sections/bt_guard_bans.rs）：分层 / 规则筛选、搜索、剩余时长、
+// 批量解除、手动添加、加白、导出。宽屏是表格，窄屏每条折行。
 
-import { Plus } from 'lucide-react'
+import { Shield } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useT } from '../../../../../i18n'
+import { cn } from '../../../../../lib/cn'
 import {
   BT_GUARD_LAYERS_FILTER,
   BT_GUARD_RULE_FILTER,
   DEFAULT_ENTRY_FILTER,
+  EVIDENCE_FACT_KEYS,
   canRemoveEntry,
   canWhitelistEntry,
   RemainingClock,
   chunkIds,
   countdownIntervalMs,
   entriesQuery,
+  evidenceFacts,
   formatRemaining,
   removableIds,
 } from '../../../../../lib/btGuard'
 import type { EntryFilter } from '../../../../../lib/btGuard'
 import { rpc } from '../../../../../lib/rpc'
-import type { BtGuardEntryAction, BtGuardEntryDto, BtGuardLayer, BtGuardRule } from '../../../../../lib/rpc'
+import type { BtGuardEntryDto, BtGuardLayer, BtGuardRule } from '../../../../../lib/rpc'
 import { toastRpcError } from '../../../../../lib/rpcToast'
-import { Badge, Button, Checkbox, Icon, Input, Select, Tooltip, toast } from '../../../../../ui'
-import type { BadgeTone } from '../../../../../ui'
+import { Badge, Button, Checkbox, EmptyState, Input, Select, Tooltip, toast, useIsCoarsePointer, useIsMobile } from '../../../../../ui'
+import { formatBytes } from '../../../../downloads/model/task'
 import { SettingsCustomRow, SettingsSection, camel, optionalText } from '../../../kit'
+import { formatUnix } from '../../subscription/listFormat'
+import { actionTone } from './actionTone'
 import { AddEntryDialog } from './AddEntryDialog'
 import { EvidenceFacts } from './EvidenceFacts'
 import { useGuardFeed, useNow } from './useGuard'
 
 const SEARCH_DEBOUNCE_MS = 300
 
-const ACTION_TONE: Record<BtGuardEntryAction, BadgeTone> = { allow: 'success', ban: 'destructive', choke: 'warning', throttle: 'warning' }
-
-function actionLabel(t: (key: string) => string, action: string): string {
-  return t(`btGuardAction${camel(action)}`)
-}
+/** 宽屏列：勾选 / 地址 / 分层 / 动作 / 规则 / 原因 / 剩余 / 操作。 */
+const COLUMNS = 'desktop:grid desktop:grid-cols-[22px_172px_84px_72px_116px_minmax(0,1fr)_96px_160px]'
 
 function ruleLabel(t: (key: string) => string, rule: string): string {
   return optionalText(t, `btGuardRule${camel(rule)}`) ?? rule
@@ -57,46 +60,65 @@ function EntryRow({
   onAllow: () => void
 }) {
   const t = useT()
+  const mobile = useIsMobile()
+  const coarse = useIsCoarsePointer()
+  // 触屏与窄屏没有悬停提示，来源 / 证据直接写在行内。
+  const inline = mobile || coarse
   const removable = canRemoveEntry(entry)
-  const note = [entry.reason, entry.source].filter((part): part is string => part !== undefined && part.trim() !== '').join(' · ')
+  const reason = entry.reason?.trim() ?? ''
+  const source = entry.source?.trim() ?? ''
+  const rule = entry.rule ? ruleLabel(t, entry.rule) : null
+  const details = inline
+    ? ''
+    : [
+        entry.cidr,
+        reason,
+        source,
+        entry.createdAt > 0 ? formatUnix(entry.createdAt) : '',
+        ...evidenceFacts(entry.evidence, formatBytes).map((fact) => `${t(EVIDENCE_FACT_KEYS[fact.id])}: ${fact.value}`),
+        removable ? '' : t('btGuardCloudEntryHint'),
+      ]
+        .filter((line) => line !== '')
+        .join('\n')
+  const allow = (
+    <Button variant="outline" disabled={disabled} onClick={onAllow}>
+      {t('btGuardAllowEntry')}
+    </Button>
+  )
   return (
-    <li className="flex items-start gap-3 px-3 py-2">
-      <Checkbox checked={selected} disabled={!removable} aria-label={entry.cidr} onCheckedChange={onToggle} className="mt-0.5" />
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <span className="min-w-0 break-all font-mono text-xs text-foreground">{entry.cidr}</span>
-          <Badge>{t(`btGuardLayer${camel(entry.layer)}`)}</Badge>
-          <Badge tone={ACTION_TONE[entry.action] ?? 'neutral'}>{actionLabel(t, entry.action)}</Badge>
-          {entry.rule ? <Badge tone="accent">{ruleLabel(t, entry.rule)}</Badge> : null}
-          <span className="tabular text-xs text-muted-foreground">{formatRemaining(t, remainingSecs)}</span>
-        </div>
-        {note !== '' ? (
-          <span title={note} className="truncate whitespace-pre text-xs text-muted-foreground">
-            {note}
-          </span>
-        ) : null}
-        <EvidenceFacts evidence={entry.evidence} />
-      </div>
-      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
-        {canWhitelistEntry(entry) ? (
-          <Button variant="ghost" disabled={disabled} onClick={onAllow}>
-            {t('btGuardAllowEntry')}
-          </Button>
-        ) : null}
+    <li className={cn('flex flex-wrap items-center gap-2 border-b border-hairline px-2 py-1.5 text-sm last:border-b-0 hover:bg-row-hover', COLUMNS)}>
+      <Checkbox checked={selected} disabled={!removable} aria-label={entry.cidr} onCheckedChange={onToggle} />
+      <Tooltip content={details === '' ? null : <span className="whitespace-pre-line break-words">{details}</span>}>
+        <span tabIndex={0} className="min-w-0 font-mono text-xs text-foreground mobile:flex-1 mobile:break-all desktop:truncate">
+          {entry.cidr}
+        </span>
+      </Tooltip>
+      <span className="truncate text-muted-foreground">{t(`btGuardLayer${camel(entry.layer)}`)}</span>
+      <span className="min-w-0">
+        <Badge tone={actionTone(entry.action)}>{t(`btGuardAction${camel(entry.action)}`)}</Badge>
+      </span>
+      <span title={rule ?? undefined} className={cn('truncate text-muted-foreground', rule === null && 'mobile:hidden')}>
+        {rule ?? '—'}
+      </span>
+      <span title={reason} className={cn('min-w-0 truncate whitespace-pre text-muted-foreground mobile:basis-full', reason === '' && 'mobile:hidden')}>
+        {reason}
+      </span>
+      <span className="tabular truncate">{formatRemaining(t, remainingSecs)}</span>
+      <div className="flex items-center justify-end gap-1 mobile:ml-auto">
+        {canWhitelistEntry(entry) ? removable ? allow : <Tooltip content={t('btGuardCloudEntryHint')}>{allow}</Tooltip> : null}
         {removable ? (
-          <Button variant="ghost" disabled={disabled} className="text-muted-foreground hover:text-destructive" onClick={onRelease}>
+          <Button variant="outline" disabled={disabled} onClick={onRelease}>
             {t('btGuardRelease')}
           </Button>
-        ) : (
-          <Tooltip content={t('btGuardCloudEntryHint')}>
-            <span>
-              <Button variant="ghost" disabled aria-label={`${t('btGuardRelease')}: ${t('btGuardCloudEntryHint')}`}>
-                {t('btGuardRelease')}
-              </Button>
-            </span>
-          </Tooltip>
-        )}
+        ) : null}
       </div>
+      {inline ? (
+        <div className="flex min-w-0 basis-full flex-col gap-1 empty:hidden desktop:col-span-full">
+          {source !== '' ? <span className="truncate text-xs text-muted-foreground">{source}</span> : null}
+          <EvidenceFacts evidence={entry.evidence} />
+          {removable ? null : <span className="text-xs text-muted-foreground">{t('btGuardCloudEntryHint')}</span>}
+        </div>
+      ) : null}
     </li>
   )
 }
@@ -113,12 +135,12 @@ function download(text: string, name: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
 
-export function GuardBansTab() {
+/** `adding` 由页标题右侧的「添加条目」按钮控制。 */
+export function GuardBansTab({ adding, onAddingChange }: { adding: boolean; onAddingChange: (open: boolean) => void }) {
   const t = useT()
   const [filter, setFilter] = useState<EntryFilter>(DEFAULT_ENTRY_FILTER)
   const [queryDraft, setQueryDraft] = useState('')
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set())
-  const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
 
@@ -218,14 +240,14 @@ export function GuardBansTab() {
               value={filter.layer}
               aria-label={t('btGuardColLayer')}
               options={layerOptions}
-              className="w-auto min-w-[9rem] mobile:flex-1"
+              className="w-auto min-w-[120px] mobile:flex-1"
               onValueChange={(layer) => setFilter((prev) => ({ ...prev, layer }))}
             />
             <Select<BtGuardRule | 'all'>
               value={filter.rule}
               aria-label={t('btGuardColRule')}
               options={ruleOptions}
-              className="w-auto min-w-[9rem] mobile:flex-1"
+              className="w-auto min-w-[120px] mobile:flex-1"
               onValueChange={(rule) => setFilter((prev) => ({ ...prev, rule }))}
             />
             <Input
@@ -234,86 +256,92 @@ export function GuardBansTab() {
               placeholder={t('btGuardSearchPlaceholder')}
               autoComplete="off"
               spellCheck={false}
-              className="min-w-[10rem] flex-1"
+              className="w-[220px] mobile:w-full"
               onChange={(event) => setQueryDraft(event.target.value)}
             />
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="tabular mr-auto text-xs text-muted-foreground">
-              {t('btGuardEntriesTotal', { total: feed.total })}
-              {ids.length > 0 ? ` · ${t('btGuardSelectedCount', { n: ids.length })}` : ''}
-            </span>
-            {ids.length > 0 ? (
-              <Button variant="danger" disabled={busy} onClick={() => void release(ids)}>
-                {t('btGuardReleaseSelected')}
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              {ids.length > 0 ? (
+                <>
+                  <span className="tabular text-xs text-muted-foreground">{t('btGuardSelectedCount', { n: ids.length })}</span>
+                  <Button variant="outline" disabled={busy} onClick={() => void release(ids)}>
+                    {t('btGuardReleaseSelected')}
+                  </Button>
+                </>
+              ) : null}
+              <Button variant="outline" disabled={busy} onClick={() => void exportList()}>
+                {t('btGuardExport')}
               </Button>
-            ) : null}
-            <Button variant="outline" disabled={busy} onClick={() => void exportList()}>
-              {t('btGuardExport')}
-            </Button>
-            <Button variant="primary" onClick={() => setAdding(true)}>
-              <Icon icon={Plus} size="md" />
-              {t('btGuardAddEntry')}
-            </Button>
+            </div>
           </div>
+
+          {items.length === 0 ? (
+            feed.error !== null ? (
+              <div className="flex flex-col items-center gap-2">
+                <span role="alert" className="text-xs text-destructive">
+                  {t('btGuardLoadFailed')}: {feed.error}
+                </span>
+                <Button variant="outline" onClick={feed.reload}>
+                  {t('btGuardReload')}
+                </Button>
+              </div>
+            ) : feed.loading ? (
+              <span className="text-xs text-muted-foreground">{t('btGuardLoading')}</span>
+            ) : (
+              <EmptyState icon={Shield} title={filtered ? t('btGuardEntriesFilterEmpty') : t('btGuardEntriesEmpty')} />
+            )
+          ) : (
+            <>
+              <div className="w-full overflow-x-auto rounded-md border border-hairline">
+                <div className="desktop:min-w-[860px]">
+                  <div className={cn('flex items-center gap-2 border-b border-hairline px-2 py-1 text-caption font-medium text-text-tertiary', COLUMNS)}>
+                    <Checkbox
+                      checked={allSelected ? true : ids.length > 0 ? 'indeterminate' : false}
+                      disabled={selectable.length === 0}
+                      aria-label={t('btGuardSelectedCount', { n: selectable.length })}
+                      onCheckedChange={() => setSelected(allSelected ? new Set() : new Set(selectable.map((item) => item.id)))}
+                    />
+                    <span className="truncate mobile:hidden">{t('btGuardColAddress')}</span>
+                    <span className="truncate mobile:hidden">{t('btGuardColLayer')}</span>
+                    <span className="truncate mobile:hidden">{t('btGuardColAction')}</span>
+                    <span className="truncate mobile:hidden">{t('btGuardColRule')}</span>
+                    <span className="truncate mobile:hidden">{t('btGuardColReason')}</span>
+                    <span className="truncate mobile:hidden">{t('btGuardColRemaining')}</span>
+                  </div>
+                  <ul>
+                    {items.map((entry, index) => (
+                      <EntryRow
+                        key={entry.id}
+                        entry={entry}
+                        remainingSecs={remaining[index]}
+                        disabled={busy}
+                        selected={selected.has(entry.id)}
+                        onToggle={() => toggle(entry.id)}
+                        onRelease={() => void release([entry.id])}
+                        onAllow={() => void allow(entry)}
+                      />
+                    ))}
+                  </ul>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="tabular text-xs text-muted-foreground">{t('btGuardEntriesTotal', { total: feed.total })}</span>
+                {feed.hasMore ? (
+                  <Button variant="outline" loading={feed.loadingMore} onClick={feed.loadMore}>
+                    {t('btGuardLoadMore', { shown: items.length, total: feed.total })}
+                  </Button>
+                ) : null}
+              </div>
+              {feed.error !== null ? (
+                <span role="alert" className="text-xs text-destructive">
+                  {t('btGuardLoadFailed')}: {feed.error}
+                </span>
+              ) : null}
+            </>
+          )}
         </SettingsCustomRow>
       </SettingsSection>
 
-      <SettingsSection>
-        {feed.error !== null && items.length === 0 ? (
-          <SettingsCustomRow className="flex items-center justify-between gap-3">
-            <span role="alert" className="min-w-0 flex-1 text-xs text-destructive">
-              {t('btGuardLoadFailed')}: {feed.error}
-            </span>
-            <Button variant="outline" onClick={feed.reload}>
-              {t('btGuardReload')}
-            </Button>
-          </SettingsCustomRow>
-        ) : feed.loading ? (
-          <SettingsCustomRow>
-            <span className="text-xs text-muted-foreground">{t('btGuardLoading')}</span>
-          </SettingsCustomRow>
-        ) : items.length === 0 ? (
-          <SettingsCustomRow>
-            <span className="text-xs text-muted-foreground">{filtered ? t('btGuardEntriesFilterEmpty') : t('btGuardEntriesEmpty')}</span>
-          </SettingsCustomRow>
-        ) : (
-          <>
-            <SettingsCustomRow className="flex items-center gap-3 py-2">
-              <Checkbox
-                checked={allSelected}
-                disabled={selectable.length === 0}
-                aria-label={t('btGuardSelectedCount', { n: selectable.length })}
-                onCheckedChange={(next) => setSelected(next ? new Set(selectable.map((item) => item.id)) : new Set())}
-              />
-              <span className="text-xs text-muted-foreground">{t('btGuardSelectedCount', { n: ids.length })}</span>
-            </SettingsCustomRow>
-            <ul className="flex flex-col divide-y divide-hairline">
-              {items.map((entry, index) => (
-                <EntryRow
-                  key={entry.id}
-                  entry={entry}
-                  remainingSecs={remaining[index]}
-                  disabled={busy}
-                  selected={selected.has(entry.id)}
-                  onToggle={() => toggle(entry.id)}
-                  onRelease={() => void release([entry.id])}
-                  onAllow={() => void allow(entry)}
-                />
-              ))}
-            </ul>
-            {feed.hasMore ? (
-              <SettingsCustomRow className="flex justify-center">
-                <Button variant="outline" loading={feed.loadingMore} onClick={feed.loadMore}>
-                  {t('btGuardLoadMore', { shown: items.length, total: feed.total })}
-                </Button>
-              </SettingsCustomRow>
-            ) : null}
-          </>
-        )}
-      </SettingsSection>
-
-      <AddEntryDialog open={adding} onOpenChange={setAdding} onAdded={feed.reload} />
+      <AddEntryDialog open={adding} onOpenChange={onAddingChange} onAdded={feed.reload} />
     </>
   )
 }

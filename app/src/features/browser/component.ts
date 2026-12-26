@@ -1,0 +1,121 @@
+// 外壳注册的网页组件（CONTRACT §3.11）：一个组件显示一个标签页。
+import { type NativeComponentRef, nativeComponent } from "nsh";
+import type { CaptureRequest } from "../../bridge";
+
+export interface PageProps {
+  tabId: string;
+  /** 首次打开的地址；之后换地址用 `load` 命令。 */
+  url: string | null;
+  /** 正在显示；为 false 时网页暂停。 */
+  active: boolean;
+  incognito: boolean;
+  desktopSite: boolean;
+}
+
+export interface PageNavigation {
+  url: string;
+  title: string;
+  loading: boolean;
+  /** 0–100。 */
+  progress: number;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  /** `invalid`：用户选了「仅本次继续」的证书错误。 */
+  security: "secure" | "insecure" | "invalid";
+}
+
+export interface PageResource {
+  id: string;
+  url: string;
+  kind: "video" | "audio" | "hls" | "dash" | "file";
+  name: string | null;
+  mime: string | null;
+  size: number | null;
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  /** 受 DRM 保护。 */
+  protected: boolean;
+}
+
+export interface PageProblem {
+  code: "dns" | "connect" | "timeout" | "certificate" | "http" | "crashed" | "other";
+  /** `http` 是状态码，`certificate` 是原因代号，其余是给开发者看的原文。 */
+  message: string;
+  /** 外壳写好的说明，可以直接显示，如系统 WebView 已停用时怎么办。 */
+  text?: string;
+  url: string;
+}
+
+/** 长按落在什么上面；取不到的为 null。 */
+export interface PagePress {
+  link: string | null;
+  image: string | null;
+  media: string | null;
+  text: string | null;
+}
+
+/** 网页要打开其他应用，等用户决定。 */
+export interface ExternalRequest {
+  id: string;
+  url: string;
+  appLabel: string | null;
+  /** 为 false 时是网页里嵌入的内容（广告、播放器）要求的，不是这个网站自己。 */
+  mainFrame: boolean;
+}
+
+export interface PageEvents {
+  navigation: PageNavigation;
+  resources: { reset: boolean; added: PageResource[] };
+  download: CaptureRequest;
+  openTab: { url: string; foreground: boolean };
+  /** 要关掉这个标签页。`blank`：从未显示过网页，只触发了下载；其余是网页或用户在弹窗里要求的。 */
+  close: { blank: boolean };
+  longPress: PagePress;
+  external: ExternalRequest;
+  scroll: { direction: "up" | "down" | "end" };
+  fullscreen: { on: boolean };
+  /** `index` 从 0 起。 */
+  findResult: { index: number; count: number };
+  error: PageProblem;
+}
+
+export const WebPage = nativeComponent<PageProps, PageEvents>("fluxdown.browser", {
+  props: ["tabId", "url", "active", "incognito", "desktopSite"],
+  events: [
+    "navigation",
+    "resources",
+    "download",
+    "openTab",
+    "close",
+    "longPress",
+    "external",
+    "scroll",
+    "fullscreen",
+    "findResult",
+    "error",
+  ],
+});
+
+/** 组件命令与参数。 */
+export interface PageCommands {
+  load: { url: string };
+  reload: undefined;
+  stop: undefined;
+  back: undefined;
+  forward: undefined;
+  find: { text: string };
+  findNext: { forward: boolean };
+  clearFind: undefined;
+  proceedCertificate: undefined;
+  openExternal: { id: string; allow: boolean };
+  exitFullscreen: undefined;
+}
+
+export function command<K extends keyof PageCommands>(
+  page: NativeComponentRef | undefined,
+  name: K,
+  ...[args]: PageCommands[K] extends undefined ? [] : [PageCommands[K]]
+): void {
+  page?.command(name, args);
+}

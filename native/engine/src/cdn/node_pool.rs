@@ -45,14 +45,14 @@ use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
 use super::telemetry::SampleRole;
-use crate::auto_proxy::{CandidateSource, RoutePath};
 use crate::db::Db;
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 use crate::events::{EngineEvent, EventSink};
+use crate::http_client::LinkBinding;
 use crate::logger::log_info;
 use crate::model::SourceBytes;
-use crate::multi_nic::LinkBinding;
 use crate::proxy_config::ProxyConfig;
+use crate::route::{CandidateSource, RoutePath};
 
 /// 段完成回报喂估计时的 EWMA 平滑系数（新样本权重）。
 const EWMA_ALPHA: f64 = 0.3;
@@ -666,7 +666,7 @@ impl NodePool {
                 if slot.client.is_none() {
                     let built = self.template.as_ref().and_then(|t| {
                         slot.ip.map(|ip| {
-                            crate::downloader::build_pinned_client(
+                            crate::http_client::build_pinned_client(
                                 &t.proxy,
                                 &t.user_agent,
                                 false,
@@ -1519,9 +1519,9 @@ mod tests {
     use super::{
         DEFAULT_EWMA_BPS, KICK_STREAK, LeaseRequest, MIN_SAMPLE_BYTES, NodePool, NodeSlot,
     };
-    use crate::auto_proxy::{CandidateSource, RoutePath};
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
     use crate::model::SourceBytes;
+    use crate::route::{CandidateSource, RoutePath};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
     use std::time::Duration;
@@ -2098,8 +2098,8 @@ mod tests {
         assert_eq!(count, 1, "节流窗口内不得重复发射快照");
     }
 
-    fn nic(name: &str, index: u8) -> Arc<crate::multi_nic::LinkBinding> {
-        Arc::new(crate::multi_nic::LinkBinding {
+    fn nic(name: &str, index: u8) -> Arc<crate::http_client::LinkBinding> {
+        Arc::new(crate::http_client::LinkBinding {
             name: name.to_string(),
             index: u32::from(index),
             v4: Some(Ipv4Addr::new(172, 20, 10, index)),

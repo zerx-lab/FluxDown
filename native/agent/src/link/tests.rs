@@ -314,6 +314,28 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     panic!("timed out waiting for {what}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn probing_pauses_while_the_host_is_hidden_and_resumes_at_once() {
+    let period = Duration::from_secs(45);
+    let visible = tokio::sync::watch::Sender::new(true);
+    let mut gate = super::service::ProbeGate::new(period, visible.subscribe());
+    gate.due().await;
+
+    visible.send_replace(false);
+    assert!(
+        tokio::time::timeout(period * 10, gate.due()).await.is_err(),
+        "a hidden host must not probe"
+    );
+
+    // 上一次 `due` 已被取消；恢复可见后仍须立即触发，而不是等满一个间隔。
+    visible.send_replace(true);
+    let resumed = tokio::time::Instant::now();
+    gate.due().await;
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
+    gate.due().await;
+    assert_eq!(resumed.elapsed(), period);
+}
+
 /// 完整配对：`initiator` 用 `responder` 展示的码配对，响应端批准。
 async fn pair(responder: &Node<impl LinkTaskCreator + 'static>, initiator: &Node) {
     let code = responder.service.pairing_code().await.unwrap();
@@ -1693,6 +1715,62 @@ async fn pair_requesting_control(
     (request, device)
 }
 
+/// 凭据只交给能用配对密钥应答的地址：别的设备、只报出相同指纹的设备、连不上的地址都拿不到。
+#[tokio::test]
+async fn a_credential_for_an_address_requires_proof_of_the_pairing_key() {
+    let host = Node::start("nas").await;
+    let phone = Node::start("phone").await;
+    let other = Node::start("other").await;
+    pair_requesting_control(&host, &phone).await;
+    let host_fp = host.fingerprint();
+
+    let claimed = serde_json::json!({
+        "linkFingerprint": host_fp,
+        "linkProtocol": fluxdown_link::crypto::LINK_PROTOCOL_VERSION,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let impostor = listener.local_addr().unwrap().to_string();
+    let router = axum::Router::new()
+        .route(
+            "/ping",
+            axum::routing::get(move || async move { axum::Json(claimed) }),
+        )
+        .fallback(|| async { axum::Json(serde_json::json!({})) });
+    tokio::spawn(async move { axum::serve(listener, router).await.expect("serve impostor") });
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap().to_string();
+    drop(closed);
+
+    for (address, reason) in [
+        (other.address(), ErrorReason::PairingSignatureInvalid),
+        (impostor, ErrorReason::PairingSignatureInvalid),
+        (dead, ErrorReason::PairingPeerUnreachable),
+    ] {
+        let error = phone
+            .service
+            .control_credential(&host_fp, Some(&address))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rpc_error(&error, ErrorContext::Pairing).reason,
+            Some(reason),
+            "{address}"
+        );
+    }
+
+    let endpoint = format!("http://{}", host.address());
+    let token = phone
+        .service
+        .control_credential(&host_fp, Some(&endpoint))
+        .await
+        .unwrap()
+        .token;
+    assert_eq!(
+        host.service.verify_control_credential(&token).await,
+        Some(phone.fingerprint())
+    );
+}
+
 #[tokio::test]
 async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     let host = Node::start("nas").await;
@@ -1705,6 +1783,7 @@ async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     assert!(request.ttl_ms > 0 && request.ttl_ms <= 60_000);
     // 发起方得到「本机可控制」的设备；响应端的名册里该设备被授权控制本机。
     assert!(device.controllable && !device.grants_control);
+    assert_eq!(device.address, Some(host.address()));
     let host_view = host
         .events
         .inspect(|snapshot| snapshot.linked_devices.clone());
@@ -1720,7 +1799,7 @@ async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     let phone_fp = phone.fingerprint();
     let token = phone
         .service
-        .control_credential(&host_fp)
+        .control_credential(&host_fp, None)
         .await
         .unwrap()
         .token;
@@ -1747,13 +1826,13 @@ async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     pair(&host, &phone).await;
     assert_eq!(host.service.verify_control_credential(&token).await, None);
     assert!(matches!(
-        phone.service.control_credential(&host_fp).await,
+        phone.service.control_credential(&host_fp, None).await,
         Err(LinkOpError::Link(LinkError::NotPaired))
     ));
     let data = rpc_error(
         &phone
             .service
-            .control_credential(&host_fp)
+            .control_credential(&host_fp, None)
             .await
             .unwrap_err(),
         ErrorContext::Peer,
@@ -1790,7 +1869,7 @@ async fn plain_pairing_grants_nothing_and_yields_no_usable_credential() {
     let host_fp = host.fingerprint();
     let phone_fp = phone.fingerprint();
     assert!(matches!(
-        phone.service.control_credential(&host_fp).await,
+        phone.service.control_credential(&host_fp, None).await,
         Err(LinkOpError::Link(LinkError::NotPaired))
     ));
     let secret = phone

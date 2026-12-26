@@ -1,24 +1,23 @@
-//! 单线程 daemon actor：独占引擎、串行领域写入并排空所有管理器回流通道。
+//! 单线程 daemon actor：独占引擎、串行领域写入并驱动引擎事件循环。
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use base64::Engine as _;
-use fluxdown_engine::Engine;
+#[cfg(feature = "plugins")]
+use fluxdown_engine::download_manager::ResolvePreviewOutcome;
 use fluxdown_engine::download_manager::{
     BT_DISABLED_MESSAGE, BatchItemOutcome, BoostError, CreateGroupSpec, CreateRejection,
-    FileExistsBehavior, NewTaskSpec, OfflineRenewalOutcome, TaskDone, UNSUPPORTED_PROTOCOL_MESSAGE,
-    rejects_unsupported_protocol,
+    NewTaskSpec, OfflineRenewalOutcome, UNSUPPORTED_PROTOCOL_MESSAGE, rejects_unsupported_protocol,
 };
-#[cfg(feature = "plugins")]
-use fluxdown_engine::download_manager::{ResolveOutcome, ResolvePreviewOutcome};
+use fluxdown_engine::file_exists::FileExistsBehavior;
+use fluxdown_engine::model::RssSourceInfo;
 use fluxdown_engine::rss::RssValidateOutcome;
-use fluxdown_engine::rss::model::RssSourceInfo;
+use fluxdown_engine::{Engine, LoopOptions, StopReport};
 use fluxdown_protocol::{
     ApplicationErrorCode, CreateTaskItem, CreateTaskOutcome, CreateTaskRequest, RpcErrorData,
 };
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::selection::DaemonSelection;
@@ -30,30 +29,29 @@ pub const COMMAND_CAPACITY: usize = 64;
 const DB_MEMORY_TRIM_DELAY: Duration = Duration::from_secs(60);
 const REDOWNLOAD_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-// Wait in the actor loop: TaskDone must release the old generation before
+// Wait in the actor loop: the engine must release the old generation before
 // the command can reread state or touch any files.
 struct PendingRedownload {
     generation: u64,
     timer: tokio::task::AbortHandle,
-    recreate_if_present: bool,
+    fallback: RestartFallback,
     ack: oneshot::Sender<Result<ActorResult, ActorError>>,
 }
 
-enum WorkerEvent {
-    Done(TaskDone),
+enum EngineEvent<T> {
+    Wake(T),
     RedownloadTimeout(Result<(String, u64), tokio::task::JoinError>),
 }
 
-async fn next_worker_event(
-    done: &mut mpsc::Receiver<TaskDone>,
+async fn next_engine_event<T>(
+    next: impl Future<Output = T>,
     timers: &mut tokio::task::JoinSet<(String, u64)>,
-) -> WorkerEvent {
+) -> EngineEvent<T> {
     tokio::select! {
         // If both are ready, consume the worker completion before its timeout.
         biased;
-        Some(done) = done.recv() => WorkerEvent::Done(done),
-        Some(timer) = timers.join_next(), if !timers.is_empty() => WorkerEvent::RedownloadTimeout(timer),
-        else => std::future::pending().await,
+        wake = next => EngineEvent::Wake(wake),
+        Some(timer) = timers.join_next(), if !timers.is_empty() => EngineEvent::RedownloadTimeout(timer),
     }
 }
 
@@ -70,22 +68,51 @@ pub struct SeedLocalOptions {
 
 mod task_edit;
 
+/// 新建一个任务的参数，各字段含义见 `DaemonCreateTaskParams`。
+pub struct NewTask {
+    pub request: CreateTaskRequest,
+    pub torrent_file_bytes: Vec<u8>,
+    pub hint_file_size: i64,
+    pub hls_hint: bool,
+    pub name_hint: String,
+    pub name_is_hint: bool,
+    pub browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
+    pub unattended: bool,
+    pub fresh_download: bool,
+    pub category_route: Option<fluxdown_protocol::CategoryRouteDto>,
+}
+
+impl NewTask {
+    /// 除请求与种子内容外没有其他线索的新建。
+    pub fn new(request: CreateTaskRequest, torrent_file_bytes: Vec<u8>) -> Self {
+        Self {
+            request,
+            torrent_file_bytes,
+            hint_file_size: 0,
+            hls_hint: false,
+            name_hint: String::new(),
+            name_is_hint: false,
+            browser_source: None,
+            unattended: false,
+            fresh_download: false,
+            category_route: None,
+        }
+    }
+}
+
+/// 重新下载时不能原地重启（文件还在、BT 任务等）怎么办。
+pub enum RestartFallback {
+    /// 报错，原任务不动。
+    Refuse,
+    /// 删除原任务和文件，由调用方接着新建。旧客户端的两步流程：中途断线就丢了链接。
+    DeleteOnly,
+    /// 删除原任务和文件，随即按这份参数新建；参数不被接受时什么都不删。
+    Replace(Box<NewTask>),
+}
+
 /// actor 领域操作。
 pub enum ActorOperation {
-    CreateTask {
-        request: Box<CreateTaskRequest>,
-        torrent_file_bytes: Vec<u8>,
-        hint_file_size: i64,
-        hls_hint: bool,
-        /// 参照文件名（浏览器捕获的原始名），见 `DaemonCreateTaskParams::name_hint`。
-        name_hint: String,
-        name_is_hint: bool,
-        browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
-        unattended: bool,
-        fresh_download: bool,
-        /// 分类目录路由，见 `DaemonCreateTaskParams::category_route`。
-        category_route: Option<fluxdown_protocol::CategoryRouteDto>,
-    },
+    CreateTask(Box<NewTask>),
     BrowserDownloadStart {
         params: Box<fluxdown_protocol::DaemonBrowserDownloadStartParams>,
     },
@@ -215,7 +242,7 @@ pub enum ActorOperation {
     },
     RestartMissingFile {
         task_id: String,
-        recreate_if_present: bool,
+        fallback: RestartFallback,
     },
     PauseAll,
     ResumeAll,
@@ -306,7 +333,7 @@ pub enum ActorOperation {
     },
     /// 按真实下载出口测量来源吞吐（准备在 actor 内、传输在 actor 外）。
     MeasureRoutes {
-        request: fluxdown_engine::net_probe::MeasureRequest,
+        request: fluxdown_engine::download_manager::net_probe::MeasureRequest,
     },
     PatchConfig {
         expected_revision: u64,
@@ -452,9 +479,9 @@ pub enum ActorResult {
     LinkProbe(fluxdown_protocol::LinkProbeResult),
     NetMeasure(fluxdown_protocol::NetMeasureResultDto),
     RssSources(Vec<RssSourceInfo>),
-    WebhookDeliveries(Vec<fluxdown_engine::webhook::WebhookDelivery>),
+    WebhookDeliveries(Vec<fluxdown_engine::model::WebhookDelivery>),
     WebhookSimulation(usize),
-    WebhookTest(Box<fluxdown_engine::webhook::WebhookDelivery>),
+    WebhookTest(Box<fluxdown_engine::model::WebhookDelivery>),
     TaskVerify(fluxdown_protocol::TaskVerifyResult),
     TaskHash(fluxdown_protocol::TaskHashResult),
     SeedLocal(fluxdown_protocol::SeedLocalResultDto),
@@ -503,7 +530,7 @@ pub enum ActorError {
     /// 删除被拒：任务文件删不掉，任务记录已保留（`in_use` = 文件正被其他程序占用）。
     #[error("{message}")]
     TaskFilesKept { in_use: bool, message: String },
-    #[error("{}", fluxdown_engine::downloader::POST_ONLY_RESUME_MESSAGE)]
+    #[error("{}", fluxdown_engine::error::POST_ONLY_RESUME_MESSAGE)]
     BrowserRequestRequired,
     #[error("Could not restart the download: the previous download did not stop in time.")]
     TaskRestartTimeout,
@@ -520,16 +547,12 @@ pub enum DaemonCommand {
     },
 }
 
-/// 插件解析与重试后台任务合流后的 actor 事件。
-pub enum PluginEvent {
-    #[cfg(feature = "plugins")]
-    Resolve(Box<ResolveOutcome>),
-    #[cfg(feature = "plugins")]
-    Retry(fluxdown_engine::download_manager::PluginRetryEvent),
-}
-
 /// off-actor 网络抓取回流，数据库提交只在 actor 内执行。
 pub enum MaintenanceEvent {
+    BrowserArchived {
+        outcome: fluxdown_engine::download_manager::BrowserArchiveOutcome,
+        ack: oneshot::Sender<Result<ActorResult, ActorError>>,
+    },
     #[cfg(feature = "bt")]
     Tracker {
         outcome: fluxdown_engine::tracker_subscription::FetchOutcome,
@@ -552,7 +575,7 @@ pub enum MaintenanceEvent {
     },
     /// `daemon.task.hash` 的计算结果：写回与任务行发布在 actor 内。
     FileHash {
-        outcome: fluxdown_engine::file_hash::FileHashOutcome,
+        outcome: fluxdown_engine::download_manager::FileHashOutcome,
         ack: oneshot::Sender<Result<ActorResult, ActorError>>,
     },
     /// `daemon.task.moveStorage` 在等下载循环退出：稍后再试一次。
@@ -580,8 +603,6 @@ pub enum MaintenanceEvent {
 pub struct BtMoveRequest {
     task_id: String,
     save_dir: String,
-    /// 任务是为这次搬移才暂停的：搬完（或放弃）后恢复下载。
-    resume_after: bool,
     /// 等下载循环退出的截止时间。
     deadline: tokio::time::Instant,
     ack: oneshot::Sender<Result<ActorResult, ActorError>>,
@@ -593,18 +614,6 @@ const BT_MOVE_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// 等下载循环退出时两次检查的间隔。
 #[cfg(feature = "bt")]
 const BT_MOVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// 从 `DownloadManager` 一次性取出的全部宿主回流接收端。
-pub struct EngineReceivers {
-    pub done: mpsc::Receiver<TaskDone>,
-    pub retry: mpsc::Receiver<String>,
-    pub plugin: mpsc::UnboundedReceiver<PluginEvent>,
-    pub missing_cleanup: mpsc::Receiver<Vec<String>>,
-    /// 做种在 actor 外落入停止原因，或刚完成 / 刚停止做种的宽限到期：再清一次已完成记录。
-    pub retention_purge: mpsc::Receiver<()>,
-    /// 「下载完成后计算哈希」的结果回流。
-    pub file_hash: mpsc::UnboundedReceiver<fluxdown_engine::file_hash::FileHashOutcome>,
-}
 
 /// daemon actor 命令入口。
 #[derive(Clone)]
@@ -660,14 +669,18 @@ pub enum ActorCallError {
     Operation(ActorError),
 }
 
-/// 启动独占引擎的 actor。
+/// 停机前等浏览器下载归档的上限。
+pub(crate) const ARCHIVE_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// 取消归档后等它放开发布锁的上限。
+pub(crate) const ARCHIVE_ABANDON_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// 启动独占引擎的 actor；任务返回引擎停机时没有完成的步骤。
 pub fn spawn_actor(
     engine: Engine,
-    receivers: EngineReceivers,
     selections: DaemonSelection,
     events: crate::event_hub::DaemonEventHub,
     cancel: CancellationToken,
-) -> (DaemonActorHandle, tokio::task::JoinHandle<()>) {
+) -> (DaemonActorHandle, tokio::task::JoinHandle<StopReport>) {
     let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
     let (maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
     let handle = DaemonActorHandle { commands };
@@ -675,7 +688,6 @@ pub fn spawn_actor(
     let task = tokio::spawn(run_actor(
         engine,
         command_rx,
-        receivers,
         selections,
         events,
         maintenance_tx,
@@ -685,42 +697,21 @@ pub fn spawn_actor(
     (handle, task)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single actor loop owns all engine and maintenance receivers"
-)]
 async fn run_actor(
     mut engine: Engine,
     mut commands: mpsc::Receiver<DaemonCommand>,
-    mut receivers: EngineReceivers,
     selections: DaemonSelection,
     events: crate::event_hub::DaemonEventHub,
     maintenance_tx: mpsc::UnboundedSender<MaintenanceEvent>,
     mut maintenance_rx: mpsc::UnboundedReceiver<MaintenanceEvent>,
     cancel: CancellationToken,
-) {
-    engine.manager.load_queues().await;
+) -> StopReport {
+    engine.start(LoopOptions::SERVICE).await;
     engine.manager.load_and_send_all_tasks().await;
     publish_webhook_history(&engine, &events);
     if let Ok(config) = engine.db.get_all_config().await {
         apply_log_limit(&config);
     }
-    let mut rss_events = engine.manager.rss.take_event_rx();
-
-    let mut file_scan = tokio::time::interval(Duration::from_secs(300));
-    file_scan.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    file_scan.tick().await;
-    let mut queue_schedule = tokio::time::interval(Duration::from_secs(20));
-    queue_schedule.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut rss_poll = tokio::time::interval(Duration::from_secs(60));
-    rss_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut seeding = tokio::time::interval(fluxdown_engine::bt_seeding::SEEDING_EVAL_INTERVAL);
-    seeding.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut seeding_upload =
-        tokio::time::interval(fluxdown_engine::bt_seeding::SEEDING_UPLOAD_SAMPLE_INTERVAL);
-    seeding_upload.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut queue_positions = tokio::time::interval(Duration::from_millis(250));
-    queue_positions.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // 连接池空闲收缩：活动（命令 / 任务结束 / 维护提交等）后静默满 `DB_MEMORY_TRIM_DELAY`
     // 才执行一次，之后停表直到下一次活动——空闲期没有额外唤醒，也不读写磁盘。启动装载
     // 本身就是一次活动，所以初始即上弦。
@@ -731,37 +722,40 @@ async fn run_actor(
     let mut redownload_timers = tokio::task::JoinSet::new();
 
     loop {
-        let rss_dispatch = engine.manager.rss.next_dispatch();
         tokio::select! {
             _ = cancel.cancelled() => break,
             Some(command) = commands.recv() => {
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 match command {
                     DaemonCommand::Execute { operation, ack } => {
-                        if let ActorOperation::RestartMissingFile { task_id, recreate_if_present } = &operation {
-                            if redownloads.contains_key(task_id) {
-                                drop(ack.send(Err(ActorError::TaskStateConflict(
-                                    "a redownload already waits for this task".into(),
-                                ))));
-                                continue;
+                        let operation = match operation {
+                            ActorOperation::RestartMissingFile { task_id, fallback } => {
+                                if redownloads.contains_key(&task_id) {
+                                    drop(ack.send(Err(ActorError::TaskStateConflict(
+                                        "a redownload already waits for this task".into(),
+                                    ))));
+                                    continue;
+                                }
+                                if let Some(generation) = engine.manager.redownload_worker_generation(&task_id)
+                                    && engine.db.load_task_by_id(&task_id).await.is_ok_and(|task| {
+                                        task.is_some_and(|task| matches!(task.status, 3 | 4))
+                                    })
+                                {
+                                    let deadline = tokio::time::Instant::now() + REDOWNLOAD_STOP_TIMEOUT;
+                                    let timer_id = task_id.clone();
+                                    let timer = redownload_timers.spawn(async move {
+                                        tokio::time::sleep_until(deadline).await;
+                                        (timer_id, generation)
+                                    });
+                                    redownloads.insert(task_id, PendingRedownload {
+                                        generation, timer, fallback, ack,
+                                    });
+                                    continue;
+                                }
+                                ActorOperation::RestartMissingFile { task_id, fallback }
                             }
-                            if let Some(generation) = engine.manager.redownload_worker_generation(task_id)
-                                && engine.db.load_task_by_id(task_id).await.is_ok_and(|task| {
-                                    task.is_some_and(|task| matches!(task.status, 3 | 4))
-                                })
-                            {
-                                let deadline = tokio::time::Instant::now() + REDOWNLOAD_STOP_TIMEOUT;
-                                let timer_id = task_id.clone();
-                                let timer = redownload_timers.spawn(async move {
-                                    tokio::time::sleep_until(deadline).await;
-                                    (timer_id, generation)
-                                });
-                                redownloads.insert(task_id.clone(), PendingRedownload {
-                                    generation, timer, recreate_if_present: *recreate_if_present, ack,
-                                });
-                                continue;
-                            }
-                        }
+                            operation => operation,
+                        };
                         dispatch_operation(
                             operation,
                             ack,
@@ -781,108 +775,42 @@ async fn run_actor(
                     }
                 }
             }
-            event = next_worker_event(&mut receivers.done, &mut redownload_timers) => match event {
-                WorkerEvent::Done(done) => {
-                    arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                    let request = if matches!(done.phase, fluxdown_engine::download_manager::TaskDonePhase::Finished)
-                        && redownloads.get(&done.task_id)
-                            .is_some_and(|request| request.generation == done.generation)
+            event = next_engine_event(engine.next(), &mut redownload_timers) => match event {
+                EngineEvent::Wake(wake) => {
+                    let handled = engine.handle(wake).await;
+                    if handled.active {
+                        arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
+                    }
+                    if let Some(run) = handled.finished
+                        && redownloads.get(&run.task_id)
+                            .is_some_and(|request| request.generation == run.generation)
+                        && let Some(request) = redownloads.remove(&run.task_id)
                     {
-                        redownloads.remove(&done.task_id)
-                    } else {
-                        None
-                    };
-                    engine.manager.on_task_done(&done).await;
-                    if let Some(request) = request {
                         request.timer.abort();
                         if !request.ack.is_closed() {
                             dispatch_operation(
                                 ActorOperation::RestartMissingFile {
-                                    task_id: done.task_id,
-                                    recreate_if_present: request.recreate_if_present,
+                                    task_id: run.task_id,
+                                    fallback: request.fallback,
                                 },
                                 request.ack, &mut engine, &events, &maintenance_tx,
                             ).await;
                         }
                     }
                 }
-                WorkerEvent::RedownloadTimeout(Ok((task_id, generation))) => {
+                EngineEvent::RedownloadTimeout(Ok((task_id, generation))) => {
                     if redownloads.get(&task_id).is_some_and(|request| request.generation == generation)
                         && let Some(request) = redownloads.remove(&task_id)
                     {
                         drop(request.ack.send(Err(ActorError::TaskRestartTimeout)));
                     }
                 }
-                WorkerEvent::RedownloadTimeout(Err(_)) => {}
+                EngineEvent::RedownloadTimeout(Err(_)) => {}
             },
-            Some(task_id) = receivers.retry.recv() => {
-                arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                if engine.manager.is_task_in_error(&task_id).await {
-                    engine.manager.resume_task_auto(&task_id).await;
-                }
-            }
-            Some(event) = receivers.plugin.recv() => {
-                arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                match event {
-                    #[cfg(feature = "plugins")]
-                    PluginEvent::Resolve(outcome) => engine.manager.on_resolve_ready(*outcome).await,
-                    #[cfg(feature = "plugins")]
-                    PluginEvent::Retry(event) => {
-                        engine.manager.handle_plugin_retry_event(event).await;
-                    }
-                }
-            }
             Some(event) = maintenance_rx.recv() => {
                 arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
                 commit_maintenance(event, &mut engine, &events, &maintenance_tx).await;
             }
-            Some(outcome) = receivers.file_hash.recv() => {
-                arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                let task_id = outcome.task_id().to_owned();
-                if let Err(error) = engine.manager.commit_file_hash(outcome).await {
-                    log_auto_file_hash_error(&task_id, &error);
-                }
-            }
-            Some(ids) = receivers.missing_cleanup.recv() => {
-                arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                match engine.db.unexpectedly_missing_task_ids(&ids).await {
-                    Ok(ids) => {
-                        if let Err(error) = batch_delete_result(
-                            engine.manager.delete_tasks_batch(&ids, false).await,
-                        ) {
-                            tracing::warn!(%error, "removing tasks whose files vanished failed");
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error, "rechecking missing task files failed"),
-                }
-            }
-            Some(()) = receivers.retention_purge.recv() => {
-                arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                engine.manager.purge_requested_completed_records().await;
-            }
-            _ = file_scan.tick() => {
-                // 完全空闲且 idle_file_scan 关闭时跳过，避免周期性唤醒 NAS 硬盘。
-                if engine.manager.should_run_idle_scan() {
-                    engine.manager.spawn_file_scan();
-                }
-            }
-            _ = queue_schedule.tick() => {
-                engine.manager.tick_queue_schedules().await;
-                engine.manager.tick_task_schedules().await;
-            },
-            _ = queue_positions.tick() => engine.manager.flush_queue_positions(),
-            _ = rss_poll.tick() => engine.manager.tick_rss_sources(),
-            () = async {
-                if let Some(deadline) = rss_dispatch {
-                    tokio::time::sleep_until(deadline).await;
-                }
-            }, if rss_dispatch.is_some() => engine.manager.tick_rss_sources(),
-            event = receive_rss_event(&mut rss_events), if rss_events.is_some() => {
-                arm_db_memory_trim(db_memory_trim.as_mut(), &mut db_memory_trim_armed);
-                if let Some(event) = event { engine.manager.on_rss_event(event).await; }
-            }
-            _ = seeding.tick() => engine.manager.tick_seeding_evaluation().await,
-            _ = seeding_upload.tick() => engine.manager.tick_seeding_upload().await,
             () = &mut db_memory_trim, if db_memory_trim_armed => {
                 db_memory_trim_armed = false;
                 // 下载 / 排队期间连接一直在用，收缩只会来回重建；最后一个任务结束会重新上弦。
@@ -895,17 +823,8 @@ async fn run_actor(
 
     drop(redownloads);
     drop(redownload_timers);
-    engine.manager.shutdown().await;
-    match tokio::time::timeout(Duration::from_secs(5), engine.flush_task_activity()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(%error, "daemon task activity flush failed"),
-        Err(_) => tracing::error!("daemon task activity flush timed out"),
-    }
-    match tokio::time::timeout(Duration::from_secs(5), engine.db.flush_speed_history()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(%error, "daemon speed history flush failed"),
-        Err(_) => tracing::error!("daemon speed history flush timed out"),
-    }
+    finish_browser_archives(&mut engine, &events, &maintenance_tx, &mut maintenance_rx).await;
+    let report = engine.stop().await;
     selections.resolve_all_for_shutdown();
     commands.close();
     while let Some(command) = commands.recv().await {
@@ -927,6 +846,7 @@ async fn run_actor(
             }
         }
     }
+    report
 }
 
 /// 领域活动后把连接池空闲收缩推迟到 `DB_MEMORY_TRIM_DELAY` 之后。
@@ -962,13 +882,36 @@ async fn dispatch_operation(
     ack: oneshot::Sender<Result<ActorResult, ActorError>>,
     engine: &mut Engine,
     events: &crate::event_hub::DaemonEventHub,
-    #[cfg_attr(
-        not(any(feature = "bt", feature = "ed2k")),
-        allow(unused_variables)
-    )]
     maintenance_tx: &mpsc::UnboundedSender<MaintenanceEvent>,
 ) {
     match operation {
+        ActorOperation::BrowserDownloadComplete { params } => {
+            let job = engine
+                .manager
+                .begin_browser_archive(
+                    &params.task_id,
+                    std::path::Path::new(&params.source_path),
+                    params.file_name.as_deref(),
+                )
+                .await;
+            match job {
+                Ok(job) => {
+                    let tx = maintenance_tx.clone();
+                    tokio::spawn(async move {
+                        let outcome = job.run().await;
+                        if tx
+                            .send(MaintenanceEvent::BrowserArchived { outcome, ack })
+                            .is_err()
+                        {
+                            tracing::debug!(
+                                "daemon actor closed before a browser download was archived"
+                            );
+                        }
+                    });
+                }
+                Err(error) => task_edit::reply(ack, Err(ActorError::Operation(error))),
+            }
+        }
         ActorOperation::EditTask(params) => {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let result = engine.manager.begin_task_edit(*params).await;
@@ -1034,9 +977,10 @@ async fn dispatch_operation(
                         return;
                     }
                 };
-                let urls = config.get("bt_tracker_sub_urls").cloned().unwrap_or_else(
-                    fluxdown_engine::tracker_subscription::default_subscription_urls,
-                );
+                let urls = config
+                    .get("bt_tracker_sub_urls")
+                    .cloned()
+                    .unwrap_or_else(fluxdown_engine::config_defaults::default_subscription_urls);
                 let proxy = engine.manager.proxy_config().clone();
                 let maintenance_tx = maintenance_tx.clone();
                 tokio::spawn(async move {
@@ -1070,9 +1014,10 @@ async fn dispatch_operation(
                         return;
                     }
                 };
-                let urls = config.get("ed2k_server_sub_urls").cloned().unwrap_or_else(
-                    fluxdown_engine::ed2k::server_subscription::default_server_met_urls,
-                );
+                let urls = config
+                    .get("ed2k_server_sub_urls")
+                    .cloned()
+                    .unwrap_or_else(fluxdown_engine::config_defaults::default_server_met_urls);
                 let proxy = engine.manager.proxy_config().clone();
                 let maintenance_tx = maintenance_tx.clone();
                 tokio::spawn(async move {
@@ -1191,7 +1136,7 @@ async fn dispatch_operation(
                         .get_config(fluxdown_engine::protocol_proxy::ED2K_KEY)
                         .await?
                         .unwrap_or_default();
-                    Ok::<_, fluxdown_engine::db::DbError>((cached, urls, listen_port, proxy_url))
+                    Ok::<_, fluxdown_engine::error::DbError>((cached, urls, listen_port, proxy_url))
                 }
                 .await;
                 let (cached, urls, listen_port, proxy_url) = match inputs {
@@ -1259,7 +1204,7 @@ async fn dispatch_operation(
             });
         }
         ActorOperation::LinkProbe { url } => {
-            let future = engine.manager.link_probe_future(url);
+            let future = engine.manager.link_probe_future(url).await;
             tokio::spawn(async move {
                 let result = link_probe_to_dto(future.await);
                 if ack.send(Ok(ActorResult::LinkProbe(result))).is_err() {
@@ -1370,7 +1315,7 @@ async fn dispatch_operation(
         } => {
             // 连通性测试最长数十秒且不依赖引擎状态，不能占用 actor 循环。
             tokio::spawn(async move {
-                let result = fluxdown_engine::proxy_config::test_proxy_connection(
+                let result = fluxdown_engine::http_client::test_proxy_connection(
                     &proxy_type,
                     &host,
                     &port,
@@ -1407,7 +1352,6 @@ async fn dispatch_operation(
                         BtMoveRequest {
                             task_id,
                             save_dir,
-                            resume_after: false,
                             deadline: tokio::time::Instant::now() + BT_MOVE_STOP_TIMEOUT,
                             ack,
                         },
@@ -1460,91 +1404,163 @@ async fn dispatch_operation(
     }
 }
 
+/// BT 被禁用或协议不支持：在落库前回报明确原因，而不是让 create_task 的无原因 `None`
+/// 变成误导性的「failed to persist task」。
+fn check_new_task_url(
+    engine: &Engine,
+    url: &str,
+    torrent_file_bytes: &[u8],
+) -> Result<(), ActorError> {
+    if engine.manager.rejects_new_bt_task(url, torrent_file_bytes) {
+        return Err(ActorError::InvalidArgument(BT_DISABLED_MESSAGE.to_owned()));
+    }
+    if rejects_unsupported_protocol(url) {
+        return Err(ActorError::InvalidArgument(
+            UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// 新建前的全部检查，不产生任何改动；通过之后只剩写库会失败。
+async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSpec, ActorError> {
+    let NewTask {
+        request,
+        mut torrent_file_bytes,
+        hint_file_size,
+        hls_hint,
+        name_hint,
+        name_is_hint,
+        browser_source,
+        unattended,
+        fresh_download,
+        category_route,
+    } = task;
+    if torrent_file_bytes.is_empty() {
+        torrent_file_bytes = decode_torrent_b64(request.torrent_b64.as_deref())?;
+    }
+    check_new_task_url(engine, &request.url, &torrent_file_bytes)?;
+    let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
+    let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
+    Ok(NewTaskSpec {
+        url: request.url,
+        save_dir,
+        file_name: request.file_name,
+        segments: request.segments,
+        cookies: request.cookies,
+        referrer: request.referrer,
+        hint_file_size,
+        hls_hint,
+        name_hint,
+        name_is_hint,
+        browser_source: browser_source.and_then(|source| {
+            fluxdown_engine::model::BrowserSource::from_urls(
+                source.page_url.as_deref(),
+                source.first_url.as_deref(),
+            )
+        }),
+        torrent_file_bytes,
+        proxy_url: request.proxy_url,
+        user_agent: request.user_agent,
+        queue_id,
+        checksum: request.checksum,
+        ignore_tls_errors: request.ignore_tls_errors,
+        extra_headers: request.headers.unwrap_or_default(),
+        method: request.method,
+        body: request
+            .body
+            .map(fluxdown_engine_protocol::request_body_to_engine),
+        audio_url: request.audio_url,
+        start_paused: request.start_paused,
+        http_user: request.http_user,
+        http_password: request.http_password,
+        save_site_auth: request.save_site_auth,
+        unattended_selection: unattended,
+        fresh_download,
+        category_route: category_route.map(fluxdown_engine_protocol::category_route_to_engine),
+        ..Default::default()
+    })
+}
+
+async fn insert_new_task(
+    engine: &mut Engine,
+    spec: NewTaskSpec,
+) -> Result<ActorResult, ActorError> {
+    let (task_id, inserted) = engine
+        .manager
+        .create_task_with_receipt(spec)
+        .await
+        .ok_or_else(|| ActorError::Operation("failed to persist task".to_owned()))?;
+    Ok(if inserted {
+        ActorResult::Created(task_id)
+    } else {
+        ActorResult::ExistingTask(task_id)
+    })
+}
+
+/// 重新下载：能原地重启就重启（`Boolean(false)`），否则按 `fallback` 处理。会被拒绝的新建
+/// 在删除之前就报错，原任务、文件和链接都还在。
+async fn restart_task_file(
+    engine: &mut Engine,
+    task_id: &str,
+    fallback: RestartFallback,
+) -> Result<ActorResult, ActorError> {
+    let replacement = match fallback {
+        RestartFallback::Refuse => {
+            engine
+                .manager
+                .restart_missing_task_file(task_id)
+                .await
+                .map_err(restart_file_error)?;
+            return Ok(ActorResult::Unit);
+        }
+        RestartFallback::DeleteOnly => None,
+        RestartFallback::Replace(task) => Some(*task),
+    };
+    // 删旧重建须由 actor 在核对库里的状态后授权。
+    if engine
+        .manager
+        .try_restart_missing_task_file(task_id)
+        .await
+        .map_err(restart_file_error)?
+    {
+        return Ok(ActorResult::Boolean(false));
+    }
+    let replacement = match replacement {
+        Some(task) => Some(accept_new_task(engine, task).await?),
+        None => {
+            // 调用方会用其中一个地址新建。
+            if let Some(task) = engine
+                .db
+                .load_task_by_id(task_id)
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?
+            {
+                for url in [&task.url, &task.origin_url] {
+                    check_new_task_url(engine, url, &[])?;
+                }
+            }
+            None
+        }
+    };
+    let result = engine.manager.delete_task(task_id, true).await;
+    engine.manager.send_tasks_snapshot().await;
+    result.map_err(delete_task_error)?;
+    match replacement {
+        Some(spec) => insert_new_task(engine, spec).await,
+        None => Ok(ActorResult::Boolean(true)),
+    }
+}
+
 async fn execute_operation(
     operation: ActorOperation,
     engine: &mut Engine,
     events: &crate::event_hub::DaemonEventHub,
 ) -> Result<ActorResult, ActorError> {
     match operation {
-        ActorOperation::CreateTask {
-            request,
-            mut torrent_file_bytes,
-            hint_file_size,
-            hls_hint,
-            name_hint,
-            name_is_hint,
-            browser_source,
-            unattended,
-            fresh_download,
-            category_route,
-        } => {
-            let request = *request;
-            if torrent_file_bytes.is_empty() {
-                torrent_file_bytes = decode_torrent_b64(request.torrent_b64.as_deref())?;
-            }
-            // BT 被禁用：在落库前回报明确原因，而不是让 create_task 的无原因 `None`
-            // 变成误导性的「failed to persist task」。
-            if engine
-                .manager
-                .rejects_new_bt_task(&request.url, &torrent_file_bytes)
-            {
-                return Err(ActorError::InvalidArgument(BT_DISABLED_MESSAGE.to_owned()));
-            }
-            if rejects_unsupported_protocol(&request.url) {
-                return Err(ActorError::InvalidArgument(
-                    UNSUPPORTED_PROTOCOL_MESSAGE.to_owned(),
-                ));
-            }
-            let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
-            let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
-            let (task_id, inserted) = engine
-                .manager
-                .create_task_with_receipt(NewTaskSpec {
-                    url: request.url,
-                    save_dir,
-                    file_name: request.file_name,
-                    segments: request.segments,
-                    cookies: request.cookies,
-                    referrer: request.referrer,
-                    hint_file_size,
-                    hls_hint,
-                    name_hint,
-                    name_is_hint,
-                    browser_source: browser_source.and_then(|source| {
-                        fluxdown_engine::task_edit::BrowserSource::from_urls(
-                            source.page_url.as_deref(),
-                            source.first_url.as_deref(),
-                        )
-                    }),
-                    torrent_file_bytes,
-                    proxy_url: request.proxy_url,
-                    user_agent: request.user_agent,
-                    queue_id,
-                    checksum: request.checksum,
-                    ignore_tls_errors: request.ignore_tls_errors,
-                    extra_headers: request.headers.unwrap_or_default(),
-                    method: request.method,
-                    body: request
-                        .body
-                        .map(fluxdown_engine_protocol::request_body_to_engine),
-                    audio_url: request.audio_url,
-                    start_paused: request.start_paused,
-                    http_user: request.http_user,
-                    http_password: request.http_password,
-                    save_site_auth: request.save_site_auth,
-                    unattended_selection: unattended,
-                    fresh_download,
-                    category_route: category_route
-                        .map(fluxdown_engine_protocol::category_route_to_engine),
-                    ..Default::default()
-                })
-                .await
-                .ok_or_else(|| ActorError::Operation("failed to persist task".to_owned()))?;
-            return Ok(if inserted {
-                ActorResult::Created(task_id)
-            } else {
-                ActorResult::ExistingTask(task_id)
-            });
+        ActorOperation::CreateTask(task) => {
+            let spec = accept_new_task(engine, *task).await?;
+            return insert_new_task(engine, spec).await;
         }
         ActorOperation::BrowserDownloadStart { params } => {
             let params = *params;
@@ -1581,20 +1597,6 @@ async fn execute_operation(
                 )
                 .await;
             return Ok(ActorResult::Boolean(!active));
-        }
-        ActorOperation::BrowserDownloadComplete { params } => {
-            let task = engine
-                .manager
-                .complete_browser_download(
-                    &params.task_id,
-                    std::path::Path::new(&params.source_path),
-                    params.file_name.as_deref(),
-                )
-                .await
-                .map_err(ActorError::Operation)?;
-            return Ok(ActorResult::Task(Box::new(
-                fluxdown_engine_protocol::task_info_to_dto(task),
-            )));
         }
         ActorOperation::BrowserDownloadFail { params } => {
             engine
@@ -1997,12 +1999,12 @@ async fn execute_operation(
         ActorOperation::RenewOfflineTask(params) => {
             fn source(
                 source: fluxdown_protocol::daemon::OfflineDeliverySource,
-            ) -> fluxdown_engine::downloader::OfflineDeliverySource {
-                fluxdown_engine::downloader::OfflineDeliverySource {
+            ) -> fluxdown_engine::model::OfflineDeliverySource {
+                fluxdown_engine::model::OfflineDeliverySource {
                     url: source.url,
                     headers: source.headers,
                     domain: source.domain.map(|domain| {
-                        fluxdown_engine::downloader::OfflineDeliveryDomain { id: domain.id }
+                        fluxdown_engine::model::OfflineDeliveryDomain { id: domain.id }
                     }),
                 }
             }
@@ -2115,30 +2117,8 @@ async fn execute_operation(
                 .await
                 .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
         }
-        ActorOperation::RestartMissingFile {
-            task_id,
-            recreate_if_present,
-        } => {
-            if recreate_if_present {
-                let restarted = engine
-                    .manager
-                    .try_restart_missing_task_file(&task_id)
-                    .await
-                    .map_err(restart_file_error)?;
-                if restarted {
-                    return Ok(ActorResult::Boolean(false));
-                }
-                // Only the actor may authorize recreation, after checking persisted state.
-                let result = engine.manager.delete_task(&task_id, true).await;
-                engine.manager.send_tasks_snapshot().await;
-                result.map_err(delete_task_error)?;
-                return Ok(ActorResult::Boolean(true));
-            }
-            engine
-                .manager
-                .restart_missing_task_file(&task_id)
-                .await
-                .map_err(restart_file_error)?;
+        ActorOperation::RestartMissingFile { task_id, fallback } => {
+            return restart_task_file(engine, &task_id, fallback).await;
         }
         ActorOperation::PauseAll => {
             let mut ids = pause_all_task_ids(&engine.db).await?;
@@ -2204,6 +2184,8 @@ async fn execute_operation(
                     upload_limit_bps,
                 )
                 .await;
+            // 引擎只改库与会话、不推事件：补一次快照，否则客户端下次提交会带回旧值。
+            engine.manager.send_tasks_snapshot().await;
         }
         ActorOperation::CreateQueue {
             name,
@@ -2272,9 +2254,16 @@ async fn execute_operation(
         ActorOperation::ReorderQueue { queue_id, task_ids } => {
             engine.manager.reorder_queue_tasks(queue_id, task_ids).await
         }
-        ActorOperation::MoveToQueue { task_id, queue_id } => {
-            engine.manager.move_task_to_queue(task_id, queue_id).await
-        }
+        ActorOperation::MoveToQueue { task_id, queue_id } => engine
+            .manager
+            .move_task_to_queue(task_id, queue_id)
+            .await
+            .map_err(|error| match error.as_str() {
+                "edit-busy" => {
+                    ActorError::TaskStateConflict("The task's files are being moved.".into())
+                }
+                _ => ActorError::Operation(error),
+            })?,
         ActorOperation::Boost { task_id } => engine
             .manager
             .set_priority_task(task_id)
@@ -2462,6 +2451,7 @@ async fn execute_operation(
         | ActorOperation::WebhookTest { .. }
         | ActorOperation::TestProxy { .. }
         | ActorOperation::MeasureRoutes { .. }
+        | ActorOperation::BrowserDownloadComplete { .. }
         | ActorOperation::MoveTaskStorage { .. } => unreachable!("handled off actor"),
         ActorOperation::EditTask(_) => {
             return Err(ActorError::Operation(
@@ -2620,6 +2610,35 @@ async fn repair_default_queue(engine: &Engine, events: &crate::event_hub::Daemon
     }
 }
 
+/// 停机前等在途的浏览器下载归档落位：取消会让已下完的文件在重启后变成未完成。到时限仍没完的才
+/// 取消，否则它会在引擎停下之后落位，没人再把任务记为完成。
+async fn finish_browser_archives(
+    engine: &mut Engine,
+    events: &crate::event_hub::DaemonEventHub,
+    maintenance_tx: &mpsc::UnboundedSender<MaintenanceEvent>,
+    maintenance_rx: &mut mpsc::UnboundedReceiver<MaintenanceEvent>,
+) {
+    let deadline = tokio::time::Instant::now() + ARCHIVE_STOP_BUDGET;
+    while engine.manager.is_archiving() {
+        match tokio::time::timeout_at(deadline, maintenance_rx.recv()).await {
+            Ok(Some(event @ MaintenanceEvent::BrowserArchived { .. })) => {
+                commit_maintenance(event, engine, events, maintenance_tx).await;
+            }
+            // 其余后台维护不在停机期间提交。
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(_) => {
+                tracing::warn!("browser download archive did not finish before shutdown");
+                engine
+                    .manager
+                    .abandon_browser_archives(ARCHIVE_ABANDON_BUDGET)
+                    .await;
+                return;
+            }
+        }
+    }
+}
+
 async fn commit_maintenance(
     event: MaintenanceEvent,
     engine: &mut Engine,
@@ -2629,6 +2648,17 @@ async fn commit_maintenance(
     maintenance_tx: &mpsc::UnboundedSender<MaintenanceEvent>,
 ) {
     match event {
+        MaintenanceEvent::BrowserArchived { outcome, ack } => {
+            let result = engine
+                .manager
+                .finish_browser_archive(outcome)
+                .await
+                .map(|task| {
+                    ActorResult::Task(Box::new(fluxdown_engine_protocol::task_info_to_dto(task)))
+                })
+                .map_err(ActorError::Operation);
+            task_edit::reply(ack, result);
+        }
         #[cfg(feature = "bt")]
         MaintenanceEvent::Tracker { outcome, ack } => {
             let result = commit_tracker_refresh(outcome, engine).await;
@@ -2777,7 +2807,6 @@ async fn start_bt_move(
     let BtMoveRequest {
         task_id,
         save_dir,
-        resume_after,
         deadline,
         ack,
     } = request;
@@ -2787,18 +2816,11 @@ async fn start_bt_move(
             tracing::debug!("storage move caller disconnected before result");
         }
     };
-    match engine
-        .manager
-        .begin_bt_move(&task_id, &save_dir, resume_after)
-        .await
-    {
+    match engine.manager.begin_bt_move(&task_id, &save_dir).await {
         Ok(BtMoveStart::Unchanged) => reply(ack, Ok(ActorResult::Unit)),
-        Ok(BtMoveStart::Wait { resume_after }) => {
+        Ok(BtMoveStart::Wait) => {
             if tokio::time::Instant::now() >= deadline {
-                // 放弃搬移：为它暂停的下载恢复原状。
-                if resume_after {
-                    engine.manager.resume_task(&task_id).await;
-                }
+                engine.manager.abandon_bt_move(&task_id).await;
                 reply(
                     ack,
                     Err(ActorError::TaskStateConflict(
@@ -2813,7 +2835,6 @@ async fn start_bt_move(
                 let retry = BtMoveRequest {
                     task_id,
                     save_dir,
-                    resume_after,
                     deadline,
                     ack,
                 };
@@ -2835,12 +2856,7 @@ async fn start_bt_move(
                 }
             });
         }
-        Err(error) => {
-            if resume_after {
-                engine.manager.resume_task(&task_id).await;
-            }
-            reply(ack, Err(bt_task_op_error(error)));
-        }
+        Err(error) => reply(ack, Err(bt_task_op_error(error))),
     }
 }
 
@@ -2853,7 +2869,7 @@ async fn commit_ed2k_kad_bootstrap(
     events: &crate::event_hub::DaemonEventHub,
 ) -> Result<fluxdown_protocol::Ed2kKadBootstrapDto, ActorError> {
     let db_error =
-        |error: fluxdown_engine::db::DbError| ActorError::Operation(format!("{error:#}"));
+        |error: fluxdown_engine::error::DbError| ActorError::Operation(format!("{error:#}"));
     let mut node_count = engine
         .db
         .get_config("ed2k_nodes_dat_count")
@@ -2921,7 +2937,7 @@ async fn commit_ed2k_nodes(
     engine: &mut Engine,
 ) -> Result<fluxdown_protocol::Ed2kNodesSubRefreshResponse, ActorError> {
     let db_error =
-        |error: fluxdown_engine::db::DbError| ActorError::Operation(format!("{error:#}"));
+        |error: fluxdown_engine::error::DbError| ActorError::Operation(format!("{error:#}"));
     let config_i64 = |value: Option<String>| value.and_then(|value| value.parse::<i64>().ok());
     let mut updated_at = config_i64(
         engine
@@ -3129,29 +3145,13 @@ fn file_hash_error(error: fluxdown_engine::file_hash::FileHashError) -> ActorErr
     }
 }
 
-fn measure_error(error: fluxdown_engine::net_probe::MeasureError) -> ActorError {
-    use fluxdown_engine::net_probe::MeasureError;
+fn measure_error(error: fluxdown_engine::download_manager::net_probe::MeasureError) -> ActorError {
+    use fluxdown_engine::download_manager::net_probe::MeasureError;
     match error {
         MeasureError::NotFound => ActorError::NotFound,
         MeasureError::InvalidArgument(message) => ActorError::InvalidArgument(message),
         MeasureError::Busy => ActorError::Conflict(error.to_string()),
         MeasureError::Failed(message) => ActorError::Operation(message),
-    }
-}
-
-/// 自动哈希没有调用方等待：任务在计算期间被删除 / 重新下载、产物是目录属正常，只记调试日志。
-fn log_auto_file_hash_error(task_id: &str, error: &fluxdown_engine::file_hash::FileHashError) {
-    use fluxdown_engine::file_hash::FileHashError;
-    match error {
-        FileHashError::Stale
-        | FileHashError::Cancelled
-        | FileHashError::NotFound
-        | FileHashError::NotEligible => {
-            tracing::debug!(task_id, %error, "auto file hash discarded");
-        }
-        FileHashError::Busy | FileHashError::InvalidExpectedHash(_) | FileHashError::Failed(_) => {
-            tracing::warn!(task_id, %error, "auto file hash failed");
-        }
     }
 }
 
@@ -3459,6 +3459,7 @@ fn link_probe_to_dto(
         file_name: probe.file_name,
         mime: probe.mime,
         total_bytes: probe.total_bytes,
+        http_status: Some(probe.http_status),
     }
 }
 
@@ -3575,8 +3576,8 @@ async fn patch_config(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
     );
-    if let Some(raw) = values.get(fluxdown_engine::proxy_rules::PROXY_RULES_KEY)
-        && let Some(first) = fluxdown_engine::proxy_rules::validate(raw).first()
+    if let Some(raw) = values.get(fluxdown_engine::proxy_config::rules::PROXY_RULES_KEY)
+        && let Some(first) = fluxdown_engine::proxy_config::rules::validate(raw).first()
     {
         return Err(ActorError::InvalidArgument(first.message()));
     }
@@ -3607,7 +3608,7 @@ async fn patch_config(
             .get("global_user_agent")
             .map(String::as_str)
             .unwrap_or_default();
-        fluxdown_engine::downloader::build_client(&proxy, user_agent)
+        fluxdown_engine::http_client::build_client(&proxy, user_agent)
             .map_err(|error| ActorError::InvalidArgument(format!("{error:#}")))?;
     }
     let revision = engine
@@ -3782,6 +3783,11 @@ pub(crate) async fn resolve_save_dir(
     requested: String,
 ) -> Result<String, ActorError> {
     if !requested.trim().is_empty() {
+        #[cfg(target_os = "ios")]
+        let requested = db
+            .current_documents_dir(requested)
+            .await
+            .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
         return Ok(requested);
     }
     let configured = db
@@ -3958,7 +3964,7 @@ async fn apply_live_config<'a>(
             .set_user_agent(value.clone())
             .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
     }
-    let rules_key = fluxdown_engine::proxy_rules::PROXY_RULES_KEY;
+    let rules_key = fluxdown_engine::proxy_config::rules::PROXY_RULES_KEY;
     let bt_proxy_changed = keys
         .iter()
         .any(|key| fluxdown_engine::protocol_proxy::is_key(key))
@@ -4064,7 +4070,7 @@ fn publish_webhook_history(engine: &Engine, events: &crate::event_hub::DaemonEve
 fn batch_delete_result(
     result: Result<
         fluxdown_engine::download_manager::BatchDeleteOutcome,
-        fluxdown_engine::db::DbError,
+        fluxdown_engine::error::DbError,
     >,
 ) -> Result<usize, ActorError> {
     match result {
@@ -4096,9 +4102,9 @@ fn delete_task_error(error: fluxdown_engine::download_manager::DeleteTaskError) 
     }
 }
 
-fn restart_file_error(error: fluxdown_engine::downloader::DownloadError) -> ActorError {
+fn restart_file_error(error: fluxdown_engine::error::DownloadError) -> ActorError {
     match error {
-        fluxdown_engine::downloader::DownloadError::BrowserRequestRequired => {
+        fluxdown_engine::error::DownloadError::BrowserRequestRequired => {
             ActorError::BrowserRequestRequired
         }
         _ => ActorError::Operation(format!("{error:#}")),
@@ -4141,7 +4147,7 @@ async fn existing_task_ids(
 /// 以及做种中 / 排队做种的已完成 BT 任务（暂停 = 停止做种）。等待自动重试的失败任务
 /// 由调用方经 `retry_pending_task_ids` 追加（那是引擎内存态，库里看不出）。
 async fn pause_all_task_ids(db: &fluxdown_engine::db::Db) -> Result<Vec<String>, ActorError> {
-    use fluxdown_engine::bt_seeding::{SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED};
+    use fluxdown_engine::model::{SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED};
     Ok(db
         .load_all_tasks()
         .await
@@ -4157,15 +4163,6 @@ async fn pause_all_task_ids(db: &fluxdown_engine::db::Db) -> Result<Vec<String>,
         })
         .map(|task| task.task_id)
         .collect())
-}
-
-async fn receive_rss_event(
-    receiver: &mut Option<mpsc::UnboundedReceiver<fluxdown_engine::rss::RssEvent>>,
-) -> Option<fluxdown_engine::rss::RssEvent> {
-    match receiver {
-        Some(receiver) => receiver.recv().await,
-        None => std::future::pending().await,
-    }
 }
 
 #[cfg(test)]
@@ -4232,7 +4229,7 @@ mod tests {
                 .manager
                 .rss
                 .create_source(
-                    fluxdown_engine::rss::model::RssSourceInfo {
+                    fluxdown_engine::model::RssSourceInfo {
                         url: format!("http://{addr}/{path}"),
                         ..Default::default()
                     },
@@ -4241,11 +4238,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
         let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
         let selections = crate::selection::DaemonSelection::new(events.clone());
-        let (actor, task) =
-            super::spawn_actor(engine, receivers, selections, events, Default::default());
+        let (actor, task) = super::spawn_actor(engine, selections, events, Default::default());
 
         let (first, _) = timeout(Duration::from_secs(5), listener.accept())
             .await
@@ -4283,7 +4278,7 @@ mod tests {
         drop(second);
 
         actor.shutdown().await.unwrap();
-        task.await.unwrap();
+        assert_eq!(task.await.unwrap().errors, Vec::<String>::new());
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
             eprintln!("actor RSS test directory removal failed: {error}");
         }
@@ -4670,20 +4665,14 @@ mod tests {
         let events =
             crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
         let magnet = "magnet:?xt=urn:btih:da39a3ee5e6b4b0d3255bfef95601890afd80709&dn=t";
-        let create = |url: &str, torrent: Vec<u8>| ActorOperation::CreateTask {
-            request: Box::new(
+        let new_task = |url: &str, torrent: Vec<u8>| {
+            Box::new(super::NewTask::new(
                 serde_json::from_value(serde_json::json!({ "url": url })).expect("create request"),
-            ),
-            torrent_file_bytes: torrent,
-            hint_file_size: 0,
-            hls_hint: false,
-            name_hint: String::new(),
-            name_is_hint: false,
-            browser_source: None,
-            unattended: false,
-            fresh_download: false,
-            category_route: None,
+                torrent,
+            ))
         };
+        let create =
+            |url: &str, torrent: Vec<u8>| ActorOperation::CreateTask(new_task(url, torrent));
         let reason = |result: Result<super::ActorResult, ActorError>| match result {
             Err(ActorError::InvalidArgument(message)) => message,
             Err(other) => panic!("unexpected error: {other}"),
@@ -4753,6 +4742,40 @@ mod tests {
             .expect("load task")
             .expect("task exists");
         assert_eq!(task.status, 2, "rejected resume leaves the task paused");
+
+        // 重新下载：新建会被拒绝，所以原任务和文件都不能先删掉，新旧两种客户端一样。
+        let file = dir.join("t");
+        tokio::fs::write(&file, b"kept")
+            .await
+            .expect("write output");
+        engine
+            .db
+            .update_task_status("bt-1", 3, "")
+            .await
+            .expect("complete BT task");
+        for fallback in [
+            super::RestartFallback::DeleteOnly,
+            super::RestartFallback::Replace(new_task(magnet, Vec::new())),
+        ] {
+            let restart = ActorOperation::RestartMissingFile {
+                task_id: "bt-1".to_owned(),
+                fallback,
+            };
+            assert_eq!(
+                reason(execute_operation(restart, &mut engine, &events).await),
+                BT_DISABLED_MESSAGE
+            );
+            assert!(
+                engine
+                    .db
+                    .load_task_by_id("bt-1")
+                    .await
+                    .expect("load task")
+                    .is_some(),
+                "a rejected redownload keeps the task and its link"
+            );
+            assert_eq!(tokio::fs::read(&file).await.expect("kept output"), b"kept");
+        }
 
         drop(engine);
         if let Err(error) = tokio::fs::remove_dir_all(dir).await {
@@ -5292,21 +5315,18 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_redownload_prefers_queued_completion_to_ready_timeout() {
-        use super::{TaskDone, WorkerEvent, next_worker_event};
+        use super::{EngineEvent, next_engine_event};
 
-        let (send, mut done) = tokio::sync::mpsc::channel(1);
         let mut timers = tokio::task::JoinSet::new();
         let timer = timers.spawn(async { ("task".into(), 7) });
         while !timer.is_finished() {
             tokio::task::yield_now().await;
         }
-        send.send(TaskDone::finished("task".into(), 7))
-            .await
-            .unwrap();
-        let WorkerEvent::Done(event) = next_worker_event(&mut done, &mut timers).await else {
-            panic!("queued completion must beat a ready timeout");
-        };
-        assert_eq!((event.task_id.as_str(), event.generation), ("task", 7));
+        let event = next_engine_event(std::future::ready(()), &mut timers).await;
+        assert!(
+            matches!(event, EngineEvent::Wake(())),
+            "queued completion must beat a ready timeout"
+        );
     }
 
     #[tokio::test]
@@ -5366,7 +5386,7 @@ mod tests {
         let result = super::execute_operation(
             ActorOperation::RestartMissingFile {
                 task_id: "duplicate".into(),
-                recreate_if_present: true,
+                fallback: super::RestartFallback::DeleteOnly,
             },
             &mut engine,
             &events,
@@ -5386,6 +5406,44 @@ mod tests {
         let owner = engine.db.load_task_by_id("owner").await.unwrap().unwrap();
         assert_eq!((owner.status, owner.file_name.as_str()), (3, "shared.bin"));
         assert_eq!(tokio::fs::read(&original).await.unwrap(), b"original");
+
+        // 文件还在的普通任务：同一次操作里删旧并按原名新建，调用方断线也不会丢链接。
+        tokio::fs::write(dir.join("single.bin"), b"finished")
+            .await
+            .unwrap();
+        engine
+            .db
+            .insert_task("single", &url, "single.bin", &save_dir, 1, 8, "", "", "", 3)
+            .await
+            .unwrap();
+        let mut replacement = super::NewTask::new(
+            serde_json::from_value(serde_json::json!({
+                "url": url, "fileName": "single.bin", "saveDir": save_dir, "startPaused": true,
+            }))
+            .unwrap(),
+            Vec::new(),
+        );
+        replacement.fresh_download = true;
+        let result = super::execute_operation(
+            ActorOperation::RestartMissingFile {
+                task_id: "single".into(),
+                fallback: super::RestartFallback::Replace(Box::new(replacement)),
+            },
+            &mut engine,
+            &events,
+        )
+        .await
+        .unwrap();
+        let super::ActorResult::Created(created) = result else {
+            panic!("the host must create the replacement itself");
+        };
+        assert!(engine.db.load_task_by_id("single").await.unwrap().is_none());
+        assert!(!dir.join("single.bin").exists());
+        let created = engine.db.load_task_by_id(&created).await.unwrap().unwrap();
+        assert_eq!(
+            (created.url.as_str(), created.file_name.as_str()),
+            (url.as_str(), "single.bin")
+        );
         engine.manager.shutdown().await;
         engine.db.close().await;
         drop(engine);
@@ -5483,13 +5541,8 @@ mod tests {
                 .await
                 .expect("blobs"),
         );
-        let mut receivers =
-            crate::runtime::take_engine_receivers(&mut engine).expect("engine receivers");
-        let (finished_tx, finished_rx) = tokio::sync::mpsc::channel(1);
-        let mut worker_done = std::mem::replace(&mut receivers.done, finished_rx);
         let (actor, actor_task) = super::spawn_actor(
             engine,
-            receivers,
             selections.clone(),
             events.clone(),
             tokio_util::sync::CancellationToken::new(),
@@ -5522,12 +5575,6 @@ mod tests {
                 if worker_finishes {
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nsaved")
                         .await.expect("release old worker");
-                    let done = tokio::time::timeout(Duration::from_secs(3), worker_done.recv())
-                        .await.expect("old worker finishes").expect("TaskDone");
-                    // Model the completed file disappearing before the actor handles TaskDone.
-                    tokio::fs::remove_file(dir.join("sample.bin")).await.expect("remove published file");
-                    assert!(db.update_task_file_missing(&id, true).await.unwrap());
-                    finished_tx.send(done).await.expect("forward worker completion");
                 } else {
                     tokio::time::pause();
                     tokio::time::advance(super::REDOWNLOAD_STOP_TIMEOUT).await;
@@ -5542,8 +5589,12 @@ mod tests {
             .await
             .expect("load original checkpoint");
         let saved = tokio::fs::read(&partial).await;
+        let product = tokio::fs::read(dir.join("sample.bin")).await;
         actor.shutdown().await.expect("shutdown actor");
-        actor_task.await.expect("join actor");
+        assert_eq!(
+            actor_task.await.expect("join actor").errors,
+            Vec::<String>::new()
+        );
         drop(socket);
         drop(listener);
         drop(service);
@@ -5559,6 +5610,7 @@ mod tests {
             };
             assert_eq!(response.result, serde_json::json!(false));
             assert_eq!(kept.expect("restart same task").task_id, id);
+            assert_eq!(product.expect("keep the finished file"), b"saved");
             assert!(segments.is_empty(), "reset the old checkpoint");
             return;
         }
@@ -5619,7 +5671,7 @@ mod tests {
         let mut frames = events.subscribe();
         let selections = crate::selection::DaemonSelection::new(events.clone());
         selections.subscribe("artifact-test".into());
-        let mut engine = Engine::new(
+        let engine = Engine::new(
             EngineConfig {
                 max_concurrent: 1,
                 speed_limit_bps: 0,
@@ -5666,10 +5718,8 @@ mod tests {
         events.publish(DaemonEvent::TaskChanged(
             fluxdown_engine_protocol::task_info_to_dto(source),
         ));
-        let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
         let (actor, actor_task) = super::spawn_actor(
             engine,
-            receivers,
             selections.clone(),
             events.clone(),
             tokio_util::sync::CancellationToken::new(),
@@ -5733,7 +5783,7 @@ mod tests {
             None
         };
         actor.shutdown().await.unwrap();
-        actor_task.await.unwrap();
+        assert_eq!(actor_task.await.unwrap().errors, Vec::<String>::new());
         drop(service);
         db.close().await;
         tokio::fs::remove_dir_all(&dir).await.unwrap();
@@ -5990,6 +6040,8 @@ mod tests {
             .await
             .expect("create bt limits test dir");
         let dir_text = dir.to_string_lossy().into_owned();
+        let events =
+            crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
         let mut engine = fluxdown_engine::Engine::new(
             fluxdown_engine::EngineConfig {
                 max_concurrent: 1,
@@ -6003,13 +6055,11 @@ mod tests {
                 data_dir_override: Some(dir.clone()),
                 database_url: None,
             },
-            std::sync::Arc::new(fluxdown_engine::NoopSink),
+            std::sync::Arc::new(crate::event_hub::DaemonEngineEventSink(events.clone())),
             std::sync::Arc::new(fluxdown_engine::NoopSelection),
         )
         .await
         .expect("construct engine");
-        let events =
-            crate::event_hub::DaemonEventHub::new(fluxdown_protocol::DaemonSnapshot::default(), 32);
         let set = |task_id: &str, download: Option<i64>, upload: Option<i64>| {
             ActorOperation::SetTaskBtLimits {
                 task_id: task_id.to_owned(),
@@ -6058,6 +6108,27 @@ mod tests {
             .expect("load bt")
             .expect("bt exists");
         assert_eq!(limits(bt), (0, 64_000), "the upload limit is left alone");
+
+        // 做种限制整组提交：保存后不推送的话，客户端改下一项时会把旧值带回来。
+        execute_operation(
+            ActorOperation::SetTaskSeedLimits {
+                task_id: "bt".to_owned(),
+                ratio_limit_milli: 2_500,
+                post_ratio_limit_milli: -2,
+                seed_time_limit_minutes: -2,
+                inactive_time_limit_minutes: -2,
+                upload_limit_bps: 64_000,
+            },
+            &mut engine,
+            &events,
+        )
+        .await
+        .expect("save seeding limits");
+        let published = events.inspect(|snapshot| {
+            let task = snapshot.tasks.iter().find(|task| task.task_id == "bt");
+            task.map(|task| task.seed_ratio_limit_milli)
+        });
+        assert_eq!(published, Some(2_500));
 
         for id in ["missing", "http"] {
             assert!(matches!(

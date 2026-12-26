@@ -43,7 +43,8 @@ pub fn import_chunk_size() -> u32 {
 }
 
 /// 一条待导入的链接。
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ImportItemDto {
     pub url: String,
     /// 空 = 从 URL / Content-Disposition 推断。
@@ -58,14 +59,16 @@ pub struct ImportItemDto {
 
 /// 共享同一份建任务选项的一组链接。链接、文件名、校验值、HLS 与命名提示由各条目决定；
 /// 分块不会跨组，一次导入可含多组（条目各带独立 Cookie / 请求头时按选项分组）。
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportBatchDto {
     pub common: CreateTaskRequestDto,
     pub items: Vec<ImportItemDto>,
 }
 
 /// 等待重发的状态。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportRetryDto {
     /// 即将进行的第几次重发（1 起）。
     pub attempt: u32,
@@ -75,7 +78,8 @@ pub struct ImportRetryDto {
 }
 
 /// 导入进度。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportProgressDto {
     pub total: u32,
     /// 已有结论（成功或失败）的条目数。
@@ -85,7 +89,8 @@ pub struct ImportProgressDto {
 }
 
 /// 导入结果汇总。
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSummaryDto {
     pub total: u32,
     /// 已创建（含 URL 去重命中的已有任务）。
@@ -103,7 +108,8 @@ pub struct ImportSummaryDto {
 }
 
 /// 导入更新（拉取式）：先若干 `Progress`，最后一个必为 `Finished`。
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, uniffi::Enum)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ImportUpdateDto {
     Progress { progress: ImportProgressDto },
     Finished { summary: ImportSummaryDto },

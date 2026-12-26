@@ -14,7 +14,7 @@
 // 行对象（`TaskRow`）按任务稳定存在，`view` 随内容变化原位替换；数组身份只在顺序 / 成员变化时更换。
 
 import { taskById, touchedTaskIds } from '../../../lib/rpc/apply'
-import type { QueuePositionDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc'
+import type { QueuePositionDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc/protocol'
 import type { CategoryIndex } from './categories'
 import { SidebarCounts } from './counts'
 import { sameSelection, selectionMatches, selectsEverything } from './filters'

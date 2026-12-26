@@ -949,8 +949,19 @@ pub enum HostSignalDto {
     Fatal { error: HostErrorDto },
 }
 
+/// 协议里 `null` 与缺省同义的字段。
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// `CreateTaskRequest` 的移动端子集（N1 / N2）；空串 = 由引擎推断 / 跟随全局。
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+/// TSX 界面经 `HostSession::invoke` 传入时，字段名同协议（camelCase），缺省字段取空值。
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreateTaskRequestDto {
     pub url: String,
     pub file_name: String,
@@ -965,6 +976,7 @@ pub struct CreateTaskRequestDto {
     pub proxy_url: String,
     pub checksum: String,
     pub ignore_tls_errors: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub headers: HashMap<String, String>,
     pub http_user: String,
     pub http_password: String,

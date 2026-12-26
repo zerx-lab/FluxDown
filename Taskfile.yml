@@ -5,6 +5,34 @@ version: "3"
 dotenv: [".env"]
 
 tasks:
+  app:ios:
+    desc: "把 NSH 移动端（真实核心与外壳）装到已启动的 iOS 模拟器并打开，参数 -- --flavor store|full --release"
+    cmds:
+      - app/ios/scripts/build-core.sh --run {{.CLI_ARGS}}
+
+  app:ios:ui:
+    desc: "只把界面换进模拟器里已装好的应用并重启，几秒完成，数据是真实的；改了 Rust 或 Swift 用 app:ios。开着多台时加 UDID=<编号>"
+    vars:
+      UDID: '{{.UDID | default "booted"}}'
+      APP:
+        sh: xcrun simctl get_app_container {{.UDID}} com.fluxdown.app app
+    cmds:
+      - bun app/scripts/build-ui.ts --flavor "$(cat app/ios/CoreBindings/Artifacts/flavor)" --out "{{.APP}}/nsh"
+      - xcrun simctl terminate {{.UDID}} com.fluxdown.app 2>/dev/null || true
+      - xcrun simctl launch {{.UDID}} com.fluxdown.app
+
+  app:android:
+    desc: "把 NSH 移动端（真实核心与外壳）装到 Android 设备并打开，没连设备时自动启动虚拟机；指定设备或虚拟机加 DEVICE=<序列号或虚拟机名>，-- 后的参数传给 Gradle"
+    dir: app/android
+    env:
+      DEVICE: "{{.DEVICE}}"
+      ANDROID_HOME: '{{.ANDROID_HOME | default (printf "%s/Library/Android/sdk" .HOME)}}'
+      # 与 Android Studio 用同一个 JDK，两边共用 Gradle 守护进程；没装时用环境里的。
+      JAVA_HOME:
+        sh: 'jbr="/Applications/Android Studio.app/Contents/jbr/Contents/Home"; [ -d "$jbr" ] && echo "$jbr" || echo "$JAVA_HOME"'
+    cmds:
+      - bun scripts/run.ts {{.CLI_ARGS}}
+
   check:memory:
     desc: "检查项目决定、索引、规则适配与引用"
     cmds:
@@ -14,6 +42,27 @@ tasks:
     desc: "检查构建路径过滤器，需要 Python 3.11+"
     cmds:
       - bun scripts/check-ci-paths.ts
+
+  check:engine-layers:
+    desc: "检查引擎模块分层，存量反向依赖只减不增"
+    cmds:
+      - bun test scripts/check-engine-layers.test.ts
+      - bun scripts/check-engine-layers.ts
+
+  sync:cnb:
+    desc: "手动把 GitHub Release 同步到 CNB；默认最新正式版，指定版本用 -- vX.Y.Z[-rc.N]。令牌取 CNB_TOKEN 或 ~/.config/cnb/token"
+    cmds:
+      - CNB_TOKEN="${CNB_TOKEN:-$(cat ~/.config/cnb/token)}" bun .github/scripts/cnb_mirror.ts {{.CLI_ARGS}}
+
+  check:cnb-mirror:
+    desc: "验证 CNB 镜像的旧版清理与资产比对"
+    cmds:
+      - bun test ./.github/scripts/cnb_mirror.test.ts
+
+  check:signpath:
+    desc: "验证 SignPath 签名请求的来源核对、批准与文件映射"
+    cmds:
+      - bun test ./.github/scripts/signpath.test.ts
 
   check:changed:
     desc: "运行变更行 lint"

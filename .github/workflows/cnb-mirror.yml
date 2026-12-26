@@ -1,0 +1,37 @@
+name: Mirror Release to CNB
+
+# 手动同步：把最新正式版（tag 留空）或指定 tag 镜像到 CNB，只传缺失或不同的文件。
+# 正常发版由 release.yml 的 mirror-cnb 自动完成，不需要手动运行。本机等价命令：task sync:cnb [-- tag]
+#   gh workflow run cnb-mirror.yml
+#   gh workflow run cnb-mirror.yml -f tag=vX.Y.Z-rc.N
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已发布的 tag（例如 v0.6.14 / v0.6.15-rc.1）；留空 = 最新正式版"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnb-mirror-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror ${{ inputs.tag || 'latest stable' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/cnb-mirror
+        with:
+          tag: ${{ inputs.tag }}
+          cnb-token: ${{ secrets.CNB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

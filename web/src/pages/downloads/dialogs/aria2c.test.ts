@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { applyHints, emptyHints, emptyTracking, joinContinuations, parseCommand, planFieldFill } from './aria2c'
+import { applyHints, emptyHints, emptyTracking, joinContinuations, parseCommand, planFieldFill, rustTrim } from './aria2c'
 import type { FillTracking, HeaderRowLike } from './aria2c'
 import { appendLiteralEntries, parseEntries, parseInput } from './model'
 
@@ -14,6 +14,21 @@ const cmd = (line: string) => {
   if (!parsed) throw new Error(`not aria2c: ${line}`)
   return parsed
 }
+
+describe('rustTrim', () => {
+  test('只去两端的 Unicode 空白', () => {
+    expect(rustTrim('\u0085\u3000 a b \u00a0\n')).toBe('a b')
+    expect(rustTrim('\ufeffa')).toBe('\ufeffa')
+    expect(rustTrim(' \t ')).toBe('')
+  })
+
+  test('中间的长串空白不会让耗时按平方增长', () => {
+    const text = `a${' '.repeat(100_000)}b`
+    const started = performance.now()
+    expect(rustTrim(text)).toBe(text)
+    expect(performance.now() - started).toBeLessThan(200)
+  })
+})
 
 describe('aria2c 命令识别', () => {
   test('只识别 aria2c 命令行', () => {

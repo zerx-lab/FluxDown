@@ -81,6 +81,9 @@ struct SelectedEntry {
     /// save_dir 相对路径，`/` 分隔（跨平台稳定；加载时逐组件校验）。
     rel_path: String,
     len: u64,
+    /// 改名前在暂存目录内的相对路径，格式同 `rel_path`。旧边车没有。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    staged_path: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -102,6 +105,8 @@ struct SegmentEntry {
 pub struct PartsFileMeta {
     /// torrent 内相对路径（staging 布局与之一致，用于提取副产物）。
     pub relative_path: PathBuf,
+    /// 种子里的原路径（没改过名时与 `relative_path` 相同）。
+    pub original_path: PathBuf,
     pub len: u64,
     pub offset_in_torrent: u64,
     pub piece_range: Range<u32>,
@@ -195,8 +200,8 @@ fn rel_path_string(dst: &Path, save_dir: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// 校验并还原 save_dir 相对路径。逐组件词法校验（拒绝 `..`/盘符/分隔符），
-/// 防止损坏或被篡改的边车把文件映射到 save_dir 之外。
+/// 校验并还原 save_dir 相对路径。逐组件词法校验（拒绝 `..`/分隔符，Windows 另拒绝盘符），
+/// 防止损坏或被篡改的边车把文件映射到 save_dir 之外。其他平台上 `:` 与 `\` 是合法文件名字符。
 fn resolve_rel_path(rel: &str, save_dir: &Path) -> Result<PathBuf, String> {
     let mut path = save_dir.to_path_buf();
     let mut any = false;
@@ -204,8 +209,7 @@ fn resolve_rel_path(rel: &str, save_dir: &Path) -> Result<PathBuf, String> {
         if comp.is_empty()
             || comp == "."
             || comp == ".."
-            || comp.contains('\\')
-            || comp.contains(':')
+            || (cfg!(windows) && comp.contains(['\\', ':']))
         {
             return Err(format!("unsafe path component '{comp}' in '{rel}'"));
         }
@@ -242,6 +246,7 @@ pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
             file_id: *id,
             rel_path: rel_path_string(dst, &req.save_dir)?,
             len: meta.len,
+            staged_path: rel_path_string(&req.stage_dir.join(&meta.original_path), &req.stage_dir)?,
         });
     }
 
@@ -273,7 +278,7 @@ pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
     }
 
     if let Some(parent) = req.sidecar_path.parent() {
-        crate::output::ensure_dir_sync(parent).map_err(|e| e.to_string())?;
+        crate::path_guard::ensure_dir_sync(parent).map_err(|e| e.to_string())?;
     }
     let tmp_path = req.sidecar_path.with_extension("parts.tmp");
     let mut out =
@@ -304,7 +309,7 @@ pub fn write_sidecar(req: &SidecarWriteRequest) -> Result<usize, String> {
             remaining -= chunk as u64;
         }
     }
-    out.sync_all().map_err(write_err)?;
+    crate::output::flush_all_blocking(&out).map_err(write_err)?;
     drop(out);
     std::fs::rename(&tmp_path, &req.sidecar_path).map_err(|e| {
         format!(
@@ -431,7 +436,8 @@ impl BoundaryReader {
     }
 }
 
-fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedLayout>, String> {
+/// 读取并校验边车头；返回头、头长度与已读到 blob 起点的文件。
+fn read_header(sidecar_path: &Path) -> Result<Option<(PartsHeader, u32, File)>, String> {
     let mut f = match File::open(sidecar_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -456,6 +462,54 @@ fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedL
     if header.version != PARTS_VERSION {
         return Err(format!("unsupported version {}", header.version));
     }
+    Ok(Some((header, header_len, f)))
+}
+
+/// 完成时搬出暂存目录的一个文件。
+pub(crate) struct LandedFile {
+    pub(crate) file_id: usize,
+    pub(crate) dst: PathBuf,
+    pub(crate) staged: PathBuf,
+    pub(crate) len: u64,
+}
+
+/// 边车记录的落盘清单与 info-hash；旧边车没有暂存路径，返回 `None`。
+/// `renames` 是任务当前的文件重命名表：不在表里的按种子原路径回到暂存目录。
+pub(crate) fn load_landed_files(
+    sidecar_path: &Path,
+    save_dir: &Path,
+    stage_dir: &Path,
+    renames: &std::collections::BTreeMap<u32, String>,
+) -> Result<Option<(String, Vec<LandedFile>)>, String> {
+    let Some((header, ..)) = read_header(sidecar_path)? else {
+        return Ok(None);
+    };
+    if header.selected.iter().any(|e| e.staged_path.is_empty()) {
+        return Ok(None);
+    }
+    let files = header
+        .selected
+        .iter()
+        .map(|entry| {
+            let staged = u32::try_from(entry.file_id)
+                .ok()
+                .and_then(|id| renames.get(&id))
+                .unwrap_or(&entry.staged_path);
+            Ok(LandedFile {
+                file_id: entry.file_id,
+                dst: resolve_rel_path(&entry.rel_path, save_dir)?,
+                staged: resolve_rel_path(staged, stage_dir)?,
+                len: entry.len,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(Some((header.info_hash, files)))
+}
+
+fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedLayout>, String> {
+    let Some((header, header_len, f)) = read_header(sidecar_path)? else {
+        return Ok(None);
+    };
     let blob_base = 12u64 + u64::from(header_len);
     let file_len = f
         .metadata()
@@ -525,7 +579,6 @@ fn load_seed_layout(sidecar_path: &Path, save_dir: &Path) -> Result<Option<SeedL
 #[derive(Clone)]
 enum FsMasqueradeFactory {
     Sidecar(PartsSeedStorageFactory),
-    #[cfg(windows)]
     OriginalPaths(Option<Vec<usize>>),
 }
 
@@ -539,7 +592,6 @@ impl StorageFactory for FsMasqueradeFactory {
     ) -> anyhow::Result<Self::Storage> {
         match self {
             Self::Sidecar(factory) => Ok(Box::new(factory.create(shared, metadata)?)),
-            #[cfg(windows)]
             Self::OriginalPaths(selected) => Ok(Box::new(PartsSeedStorage::from_paths(
                 shared,
                 metadata,
@@ -558,7 +610,8 @@ impl StorageFactory for FsMasqueradeFactory {
     }
 }
 
-#[cfg(windows)]
+/// 没有边车时按种子原路径做种。默认存储会新建缺失的文件并改写长度，
+/// 同名的可能是用户的其他文件，因此所有平台都不用它。
 pub(crate) fn original_paths_seed_factory(selected: Option<Vec<usize>>) -> BoxStorageFactory {
     Box::new(FsMasqueradeFactory::OriginalPaths(selected))
 }
@@ -754,7 +807,6 @@ fn write_parts_ranges(
 }
 
 impl PartsSeedStorage {
-    #[cfg(windows)]
     pub(crate) fn from_paths(
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
@@ -772,7 +824,7 @@ impl PartsSeedStorage {
                 .file_relative_path(metadata, id)
                 .ok_or_else(|| anyhow::anyhow!("missing torrent file {id}"))?;
             anyhow::ensure!(
-                crate::bt_downloader::torrent_relative_path_is_safe(&rel, cfg!(windows)),
+                crate::bt_types::torrent_relative_path_is_safe(&rel, cfg!(windows)),
                 "unsafe torrent path: {}",
                 rel.display()
             );
@@ -1001,6 +1053,7 @@ mod tests {
         vec![
             PartsFileMeta {
                 relative_path: PathBuf::from("A.bin"),
+                original_path: PathBuf::from("A.bin"),
                 len: 10,
                 offset_in_torrent: 0,
                 piece_range: 0..3,
@@ -1008,6 +1061,7 @@ mod tests {
             },
             PartsFileMeta {
                 relative_path: PathBuf::from("B.bin"),
+                original_path: PathBuf::from("B.bin"),
                 len: 6,
                 offset_in_torrent: 10,
                 piece_range: 2..4,
@@ -1015,6 +1069,7 @@ mod tests {
             },
             PartsFileMeta {
                 relative_path: PathBuf::from("C.bin"),
+                original_path: PathBuf::from("C.bin"),
                 len: 8,
                 offset_in_torrent: 16,
                 piece_range: 4..6,
@@ -1039,6 +1094,7 @@ mod tests {
         let files = vec![
             PartsFileMeta {
                 relative_path: PathBuf::from("A.bin"),
+                original_path: PathBuf::from("A.bin"),
                 len: 6,
                 offset_in_torrent: 0,
                 piece_range: 0..1,
@@ -1046,6 +1102,7 @@ mod tests {
             },
             PartsFileMeta {
                 relative_path: PathBuf::from("B.bin"),
+                original_path: PathBuf::from("B.bin"),
                 len: 4,
                 offset_in_torrent: 6,
                 piece_range: 0..1,
@@ -1053,6 +1110,7 @@ mod tests {
             },
             PartsFileMeta {
                 relative_path: PathBuf::from("C.bin"),
+                original_path: PathBuf::from("C.bin"),
                 len: 3,
                 offset_in_torrent: 10,
                 piece_range: 0..1,
@@ -1080,8 +1138,8 @@ mod tests {
         assert!(resolve_rel_path("../evil", save).is_err());
         assert!(resolve_rel_path("a/../b", save).is_err());
         assert!(resolve_rel_path("", save).is_err());
-        assert!(resolve_rel_path("c:/x", save).is_err());
-        assert!(resolve_rel_path("a\\b", save).is_err());
+        assert_eq!(resolve_rel_path("c:/x", save).is_err(), cfg!(windows));
+        assert_eq!(resolve_rel_path("a\\b", save).is_err(), cfg!(windows));
     }
 
     #[test]

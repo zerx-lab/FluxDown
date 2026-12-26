@@ -33,6 +33,7 @@
 //! 出口）是隧道或点对点接口、目标解析到 fake-IP 段（198.18.0.0/15）时整个
 //! 任务不聚合；隧道类网卡永远不作为额外链路。
 
+use crate::http_client::LinkBinding;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -87,39 +88,6 @@ pub struct NicInfo {
     pub p2p: bool,
     pub v4: Vec<(Ipv4Addr, u8)>,
     pub v6: Vec<(Ipv6Addr, u8)>,
-}
-
-/// 一条额外链路的出口绑定。`v4`/`v6` 已按目标地址族过滤：只有目标同时
-/// 具备该地址族时才会填入。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkBinding {
-    pub name: String,
-    /// OS 接口索引（`RoutePath::Link` 的身份）。
-    pub index: u32,
-    pub v4: Option<Ipv4Addr>,
-    pub v6: Option<Ipv6Addr>,
-}
-
-impl LinkBinding {
-    /// 事件/日志中的节点标签（wire：`NIC:<网卡名>`）。
-    #[must_use]
-    pub fn label(&self) -> String {
-        format!("NIC:{}", self.name)
-    }
-
-    /// 链路的本地出口地址（优先 IPv4，与 Windows 绑定选择一致）。
-    #[must_use]
-    pub fn local_ip(&self) -> Option<IpAddr> {
-        self.v4.map(IpAddr::V4).or_else(|| self.v6.map(IpAddr::V6))
-    }
-
-    /// 近期失败记忆的键：名称 + 本地地址（换地址视为新链路）。
-    fn health_key(&self) -> String {
-        match self.local_ip() {
-            Some(ip) => format!("{}|{ip}", self.name),
-            None => self.name.clone(),
-        }
-    }
 }
 
 /// [`plan_links`] 的结论。
@@ -459,61 +427,6 @@ fn primary_source(target: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
-/// 只返回链路可达地址族的系统 DNS 解析器。
-struct LinkResolver {
-    v4: bool,
-    v6: bool,
-}
-
-impl reqwest::dns::Resolve for LinkResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let (v4, v6) = (self.v4, self.v6);
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|addr| (addr.is_ipv4() && v4) || (addr.is_ipv6() && v6))
-                .collect();
-            if addrs.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrNotAvailable,
-                    "no address of the link's family",
-                )
-                .into());
-            }
-            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(addrs)
-        })
-    }
-}
-
-/// 把 client 出口绑定到 `link`（见模块文档「出口绑定」）。
-pub(crate) fn bind_to_link(
-    builder: reqwest::ClientBuilder,
-    link: &LinkBinding,
-) -> reqwest::ClientBuilder {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        builder
-            .interface(&link.name)
-            .dns_resolver(Arc::new(LinkResolver {
-                v4: link.v4.is_some(),
-                v6: link.v6.is_some(),
-            }))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        match link.local_ip() {
-            Some(ip) => builder
-                .local_address(ip)
-                .dns_resolver(Arc::new(LinkResolver {
-                    v4: ip.is_ipv4(),
-                    v6: ip.is_ipv6(),
-                })),
-            None => builder,
-        }
-    }
-}
-
 /// 规划并构建本任务的额外链路（coordinator 后台调用，不阻塞首连接）。
 ///
 /// 解析目标 → 探测主链路 → 枚举网卡 → [`plan_links`] → 逐链路构建绑定
@@ -594,7 +507,7 @@ pub async fn prepare_links(url: &str, input: &MultiNicInput) -> PreparedLinks {
             );
             let mut built: Vec<(Arc<LinkBinding>, Client)> = Vec::with_capacity(links.len());
             for link in links {
-                match crate::downloader::build_link_client(
+                match crate::http_client::build_link_client(
                     &input.user_agent,
                     input.ignore_tls_errors,
                     &link,

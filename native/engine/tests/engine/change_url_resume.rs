@@ -10,13 +10,16 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::download_manager::OfflineRenewalOutcome;
-use fluxdown_engine::downloader::OfflineDeliverySource;
+use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::model::OfflineDeliverySource;
 use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+use fluxdown_engine::{Engine, EngineConfig, NoopSelection};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
+
+use crate::driver::next_finished;
 
 const SIZE_A: usize = 2 * 1024 * 1024;
 const SIZE_B: usize = SIZE_A + 1024;
@@ -24,6 +27,8 @@ const TEMP_FILE: &str = "file.bin.fdownloading";
 const AUDIO_SIZE: usize = 96 * 1024;
 const ORIGINAL: &str = "/a.bin?X-Amz-Signature=old";
 const RETRY_PREFIX: usize = 384 * 1024;
+/// The engine publishes at most one downloading snapshot per task in this interval.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
 const ORIGINAL_HLS: &str = "/old.m3u8";
 const VIDEO_LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 const AUDIO_LAST_MODIFIED: &str = "Thu, 22 Oct 2015 07:28:00 GMT";
@@ -119,6 +124,57 @@ async fn read_request(stream: &mut TcpStream) -> Option<Request> {
         range,
         delivery_key,
     })
+}
+
+/// Forwards the progress and traffic events the retry scenarios inspect.
+struct ProgressSink(mpsc::UnboundedSender<EngineEvent>);
+
+impl EventSink for ProgressSink {
+    fn emit(&self, event: EngineEvent) {
+        if matches!(
+            event,
+            EngineEvent::TaskProgress { .. }
+                | EngineEvent::TaskTransferred { .. }
+                | EngineEvent::TaskRuntimeChanged(_)
+                | EngineEvent::SegmentProgress { .. }
+        ) {
+            // Scenarios that inspect no progress drop the receiver.
+            drop(self.0.send(event));
+        }
+    }
+}
+
+/// Published progress of one run: `transferred` sums the network traffic reported so far.
+struct PublishedProgress {
+    events: mpsc::UnboundedReceiver<EngineEvent>,
+    transferred: i64,
+}
+
+impl PublishedProgress {
+    async fn next(&mut self) -> EngineEvent {
+        let event = self.events.recv().await.expect("engine sink closed");
+        if let EngineEvent::TaskTransferred { bytes, .. } = &event {
+            assert!(*bytes > 0, "a traffic event must carry traffic");
+            self.transferred += bytes;
+        }
+        event
+    }
+
+    /// Waits for a downloading snapshot with received traffic whose byte count is `wanted`.
+    async fn downloading(&mut self, wanted: impl Fn(i64) -> bool) {
+        loop {
+            if let EngineEvent::TaskProgress {
+                status: 1,
+                downloaded_bytes,
+                ..
+            } = self.next().await
+                && wanted(downloaded_bytes)
+                && self.transferred > 0
+            {
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -320,9 +376,10 @@ async fn serve(
         {
             return;
         }
-        // Single-stream snapshots are emitted when a chunk arrives after the
-        // sampling interval. Hold EOF until the test has seen that snapshot.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Single-stream snapshots are emitted only when a chunk arrives, and the
+        // engine publishes one only after its reporting interval. Hold EOF until
+        // the test has seen that snapshot.
+        tokio::time::sleep(PUBLISH_INTERVAL + Duration::from_millis(250)).await;
         if stream
             .write_all(&chunk[interrupted_at / 2..interrupted_at])
             .await
@@ -469,22 +526,24 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         data_dir_override: Some(work_dir.clone()),
         database_url: None,
     };
-    let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
-        .await
-        .expect("engine");
+    let (sender, events) = mpsc::unbounded_channel();
+    let mut engine = Engine::new(
+        config,
+        Arc::new(ProgressSink(sender)),
+        Arc::new(NoopSelection),
+    )
+    .await
+    .expect("engine");
     if matches!(
         mode,
         Mode::InterruptedBody | Mode::RetrySegmentBody | Mode::RetainedSegmentFailure
     ) {
         engine.manager.set_max_auto_retries(0);
     }
-    let mut progress_rx = engine.manager.take_progress_rx();
-    if segment_body_retry.is_none()
-        && let Some(mut rx) = progress_rx.take()
-    {
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    }
-    let mut done_rx = engine.manager.take_done_rx().expect("done receiver");
+    let mut progress = segment_body_retry.is_some().then_some(PublishedProgress {
+        events,
+        transferred: 0,
+    });
 
     // 浏览器扩展捕获：带大小 hint（续传时 manager 以库存大小作 hint 跳过探测）。
     let task_id = engine
@@ -528,7 +587,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         let old_source = |path: &str| OfflineDeliverySource {
             url: format!("http://{addr}{path}"),
             headers: HashMap::from([("X-Fd-Key".into(), "old".into())]),
-            domain: Some(fluxdown_engine::downloader::OfflineDeliveryDomain {
+            domain: Some(fluxdown_engine::model::OfflineDeliveryDomain {
                 id: Some(path.to_owned()),
             }),
         };
@@ -546,11 +605,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             OfflineRenewalOutcome::Renewed,
         );
         let failure_timeout = Duration::from_secs(if remove_video { 12 } else { 5 });
-        let done = tokio::time::timeout(failure_timeout, done_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        engine.manager.on_task_done(&done).await;
+        next_finished(&mut engine, failure_timeout).await;
         let failed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         assert_eq!(failed.status, 4);
         let expected_status = if remove_video { "503" } else { "403" };
@@ -630,11 +685,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .await
             .unwrap();
         assert_eq!(outcome, OfflineRenewalOutcome::Renewed);
-        let done = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        engine.manager.on_task_done(&done).await;
+        next_finished(&mut engine, Duration::from_secs(5)).await;
         let completed = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         assert_eq!(completed.status, 3, "{}", completed.error_message);
         if !remove_video {
@@ -739,11 +790,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
             .await
             .unwrap();
     } else if completed_single {
-        let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
-            .await
-            .expect("original download must finish")
-            .expect("done channel open");
-        engine.manager.on_task_done(&done).await;
+        next_finished(&mut engine, Duration::from_secs(8)).await;
         let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         assert_eq!(task.status, 3, "{}", task.error_message);
         // Restore the synced writer's file to its pre-publication position,
@@ -772,11 +819,7 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         .expect("original transfer has written its partial file");
 
         engine.manager.pause_task(&task_id).await;
-        let done = tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
-            .await
-            .expect("pause should stop the downloader")
-            .expect("done channel open");
-        engine.manager.on_task_done(&done).await;
+        next_finished(&mut engine, Duration::from_secs(10)).await;
     }
     if segments > 1 && matches!(mode, Mode::Full | Mode::ChangedTotal) {
         tokio::fs::write(&partial, body_a.as_slice()).await.unwrap();
@@ -998,9 +1041,6 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
         1
     };
     for attempt in 0..attempts {
-        if let Some(rx) = &mut progress_rx {
-            while rx.try_recv().is_ok() {}
-        }
         if !offline {
             engine.manager.resume_task(&task_id).await;
         }
@@ -1022,63 +1062,60 @@ async fn run(name: &str, replacement: &str, segments: i32, expect_verified: bool
                 .unwrap()
                 .serve_retry
                 .notify_one();
-        } else if let (Some(retry), Some(rx)) = (&segment_body_retry, &mut progress_rx) {
+        } else if let (Some(retry), Some(progress)) = (&segment_body_retry, &mut progress) {
             let saved = persisted;
-            let live = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let update = rx.recv().await.unwrap();
-                    if update.status == 1
-                        && update.downloaded_bytes > saved
-                        && update.downloaded_bytes < SIZE_A as i64
-                        && update.transfer_bytes.is_some_and(|bytes| bytes > 0)
-                    {
-                        break update;
-                    }
-                }
-            })
+            // Only a replacement run reports traffic, so snapshots of the original
+            // transfer that are still queued never match.
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                progress.downloading(|bytes| bytes > saved && bytes < SIZE_A as i64),
+            )
             .await
             .expect("overall progress should advance before the held body ends");
+            let received = progress.transferred;
             if mode == Mode::RetrySegmentBody {
                 let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
                 assert_eq!(checkpoint[0].downloaded_bytes, saved);
             }
+            if mode == Mode::InterruptedBody {
+                // A single stream reports its rollback once. Let the reporting interval
+                // of the snapshot above elapse so that report is published, not merged
+                // into the terminal one.
+                tokio::time::sleep(PUBLISH_INTERVAL).await;
+            }
             retry.interrupt_first.notify_one();
 
-            let rolled_back = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let update = rx.recv().await.unwrap();
-                    if update.status == 1
-                        && update.downloaded_bytes == saved
-                        && update.transfer_bytes.is_some_and(|bytes| bytes > 0)
-                    {
-                        break update;
-                    }
-                }
-            })
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                progress.downloading(|bytes| bytes == saved),
+            )
             .await
             .expect("failed range should roll back live progress before retrying");
-            let received = live.transfer_bytes.expect("live transfer count");
             assert!(received > 0);
-            assert!(rolled_back.transfer_bytes.unwrap() >= received);
+            assert!(progress.transferred >= received);
+            assert_eq!(
+                progress.transferred,
+                (SIZE_A as i64 - saved) / 2,
+                "rolled back bytes stay counted as traffic, exactly once"
+            );
             if mode == Mode::InterruptedBody {
-                let segments = rolled_back.segment_details.unwrap();
+                // The geometry published with the rolled back snapshot.
+                let EngineEvent::TaskRuntimeChanged(runtime) = progress.next().await else {
+                    panic!("the snapshot must publish its runtime");
+                };
+                assert_eq!(runtime.segments[0].downloaded_bytes, saved);
+                assert_eq!(runtime.segments[0].active, Some(false));
+                let EngineEvent::SegmentProgress { segments, .. } = progress.next().await else {
+                    panic!("the snapshot must publish its segments");
+                };
                 assert_eq!(segments[0].downloaded_bytes, saved);
-                assert_eq!(segments[0].active, Some(false));
-                assert_eq!(
-                    rolled_back.runtime.unwrap().segments[0].downloaded_bytes,
-                    saved
-                );
             } else {
                 let checkpoint = engine.db.load_segments(&task_id).await.unwrap();
                 assert_eq!(checkpoint[0].downloaded_bytes, saved);
                 retry.serve_retry.notify_one();
             }
         }
-        let done = tokio::time::timeout(Duration::from_secs(8), done_rx.recv())
-            .await
-            .expect("resumed download must finish instead of hanging")
-            .expect("done channel open");
-        engine.manager.on_task_done(&done).await;
+        next_finished(&mut engine, Duration::from_secs(8)).await;
         let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
         if checksum_recovery && attempt == 0 {
             assert_eq!(task.status, 4);

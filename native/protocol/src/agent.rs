@@ -1080,6 +1080,8 @@ pub struct SyncCollectionPolicyParams {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncPendingDto {
+    /// 批量删除闸门的编号以 `:out`（本机删了，等确认后推到其他设备）或 `:in`（其他设备删了，
+    /// 等确认后在本机删除）结尾，客户端据此说明后果。
     pub id: String,
     pub kind: SyncPendingKind,
     /// 相关同步键（成员键或集合范围键）。
@@ -1313,6 +1315,18 @@ pub struct LinkApproveParams {
 #[serde(rename_all = "camelCase")]
 pub struct LinkDeviceParams {
     pub fingerprint: String,
+}
+
+/// `agent.link.controlCredential` 参数。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkControlCredentialParams {
+    pub fingerprint: String,
+    /// 凭据将要发往的地址。给出时先用配对密钥核对那里确实是这台设备，核对不过不签发：
+    /// 发现到的地址与 `/ping` 里的指纹都是明文自报，同网段的别人可以冒充。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// `agent.link.controlCredential` 结果：本机可用来连接已配对主机 `/rpc` 的设备控制凭据

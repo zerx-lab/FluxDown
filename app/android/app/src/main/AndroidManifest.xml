@@ -1,0 +1,248 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 局域网配对的 mDNS 发现：Wi-Fi 省电模式默认丢弃组播包，发现期间持有 MulticastLock -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17+（targetSdk 37）：连接局域网里的主机 / 已配对设备、mDNS 发现都要这项运行时权限，
+         否则系统在网络栈里拦掉全部局域网流量（见 system/Permissions.kt）。更低版本的系统忽略它 -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Android 16+：下载进度通知提升为实时更新（状态栏胶囊、锁屏），用户可在系统设置里关闭 -->
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 打开已下载的 .apk / 应用自更新交给安装程序：系统安装器要求调用方声明此权限，否则静默关闭（无任何提示） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 用户把保存目录指向应用专属目录以外的共享存储时按需授权：Android 11+ 引导系统“所有文件访问”，
+         Android 10 及以下申请存储运行时权限（Android 10 另需 application 的 requestLegacyExternalStorage） -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <!-- 内置浏览器里的网页请求相机、麦克风或位置时才询问，应用自己不使用；没有这些硬件的设备照常安装 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+    <!-- 诊断页检查 magnet / ed2k / .torrent 的默认处理者：Android 11+ 默认看不到其它应用，需声明要探测的 Intent -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="magnet" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="ed2k" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/x-bittorrent" />
+        </intent>
+        <!-- 「打开」：判断精确 MIME 是否有应用可处理，否则退回 */* -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="*/*" />
+        </intent>
+    </queries>
+
+    <!-- usesCleartextTraffic：局域网 server 模式主机多为 http://。RPC 本身由 Rust 原生 socket 连接（不受此限）；
+         日志导出等直连同一主机 HTTP 面的请求必须与之一致，否则用户已在用的主机地址会被系统拒绝。 -->
+    <application
+        android:name=".FluxApplication"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:requestLegacyExternalStorage="true"
+        android:resizeableActivity="true"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.FluxDown"
+        android:usesCleartextTraffic="true"
+        tools:targetApi="37">
+        <!-- 对外稳定入口（类名不可改：桌面图标、固定快捷方式与按旧版保存组件名的浏览器都指向它）。
+             无界面路由：单纯打开应用 → HomeActivity，其余 intent → ExternalDownloadActivity。
+             独立任务只作跳板：excludeFromRecents + finishAndRemoveTask，最近任务里只留主界面一张卡。 -->
+        <activity
+            android:name=".MainActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 主界面：仅由 MainActivity 路由与应用内通知启动。
+             configChanges 必须写全：Activity 重建会销毁 NSH 界面引擎，页面、草稿与滚动位置全部丢失。 -->
+        <activity
+            android:name=".HomeActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|fontWeightAdjustment|uiMode|colorMode|locale|layoutDirection|keyboard|keyboardHidden|navigation|touchscreen|assetsPaths"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <layout
+                android:minWidth="320dp"
+                android:minHeight="320dp" />
+        </activity>
+
+        <!-- 外部下载唤起（类名不可改）：透明窗口 + 独立任务，在来源应用上方只弹「新建下载」，关闭后回到来源应用。 -->
+        <activity
+            android:name=".ExternalDownloadActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|fontWeightAdjustment|uiMode|colorMode|locale|layoutDirection|keyboard|keyboardHidden|navigation|touchscreen|assetsPaths"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.FluxDown.External"
+            android:windowSoftInputMode="adjustResize">
+            <!-- 系统分享 / 浏览器「分享」：mimeType 用 */*，避免漏检 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+
+            <!-- magnet: / ed2k:// 链接唤起 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+                <data android:scheme="ed2k" />
+            </intent-filter>
+
+            <!-- 浏览器扩展联动：fluxdown://download?url=<encoded>&filename=&cookies=&referrer=&headers=<JSON> -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="download"
+                    android:scheme="fluxdown" />
+            </intent-filter>
+
+            <!-- 「用 FluxDown 打开」.torrent：文件管理器 / 浏览器下载完成后的 content:// 或 file:// 种子。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/x-bittorrent" />
+            </intent-filter>
+
+            <!-- 兜底：部分文件管理器把种子标成 octet-stream。只认 .torrent 路径，避免劫持普通二进制文件。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:pathPattern=".*\\.torrent" />
+                <data android:pathPattern=".*\\..*\\.torrent" />
+            </intent-filter>
+        </activity>
+
+        <!-- http(s) 下载处理入口（X / Via / Firefox 等「外部下载器」按此匹配）：任意 MIME 的直链。
+             别名全名不可改，浏览器保存的组件名升级后仍然有效。 -->
+        <activity-alias
+            android:name="com.fluxdown.app.ExternalDownloadManager"
+            android:enabled="true"
+            android:exported="true"
+            android:targetActivity=".ExternalDownloadActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 通用 http/https 直链匹配（不带 MIME 的 VIEW，View Handlers 兜底） -->
+        <activity-alias
+            android:name="com.fluxdown.app.ExternalBrowserCompatActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:targetActivity=".ExternalDownloadActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 本机「下载完成」通知的落点：无界面，点按时再查一次文件，打开它或进任务详情 -->
+        <activity
+            android:name=".service.OpenResultActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
+
+        <!-- 磁贴的落点：系统只允许有焦点的窗口读剪贴板，读到后转给 ExternalDownloadActivity -->
+        <activity
+            android:name=".tile.ClipboardDownloadActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/Theme.FluxDown.External" />
+
+        <!-- 快捷设置磁贴「下载剪贴板链接」 -->
+        <service
+            android:name=".tile.DownloadTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_stat_download"
+            android:label="@string/appTileDownloadCopied"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- 本机下载前台服务：本机主机有活跃 / 排队任务或正在复制到授权目录时存在（见 DownloadService） -->
+        <service
+            android:name=".service.DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 应用更新：周期后台检查任务 -->
+        <service
+            android:name=".update.UpdateCheckJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+</manifest>

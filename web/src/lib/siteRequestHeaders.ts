@@ -1,4 +1,5 @@
 import { createConfigListPatcher } from './configList'
+import type { ConfigListDeps } from './configList'
 
 export const SITE_REQUEST_HEADERS_KEY = 'site_request_headers'
 
@@ -63,16 +64,18 @@ export function updateSiteRequestHeaders(
   return draft ? list.map((rule, i) => i === index ? draft : rule) : list.filter((_, i) => i !== index)
 }
 
-const patchList = createConfigListPatcher(
-  SITE_REQUEST_HEADERS_KEY,
-  (raw) => {
-    const list = parseSiteRequestHeaders(raw)
-    if (!list) throw new Error('Could not read site request headers')
-    return list
-  },
-  (list) => list.length === 0 ? '' : JSON.stringify(list),
-)
-
-export function patchSiteRequestHeaders(original: string | null, draft: SiteRequestHeadersRule | null): Promise<void> {
-  return patchList((list) => updateSiteRequestHeaders(list, original, draft))
+/** 规则写入器（`original` / `draft` 语义同 `updateSiteRequestHeaders`）；一个宿主只创建一个（写入串行化）。 */
+export function createSiteRequestHeadersWriter(deps: ConfigListDeps) {
+  const patchList = createConfigListPatcher(
+    deps,
+    SITE_REQUEST_HEADERS_KEY,
+    (raw) => {
+      const list = parseSiteRequestHeaders(raw)
+      if (!list) throw new Error('Could not read site request headers')
+      return list
+    },
+    (list) => list.length === 0 ? '' : JSON.stringify(list),
+  )
+  return (original: string | null, draft: SiteRequestHeadersRule | null): Promise<void> =>
+    patchList((list) => updateSiteRequestHeaders(list, original, draft))
 }

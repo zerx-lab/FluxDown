@@ -245,7 +245,7 @@ pub(super) fn align_output_container(result: &mut ResolveResult, container: &str
 }
 
 fn engine_finalized(url: &str) -> bool {
-    crate::hls_downloader::is_hls_url(url) || crate::dash_downloader::is_dash_url(url)
+    crate::url_kind::is_hls_url(url) || crate::url_kind::is_dash_url(url)
 }
 
 /// 换扩展名：末段 `.xxx`（1–5 位字母数字）视为扩展名，否则直接追加。

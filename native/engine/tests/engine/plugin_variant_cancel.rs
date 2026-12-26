@@ -19,6 +19,8 @@ use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::selection::{BtFileChoice, HostSelection, SelectionOutcome};
 use fluxdown_engine::{Engine, EngineConfig, NoopSink};
 
+use crate::driver::{next_finished, until_status};
+
 const FILE_BODY: &[u8] = b"fluxdown variant cancel payload\n";
 const PAGE_URL: &str = "https://www.origin.test/watch?v=1";
 const COOKIES: &str = "sid=abc; pref=1";
@@ -170,8 +172,6 @@ async fn cancelled_variant_pauses_and_resume_reresolves_with_persisted_context()
     let src = work.join("src-plugin");
     write_plugin(&src, port).await;
     pm.install_from_dir(&src).await.expect("install");
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
 
     let task = engine
         .manager
@@ -197,11 +197,7 @@ async fn cancelled_variant_pauses_and_resume_reresolves_with_persisted_context()
     assert_eq!(status(&engine, task.clone()).await.status, 5);
 
     // 第一次：用户关闭规格选择框 → 暂停，不是失败。
-    let out = tokio::time::timeout(Duration::from_secs(15), resolve_rx.recv())
-        .await
-        .expect("first resolve timeout")
-        .expect("resolve channel");
-    engine.manager.on_resolve_ready(out).await;
+    until_status(&mut engine, &task, Duration::from_secs(15), |s| s != 5).await;
     let paused = status(&engine, task.clone()).await;
     assert_eq!(paused.status, 2, "取消规格选择应暂停任务");
     assert!(paused.error_message.is_empty());
@@ -209,18 +205,11 @@ async fn cancelled_variant_pauses_and_resume_reresolves_with_persisted_context()
     // 恢复：从库里的请求上下文重新解析（再次询问），选第二档后下载完成。
     engine.manager.resume_task(&task).await;
     assert_eq!(status(&engine, task.clone()).await.status, 5);
-    loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => {
-                engine.manager.on_task_done(&done).await;
-                if done.task_id == task {
-                    break;
-                }
-            }
-            () = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout after resume"),
-        }
-    }
+    while next_finished(&mut engine, Duration::from_secs(15))
+        .await
+        .task_id
+        != task
+    {}
     assert_eq!(status(&engine, task.clone()).await.status, 3);
     assert_eq!(
         tokio::fs::read(work.join("video.bin")).await.unwrap(),

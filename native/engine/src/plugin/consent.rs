@@ -31,7 +31,7 @@ impl ConsentRecord {
             permissions: requested_permissions(manifest),
             network_hosts: manifest.network_hosts(),
             version: manifest.version.clone(),
-            granted_at: crate::task_activity::timestamp_ms(),
+            granted_at: crate::model::timestamp_ms(),
             source: source.to_string(),
         }
     }

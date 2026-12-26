@@ -222,7 +222,7 @@ pub fn public_config_values(all: &HashMap<String, String>) -> BTreeMap<String, S
 #[must_use]
 pub fn bt_config_from_map(cfg: &HashMap<String, String>) -> fluxdown_engine::bt_config::BtConfig {
     use fluxdown_engine::bt_config::{BtMseMode, BtProxySource};
-    use fluxdown_engine::bt_seeding::SeedingLimitOperator;
+    use fluxdown_engine::model::SeedingLimitOperator;
 
     let subscription_enabled = cfg
         .get("bt_tracker_sub_enabled")
@@ -396,7 +396,7 @@ pub fn bt_session_rebuild_needed(keys: &[&str], all: &HashMap<String, String>) -
             .map(fluxdown_engine::bt_config::BtProxySource::from)
             .unwrap_or_default()
             == fluxdown_engine::bt_config::BtProxySource::Manual;
-    let rules_key = fluxdown_engine::proxy_rules::PROXY_RULES_KEY;
+    let rules_key = fluxdown_engine::proxy_config::rules::PROXY_RULES_KEY;
     manual_bt_proxy
         && keys.iter().any(|key| {
             key.starts_with("proxy_")

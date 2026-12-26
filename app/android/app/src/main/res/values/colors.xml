@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 窗口首帧 / 启动画面底色 = DESIGN.md §2.1 的 background；与 app/nsh.json 的同名令牌保持一致 -->
+    <color name="window_background">#FFF5F6F8</color>
+    <!-- App 内强制明暗时的窗口与启动画面底色（不随系统夜间变体变化） -->
+    <color name="window_background_light">#FFF5F6F8</color>
+    <color name="window_background_dark">#FF0B0D11</color>
+    <!-- 通知小图标底、进度条与动作文字：DESIGN.md §2.1 的 primary（浅色） -->
+    <color name="brand">#FF2563EB</color>
+</resources>

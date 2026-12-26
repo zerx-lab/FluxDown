@@ -27,6 +27,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -142,17 +143,19 @@ class LocalHostSmokeTest {
                 CreateTaskRequest(url = url(), fileName = "duplicate.bin", checksum = "sha256=$digest"),
             )
             withTimeout(step) { host.signals.first { isCompleted(it, duplicate) } }
-            assertFalse(File(downloaded.parentFile, "duplicate.bin").exists())
-            // A stale snapshot may not include duplicateDownload. Only the
-            // daemon can decide whether it is safe to recreate the task.
+            // Identical content still keeps its own name.
+            val duplicateFile = File(downloaded.parentFile, "duplicate.bin")
+            assertArrayEquals(payload, duplicateFile.readBytes())
+            // Its file is in place, so the daemon recreates the task under a new id.
             val restarted = host.redownloadTask(
                 duplicate,
                 CreateTaskRequest(
-                    url = url(), fileName = downloaded.name, saveDir = downloaded.parentFile!!.absolutePath,
+                    url = url(), fileName = duplicateFile.name, saveDir = downloaded.parentFile!!.absolutePath,
                 ),
             )
-            assertEquals(duplicate, restarted)
+            assertNotEquals(duplicate, restarted)
             withTimeout(step) { host.signals.first { isCompleted(it, restarted) } }
+            assertArrayEquals(payload, duplicateFile.readBytes())
             assertArrayEquals(payload, downloaded.readBytes())
 
             // Leave another eligible copy so matching bytes alone are not

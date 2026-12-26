@@ -4,28 +4,20 @@
  * - 右栏：- / 金额 / + 步进器 + 4 档快捷金额 + 微信支付 / 加密货币切换 + 一键赞助主按钮
  * - 不展示历史赞助总额或赞助墙；微信支付复用站点 `/api/pay/create` + `/api/pay/status` 扫码流程
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ArrowUpRight, CircleCheck, LoaderCircle, Minus, Plus, RefreshCw } from "lucide-react";
 import type { Lang } from "@/i18n/config";
 import { activity } from "@/i18n/messages/activity";
 import { sponsor } from "@/i18n/messages/sponsor";
 import { href } from "@/i18n/routing";
-import { withBase } from "@/lib/base";
 import Dialog from "@/components/pay/Dialog";
+import { useWechatPay } from "@/components/pay/useWechatPay";
 import { QrTile, WechatBadge } from "@/components/pay/WechatQr";
 import Heart3D from "./Heart3D";
 
 const PRESETS = [10, 20, 50, 100] as const;
-const POLL_INTERVAL = 2500;
-const POLL_TIMEOUT = 5 * 60 * 1000;
 
 type PayMethod = "wechat" | "crypto";
-type PayState =
-  | { phase: "idle" }
-  | { phase: "creating" }
-  | { phase: "pending"; codeUrl: string; outTradeNo: string }
-  | { phase: "paid" }
-  | { phase: "error"; message: string };
 
 function stepAmount(current: number, dir: -1 | 1): number {
   const step = current >= 100 || (dir === 1 && current >= 50) ? 10 : 5;
@@ -46,83 +38,7 @@ export default function SponsorCard({ lang }: { lang: Lang }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("20");
   const [method, setMethod] = useState<PayMethod>("wechat");
-  const [pay, setPay] = useState<PayState>({ phase: "idle" });
-
-  const pollTimer = useRef<number | null>(null);
-  const pollDeadline = useRef(0);
-
-  const stopPolling = useCallback(() => {
-    if (pollTimer.current !== null) {
-      window.clearTimeout(pollTimer.current);
-      pollTimer.current = null;
-    }
-  }, []);
-
-  useEffect(() => stopPolling, [stopPolling]);
-
-  const poll = useCallback(
-    (outTradeNo: string) => {
-      const tick = async () => {
-        if (Date.now() > pollDeadline.current) {
-          stopPolling();
-          setPay({ phase: "error", message: st.pay.timeout });
-          return;
-        }
-        try {
-          const res = await fetch(withBase(`/api/pay/status?outTradeNo=${encodeURIComponent(outTradeNo)}`));
-          if (res.ok) {
-            const data = (await res.json()) as { paid?: boolean };
-            if (data.paid) {
-              stopPolling();
-              setPay({ phase: "paid" });
-              return;
-            }
-          }
-        } catch {
-          // keep polling
-        }
-        pollTimer.current = window.setTimeout(tick, POLL_INTERVAL);
-      };
-      pollTimer.current = window.setTimeout(tick, POLL_INTERVAL);
-    },
-    [stopPolling, st.pay.timeout],
-  );
-
-  async function startWechatPay() {
-    if (amount < 1) return;
-    stopPolling();
-    setPay({ phase: "creating" });
-    try {
-      const res = await fetch(withBase("/api/pay/create"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ amountCents: Math.round(amount * 100), subject: "Support FluxDown" }),
-      });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        setPay({
-          phase: "error",
-          message: res.status === 503 ? st.pay.unavailable : data.error || st.pay.failed,
-        });
-        return;
-      }
-      const data = (await res.json()) as { codeUrl?: string; outTradeNo?: string };
-      if (!data.codeUrl || !data.outTradeNo) {
-        setPay({ phase: "error", message: st.pay.failed });
-        return;
-      }
-      pollDeadline.current = Date.now() + POLL_TIMEOUT;
-      setPay({ phase: "pending", codeUrl: data.codeUrl, outTradeNo: data.outTradeNo });
-      poll(data.outTradeNo);
-    } catch {
-      setPay({ phase: "error", message: st.pay.failed });
-    }
-  }
-
-  const closeDialog = () => {
-    stopPolling();
-    setPay({ phase: "idle" });
-  };
+  const { pay, start, reset } = useWechatPay(lang);
 
   const commitDraft = () => {
     setEditing(false);
@@ -256,7 +172,7 @@ export default function SponsorCard({ lang }: { lang: Lang }) {
               type="button"
               className="wb-sponsor-cta"
               disabled={pay.phase === "creating"}
-              onClick={() => void startWechatPay()}
+              onClick={() => void start(amount)}
             >
               <span>{t.ctaWechat(amount)}</span>
               <ArrowUpRight size={16} aria-hidden />
@@ -277,7 +193,7 @@ export default function SponsorCard({ lang }: { lang: Lang }) {
       {/* 微信扫码支付弹窗（复用全站支付 Dialog + QrTile） */}
       <Dialog
         open={pay.phase !== "idle"}
-        onClose={closeDialog}
+        onClose={reset}
         title={st.pay.dialogTitle}
         closeLabel={st.pay.close}
       >
@@ -306,7 +222,7 @@ export default function SponsorCard({ lang }: { lang: Lang }) {
             <CircleCheck size={36} className="text-ok" aria-hidden />
             <p className="text-[17px] font-semibold text-fg">{st.pay.thanksTitle}</p>
             <p className="text-[13.5px] text-muted max-w-[30ch]">{st.pay.thanksBody}</p>
-            <button type="button" className="btn btn-primary btn-sm mt-2" onClick={closeDialog}>
+            <button type="button" className="btn btn-primary btn-sm mt-2" onClick={reset}>
               {st.pay.close}
             </button>
           </div>
@@ -319,7 +235,7 @@ export default function SponsorCard({ lang }: { lang: Lang }) {
             <button
               type="button"
               className="btn btn-secondary btn-sm mt-1"
-              onClick={() => void startWechatPay()}
+              onClick={() => void start(amount)}
             >
               <RefreshCw size={13} aria-hidden />
               {st.pay.retry}

@@ -15,9 +15,9 @@ use super::catalog::{
     CREDENTIAL_URL_KEYS, CUSTOM_CATEGORIES_KEY, carries_local_credentials,
     merge_categories_from_wire, now_unix_ms,
 };
-use super::collections::push_history;
+use super::collections::{push_history, withhold_purging};
 use super::{SyncItem, SyncOwner};
-use crate::state::{AgentState, HistoryRecord};
+use crate::state::{AgentState, HistoryRecord, PersistedSyncEntry};
 
 /// 拉取结果应用报告。
 #[derive(Default)]
@@ -33,7 +33,7 @@ pub(super) struct PullReport {
 
 /// 把一批云端条目应用到本机状态（纯函数，不做 I/O）。
 ///
-/// - 目录外 / `Excluded` / 本机专属键：忽略；
+/// - 目录外 / `Excluded` / 本机专属键：忽略（正在清凭据的集合成员例外，排一次去掉凭据的推送）；
 /// - 集合成员键：只更新云端基线镜像（由集合引擎对账后写本机）；
 /// - 本机回声：只确认版本与脏标记，不重复 patch daemon；
 /// - 本机有未推送编辑（dirty）：本机值胜出；
@@ -48,7 +48,7 @@ pub(super) fn apply_pull(
     current_daemon: &BTreeMap<String, String>,
 ) -> PullReport {
     let mut report = PullReport::default();
-    for item in items {
+    for mut item in items {
         learn_device_name(state, &item);
         let Some(spec) = setting_spec(&item.key).filter(|spec| spec.owner != SyncOwner::Excluded)
         else {
@@ -59,7 +59,25 @@ pub(super) fn apply_pull(
             report.skipped.push((item.key, "collection scope key"));
             continue;
         }
+        let withheld = withhold_purging(state, &mut item);
+        if !withheld || !state.sync_is_local(&item.key) {
+            state.sync_collections.purges.remove(&item.key);
+        }
         if state.sync_is_local(&item.key) {
+            if withheld {
+                // 沿用原来的编辑时间：只去掉凭据，不能压过别的设备更新的改动。
+                state.sync_collections.purges.insert(
+                    item.key.clone(),
+                    PersistedSyncEntry {
+                        value: item.value,
+                        version: item.version,
+                        dirty: true,
+                        deleted: false,
+                        edited_at_ms: item.edited_at,
+                        last_device: None,
+                    },
+                );
+            }
             report.skipped.push((item.key, "local-only key"));
             continue;
         }
@@ -75,7 +93,8 @@ pub(super) fn apply_pull(
                 .push((item.key, "device-specific local value"));
             continue;
         }
-        if item.device_id == local_device && state.sync_entries.contains_key(&item.key) {
+        if !withheld && item.device_id == local_device && state.sync_entries.contains_key(&item.key)
+        {
             let entry = state.sync_entries.entry(item.key).or_default();
             entry.version = entry.version.max(item.version);
             if entry.value == item.value && entry.deleted == item.deleted {
@@ -95,7 +114,7 @@ pub(super) fn apply_pull(
             continue;
         }
         if spec.owner == SyncOwner::Collection {
-            store_collection_item(state, item, &mut report);
+            store_collection_item(state, item, withheld, &mut report);
             continue;
         }
         let applied = match prepare_remote_value(spec, &item, state, current_daemon) {
@@ -191,8 +210,14 @@ fn learn_device_name(state: &mut AgentState, item: &SyncItem) {
     }
 }
 
-/// 集合成员条目:只更新云端基线镜像;值形状不合法按毒值记录版本,不阻塞水位。
-fn store_collection_item(state: &mut AgentState, item: SyncItem, report: &mut PullReport) {
+/// 集合成员条目:只更新云端基线镜像;值形状不合法按毒值记录版本,不阻塞水位。`withheld`:值里的
+/// 凭据刚被去掉,要推回云端。
+fn store_collection_item(
+    state: &mut AgentState,
+    item: SyncItem,
+    withheld: bool,
+    report: &mut PullReport,
+) {
     if !item.deleted
         && let Err(reason) = validate_value(&item.key, &item.value)
     {
@@ -208,7 +233,7 @@ fn store_collection_item(state: &mut AgentState, item: SyncItem, report: &mut Pu
     entry.version = item.version;
     entry.edited_at_ms = item.edited_at;
     entry.last_device = remote_device(&item.device_id);
-    entry.dirty = false;
+    entry.dirty = withheld;
 }
 
 /// 变更记录里保留的旧值上限;超过的(整份主题 / 大分类列表)只记「改了什么」,不留旧值、不可撤销。

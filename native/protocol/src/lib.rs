@@ -23,6 +23,7 @@ pub mod handshake;
 pub mod local_service;
 pub mod method;
 pub mod net_diag;
+pub mod onboarding;
 pub mod plugin_i18n;
 pub mod plugin_view;
 pub mod proxy_rules;
@@ -76,24 +77,25 @@ pub use agent::{
     GAME_MODE_MIN_CPU_THRESHOLD, GAME_MODE_MIN_MEMORY_THRESHOLD, GAME_MODE_UPLOAD_LIMIT_PREF,
     GameModeReason, GameModeSetManualParams, GameModeStatusDto, GatewayPatchParams,
     GatewayStatusDto, LinkAddressParams, LinkApproveParams, LinkControlCredentialDto,
-    LinkDeviceParams, LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult,
-    LinkPairBeginParams, LinkPairFinishParams, LinkPairingCodeDto, LinkPairingRequestDto,
-    LinkRenameParams, LinkStopPairingParams, LogExportParams, LogExportResult, LogPathsDto,
-    OriginIdCheckResult, PLATFORM_COPY_TASK_FILES_MAX, POWER_LOW_SPEED_WARNING_SECS, PathStyle,
-    PendingCaptureDto, PlatformCopyTaskFilesParams, PlatformFileIconDto, PlatformFileIconParams,
-    PlatformIntegrationDto, PlatformOpenPathParams, PlatformToggleParams,
-    PlatformUrlProtocolParams, PluginFavoriteResultDto, PluginFavoriteSetRequest,
-    PluginFavoritesDto, PowerAction, PowerArmParams, PowerLowSpeedCondition, PowerStatusDto,
-    PrivatePluginInstallRequest, PrivatePluginListDto, ProfileAvatarSetParams,
-    REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto, RemoteCommandAction, RemoteCommandFailure,
-    RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams, RemoteDispatchParams,
-    RemoteDispatchResult, RemoteTaskDto, RemoteTaskStatus, ShellStatusDto, SyncAcceptPendingParams,
-    SyncBulkChangeDto, SyncBulkParams, SyncBulkPlanDto, SyncCollectionPolicyDto,
-    SyncCollectionPolicyParams, SyncDeletes, SyncHistoryEntryDto, SyncHistoryRevertParams,
-    SyncIncoming, SyncLocalOnlyParams, SyncOutdatedDeviceDto, SyncPendingDto, SyncPendingIdParams,
-    SyncPendingKind, SyncPrefer, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto,
-    SyncScopeItemKind, SyncScopeItemState, SyncStatusDto, TrayUnavailableReason, UpdateCheckParams,
-    UpdateFailure, UpdateInstallKind, UpdateManualReason, UpdatePhase, UpdateStatusDto,
+    LinkControlCredentialParams, LinkDeviceParams, LinkDiscoveryParams, LinkDispatchParams,
+    LinkDispatchResult, LinkPairBeginParams, LinkPairFinishParams, LinkPairingCodeDto,
+    LinkPairingRequestDto, LinkRenameParams, LinkStopPairingParams, LogExportParams,
+    LogExportResult, LogPathsDto, OriginIdCheckResult, PLATFORM_COPY_TASK_FILES_MAX,
+    POWER_LOW_SPEED_WARNING_SECS, PathStyle, PendingCaptureDto, PlatformCopyTaskFilesParams,
+    PlatformFileIconDto, PlatformFileIconParams, PlatformIntegrationDto, PlatformOpenPathParams,
+    PlatformToggleParams, PlatformUrlProtocolParams, PluginFavoriteResultDto,
+    PluginFavoriteSetRequest, PluginFavoritesDto, PowerAction, PowerArmParams,
+    PowerLowSpeedCondition, PowerStatusDto, PrivatePluginInstallRequest, PrivatePluginListDto,
+    ProfileAvatarSetParams, REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto, RemoteCommandAction,
+    RemoteCommandFailure, RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams,
+    RemoteDispatchParams, RemoteDispatchResult, RemoteTaskDto, RemoteTaskStatus, ShellStatusDto,
+    SyncAcceptPendingParams, SyncBulkChangeDto, SyncBulkParams, SyncBulkPlanDto,
+    SyncCollectionPolicyDto, SyncCollectionPolicyParams, SyncDeletes, SyncHistoryEntryDto,
+    SyncHistoryRevertParams, SyncIncoming, SyncLocalOnlyParams, SyncOutdatedDeviceDto,
+    SyncPendingDto, SyncPendingIdParams, SyncPendingKind, SyncPrefer, SyncScopeDto,
+    SyncScopeGroupDto, SyncScopeItemDto, SyncScopeItemKind, SyncScopeItemState, SyncStatusDto,
+    TrayUnavailableReason, UpdateCheckParams, UpdateFailure, UpdateInstallKind, UpdateManualReason,
+    UpdatePhase, UpdateStatusDto,
 };
 pub use cloud_notify::{
     CLOUD_NOTIFY_EMAIL_MAX_ADDRESSES, CLOUD_NOTIFY_RECENT_DELIVERIES,

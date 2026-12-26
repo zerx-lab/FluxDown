@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxdown_protocol::local_service::AgentStartupFailureKind;
+use fluxdown_protocol::onboarding::{ONBOARDING_PENDING, ONBOARDING_PREF_KEY};
 use fluxdown_protocol::{AgentSnapshot, ServiceEvent};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -1074,6 +1075,14 @@ async fn initialize_device_identity(
         }
         changed = true;
     }
+    // 没有记录 = 新安装，或从没有引导的旧版升级上来：都显示一次。
+    if server.is_none() && !state.preferences.values.contains_key(ONBOARDING_PREF_KEY) {
+        state
+            .preferences
+            .values
+            .insert(ONBOARDING_PREF_KEY.to_owned(), ONBOARDING_PENDING.into());
+        changed = true;
+    }
     finalize_device_identity(state, store, std::env::consts::OS, None, changed).await
 }
 
@@ -1704,6 +1713,77 @@ mod tests {
             if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
                 tracing::warn!(path = %dir.display(), error = %error, "remove fixed bind test directory");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn new_and_upgraded_desktops_get_the_guide_until_it_is_done() {
+        use fluxdown_protocol::onboarding::{
+            ONBOARDING_DONE, ONBOARDING_PREF_KEY, onboarding_pending,
+        };
+
+        let root = gateway_test_dir("onboarding");
+        let engine = root.join("engine");
+        tokio::fs::create_dir_all(&engine)
+            .await
+            .expect("create engine directory");
+        // `seed`：启动前磁盘上已有的状态。
+        let start = async |name: &str, seed: Option<AgentState>| {
+            let store = crate::state::StateStore::open(root.join(name))
+                .await
+                .expect("open store");
+            if let Some(seed) = seed {
+                store.save(&seed).await.expect("seed state");
+            }
+            let mut state = store.load().await.expect("load state");
+            super::initialize_device_identity(&mut state, &store, None, &engine)
+                .await
+                .expect("initialize identity");
+            store.load().await.expect("reload state")
+        };
+
+        let fresh = start("fresh", None).await;
+        assert!(onboarding_pending(&fresh.preferences.values));
+
+        let mut previous = AgentState {
+            device_id: "device-1".to_owned(),
+            device_name: "书房电脑".to_owned(),
+            ..AgentState::default()
+        };
+        previous
+            .preferences
+            .values
+            .insert("analytics_enabled".to_owned(), false.into());
+        let mut upgraded = start("upgraded", Some(previous)).await;
+        assert!(onboarding_pending(&upgraded.preferences.values));
+        assert_eq!(upgraded.device_id, "device-1");
+        assert_eq!(
+            upgraded.preferences.values.get("analytics_enabled"),
+            Some(&false.into())
+        );
+
+        // 没走完就退出：下次还在。走完后再启动（包括再升级）不再出现。
+        upgraded = start("upgraded", Some(upgraded)).await;
+        assert!(onboarding_pending(&upgraded.preferences.values));
+        upgraded
+            .preferences
+            .values
+            .insert(ONBOARDING_PREF_KEY.to_owned(), ONBOARDING_DONE.into());
+        let finished = start("upgraded", Some(upgraded)).await;
+        assert!(!onboarding_pending(&finished.preferences.values));
+
+        tokio::fs::write(
+            engine.join("settings.json"),
+            br#"{"cloud_device_id":"7f0c2f3e-5d0b-4f63-9a55-0a2b8f4b7f10"}"#,
+        )
+        .await
+        .expect("seed legacy identity");
+        let migrated = start("migrated", None).await;
+        assert_eq!(migrated.device_id, "7f0c2f3e-5d0b-4f63-9a55-0a2b8f4b7f10");
+        assert!(onboarding_pending(&migrated.preferences.values));
+
+        if let Err(error) = tokio::fs::remove_dir_all(&root).await {
+            tracing::warn!(path = %root.display(), error = %error, "remove onboarding test directory");
         }
     }
 

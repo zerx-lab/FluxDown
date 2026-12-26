@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { DownloadLookupCache } from "../src/lib/download-cache";
-import { createOssProbe } from "../src/lib/download-probe";
+import { createMirrorProbe } from "../src/lib/download-probe";
 import { createPan123Probe, signDirectLink, webdavContentLength } from "../src/lib/download-pan123";
 import {
   DownloadLookupError, downloadSource, latestWithAsset, matchesAssetSize,
@@ -121,7 +121,7 @@ describe("OSS HEAD cache", () => {
       expect(init?.signal).toBeInstanceOf(AbortSignal);
       return new Response(null, { headers: { "content-length": "12" } });
     }) as typeof fetch;
-    const probe = createOssProbe((key) => key, request, () => now, 2);
+    const probe = createMirrorProbe((key) => key, request, () => now, 2);
     expect(await Promise.all([probe("a", 12), probe("a", 12)])).toEqual([true, true]);
     expect(calls).toBe(1);
     expect(await probe("a", 13)).toBe(false);
@@ -142,7 +142,7 @@ describe("OSS HEAD cache", () => {
   test("failure is negatively cached; saturation never launches extra HEAD", async () => {
     let calls = 0;
     let finish!: (value: Response) => void;
-    const probe = createOssProbe((key) => key, (async () => {
+    const probe = createMirrorProbe((key) => key, (async () => {
       calls++;
       return new Promise<Response>((resolve) => { finish = resolve; });
     }) as typeof fetch, () => 0, 1);
@@ -153,7 +153,7 @@ describe("OSS HEAD cache", () => {
     expect(await first).toBe(false);
     expect(await probe("a", 12)).toBe(false);
     expect(calls).toBe(1);
-    const failed = createOssProbe(() => { throw new Error("signing failed"); });
+    const failed = createMirrorProbe(() => { throw new Error("signing failed"); });
     expect(await failed("a", 12)).toBe(false);
   });
 });

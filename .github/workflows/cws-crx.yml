@@ -1,6 +1,6 @@
 name: Chrome Store CRX
 
-# 商店审核通过后，把 Chrome 网上应用店签名的 CRX 搬到同版本 GitHub Release（+ OSS 镜像），
+# 商店审核通过后，把 Chrome 网上应用店签名的 CRX 搬到同版本 GitHub Release（+ OSS / CNB 镜像），
 # 供无法直接打开商店的用户离线安装：商店签名包的扩展 ID 与商店一致，装好后由 Chrome 照常自动更新。
 # 审核异步完成，release.yml 推 tag 时拿不到新包，所以这里定时轮询。逻辑见 .github/scripts/cws_crx.py。
 on:
@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # cnb-mirror 推送 tag / 分支需要完整历史
 
       - name: Fetch and verify store CRX
         id: crx
@@ -45,3 +47,12 @@ jobs:
           dir: release-assets
           access-key-id: ${{ secrets.OSS_ACCESS_KEY_ID }}
           access-key-secret: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+
+      - name: Mirror to CNB
+        if: steps.crx.outputs.upload == 'true'
+        continue-on-error: true
+        uses: ./.github/actions/cnb-mirror
+        with:
+          tag: ${{ steps.crx.outputs.tag }}
+          cnb-token: ${{ secrets.CNB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

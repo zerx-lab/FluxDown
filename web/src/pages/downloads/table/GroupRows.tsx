@@ -13,11 +13,12 @@ import type { DirRow, DirectoryHeaderRow, GroupFolderRow } from '../model/groupR
 import { aggregateOf, anyActive, anyResumable, compressPath } from '../model/groupTree'
 import type { GroupAggregate } from '../model/groupTree'
 import type { TaskRow } from '../model/rowEngine'
-import { useFileSizeUnits, type FileSizeUnits } from '../../../lib/fileSizeUnits'
+import type { FileSizeUnits } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
 import { formatBytes, formatDateTime, MAX_ETA_SECS, urlHost } from '../model/task'
 import type { DownloadTaskView, RowKey } from '../model/task'
 import type { ViewDensity } from '../model/viewPrefs'
-import { stateLabel } from '../state'
+import { stateLabel, formatEta, STATUS_TEXT } from './text'
 import { GroupSparkline } from './GroupSparkline'
 import { groupCountSegments, uniformProtocolLabel, uniformValue } from './groupFacts'
 import { CountsLine, GroupGlyph } from './groupText'
@@ -35,7 +36,6 @@ import {
 } from './rowMetrics'
 import type { LayoutColumn } from './rowMetrics'
 import { Meta, RowActionsBar } from './rowParts'
-import { formatEta, STATUS_TEXT } from './text'
 import type { Translate } from './text'
 
 function* viewsOf(rows: readonly TaskRow[]): Generator<DownloadTaskView> {

@@ -21,13 +21,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
-    Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent, call_result,
+    CallError, Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
+    call_result,
 };
 
 /// daemon 首次启动（含数据库迁移）到开始监听的上限。
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(120);
 /// 停止时等待 daemon 优雅退出的上限。
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(50);
 /// 停止时等待会话驱动释放连接的上限。
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -159,6 +160,10 @@ impl LocalHost {
         })
     }
 
+    pub(crate) fn set_host_visible(&self, visible: bool) {
+        self.agent.set_host_visible(visible);
+    }
+
     /// App 自更新的统一出口来源（本机 daemon 的全局代理 / 插件改写方案）。
     pub(crate) fn egress_source(&self) -> Arc<dyn fluxdown_agent::egress::EgressSource> {
         self.agent.egress_source()
@@ -275,7 +280,7 @@ struct LocalCaller(Arc<LocalConnection>);
 
 #[async_trait]
 impl Caller for LocalCaller {
-    async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, CallError> {
         // 连接会改写请求 id 并在应答中还原，这里的 id 只是占位。
         let request = RpcRequest::new(RequestId::Integer(0), method, params);
         call_result(method, self.0.call(request).await)

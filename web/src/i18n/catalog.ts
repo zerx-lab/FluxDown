@@ -3,8 +3,7 @@
 // 语言表构建期自动发现（virtual:i18n-tables），新增语言只需新增 JSON 文件。
 
 import TABLES from 'virtual:i18n-tables'
-
-export type Params = Readonly<Record<string, string | number>>
+import type { Params } from './types'
 
 /** 最终回退语言（与 Rust `FALLBACK_LOCALE` 一致）。 */
 export const FALLBACK_LOCALE = 'en'

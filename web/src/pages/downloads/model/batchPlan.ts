@@ -3,10 +3,11 @@
 // 远程任务：宿主带 `agent.remoteBatch` 时按 `REMOTE_COMMAND_MANY_MAX` 分块走 `agent.remote.commandMany`，
 // 旧宿主逐条 `agent.remote.command`（并发上限 `REMOTE_FALLBACK_CONCURRENCY`）；失败聚合成一条 toast。
 
-import { APPLICATION_ERROR_CODE, METHOD, REMOTE_COMMAND_MANY_MAX, RpcError } from '../../../lib/rpc'
-import type { RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams } from '../../../lib/rpc'
+import { RpcError } from '../../../lib/rpc/error'
+import { APPLICATION_ERROR_CODE, METHOD, REMOTE_COMMAND_MANY_MAX } from '../../../lib/rpc/protocol'
+import type { RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams } from '../../../lib/rpc/protocol'
 import { rpcErrorText } from '../../../lib/rpcErrorText'
-import type { TFunction } from '../../../i18n'
+import type { TFunction } from '../../../i18n/types'
 import { canResumeSeeding, isBrowserOnlyUrl } from './task'
 import type { DownloadTaskView } from './task'
 

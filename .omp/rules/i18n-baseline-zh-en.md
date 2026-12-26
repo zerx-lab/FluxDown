@@ -16,7 +16,7 @@ interruptMode: never
 
 | 面 | 基线文件 | 备注 |
 |---|---|---|
-| GPUI（`crates/*`）+ Web SPA（`web/`）+ 原生 Android/iOS（`mobile/`） | `assets/i18n/en.json` + `assets/i18n/zh.json` | 四端共用同一 camelCase 键：GPUI `ctx.t("key")`；Web `useT()`；Android 构建期生成 `R.string`；iOS `L("key")`。删键前检查 `crates/`、`web/src/` 与 `mobile/` 的消费者 |
+| GPUI（`crates/*`）+ Web SPA（`web/`）+ NSH 移动端（`app/`）+ 原生 Android/iOS（`mobile/`） | `assets/i18n/en.json` + `assets/i18n/zh.json` | 各端共用同一 camelCase 键：GPUI `ctx.t("key")`；Web `useT()`；NSH `t("key")`，外壳原生文案用 `R.string` 与 `ShellTexts`；旧 Android 构建期生成 `R.string`；旧 iOS `L("key")`。删键前检查 `crates/`、`web/src/`、`app/` 与 `mobile/` 的消费者 |
 | 官网（`website-v2/`） | `website-v2/src/i18n/messages/<ns>.ts` | 每个模块用 `defineMessages("<ns>", { en, zh })` 同时声明两语，zh 结构必须与 en 完全一致，缺键/多键 `astro check` 直接报错。机翻语言（`config.ts::MT_LANGS`）的模块 `src/i18n/locales/<lang>/<ns>.ts` 由 `bun scripts/i18n-messages.ts generate` 从 en 源码 + 译文库 `src/i18n/locales/<lang>.json` 生成，**不要手改生成物**；改了 en 结构后跑一次 `bun run i18n:generate`（缺译的单元回退 en），`astro check` 才过 |
 | 浏览器扩展 | `fluxDown/utils/locales/zh-CN.ts` + `en.ts` + `ru.ts` + `zh-TW.ts` | 反过来：`MessageKey` 类型由 **`zh-CN.ts`** 推导，`en.ts`、`ru.ts`、`zh-TW.ts` 都受 `Record<MessageKey, string>` 约束，少一个键直接 tsc 报错。所以新增键时 `zh-CN.ts` + `en.ts` 写好正式文案，**`ru.ts` / `zh-TW.ts` 先原样复制 en 文本当占位**（tsc 才过）；合入 main 后自动化把占位译掉（与 en 相同的值视为未翻译） |
 
@@ -29,7 +29,8 @@ interruptMode: never
 3. 删键同理两边一起删；改键名等于删旧加新。
 4. **不要手补 `assets/i18n/` 的非基线语言**：缺键在运行时按键级回退英文，不是 bug；合入 main 后自动化发现并直接补齐。人工修正某条已有译文可以直接改（锁文件里有记录的译文，只在 en 原文变化时才重译；无记录的现存译文视为人工译文，不覆盖）；同类术语问题优先改 `i18n/glossary/<locale>.md`。
 5. GPUI（`build.rs`）、Web（Vite 插件 / bun 预加载生成 `virtual:i18n-tables`，见 `web/i18n-tables.ts`）、Android（`GenerateI18nResources` + `localeFilters`）与 iOS 运行时都自动发现 `assets/i18n/*.json`；唯一手动项是 iOS 的 `mobile/FluxDown/Config/Info.plist` `CFBundleLocalizations` 与工程 `knownRegions`（否则系统 App 语言设置不列出），`mobile/FluxDown/scripts/check-i18n.py` 会报未声明的语言。新增一门语言 = 加 JSON（至少含 `languageNativeName`）+ iOS 两处声明 + `i18n/glossary/<locale>.md`（含 `## qwen-mt 机器翻译配置` JSON 块，缺则该语言不被翻译），之后自动化负责补全。官网语言集在 `website-v2/src/i18n/config.ts::LANGS`（en、zh 手写，其余机翻；`scripts/i18n-mt` 按正则读同一常量，`astro.config.mjs` 同契约），加官网语言 = 改 `LANGS` 及同文件各 `Record<Lang, …>` + 确认有对应术语表（站点码小写，`zh-tw` 对应 `zh-TW.md`）+ `bun run i18n:generate`。
-6. 原生移动端：Android 构建期由共享 JSON 生成 `R.string.<键>`，**禁止**在 `res/` 手写同名文案；iOS 经 FluxKit 符号链接打包同一 JSON、`L("键")` 查表，`mobile/FluxDown/scripts/check-i18n.py` 校验漏键。
+6. NSH 移动端：`app/scripts/sync-i18n.ts` 由本目录生成界面词典与 `MessageKey` 类型，改过词条后要跑一次；只有它用的新键以 `app` 开头。新增语言还要在 `app/nsh.json` 的 `locales`、`app/ios/Config/Info.plist` 的 `CFBundleLocalizations` 与工程 `knownRegions` 声明，漏了会被 `sync-i18n.ts` 与 `app/ios/scripts/shell-strings.ts` 拦下。
+7. 原生移动端（旧工程）：Android 构建期由共享 JSON 生成 `R.string.<键>`，**禁止**在 `res/` 手写同名文案；iOS 经 FluxKit 符号链接打包同一 JSON、`L("键")` 查表，`mobile/FluxDown/scripts/check-i18n.py` 校验漏键。
 
 ## 非基线语言（自动化维护）
 

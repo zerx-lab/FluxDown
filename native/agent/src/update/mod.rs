@@ -829,11 +829,15 @@ impl UpdateService {
         // 会员凭据只随官方站点的原地址发送，插件改写的来源不带。
         let authorization = self.member.authorization().await;
         let mut last_error = None;
-        for attempt in plan.attempts() {
-            if last_error.is_some() {
-                // 换来源：不把上一来源的残片接到这一来源上。
+        let mut previous_url: Option<&str> = None;
+        // 官网每次请求都重新选下载源，同一访客短时间内再要同一文件会避开上次给出的镜像：
+        // 原地址失败后再请求一次，从备用来源续传（完成后仍按大小与 SHA-256 校验整包）。
+        for attempt in plan.attempts().iter().chain(plan.attempts().last()) {
+            if previous_url.is_some_and(|previous| previous != attempt.url) {
+                // 插件改写与原地址之间换来源：不把上一来源的残片接到这一来源上。
                 discard_partial(&dir, &candidate.asset_name).await?;
             }
+            previous_url = Some(&attempt.url);
             let headers = match &authorization {
                 Some(header)
                     if attach_member_token(
@@ -861,6 +865,8 @@ impl UpdateService {
                 Err(error) => {
                     if let Some(plugin) = &attempt.plugin {
                         tracing::warn!(plugin, error = %error, "plugin-routed update download failed; falling back to the original address");
+                    } else {
+                        tracing::warn!(error = %error, "update download attempt failed");
                     }
                     last_error = Some(error);
                 }
@@ -1686,6 +1692,53 @@ mod tests {
         assert_eq!(std::fs::read(package).unwrap(), APK);
         assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
         assert_eq!(*official_auth.lock().unwrap(), ["Bearer member-token"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 官网第一次给出的镜像连不上：自动再向官网请求一次，用它改给的来源完成更新，不停在失败态。
+    #[tokio::test]
+    async fn broken_mirror_redirect_is_retried_through_the_site() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = temp_dir();
+        let official = mobile_site("2.0.0").await;
+        let dead = dead_base().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let site = official.clone();
+        let app = Router::new()
+            .route(
+                "/api/download/{name}",
+                get(
+                    move |axum::extract::Path(name): axum::extract::Path<String>| {
+                        let first =
+                            name.ends_with(".apk") && seen.fetch_add(1, Ordering::SeqCst) == 0;
+                        let base = if first { dead.clone() } else { site.clone() };
+                        async move {
+                            axum::response::Redirect::temporary(&format!(
+                                "{base}/api/download/{name}"
+                            ))
+                        }
+                    },
+                ),
+            )
+            .fallback(move |uri: axum::http::Uri| {
+                let target = format!("{official}{uri}");
+                async move { axum::response::Redirect::temporary(&target) }
+            });
+        let base = serve(app).await;
+        let (service, delegate) = delegated(
+            &dir,
+            "1.0.0",
+            Endpoint::with_bases(&[&base], true, FALLBACK_STAGGER),
+            &["arm64-v8a"],
+        );
+        service.check("stable").await.unwrap();
+        service.install().await.unwrap();
+        wait_installs(&delegate, 1).await;
+        let (package, _) = delegate.installs.lock().unwrap()[0].clone();
+        assert_eq!(std::fs::read(package).unwrap(), APK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

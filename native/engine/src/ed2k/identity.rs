@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use rand::Rng;
 
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 
 /// 持久化 user hash 的 config 键（32 位小写 hex）。
 const CONFIG_KEY: &str = "ed2k_user_hash";

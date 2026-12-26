@@ -1,12 +1,12 @@
 // 任务表 / 卡片共用的单元格与文案（移植 task_table.rs 的 status_label / status_detail / render_*_cell）。
 
 import { LoaderCircle } from 'lucide-react'
-import { useFileSizeUnits } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
 import { cn } from '../../../lib/cn'
 import { usePrefBool } from '../../../lib/rpc'
 import { FileIcon } from '../../../lib/icon-pack'
 import { Badge, Icon, Tooltip } from '../../../ui'
-import { reopenFileConflicts } from '../dialogs/fileConflict'
+import { reopenFileConflicts } from '../dialogs/useFileConflicts'
 import { percentLabel } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import type { DownloadTaskView } from '../model/task'

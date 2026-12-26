@@ -179,6 +179,19 @@ fn available_parallelism() -> i32 {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Auto 模式最大连接数上限的默认值（config `auto_max_connections`，经
+/// [`DownloadManager::set_auto_max_connections`] 注入）。
+///
+/// 语义：advisor 推荐值经此裁剪——`effective = min(advisor, cap)`。
+/// 默认 16 而非 advisor 的绝对上限 64：避免对连接敏感的服务器/CDN 上来就
+/// 32/64 并发触发风控；需要更高并发的用户可在设置中显式调大。
+pub(crate) const DEFAULT_AUTO_MAX_CONNECTIONS: i32 = 16;
+
+/// Maximum number of concurrently active/pending segments (= connections) per
+/// task. 用户显式线程数的硬上限；与 `fluxdown_protocol::MAX_TASK_SEGMENTS` 一致。
+/// Auto 模式不受此值放大：advisor 与 [`HINT_UNCAP_MAX`] 仍各自封顶 64。
+pub(crate) const SEGMENT_HARD_CAP: i32 = 512;
+
 #[cfg(test)]
 mod tests {
     use super::{AdvisorInput, advise_static, advise_with_bandwidth};

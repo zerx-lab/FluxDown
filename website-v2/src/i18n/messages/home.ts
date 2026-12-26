@@ -46,16 +46,6 @@ export const home = defineMessages("home", {
       platforms: "Desktop platforms",
       ads: "Ads, trackers, paywalls",
     },
-    workboardBanner: {
-      eyebrow: "Built in the Open · Live",
-      title: "See every commit behind FluxDown",
-      desc: "Track the author's daily commits, code volume, active builds, and upcoming improvements in real time.",
-      commitsLabel: "30d commits",
-      linesLabel: "lines added",
-      streakLabel: "day streak",
-      buildingNow: "Building now",
-      cta: "Open Workboard",
-    },
     engine: {
       eyebrow: "01 · Engine",
       title: "Segments that <em>rebalance</em> themselves.",
@@ -274,16 +264,6 @@ export const home = defineMessages("home", {
       protocols: "种协议，一个引擎",
       platforms: "个桌面平台",
       ads: "广告、追踪与付费墙",
-    },
-    workboardBanner: {
-      eyebrow: "公开研发 · 实时同步",
-      title: "看看作者最近写了多少代码",
-      desc: "实时查看每日提交节奏、代码增删量、正在构建的任务与推进中的新功能，也可以顺手请作者喝杯咖啡。",
-      commitsLabel: "近 30 天提交",
-      linesLabel: "行代码新增",
-      streakLabel: "天连续开发",
-      buildingNow: "正在构建中",
-      cta: "进入工作看板",
     },
     engine: {
       eyebrow: "01 · 引擎",

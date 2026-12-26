@@ -1,12 +1,14 @@
-//! 插件审计对话框：按插件筛选、`beforeId` 翻页、复制 JSON、二次确认清空。
+//! 插件操作记录：按插件筛选、`beforeId` 翻页、复制 JSON、二次确认清空。
+//! 整页（操作记录子页）与详情面板分区共用。
 //!
 //! 动作码（`install`、`consent.granted`、`desktop.load` 等）直接显示原文，不翻译。
 
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use fluxdown_protocol::{PluginAuditEntryDto, PluginAuditListDto};
 use fluxdown_ui_components::{
-    BusyExt as _, BusyHold, ControlExt as _, FluxIcon, dialog_scroll_body, tabular_numbers,
+    BusyHold, ButtonVariant, ControlExt as _, FluxIcon, button, dropdown_trigger, loading_button,
+    tabular_numbers,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -15,13 +17,13 @@ use gpui::{
     ParentElement, Render, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::Button,
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 
+use super::confirm_button::ConfirmButton;
 use crate::{
     ExtensionsPort,
     controller::{clear_plugin_audit, list_plugin_audit},
@@ -42,7 +44,9 @@ pub(crate) fn format_local(at_ms: i64) -> String {
     )
 }
 
-struct PluginAuditDialog {
+pub(crate) struct PluginAudit {
+    /// 详情面板里用纵向堆叠的行，整页用分列表格。
+    compact: bool,
     translator: Entity<Translator>,
     port: Arc<dyn ExtensionsPort>,
     /// （identity, 展示名）；筛选下拉的候选。
@@ -52,7 +56,6 @@ struct PluginAuditDialog {
     next_before_id: Option<i64>,
     loading: bool,
     error: Option<SharedString>,
-    clear_armed: bool,
     copied: bool,
     /// 筛选 / 清空会让在途翻页作废。
     generation: u64,
@@ -64,7 +67,36 @@ struct PluginAuditDialog {
     more_hold: BusyHold,
 }
 
-impl PluginAuditDialog {
+impl PluginAudit {
+    /// `filter` = 预选插件（`None` = 全部插件）；创建后立即拉取第一页。
+    pub(crate) fn create(
+        plugins: Vec<(String, String)>,
+        filter: Option<String>,
+        compact: bool,
+        translator: Entity<Translator>,
+        port: Arc<dyn ExtensionsPort>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let state = cx.new(|_| Self {
+            compact,
+            translator,
+            port,
+            plugins,
+            filter,
+            entries: Vec::new(),
+            next_before_id: None,
+            loading: false,
+            error: None,
+            copied: false,
+            generation: 0,
+            clearing: false,
+            clear_hold: BusyHold::default(),
+            more_hold: BusyHold::default(),
+        });
+        state.update(cx, |this, cx| this.load(true, cx));
+        state
+    }
+
     fn load(&mut self, reset: bool, cx: &mut Context<Self>) {
         if self.loading && !reset {
             return;
@@ -126,18 +158,11 @@ impl PluginAuditDialog {
         self.filter = filter;
         self.entries.clear();
         self.next_before_id = None;
-        self.clear_armed = false;
         self.load(true, cx);
     }
 
-    /// 第一次点击只进入确认态，第二次才真正清空。
+    /// 由两次点击确认按钮调用。
     fn clear(&mut self, cx: &mut Context<Self>) {
-        if !self.clear_armed {
-            self.clear_armed = true;
-            cx.notify();
-            return;
-        }
-        self.clear_armed = false;
         self.clearing = true;
         self.clear_hold.start(cx);
         let future = clear_plugin_audit(&self.port, self.filter.as_deref());
@@ -211,7 +236,7 @@ const COL_ORIGIN: f32 = 64.;
 const COL_ACTION: f32 = 140.;
 const COL_OUTCOME: f32 = 64.;
 
-impl Render for PluginAuditDialog {
+impl Render for PluginAudit {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let more_busy = self.loading || self.more_hold.is_held();
         let theme = active_theme(cx);
@@ -245,6 +270,7 @@ impl Render for PluginAuditDialog {
             .child(header_cell(text("pluginAuditColOutcome")).w(theme.text_extent(COL_OUTCOME)))
             .child(header_cell(text("pluginAuditColDetail")).flex_1().min_w_0());
 
+        let compact = self.compact;
         let rows = self
             .entries
             .iter()
@@ -254,6 +280,44 @@ impl Render for PluginAuditDialog {
                     "error" => tokens.colors.destructive,
                     _ => tokens.colors.muted_foreground,
                 };
+                if compact {
+                    let mut subtitle = format!("{} · {}", format_local(entry.at_ms), entry.origin);
+                    if show_identity {
+                        subtitle.push_str(" · ");
+                        subtitle.push_str(&entry.identity);
+                    }
+                    return v_flex()
+                        .w_full()
+                        .gap(tokens.spacing.xxs)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(tokens.spacing.sm)
+                                .justify_between()
+                                .items_baseline()
+                                .child(
+                                    ui::body_text(entry.action.clone(), frame)
+                                        .flex_1()
+                                        .min_w_0(),
+                                )
+                                .child(
+                                    ui::meta_text(entry.outcome.clone(), frame)
+                                        .flex_none()
+                                        .text_color(outcome_color),
+                                ),
+                        )
+                        .when(!entry.target.is_empty(), |this| {
+                            this.child(ui::meta_text(entry.target.clone(), frame))
+                        })
+                        .when(!entry.detail.is_empty(), |this| {
+                            this.child(ui::meta_text(entry.detail.clone(), frame))
+                        })
+                        .child(
+                            ui::meta_text(subtitle, frame)
+                                .font_features(tabular_numbers())
+                                .text_color(frame.extended.colors.text_tertiary),
+                        );
+                }
                 h_flex()
                     .w_full()
                     .gap(tokens.spacing.sm)
@@ -308,75 +372,74 @@ impl Render for PluginAuditDialog {
             .gap(tokens.spacing.sm)
             .items_center()
             .child(
-                Button::new("plugin-audit-filter")
-                    .outline()
-                    .label(self.filter_label(cx))
-                    .dropdown_caret(true)
-                    .control(cx)
-                    .dropdown_menu_with_anchor(Anchor::TopLeft, {
-                        let view = view.clone();
-                        move |menu, _, _| {
-                            let all = {
-                                let view = view.clone();
-                                PopupMenuItem::new(all_label.clone())
-                                    .checked(current.is_none())
-                                    .on_click(move |_, _, cx| {
-                                        view.update(cx, |this, cx| this.set_filter(None, cx));
-                                    })
-                            };
-                            options
-                                .iter()
-                                .fold(menu.item(all), |menu, (identity, name)| {
-                                    let view = view.clone();
-                                    let target = identity.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(name.clone())
-                                            .checked(current.as_deref() == Some(identity.as_str()))
-                                            .on_click(move |_, _, cx| {
-                                                let target = target.clone();
-                                                view.update(cx, |this, cx| {
-                                                    this.set_filter(Some(target), cx);
-                                                });
-                                            }),
-                                    )
+                dropdown_trigger(
+                    Button::new("plugin-audit-filter").outline().control(cx),
+                    self.filter_label(cx),
+                    cx,
+                )
+                .dropdown_menu_with_anchor(Anchor::TopLeft, {
+                    let view = view.clone();
+                    move |menu, _, _| {
+                        let all = {
+                            let view = view.clone();
+                            PopupMenuItem::new(all_label.clone())
+                                .checked(current.is_none())
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| this.set_filter(None, cx));
                                 })
-                                .scrollable(true)
-                                .max_h(px(320.))
-                        }
-                    }),
+                        };
+                        options
+                            .iter()
+                            .fold(menu.item(all), |menu, (identity, name)| {
+                                let view = view.clone();
+                                let target = identity.clone();
+                                menu.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(current.as_deref() == Some(identity.as_str()))
+                                        .on_click(move |_, _, cx| {
+                                            let target = target.clone();
+                                            view.update(cx, |this, cx| {
+                                                this.set_filter(Some(target), cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .scrollable(true)
+                            .max_h(px(320.))
+                    }
+                }),
             )
             .child(div().flex_1())
             .child(
-                Button::new("plugin-audit-copy")
-                    .ghost()
-                    .control(cx)
-                    .icon(FluxIcon::Copy)
-                    .label(if self.copied {
+                button(
+                    "plugin-audit-copy",
+                    if self.copied {
                         text("pluginAuditCopied")
                     } else {
                         text("pluginAuditCopyJson")
-                    })
-                    .disabled(self.entries.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_json(cx))),
+                    },
+                    ButtonVariant::Secondary,
+                    cx,
+                )
+                .disabled(self.entries.is_empty())
+                .on_click(cx.listener(|this, _, _, cx| this.copy_json(cx))),
             )
             .child({
-                let armed = self.clear_armed;
                 let clear_busy = self.clearing || self.clear_hold.is_held();
-                let button = Button::new("plugin-audit-clear")
-                    .control(cx)
-                    .label(if armed {
-                        text("pluginAuditClearConfirm")
-                    } else {
-                        text("pluginAuditClear")
-                    })
-                    .busy(clear_busy)
-                    .disabled((self.entries.is_empty() && !armed) || clear_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.clear(cx)));
-                if armed {
-                    button.danger()
-                } else {
-                    button.ghost()
-                }
+                let view = cx.entity().downgrade();
+                ConfirmButton::new(
+                    "plugin-audit-clear",
+                    text("pluginAuditClear"),
+                    text("pluginAuditClearConfirm"),
+                    Rc::new(move |_, cx| {
+                        let Ok(()) = view.update(cx, |this, cx| this.clear(cx)) else {
+                            // 视图已释放，结束回调。
+                            return;
+                        };
+                    }),
+                )
+                .busy(clear_busy)
+                .disabled(self.entries.is_empty())
             });
 
         v_flex()
@@ -391,8 +454,9 @@ impl Render for PluginAuditDialog {
                     frame,
                 ))
             })
-            .child(header)
-            .child(ui::divider(frame))
+            .when(!compact, |this| {
+                this.child(header).child(ui::divider(frame))
+            })
             .when(rows.is_empty() && !self.loading, |this| {
                 this.child(ui::meta_text(text("pluginAuditEmpty"), frame))
             })
@@ -403,63 +467,21 @@ impl Render for PluginAuditDialog {
             .when(self.next_before_id.is_some(), |this| {
                 this.child(
                     h_flex().justify_center().child(
-                        Button::new("plugin-audit-more")
-                            .ghost()
-                            .control(cx)
-                            .label(text("pluginAuditLoadMore"))
-                            .busy(more_busy)
-                            .disabled(more_busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.more_hold.start(cx);
-                                this.load(false, cx);
-                            })),
+                        loading_button(
+                            "plugin-audit-more",
+                            text("pluginAuditLoadMore"),
+                            ButtonVariant::Secondary,
+                            more_busy,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.more_hold.start(cx);
+                            this.load(false, cx);
+                        })),
                     ),
                 )
             })
     }
-}
-
-/// 打开审计对话框；`filter` = 预选插件（`None` = 全部插件）。
-pub fn open_plugin_audit(
-    plugins: Vec<(String, String)>,
-    filter: Option<String>,
-    translator: Entity<Translator>,
-    port: Arc<dyn ExtensionsPort>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let title = SharedString::from(translator.read(cx).text("pluginAuditTitle").to_owned());
-    let state = cx.new(|_| PluginAuditDialog {
-        translator,
-        port,
-        plugins,
-        filter,
-        entries: Vec::new(),
-        next_before_id: None,
-        loading: false,
-        error: None,
-        clear_armed: false,
-        copied: false,
-        generation: 0,
-        clearing: false,
-        clear_hold: BusyHold::default(),
-        more_hold: BusyHold::default(),
-    });
-    state.update(cx, |this, cx| this.load(true, cx));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let content = state.clone();
-        dialog
-            .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
-            .w(active_theme(cx).text_extent(960.))
-            .content(move |root, _, cx| {
-                root.min_h_0().child(dialog_scroll_body(
-                    "plugin-audit-body",
-                    Some(px(520.)),
-                    content.clone(),
-                    cx,
-                ))
-            })
-    });
 }
 
 #[cfg(test)]

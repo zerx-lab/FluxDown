@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fluxdown_ui_components::Rng;
 use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ContentMask, Context, Div, Entity, Hsla,
@@ -35,7 +36,7 @@ use gpui_component::{h_flex, table::TableState};
 
 use super::{DownloadColumnKind, DownloadTableDelegate, VisibleRow, table_header_height};
 use crate::{
-    components::{file_icon::task_file_icon, particle_ring::Rng},
+    components::file_icon::task_file_icon,
     model::{DownloadTaskView, RowKey},
 };
 
@@ -430,7 +431,7 @@ struct Cloud {
 
 impl Cloud {
     fn new(start: Instant, seed: u64) -> Self {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         Self {
             start,
             seed,
@@ -491,7 +492,7 @@ impl Cloud {
         }
         self.width = width;
         self.sweep = (width / SWEEP_SPEED).clamp(SWEEP_MIN, SWEEP_MAX);
-        let mut rng = Rng(self.seed.rotate_left(17));
+        let mut rng = Rng::new(self.seed.rotate_left(17));
         // 整行连成一片：尘埃铺满行宽，纵向中间密、上下缘渐疏；再按低频起伏筛一遍，
         // 疏密成团而不是均匀的噪点。
         let mid = shape.height * 0.5;

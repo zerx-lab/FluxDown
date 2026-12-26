@@ -3,17 +3,13 @@ use std::{io, path::Path};
 /// Persist namespace changes in `dir`, or return an error if no barrier completed.
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     let dir = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
         .open(dir)?;
-    // SAFETY: `dir` owns the open directory descriptor for the duration of fsync.
-    if unsafe { libc::fsync(dir.as_raw_fd()) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    crate::disk_space::plain_fsync(&dir)
 }
 
 /// Persist namespace changes using Windows' documented volume-wide flush.

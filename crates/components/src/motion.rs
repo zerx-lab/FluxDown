@@ -14,9 +14,9 @@
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Bounds, BoxShadow, Context, ElementId, Entity, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    RenderOnce, StatefulInteractiveElement as _, Styled as _, Window, div,
+    Animation, AnimationExt as _, App, AppContext as _, Bounds, BoxShadow, Context, ElementId,
+    Entity, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    Render, RenderOnce, StatefulInteractiveElement as _, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_base::{Easing, Transition, TransitionId, spring, transition};
@@ -34,6 +34,75 @@ pub fn color_transition(
     let motion = cx.theme().motion_tokens();
     let policy = Transition::new(motion.duration_normal).easing(motion.easing_move.clone());
     transition(id, target, policy, window, cx)
+}
+
+/// 数值过渡（`duration_normal` + `easing_move`）：停用变淡、展开收起等 0..=1 的量随状态渐变。
+///
+/// 状态按 `id` 挂在当前元素路径下；首次调用直接取目标值。须在渲染期调用。
+pub fn level_transition(
+    id: impl Into<TransitionId>,
+    target: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let motion = cx.theme().motion_tokens();
+    let policy = Transition::new(motion.duration_normal).easing(motion.easing_move.clone());
+    transition(id, target, policy, window, cx)
+}
+
+/// 换页时内容滑入的起始横向距离。
+const SLIDE_DISTANCE: Pixels = px(28.);
+
+/// 换页滑入的方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlideFrom {
+    /// 进入下一层：从右侧滑入。
+    Right,
+    /// 返回上一层：从左侧滑入。
+    Left,
+    /// 同级切换：从下方轻微上移。
+    Below,
+}
+
+/// 内容滑入：`id` 变化（换到另一页）时播放一次。只移动并淡入内容本身，不盖底色遮罩。
+pub fn slide_in<I, E>(id: I, from: SlideFrom, content: E, cx: &App) -> impl IntoElement + use<I, E>
+where
+    I: Into<ElementId>,
+    E: IntoElement + Styled + 'static,
+{
+    let motion = cx.theme().motion_tokens();
+    let easing = motion.easing_enter.clone();
+    content.relative().with_animation(
+        id,
+        Animation::new(motion.duration_normal).with_easing(move |t| easing.sample(t)),
+        move |content, progress| {
+            let rest = 1. - progress;
+            let content = content.opacity(0.2 + 0.8 * progress);
+            match from {
+                SlideFrom::Right => content.left(SLIDE_DISTANCE * rest),
+                SlideFrom::Left => content.left(-SLIDE_DISTANCE * rest),
+                SlideFrom::Below => content.top(SLIDE_DISTANCE * (0.4 * rest)),
+            }
+        },
+    )
+}
+
+/// 弹性落位曲线：线性进度 0..=1 映射到位移进度，越过终点一次再落回 1。用于整块内容入场。
+///
+/// ```
+/// use fluxdown_ui_components::spring_settle;
+///
+/// assert_eq!(spring_settle(0.), 0.);
+/// assert!(spring_settle(0.45) > 1.);
+/// assert_eq!(spring_settle(1.), 1.);
+/// ```
+#[must_use]
+pub fn spring_settle(progress: f32) -> f32 {
+    if progress >= 1. {
+        1.
+    } else {
+        1. - (-7. * progress).exp() * (6.4 * progress).cos()
+    }
 }
 
 /// 随选中项滑动的高亮底块（绝对定位）：外框由调用方按选中项算出（相对定位容器），位置与
@@ -105,7 +174,7 @@ const PRESS_IN: Duration = Duration::from_millis(50);
 ///
 /// 外层视图只持有句柄、不读取实体，因此子视图自身的通知不会连带重建外层视图；
 /// `props` 的上次值与句柄一起存在元素状态里，比较时也不读实体。
-fn detached_view<V, P>(
+pub(crate) fn detached_view<V, P>(
     key: ElementId,
     props: P,
     window: &mut Window,

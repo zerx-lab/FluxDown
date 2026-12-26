@@ -27,7 +27,8 @@ use super::{
     BtGuard, BtGuardConfig, FilterSourceStatus, GuardAction, GuardPolicy, LoadSummary, RuleMode,
     filter_fetch,
 };
-use crate::db::{Db, DbError};
+use crate::db::Db;
+use crate::error::DbError;
 use crate::events::{EngineEvent, EventSink};
 use crate::proxy_config::ProxyConfig;
 

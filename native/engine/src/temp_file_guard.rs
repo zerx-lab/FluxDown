@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 use crate::logger::{log_info, log_warn};
 
 static LEASES: OnceLock<Mutex<HashMap<PathBuf, Weak<Lease>>>> = OnceLock::new();
@@ -171,7 +171,7 @@ fn lexical_absolute(path: &Path) -> io::Result<PathBuf> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{TempFileGuard, key_without_final_path, lexical_absolute};
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
     use std::io::ErrorKind;
     use std::path::PathBuf;
     use std::sync::Arc;

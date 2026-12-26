@@ -335,10 +335,18 @@ pub struct DaemonCreateFromTorrentParams {
 }
 
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+///
+/// Callers also send the full create parameters as `recreate`. The host then validates them,
+/// deletes the original and creates the replacement in one operation, so a rejected or
+/// interrupted request can no longer lose both the task and its link.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RestartFileReply")]
 pub enum TaskRestartFileOutcome {
     RestartedInPlace,
+    /// The original is gone and the host created this replacement.
+    Recreated(String),
+    /// The original is gone and the caller must create the replacement: the host predates
+    /// the `recreate` parameter.
     Recreate,
 }
 
@@ -346,7 +354,13 @@ pub enum TaskRestartFileOutcome {
 #[serde(untagged)]
 enum RestartFileReply {
     Recreate(bool),
-    Legacy { ok: bool },
+    Legacy {
+        ok: bool,
+    },
+    Recreated {
+        #[serde(rename = "taskId")]
+        task_id: String,
+    },
 }
 
 impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
@@ -359,6 +373,7 @@ impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
                 Ok(Self::RestartedInPlace)
             }
             RestartFileReply::Legacy { ok: false } => Err("restart not acknowledged"),
+            RestartFileReply::Recreated { task_id } => Ok(Self::Recreated(task_id)),
         }
     }
 }
@@ -366,10 +381,11 @@ impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
 #[cfg(test)]
 #[test]
 fn restart_file_receipts_only_allow_recreation_on_true() {
-    use TaskRestartFileOutcome::{Recreate, RestartedInPlace};
+    use TaskRestartFileOutcome::{Recreate, Recreated, RestartedInPlace};
 
     for (wire, outcome) in [
         ("true", Recreate),
+        (r#"{"taskId":"new"}"#, Recreated("new".to_owned())),
         ("false", RestartedInPlace),
         (r#"{"ok":true}"#, RestartedInPlace),
     ] {
@@ -3756,6 +3772,10 @@ pub struct LinkProbeResult {
     pub mime: String,
     /// 0 = 未知。
     pub total_bytes: i64,
+    /// 网站对 HEAD 的最终状态码；0 = 没有收到响应，旧版主机没有这个字段。
+    /// 只作提示：有的网站不支持 HEAD，按 GET 签名的链接也会答 403。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
 }
 
 /// 发起配对请求体（`POST /api/v1/link/pair/begin`）。
@@ -3827,6 +3847,10 @@ pub struct LinkDeviceInfo {
     /// 对端自报的客户端版本（经已认证链路获取）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
+    /// 与该设备通信的首选地址（`ip:port` 或完整 `http(s)://` URL）：配对时连上的，或之后经
+    /// 已认证链路确认的。局域网里发现、还没验证的地址不会出现在这里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// 对端已登录云账号时经已认证链路自报的云设备 id。客户端仅当本机云设备名册里存在同 id
     /// 设备时把两者合并为同一台设备展示；直连设备本身永不注册到云端、不占云端设备名额。
     #[serde(default, skip_serializing_if = "Option::is_none")]

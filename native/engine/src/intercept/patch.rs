@@ -6,11 +6,16 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use super::ctx::{RequestCtx, RunMeta};
-use super::{ProtocolKind, protocol_kind};
-use crate::downloader::{
-    BLOCKED_REQUEST_HEADERS, CapturedRequestBody, OriginHeaders, RequestSpec, decode_captured_body,
-    encode_decoded_body, is_valid_referrer,
+use super::ctx::RequestCtx;
+use super::protocol_kind;
+use crate::intercept_port::RunMeta;
+use crate::url_kind::ProtocolKind;
+use crate::{
+    request_spec::{
+        CapturedRequestBody, RequestSpec, decode_captured_body, encode_decoded_body,
+        is_valid_referrer,
+    },
+    site_request_headers::{BLOCKED_REQUEST_HEADERS, OriginHeaders},
 };
 
 /// 改写后 URL 的长度上限。
@@ -316,7 +321,7 @@ pub fn apply_request_patch(
 
     // 11. segments。
     if let Some(n) = patch.segments {
-        if !(0..=crate::segment_coordinator::MAX_SEGMENTS).contains(&n) {
+        if !(0..=crate::segment_advisor::SEGMENT_HARD_CAP).contains(&n) {
             return Err("segments 超出 0..=512".to_string());
         }
         if let Some(slot) = segments.as_mut() {
@@ -452,7 +457,7 @@ pub fn check_refresh_patch(patch: &RequestPatch, kind: ProtocolKind) -> Result<(
 
 /// 当前请求的只读快照（插件上下文 `request`）。
 pub fn request_snapshot(url: &str, spec: &RequestSpec, meta: &RunMeta) -> RequestCtx {
-    let client_ua = crate::downloader::client_user_agent(&meta.user_agent);
+    let client_ua = crate::http_client::client_user_agent(&meta.user_agent);
     let user_agent = crate::http_request::snapshot_user_agent(spec, url, client_ua);
     RequestCtx {
         url: url.to_string(),
@@ -622,6 +627,23 @@ mod tests {
         );
         assert!(f.spec.pins.user_agent);
         assert!(!f.spec.pins.referrer);
+    }
+
+    /// 协议前缀长度可能落在多字节字符中间：应报错，不得 panic。
+    #[test]
+    fn patch_rejects_non_http_referrer() {
+        for referrer in ["about:client", "来源页面"] {
+            let mut f = Fixture::new("https://example.com/a.bin");
+            let patch = RequestPatch {
+                referrer: Some(referrer.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                f.apply(ProtocolKind::Http, false, &patch),
+                Err("referrer 必须是 http(s) 链接".to_string())
+            );
+            assert!(f.spec.referrer.is_empty());
+        }
     }
 
     #[test]

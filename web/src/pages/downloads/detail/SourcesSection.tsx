@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 import type { CSSProperties } from 'react'
 import { useT } from '../../../i18n'
 import { formatBytes } from '../model/task'

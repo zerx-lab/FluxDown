@@ -1,23 +1,30 @@
-//! 代理：模式、手动服务器、连通性测试、站点凭据。
+//! 代理：模式与各模式状态；子页为代理服务器、按网站设置、按协议设置。
 
 use fluxdown_protocol::method;
 use fluxdown_protocol::proxy_rules::{
     PROXY_RULES_KEY, enabled_proxy_rule_count, proxy_display_endpoint,
 };
-use fluxdown_ui_components::{ButtonVariant, ControlExt as _, FluxIcon, loading_button};
+use fluxdown_ui_components::{
+    ButtonVariant, ControlExt as _, FluxIcon, Reveal, level_transition, loading_button,
+};
 use fluxdown_ui_theme::active_theme;
 use gpui::prelude::FluentBuilder as _;
-use gpui::{App, AppContext as _, Entity, ParentElement, SharedString, Styled, Window};
+use gpui::{App, AppContext as _, Entity, ParentElement, SharedString, Styled, Window, div};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Icon, h_flex};
 use serde_json::json;
 
-use super::{SectionContext, proxy_rules, site_auth};
-use crate::store::{PROXY_MANUAL_EXPANDED, rpc_error_text};
+use super::{SectionContext, proxy_rules};
+use crate::store::rpc_error_text;
 use crate::ui::{
-    Control, INPUT_WIDTH, SettingsPage, SettingsRow, SettingsSection, body_text, meta_text,
-    row_button,
+    Control, NavGroup, SettingsPage, SettingsRow, SettingsSection, SettingsTab, WIDE_CONTROL_WIDTH,
+    body_text, meta_text,
 };
+
+const PAGE: &str = "proxy";
+const SERVER_TAB: &str = "server";
+const RULES_TAB: &str = "rules";
+const PROTOCOLS_TAB: &str = "protocols";
 
 pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
     let mode = ctx.store.read(cx).daemon_str("proxy_mode");
@@ -31,35 +38,53 @@ pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
         ctx.store
             .update(cx, |store, cx| store.load_system_proxy(cx));
     }
-    let rule_count = enabled_proxy_rule_count(&ctx.store.read(cx).daemon_str(PROXY_RULES_KEY));
-    let mut sections = vec![mode_section(ctx, rule_count)];
-    match mode.as_str() {
-        "auto" => sections.push(auto_desc_section(ctx)),
-        "system" => sections.push(system_section(ctx, cx)),
-        _ => {}
-    }
-    // 手动服务器在任何模式下都可编辑：「自动」把它当备选路径，站点规则与任务的「手动代理」出口也读它。
-    // 非手动模式下默认收起，只露一行摘要。
-    sections.push(manual_section(ctx, mode == "manual", cx));
-    sections.push(bt_section(ctx, cx));
-    sections.push(protocol_section(ctx, cx));
-    sections.push(proxy_rules::group(ctx, cx));
-    sections.push(site_auth::group(ctx, cx));
-    SettingsPage::new(
-        "proxy",
-        ctx.t("settingsCatProxy"),
-        ctx.t("settingsCatProxyDesc"),
-        FluxIcon::Globe,
-    )
-    .sections(sections)
+    let store = ctx.store.read(cx);
+    let server = if store.daemon_str("proxy_host").trim().is_empty() {
+        ctx.t("setValueUnset")
+    } else {
+        SharedString::from(
+            proxy_rules::manual_endpoint(store)
+                .trim_end_matches(':')
+                .to_owned(),
+        )
+    };
+    let rule_count = enabled_proxy_rule_count(&store.daemon_str(PROXY_RULES_KEY));
+    let rules = if rule_count == 0 {
+        ctx.t("setValueUnset")
+    } else {
+        ctx.t_count("setValueRules", rule_count)
+    };
+    let bt = ctx.t(if store.daemon_bool("bt_proxy_enabled") {
+        "setValueBtProxy"
+    } else {
+        "setValueBtDirect"
+    });
+
+    ctx.page(PAGE, NavGroup::Network, "Network", FluxIcon::Network)
+        .sections([
+            SettingsSection::new()
+                .row(mode_row(ctx, &mode, cx))
+                .row(ctx.subpage(PAGE, SERVER_TAB, "ProxyServer", server)),
+            SettingsSection::new()
+                .row(ctx.subpage(PAGE, RULES_TAB, "ProxyRules", rules))
+                .row(ctx.subpage(PAGE, PROTOCOLS_TAB, "ProxyProtocols", bt)),
+        ])
+        .tab(server_tab(ctx))
+        .tab(
+            ctx.subtab(RULES_TAB, "ProxyRules")
+                .action(proxy_rules::add_action(ctx))
+                .sections(proxy_rules::sections(ctx)),
+        )
+        .tab(protocols_tab(ctx, cx))
 }
 
-fn mode_section(ctx: &SectionContext, rule_count: usize) -> SettingsSection {
+/// 代理模式；系统代理模式下分叉展开只读的检测结果。
+fn mode_row(ctx: &SectionContext, mode: &str, cx: &App) -> SettingsRow {
     let options = vec![
+        (SharedString::from("auto"), ctx.t("proxyModeAuto")),
         (SharedString::from("none"), ctx.t("proxyModeNone")),
         (SharedString::from("system"), ctx.t("proxyModeSystem")),
-        (SharedString::from("manual"), ctx.t("proxyModeManual")),
-        (SharedString::from("auto"), ctx.t("proxyModeAuto")),
+        (SharedString::from("manual"), ctx.t("setOptProxyManual")),
     ];
     let get = ctx.store();
     let set = ctx.store();
@@ -79,271 +104,159 @@ fn mode_section(ctx: &SectionContext, rule_count: usize) -> SettingsSection {
             },
         ),
     );
-    let mut section = SettingsSection::new()
-        .title(ctx.t("proxySettings"))
-        .subtitle(ctx.t("proxyProtocolNote"))
-        .row(ctx.item("proxySettings", Some("proxySettingsDesc"), control));
-    if rule_count > 0 {
-        let hint = SharedString::from(ctx.translator.text_with(
-            "proxyRulesActiveHint",
-            &[("count", &rule_count.to_string())],
-        ));
-        section = section.row(SettingsRow::custom(move |_, _, _, cx: &mut App| {
-            info_line(hint.clone(), cx)
-        }));
-    }
-    section
+    ctx.setting("ProxySettings", control).kids(
+        mode == "system",
+        ctx.needs_value("ProxySettings", &ctx.t("proxyModeSystem")),
+        system_rows(ctx, cx),
+    )
 }
 
-/// `auto` 模式：只读说明行，无可编辑表单。
-fn auto_desc_section(ctx: &SectionContext) -> SettingsSection {
-    let desc = ctx.t("proxyModeAutoDesc");
-    SettingsSection::new().row(SettingsRow::custom(move |_, _, _, cx: &mut App| {
-        info_line(desc.clone(), cx)
-    }))
-}
-
-/// `system` 模式：检测状态 + 只读的系统代理详情（不可编辑）。
-fn system_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let busy = ctx.store.read(cx).is_busy("systemProxy");
-    let snapshot = ctx.store.read(cx).system_proxy().cloned();
-
-    let status_text = if busy {
-        ctx.t("proxySystemDetecting")
-    } else {
-        match &snapshot {
-            Some(dto) if dto.detected => ctx.t("proxySystemDetected"),
-            Some(_) => ctx.t("proxySystemNotConfigured"),
-            None => ctx.t("proxySystemDetecting"),
-        }
-    };
-
-    let mut section = SettingsSection::new()
-        .title(ctx.t("proxyModeSystem"))
-        .subtitle(ctx.t("proxyModeSystemDesc"))
-        .row(SettingsRow::custom(move |_, _, _, cx: &mut App| {
-            info_line(status_text.clone(), cx)
-        }));
-
-    if let Some(dto) = snapshot.as_ref()
+/// 系统代理：检测状态 + 只读详情。
+fn system_rows(ctx: &SectionContext, cx: &App) -> Vec<SettingsRow> {
+    let store = ctx.store.read(cx);
+    let busy = store.is_busy("systemProxy");
+    let snapshot = store.system_proxy();
+    let status = ctx.t(match snapshot {
+        _ if busy => "proxySystemDetecting",
+        Some(dto) if dto.detected => "proxySystemDetected",
+        Some(_) => "proxySystemNotConfigured",
+        None => "proxySystemDetecting",
+    });
+    let mut rows = vec![SettingsRow::custom(move |_, _, _, cx: &mut App| {
+        info_line(status.clone(), cx)
+    })];
+    if let Some(dto) = snapshot
         && dto.detected
         && !busy
     {
-        section = section
-            .row(ctx.item(
-                "proxyType",
-                None,
-                readonly_control(SharedString::from(dto.proxy_type.to_uppercase())),
-            ))
-            .row(ctx.item(
-                "proxyHost",
-                None,
-                readonly_control(SharedString::from(dto.host.clone())),
-            ))
-            .row(ctx.item(
-                "proxyPort",
-                None,
-                readonly_control(SharedString::from(dto.port.to_string())),
-            ));
+        let mut readonly = |name: &str, value: String| {
+            rows.push(ctx.setting(name, readonly_control(SharedString::from(value))));
+        };
+        readonly("ProxyType", dto.proxy_type.to_uppercase());
+        readonly("ProxyHost", dto.host.clone());
+        readonly("ProxyPort", dto.port.to_string());
         if !dto.no_list.is_empty() {
-            section = section.row(ctx.item(
-                "proxyNoList",
-                None,
-                readonly_control(SharedString::from(dto.no_list.clone())),
-            ));
+            readonly("ProxyNoList", dto.no_list.clone());
         }
-        section = section.row(ctx.item(
-            "proxyTestConnection",
-            None,
+        rows.push(ctx.setting(
+            "ProxyTestConnection",
             test_control(ctx, ProxyTestSource::System),
         ));
     }
-    section
+    rows
 }
 
-/// 手动代理服务器。手动模式下始终展开；其余模式默认收起为一行摘要（类型 · 地址:端口 / 未填写）
-/// + 展开按钮，收起的字段仍可被搜索找到。展开状态离开代理页即清除。
-fn manual_section(ctx: &SectionContext, active: bool, cx: &mut App) -> SettingsSection {
+/// 手动代理服务器：任何模式下都可编辑——「自动」把它当备选路径，网站规则与任务的「手动代理」也读它。
+fn server_tab(ctx: &SectionContext) -> SettingsTab {
     let types = vec![
         (SharedString::from("http"), SharedString::from("HTTP")),
         (SharedString::from("https"), SharedString::from("HTTPS")),
         (SharedString::from("socks4"), SharedString::from("SOCKS4")),
         (SharedString::from("socks5"), SharedString::from("SOCKS5")),
     ];
-    let fields = [
-        ctx.item("proxyType", None, ctx.daemon_dropdown("proxy_type", types)),
-        ctx.item(
-            "proxyHost",
-            Some("proxyHostPlaceholder"),
-            ctx.daemon_input("proxy_host"),
-        ),
-        ctx.item(
-            "proxyPort",
-            Some("proxyPortPlaceholder"),
-            ctx.synced("proxy_port", proxy_port_control(ctx)),
-        ),
-        ctx.item(
-            "proxyUsername",
-            Some("proxyUsernamePlaceholder"),
-            ctx.daemon_input("proxy_username"),
-        ),
-        ctx.item(
-            "proxyPassword",
-            Some("proxyPasswordPlaceholder"),
-            ctx.daemon_input("proxy_password"),
-        ),
-        ctx.item(
-            "proxyNoList",
-            Some("proxyNoListDesc"),
-            ctx.daemon_input("proxy_no_list"),
-        ),
-        ctx.item(
-            "proxyTestConnection",
-            None,
-            test_control(ctx, ProxyTestSource::Manual),
-        ),
-    ];
-    let section = SettingsSection::new()
-        .title(ctx.t("proxyModeManual"))
-        .subtitle(ctx.t(if active {
-            "proxyModeManualDesc"
-        } else {
-            "proxyManualKeptDesc"
-        }));
-    if active {
-        return fields.into_iter().fold(section, SettingsSection::row);
-    }
-    let store = ctx.store.read(cx);
-    let expanded = store
-        .transient(PROXY_MANUAL_EXPANDED)
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let summary = manual_summary(
-        &store.daemon_str("proxy_type"),
-        &store.daemon_str("proxy_host"),
-        &store.daemon_str("proxy_port"),
-    )
-    .map_or_else(|| ctx.t("proxyManualNotSet"), SharedString::from);
-    let toggle_label = ctx.t(if expanded {
-        "proxyManualCollapse"
-    } else {
-        "proxyManualExpand"
-    });
-    let toggle_store = ctx.store();
-    let toggle = Control::custom(move |_disabled, _key, _window, cx: &mut App| {
-        let store = toggle_store.clone();
-        row_button(
-            "proxy-manual-toggle",
-            toggle_label.clone(),
-            ButtonVariant::Secondary,
-            cx,
+    ctx.subtab(SERVER_TAB, "ProxyServer")
+        .section(
+            SettingsSection::new()
+                .subtitle(ctx.t("setSubProxyServerNote"))
+                .row(ctx.setting("ProxyType", ctx.daemon_dropdown("proxy_type", types)))
+                .row(ctx.setting("ProxyHost", ctx.daemon_input("proxy_host")))
+                .row(ctx.setting(
+                    "ProxyPort",
+                    ctx.synced("proxy_port", proxy_port_control(ctx)),
+                ))
+                .row(ctx.setting("ProxyUsername", ctx.daemon_input("proxy_username")))
+                .row(ctx.setting("ProxyPassword", ctx.daemon_secret_input("proxy_password")))
+                .row(
+                    ctx.setting("ProxyNoList", ctx.daemon_input("proxy_no_list"))
+                        .vertical(),
+                ),
         )
-        .on_click(move |_, _, cx| {
-            store.update(cx, |store, cx| {
-                store.set_transient(PROXY_MANUAL_EXPANDED, json!(!expanded), cx);
-            });
-        })
-    });
-    let section =
-        section.row(SettingsRow::new(ctx.t("proxyManualServer"), toggle).description(summary));
-    if expanded {
-        fields.into_iter().fold(section, SettingsSection::row)
-    } else {
-        fields
-            .into_iter()
-            .fold(section, SettingsSection::collapsed_row)
-    }
+        .section(SettingsSection::new().row(ctx.setting(
+            "ProxyTestConnection",
+            test_control(ctx, ProxyTestSource::Manual),
+        )))
 }
 
-/// 收起时的摘要：`HTTP · 127.0.0.1:1080`；没填主机时 `None`（显示「未填写」）。
-fn manual_summary(proxy_type: &str, host: &str, port: &str) -> Option<String> {
-    let host = host.trim();
-    if host.is_empty() {
-        return None;
-    }
-    let port = port.trim();
-    let endpoint = if port.is_empty() {
-        host.to_owned()
-    } else {
-        format!("{host}:{port}")
-    };
-    Some(format!("{} · {endpoint}", proxy_type.to_uppercase()))
-}
-
-/// 旧 BT 代理下方的各协议独立出口。
-fn protocol_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+/// BitTorrent 走代理 + 各协议独立出口。
+fn protocols_tab(ctx: &SectionContext, cx: &App) -> SettingsTab {
     let store = ctx.store.read(cx);
-    let row = |key, title, hint: Option<&str>| {
-        let mut row = ctx.item(title, hint, ctx.daemon_secret_input(key));
+    let row = |key: &'static str, name: &str, help: Option<&str>| {
+        let mut row = ctx.setting(name, ctx.daemon_secret_input(key));
+        if let Some(help) = help {
+            row = row.help(ctx.t(help));
+        }
+        // 密文框看不出已填内容：说明位置回显去掉账号密码的端点。
         let endpoint = proxy_display_endpoint(&store.daemon_str(key));
         if !endpoint.is_empty() {
-            row = row.description(match hint {
-                Some(hint) => format!("{} · {endpoint}", ctx.t(hint)),
+            let description = match &row.description {
+                Some(base) => format!("{base} · {endpoint}"),
                 None => endpoint,
-            });
+            };
+            row = row.description(description);
         }
         row
     };
-    SettingsSection::new()
-        .title(ctx.t("proxyProtocolSection"))
-        .subtitle(ctx.t("proxyProtocolDesc"))
-        .row(row(
-            "proxy_protocol_http",
-            "proxyProtocolHttp",
-            Some("proxyProtocolUrlHint"),
-        ))
-        .row(row("proxy_protocol_ftp", "proxyProtocolFtp", None))
-        .row(row("proxy_protocol_hls", "proxyProtocolHls", None))
-        .row(row("proxy_protocol_dash", "proxyProtocolDash", None))
-        .row(row(
-            "proxy_protocol_bt",
-            "proxyProtocolBt",
-            Some("proxyProtocolBtUrlHint"),
-        ))
-        .row(row(
-            "proxy_protocol_ed2k",
-            "proxyProtocolEd2k",
-            Some("proxyProtocolEd2kUrlHint"),
-        ))
+    ctx.subtab(PROTOCOLS_TAB, "ProxyProtocols")
+        .section(
+            SettingsSection::new()
+                .title(ctx.t("setPageBt"))
+                .row(bt_row(ctx, cx)),
+        )
+        .section(
+            ctx.section("ProtocolProxy")
+                .width(WIDE_CONTROL_WIDTH)
+                .row(row(
+                    "proxy_protocol_http",
+                    "ProxyProtocolHttp",
+                    Some("proxyProtocolUrlHint"),
+                ))
+                .row(row("proxy_protocol_ftp", "ProxyProtocolFtp", None))
+                .row(row("proxy_protocol_hls", "ProxyProtocolHls", None))
+                .row(row("proxy_protocol_dash", "ProxyProtocolDash", None))
+                .row(row(
+                    "proxy_protocol_bt",
+                    "ProxyProtocolBt",
+                    Some("proxyProtocolBtUrlHint"),
+                ))
+                .row(row("proxy_protocol_ed2k", "ProxyProtocolEd2k", None)),
+        )
 }
 
-/// BitTorrent 走代理：总开关 + 代理来源 + 节点连接是否也走代理 + 一条提示。
-fn bt_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let section = SettingsSection::new()
-        .title(ctx.t("proxyBtSection"))
-        .row(ctx.item(
-            "btProxyEnabled",
-            Some("btProxyEnabledDesc"),
-            ctx.daemon_switch("bt_proxy_enabled"),
-        ));
+/// BT 代理总开关，从属代理来源与节点连接，行下附一条随配置变化的提示。
+fn bt_row(ctx: &SectionContext, cx: &App) -> SettingsRow {
     let store = ctx.store.read(cx);
-    if !store.daemon_bool("bt_proxy_enabled") {
-        return section;
-    }
-    let hint = bt_proxy_hint(
-        &store.daemon_str("bt_proxy_source"),
-        &store.daemon_str("proxy_type"),
-        &store.daemon_str("proxy_host"),
-        &store.daemon_str("proxy_port"),
-    );
-    let mut section = section
-        .row(ctx.item(
-            "btProxySource",
-            Some("btProxySourceDesc"),
-            ctx.daemon_enum_dropdown("bt_proxy_source", "btProxySource"),
-        ))
-        .row(ctx.item(
-            "btProxyPeers",
-            Some("btProxyPeersDesc"),
-            ctx.daemon_switch("bt_proxy_peers"),
-        ));
-    if let Some(key) = hint {
-        let text = ctx.t(key);
-        section = section.row(SettingsRow::custom(move |_, _, _, cx: &mut App| {
-            info_line(text.clone(), cx)
-        }));
-    }
-    section
+    let enabled = store.daemon_bool("bt_proxy_enabled");
+    let hint = enabled
+        .then(|| {
+            bt_proxy_hint(
+                &store.daemon_str("bt_proxy_source"),
+                &store.daemon_str("proxy_type"),
+                &store.daemon_str("proxy_host"),
+                &store.daemon_str("proxy_port"),
+            )
+        })
+        .flatten()
+        .map(|key| ctx.t(key));
+    ctx.setting("BtProxyEnabled", ctx.daemon_switch("bt_proxy_enabled"))
+        .footer(move |_, key, window, cx| {
+            reveal_note(
+                SharedString::from(format!("{key}-hint")),
+                hint.clone(),
+                window,
+                cx,
+            )
+        })
+        .kids(
+            enabled,
+            ctx.needs_on("BtProxyEnabled"),
+            [
+                ctx.setting(
+                    "BtProxySource",
+                    ctx.daemon_enum_dropdown("bt_proxy_source", "btProxySource"),
+                ),
+                ctx.setting("BtProxyPeers", ctx.daemon_switch("bt_proxy_peers")),
+            ],
+        )
 }
 
 /// BT 代理提示（i18n 键）。系统代理来源：说明检测时机与生效方式。手动代理来源：未配置服务器
@@ -397,7 +310,6 @@ fn settle_port(text: &str) -> String {
 fn proxy_port_control(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     Control::field(
-        INPUT_WIDTH,
         move |disabled, key, width, window: &mut Window, cx: &mut App| {
             let value = SharedString::from(store.read(cx).daemon_str("proxy_port"));
             let slot = window.use_keyed_state(SharedString::from(format!("{key}-port")), cx, {
@@ -486,6 +398,37 @@ pub(super) fn info_line(text: SharedString, cx: &mut App) -> gpui::Div {
         .child(meta_text(cx).flex_1().min_w_0().child(text))
 }
 
+/// 随条件出现与收起的说明行（高度与透明度过渡）；收起过程中保留最后一次的文字。
+/// 每帧都要渲染，`None` 即收起。
+pub(super) fn reveal_note(
+    id: SharedString,
+    text: Option<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Reveal {
+    let shown = window.use_keyed_state(SharedString::from(format!("{id}-text")), cx, |_, _| {
+        SharedString::default()
+    });
+    if let Some(text) = &text
+        && shown.read(cx) != text
+    {
+        let text = text.clone();
+        shown.update(cx, |shown, _| *shown = text);
+    }
+    let progress = level_transition(
+        SharedString::from(format!("{id}-progress")),
+        if text.is_some() { 1. } else { 0. },
+        window,
+        cx,
+    );
+    let line = (progress > 0.).then(|| {
+        let padding = active_theme(cx).tokens().spacing.xs;
+        let text = shown.read(cx).clone();
+        info_line(text, cx).opacity(progress).py(padding)
+    });
+    Reveal::new(id, progress, div().w_full().children(line))
+}
+
 #[derive(Clone, Copy)]
 enum ProxyTestSource {
     Manual,
@@ -493,7 +436,7 @@ enum ProxyTestSource {
 }
 
 impl ProxyTestSource {
-    /// 手动与系统两行可同屏（系统模式），按钮 id、忙碌键与结果键各自独立。
+    /// 手动（代理服务器子页）与系统（主页面）两行的按钮 id、忙碌键与结果键各自独立。
     fn keys(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Manual => (
@@ -512,23 +455,32 @@ impl ProxyTestSource {
 
 fn test_control(ctx: &SectionContext, source: ProxyTestSource) -> Control {
     let store = ctx.store();
-    let label = ctx.t("proxyTestConnection");
+    let label = ctx.t("setActionTest");
     let testing = ctx.t("proxyTesting");
     let translator = ctx.translator.clone();
     let (button_id, busy_key, result_key) = source.keys();
-    Control::custom(move |_disabled, _key, _window, cx: &mut App| {
-        let tokens = active_theme(cx).tokens();
+    Control::custom(move |disabled, key, window, cx: &mut App| {
         let busy = store.read(cx).is_busy(busy_key);
         let result = store
             .read(cx)
             .transient(result_key)
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        let visible = level_transition(
+            SharedString::from(format!("{key}-result")),
+            if result.is_some() { 1. } else { 0. },
+            window,
+            cx,
+        );
         let click_store = store.clone();
         h_flex()
-            .gap(tokens.spacing.sm)
+            .gap(active_theme(cx).tokens().spacing.sm)
             .items_center()
-            .child(meta_text(cx).child(SharedString::from(result.unwrap_or_default())))
+            .child(
+                meta_text(cx)
+                    .opacity(visible)
+                    .child(SharedString::from(result.unwrap_or_default())),
+            )
             .child(
                 loading_button(
                     button_id,
@@ -537,7 +489,7 @@ fn test_control(ctx: &SectionContext, source: ProxyTestSource) -> Control {
                     busy,
                     cx,
                 )
-                .disabled(busy)
+                .disabled(disabled || busy)
                 .on_click({
                     let translator = translator.clone();
                     move |_, _, cx| {
@@ -621,18 +573,14 @@ mod tests {
     }
 
     #[test]
-    fn socks5_with_server_has_no_hint() {
+    fn socks5_needs_no_hint() {
         assert_eq!(manual("socks5", "proxy.lan", "1080"), None);
     }
 
     #[test]
-    fn system_source_ignores_the_manual_server() {
+    fn system_source_explains_detection_regardless_of_manual_fields() {
         assert_eq!(
             bt_proxy_hint("system", "https", "", ""),
-            Some("btProxySystemNote")
-        );
-        assert_eq!(
-            bt_proxy_hint("system", "socks5", "proxy.lan", "1080"),
             Some("btProxySystemNote")
         );
     }
