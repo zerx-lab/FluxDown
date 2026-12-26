@@ -109,6 +109,11 @@ export function statusLine(status: UpdateStatusDto): UpdateLine | null {
   }
 }
 
+/** 因网络按流量计费而没有自动下载时的说明；用户仍可点击下载。 */
+export function pausedLine(status: UpdateStatusDto): UpdateLine | null {
+  return status.phase === 'available' && status.autoDownloadPaused ? { key: 'updatePausedMetered' } : null
+}
+
 /** 不可一键更新时的手动升级说明（仅在确有新版本时）。 */
 export function manualLine(status: UpdateStatusDto): UpdateLine | null {
   if (portableRecovery(status)) return { key: 'updatePortableRecoveryHint' }

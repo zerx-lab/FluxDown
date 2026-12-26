@@ -143,6 +143,13 @@ pub fn status_line(status: &UpdateStatusDto) -> Option<UpdateLine> {
     }
 }
 
+/// 因网络按流量计费而没有自动下载时的说明；用户仍可点击下载。
+#[must_use]
+pub fn paused_line(status: &UpdateStatusDto) -> Option<UpdateLine> {
+    (status.phase == UpdatePhase::Available && status.auto_download_paused)
+        .then(|| UpdateLine::plain("updatePausedMetered"))
+}
+
 /// 不可一键更新时的手动升级说明（仅在确有新版本时）。
 #[must_use]
 pub fn manual_line(status: &UpdateStatusDto) -> Option<UpdateLine> {
@@ -310,5 +317,32 @@ mod tests {
             None,
             "auto-installable shows no manual note"
         );
+    }
+
+    #[test]
+    fn paused_download_is_explained_only_while_available() {
+        let paused = |phase| UpdateStatusDto {
+            auto_download_paused: true,
+            ..status(phase)
+        };
+        let available = paused(UpdatePhase::Available);
+        assert_eq!(
+            paused_line(&available).map(|l| l.key),
+            Some("updatePausedMetered")
+        );
+        assert_eq!(
+            status_line(&available).map(|l| l.key),
+            Some("newVersionFound")
+        );
+        assert!(can_install(&available));
+        for phase in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading,
+            UpdatePhase::Ready,
+            UpdatePhase::Failed,
+        ] {
+            assert_eq!(paused_line(&paused(phase)), None, "{phase:?}");
+        }
+        assert_eq!(paused_line(&status(UpdatePhase::Available)), None);
     }
 }

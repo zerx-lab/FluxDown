@@ -113,7 +113,13 @@ impl Render for UpdatePromptView {
             .filter(|_| status.phase != UpdatePhase::Available)
             .map(|line| line.text(&translator));
         let failed = status.phase == UpdatePhase::Failed;
-        let manual_line = update_view::manual_line(&status).map(|line| line.text(&translator));
+        let detail_lines = [
+            update_view::paused_line(&status),
+            update_view::manual_line(&status),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|line| line.text(&translator));
 
         let notes = (!status.notes.is_empty())
             .then(|| release_notes(status.notes.clone(), translator.locale(), cx));
@@ -146,7 +152,7 @@ impl Render for UpdatePromptView {
                     text
                 }
             }))
-            .children(manual_line.map(|line| meta_text(cx).child(SharedString::from(line))));
+            .children(detail_lines.map(|line| meta_text(cx).child(SharedString::from(line))));
 
         let body = v_flex()
             .id("update-prompt-notes")
