@@ -25,6 +25,7 @@
 [![Portainer](https://img.shields.io/badge/Portainer-Template-13BEF9?style=flat-square&logo=portainer&logoColor=white)](https://portainer-templates.as93.net/fluxdown)
 [![Unraid CA](https://img.shields.io/badge/Unraid-CA-F15A2C?style=flat-square)](https://github.com/selfhosters/unRAID-CA-templates/blob/master/templates/fluxdown.xml)
 [![Chinese Indie Dev](https://img.shields.io/badge/Chinese%20Indie-Dev-ef4444?style=flat-square)](https://github.com/1c7/chinese-independent-developer)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-zerx-lab-fluxdown-85b3eb26/badge.svg)](https://www.tensorblock.co/mcp/servers/github-zerx-lab-fluxdown-85b3eb26)
 
 [**Web サイト**](https://fluxdown.com) · [**ダウンロード**](https://fluxdown.com/#download) · [**変更履歴**](https://fluxdown.com/changelog) · [**FAQ**](https://fluxdown.com/faq) · [**フィードバック**](https://fluxdown.com/feedback)
 
