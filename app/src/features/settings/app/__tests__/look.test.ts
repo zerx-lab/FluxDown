@@ -8,7 +8,7 @@ describe("外观", () => {
     const shell = await openSettings({ page: "appearance" });
     const { app, fake } = shell;
     const values = () => fake.core().snapshot.preferences.values;
-    await app.press("暗色");
+    await app.press("深色");
     await app.waitUntil(() => values()["appearance.theme_mode"] === "dark");
     await app.press("id:accent-green");
     await app.waitUntil(() => values()["appearance.color_scheme"] === "green");
@@ -24,7 +24,7 @@ describe("外观", () => {
     };
     const reasons = () => app.texts().filter((text) => text === "操作失败，请重试。").length;
     fake.fail("agent.preferences.patch", new BridgeError("internal", "disk full"), Infinity);
-    await app.press("暗色");
+    await app.press("深色");
     await app.waitUntil(() => reasons() === 1);
     await app.press("id:accent-green");
     await app.waitUntil(() => reasons() === 2);
