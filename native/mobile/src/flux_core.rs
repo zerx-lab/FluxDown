@@ -5,6 +5,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use fluxdown_agent::hosted::HostedDownloads;
+use fluxdown_protocol::{
+    DaemonBrowserDownloadCompleteParams, DaemonBrowserDownloadFailParams,
+    DaemonBrowserDownloadProgressParams, DaemonBrowserDownloadStartParams, RpcErrorObject,
+};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +37,27 @@ impl FluxCore {
             .as_ref()
             .map(Runtime::handle)
             .ok_or(FluxError::Closed)
+    }
+
+    /// 对本机主机里由浏览器写盘的下载执行一次操作；本机主机没有运行时返回 `Closed`。
+    async fn on_hosted<T, F, R>(&self, operation: F) -> Result<T, FluxError>
+    where
+        T: Send + 'static,
+        F: FnOnce(HostedDownloads) -> R + Send + 'static,
+        R: Future<Output = Result<T, RpcErrorObject>> + Send,
+    {
+        let local = Arc::clone(&self.local);
+        on_runtime(self.handle()?, async move {
+            // 归档可能很久，不能一直占着主机的锁。
+            let hosted = local
+                .lock()
+                .await
+                .as_ref()
+                .map(LocalHost::hosted_downloads)
+                .ok_or(FluxError::Closed)?;
+            Ok(operation(hosted).await?)
+        })
+        .await
     }
 }
 
@@ -196,6 +222,73 @@ impl FluxCore {
             });
             Arc::new(AppUpdater::new(handle, config, egress, member))
         })))
+    }
+
+    /// 登记一个由内置浏览器写盘的下载（`blob:` / `data:`），返回任务 id。保存目录与分类按本机主机的
+    /// 免打扰偏好决定。`url` 只供显示与识别来源；`total_bytes` 未知时为 0。
+    pub async fn page_file_start(
+        &self,
+        url: String,
+        file_name: String,
+        referrer: String,
+        total_bytes: i64,
+    ) -> Result<String, FluxError> {
+        let params = DaemonBrowserDownloadStartParams {
+            url,
+            file_name,
+            referrer,
+            total_bytes,
+            ..Default::default()
+        };
+        self.on_hosted(|hosted| async move { hosted.start(params).await })
+            .await
+    }
+
+    /// 报告已写入的字节数。返回 `false` 表示用户已取消或删除任务，应停止写盘。
+    pub async fn page_file_progress(
+        &self,
+        task_id: String,
+        downloaded_bytes: i64,
+        total_bytes: i64,
+    ) -> Result<bool, FluxError> {
+        let params = DaemonBrowserDownloadProgressParams {
+            task_id,
+            downloaded_bytes,
+            total_bytes,
+            speed: None,
+        };
+        self.on_hosted(|hosted| async move { hosted.progress(params).await })
+            .await
+            .map(|cancelled| !cancelled)
+    }
+
+    /// 写盘完成：把 `source_path` 以 `file_name` 移进保存目录并完成任务。失败时任务已记为失败，
+    /// 源文件由调用方清理。
+    pub async fn page_file_complete(
+        &self,
+        task_id: String,
+        source_path: String,
+        file_name: String,
+    ) -> Result<(), FluxError> {
+        let params = DaemonBrowserDownloadCompleteParams {
+            task_id,
+            source_path,
+            // 不给出时引擎用源文件的名字，那是外壳的临时文件名。
+            file_name: Some(file_name),
+        };
+        self.on_hosted(|hosted| async move { hosted.complete(&params).await.map(|_| ()) })
+            .await
+    }
+
+    /// 写盘中断，任务记为失败。
+    pub async fn page_file_fail(&self, task_id: String, error: String) -> Result<(), FluxError> {
+        let params = DaemonBrowserDownloadFailParams {
+            task_id,
+            error,
+            cancelled: false,
+        };
+        self.on_hosted(|hosted| async move { hosted.fail(params).await })
+            .await
     }
 
     /// 停止本机主机（若在运行）：先放开所有本机会话，再停 agent 与 daemon。

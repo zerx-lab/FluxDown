@@ -681,6 +681,78 @@ async fn local_host_imports_chunked_batches_with_per_item_rejection() {
     core.shutdown_local().await;
 }
 
+/// 网页在内存里生成的文件：外壳写盘，本机主机登记并移进保存目录；删除任务后外壳得知该停下。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_host_archives_files_written_by_the_built_in_browser() {
+    let dirs = Dirs::new("page_file");
+    let core = FluxCore::new().expect("core");
+    assert!(matches!(
+        core.page_file_start("blob:x".into(), "a".into(), String::new(), 0)
+            .await,
+        Err(FluxError::Closed)
+    ));
+    let session = core.open_local(dirs.config()).await.expect("open local");
+    first_snapshot(&session).await;
+
+    let content = body(FAST_LEN);
+    let total = i64::try_from(content.len()).expect("length");
+    let written = dirs.root.join("written.part");
+    std::fs::write(&written, &content).expect("write page file");
+    let start = |name: &str| {
+        core.page_file_start(
+            "blob:https://example.test/1".to_owned(),
+            name.to_owned(),
+            "https://example.test/".to_owned(),
+            total,
+        )
+    };
+
+    let task_id = start("报表.pdf").await.expect("start");
+    assert!(
+        core.page_file_progress(task_id.clone(), total / 2, total)
+            .await
+            .expect("progress")
+    );
+    core.page_file_complete(
+        task_id.clone(),
+        written.display().to_string(),
+        "报表.pdf".to_owned(),
+    )
+    .await
+    .expect("complete");
+    wait_task(&session, &task_id, "page file completion", |seen| {
+        seen.status == STATUS_COMPLETED
+    })
+    .await;
+    let detail = session
+        .invoke(
+            "daemon.task.get".to_owned(),
+            Some(serde_json::json!({ "taskId": task_id }).to_string()),
+        )
+        .await
+        .expect("task detail");
+    let task: serde_json::Value = serde_json::from_str(&detail).expect("task json");
+    let folder = Path::new(task["saveDir"].as_str().expect("save dir"));
+    assert!(folder.starts_with(dirs.save()), "{detail}");
+    assert_file(&folder.join("报表.pdf"), &content);
+    assert!(!written.exists(), "the written file is moved, not copied");
+
+    let deleted = start("deleted.bin").await.expect("start");
+    session
+        .delete(deleted.clone(), true)
+        .await
+        .expect("delete task");
+    assert!(
+        !core
+            .page_file_progress(deleted, 1, total)
+            .await
+            .expect("progress after delete")
+    );
+
+    session.disconnect();
+    core.shutdown_local().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_local_releases_the_data_dir_for_another_core() {
     let dirs = Dirs::new("locks");

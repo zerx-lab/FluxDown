@@ -169,6 +169,11 @@ impl LocalHost {
         self.agent.egress_source()
     }
 
+    /// 内置浏览器自己写盘的下载；引用用完即放，见 [`EmbeddedAgent::hosted_downloads`]。
+    pub(crate) fn hosted_downloads(&self) -> fluxdown_agent::hosted::HostedDownloads {
+        self.agent.hosted_downloads()
+    }
+
     /// App 自更新的会员凭据来源（本机 agent 登录的官方 FluxCloud 会员账号）。
     pub(crate) fn member_tokens(&self) -> Arc<dyn fluxdown_agent::update::MemberTokenSource> {
         self.agent.member_tokens()
