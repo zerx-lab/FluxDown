@@ -4,7 +4,7 @@ import { ArrowUpRight, Check, Copy, Download, Puzzle } from "lucide-react";
 import type { markets } from "@/i18n/messages/markets";
 import type { Lang } from "@/i18n/config";
 import { cn } from "@/lib/utils";
-import { bestMirror, commitsUrl, isoDate, shortHash, type PluginGroup } from "./plugin-data";
+import { bestMirror, commitsUrl, isoDate, localizedMarketEntry, shortHash, type PluginGroup } from "./plugin-data";
 import { DialogClose, MarketDialog } from "./MarketUI";
 import { PermissionBadge, TagChip, YankedBadge } from "./PluginCard";
 
@@ -15,13 +15,15 @@ export function PluginDetail({
   onClose,
   t,
   closeLabel,
+  lang,
 }: {
   group: PluginGroup;
   onClose: () => void;
   t: Messages["plugins"];
   closeLabel: string;
+  lang: Lang;
 }) {
-  const p = group.latest;
+  const p = localizedMarketEntry(group.latest, lang);
   const name = p.name || group.pluginId;
   const titleId = `plugin-detail-${group.pluginId.replace(/[^\w-]/g, "-")}`;
   const [copied, setCopied] = useState(false);

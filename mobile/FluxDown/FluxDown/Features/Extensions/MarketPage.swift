@@ -108,9 +108,10 @@ private struct MarketRow: View {
 
     var body: some View {
         let action = PluginMarket.action(for: entry, installed: installed)
+        let display = entry.localized(L10n.shared.locale)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(entry.displayName).font(.headline)
+                Text(display.displayName).font(.headline)
                 Text(verbatim: "v\(entry.version)")
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -127,8 +128,8 @@ private struct MarketRow: View {
             if !entry.homepage.isEmpty {
                 Text(entry.homepage).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
-            if !entry.description.isEmpty {
-                Text(entry.description).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            if !display.description.isEmpty {
+                Text(display.description).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
             }
             FlowLayout(spacing: 6) {
                 if let key = PluginMarket.yankedLabelKey(entry.yanked) {
@@ -171,15 +172,16 @@ struct MarketDetailPage: View {
 
     var body: some View {
         let state = store.state
+        let display = entry.localized(L10n.shared.locale)
         let list = plugins.value(state.sections[HostSection.daemonPlugins])
         let installed = list.first { $0.identity == entry.pluginId }
         let action = PluginMarket.action(for: entry, installed: installed)
         let pending = model.marketPending.contains(entry.pluginId)
         Form {
             ResolverUrlConflictSection(plugins: list, identities: [entry.pluginId])
-            PluginInfoSections(detail: PluginDetail(market: entry))
+            PluginInfoSections(detail: PluginDetail(market: display))
         }
-        .navigationTitle(entry.displayName)
+        .navigationTitle(display.displayName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if action == .install || action == .update || pending {

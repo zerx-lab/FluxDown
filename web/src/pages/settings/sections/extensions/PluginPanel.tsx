@@ -14,7 +14,7 @@ import { shortDate } from './logic'
 import { detailFromMarket, detailFromPlugin } from './detail'
 import type { PluginDetail } from './detail'
 import { extensionErrorText } from './errors'
-import { marketAction, privateExpiryText, yankedLabelKey } from './logic'
+import { localizedMarketEntry, marketAction, privateExpiryText, yankedLabelKey } from './logic'
 import { PluginAudit } from './PluginAudit'
 import { PluginAuthSection } from './PluginAuth'
 import { ConsentFooter, ConsentSection } from './PluginConsent'
@@ -223,7 +223,7 @@ export function MarketPanel({
   onClose: () => void
 }) {
   const t = useT()
-  const detail = detailFromMarket(entry)
+  const detail = detailFromMarket(localizedMarketEntry(entry, locale))
   // 权限与网站已由授权区完整展示时，概览不重复。
   const hideAccess =
     confirm !== undefined &&

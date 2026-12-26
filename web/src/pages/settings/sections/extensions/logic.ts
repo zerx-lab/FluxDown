@@ -81,6 +81,16 @@ function settingLocaleCandidates(locale: string): string[] {
   return candidates
 }
 
+/** Resolve marketplace display text without changing the plugin identity. */
+export function localizedMarketEntry(entry: MarketEntryDto, locale: string): MarketEntryDto {
+  const translations = settingLocaleCandidates(locale).map((candidate) =>
+    Object.entries(entry.localizations ?? {}).find(([key]) => key.toLowerCase() === candidate)?.[1],
+  )
+  const text = (key: 'name' | 'description') =>
+    translations.map((translation) => translation?.[key]).find((value) => value?.trim()) ?? entry[key]
+  return { ...entry, name: text('name'), description: text('description') }
+}
+
 /** Derive presentation-only field text; setting keys, defaults and option values stay untouched. */
 export function localizedSettingField(field: SettingFieldDto, locale: string): SettingFieldDto {
   const localizations = field.localizations ?? {}
@@ -140,7 +150,8 @@ export function filterMarket(entries: readonly MarketEntryDto[], query: string):
   const hit = (value: string) => value.toLowerCase().includes(needle)
   return entries.filter(
     (entry) =>
-      hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit),
+      hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit)
+      || Object.values(entry.localizations ?? {}).some((text) => hit(text.name ?? '') || hit(text.description ?? '')),
   )
 }
 

@@ -87,6 +87,7 @@ impl PluginDetail {
     }
 
     pub fn from_market(entry: &MarketEntryDto, translator: &Translator) -> Self {
+        let entry = entry.localized(translator.locale());
         Self {
             name: if entry.name.is_empty() {
                 entry.plugin_id.clone()

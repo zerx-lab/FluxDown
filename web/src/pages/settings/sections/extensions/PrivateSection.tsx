@@ -13,6 +13,7 @@ import {
   filterPrivate,
   installedVersionYanked,
   latestPerPlugin,
+  localizedMarketEntry,
   marketAction,
   pageOf,
   privateExpiryText,
@@ -89,11 +90,12 @@ export function PrivateSection({
               const installedYanked = installed ? installedVersionYanked(catalog.state.entries, installed) : null
               const installedYankedKey = installedYanked ? yankedLabelKey(installedYanked) : null
               const yankedKey = yankedLabelKey(entry.yanked)
-              const name = entry.name === '' ? entry.pluginId : entry.name
+              const display = localizedMarketEntry(entry, locale)
+              const name = display.name || entry.pluginId
               const expires = privateExpiryText(entry.expiresAt, (date) => shortDate(locale, date))
               return (
                 <div key={entry.pluginId} className="flex flex-wrap items-start gap-3 p-3 hover:bg-row-hover">
-                  <Tile icon={pluginGlyph(name, entry.description, entry.tags, entry.permissions, false)} className="size-10" />
+                  <Tile icon={pluginGlyph(name, display.description, entry.tags, entry.permissions, false)} className="size-10" />
                   <div className="flex min-w-0 flex-[1_1_180px] flex-col gap-0.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <button type="button" className="min-w-0 truncate text-left text-sm font-medium text-foreground hover:text-accent-text" onClick={() => onShowDetail(entry)}>
@@ -104,7 +106,7 @@ export function PrivateSection({
                       {yankedKey ? <Badge tone="destructive">{t(yankedKey)}</Badge> : null}
                       {installedYankedKey ? <Badge tone="destructive">{t('pluginInstalledVersionYanked', { label: t(installedYankedKey) })}</Badge> : null}
                     </div>
-                    {entry.description ? <div className="break-words text-xs text-muted-foreground">{entry.description}</div> : null}
+                    {display.description ? <div className="break-words text-xs text-muted-foreground">{display.description}</div> : null}
                     <div className="flex min-w-0 flex-wrap items-center gap-2 pt-0.5">
                       <RiskBadge risk={riskOf(entry.permissions)} />
                       {entry.author ? <span className="min-w-0 truncate text-xs text-muted-foreground">{entry.author}</span> : null}

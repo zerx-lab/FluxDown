@@ -13,6 +13,7 @@ export interface MarketEntry {
   minAppVersion?: string;
   name?: string;
   description?: string;
+  localizations?: Record<string, { name?: string | null; description?: string | null }>;
   author?: string;
   homepage?: string;
   mirrors?: string[];
@@ -22,6 +23,34 @@ export interface MarketEntry {
   permissions?: string[];
 }
 
+/** Resolve optional card translations, keeping the original for missing fields. */
+export function localizedMarketEntry(entry: MarketEntry, locale: string): MarketEntry {
+  const parts = locale.trim().replaceAll("_", "-").toLowerCase().split("-");
+  const candidates: string[] = [];
+  const chinese = parts[0] === "zh";
+  for (let end = parts.length; end > 0; end -= 1) {
+    const parent = parts.slice(0, end).join("-");
+    if (parent && (!chinese || parent !== "zh")) candidates.push(parent);
+  }
+  if (chinese) {
+    const script = parts.find((part) => part === "hans" || part === "hant");
+    const region = parts[1] ?? "";
+    const aliases = script === "hant" || (!script && ["tw", "hk", "mo"].includes(region))
+      ? ["zh-hant", "zh-tw", "zh"]
+      : script === "hans" || (!script && ["cn", "sg"].includes(region))
+        ? ["zh-hans", "zh-cn", "zh"]
+        : parts.length === 1 ? ["zh", "zh-hans", "zh-cn"] : ["zh"];
+    for (const alias of aliases) if (!candidates.includes(alias)) candidates.push(alias);
+  }
+  if (!candidates.includes("en")) candidates.push("en");
+  const localizations = Object.entries(entry.localizations ?? {});
+  const texts = candidates.map((candidate) =>
+    localizations.find(([key]) => key.toLowerCase() === candidate)?.[1],
+  );
+  const text = (key: "name" | "description") =>
+    texts.find((value) => value?.[key]?.trim())?.[key] ?? entry[key];
+  return { ...entry, name: text("name"), description: text("description") };
+}
 export interface MarketIndex {
   indexId?: string;
   sequence?: number;
@@ -108,6 +137,8 @@ export function filterPlugins(groups: PluginGroup[], filter: string, query: stri
       g.pluginId.toLowerCase().includes(q) ||
       (p.name ?? "").toLowerCase().includes(q) ||
       (p.description ?? "").toLowerCase().includes(q) ||
+      Object.values(p.localizations ?? {}).some((text) =>
+        (text.name ?? "").toLowerCase().includes(q) || (text.description ?? "").toLowerCase().includes(q)) ||
       (p.author ?? "").toLowerCase().includes(q) ||
       (p.tags ?? []).some((tag) => tag.toLowerCase().includes(q))
     );

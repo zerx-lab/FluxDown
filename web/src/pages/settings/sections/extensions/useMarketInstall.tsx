@@ -3,10 +3,10 @@
 // 「版本已变」时刷新哪个目录上不同；确认文案与权限差集规则（`permissionsToConfirm` / `hostsToConfirm`）同一份。
 
 import { useState } from 'react'
-import { useT } from '../../../../i18n'
+import { useI18n } from '../../../../i18n'
 import { RpcError, rpc } from '../../../../lib/rpc'
 import type { InstalledPlugin, MarketEntryDto, PluginDto } from '../../../../lib/rpc'
-import { hostsToConfirm, isPrivateEntry, permissionsToConfirm, replacesLocalPlugin, riskOf } from './logic'
+import { hostsToConfirm, isPrivateEntry, localizedMarketEntry, permissionsToConfirm, replacesLocalPlugin, riskOf } from './logic'
 import type { ConsentSet } from './logic'
 import type { ConsentView } from './PluginConsent'
 
@@ -32,7 +32,7 @@ export interface MarketInstall {
 }
 
 export function useMarketInstall({ onInstalled, onInstallFailed, reloadCatalog }: MarketInstallOptions): MarketInstall {
-  const t = useT()
+  const { t, locale } = useI18n()
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set())
   const [confirm, setConfirm] = useState<MarketConfirm | null>(null)
 
@@ -46,7 +46,7 @@ export function useMarketInstall({ onInstalled, onInstallFailed, reloadCatalog }
     const replaces = replacesLocalPlugin(entry, installed)
     if (permissions.length > 0 || networkHosts.length > 0 || replaces) {
       const updating = installed !== undefined
-      const name = entry.name === '' ? pluginId : entry.name
+      const name = localizedMarketEntry(entry, locale).name || pluginId
       const ok = await new Promise<boolean>((resolve) => {
         setConfirm({
           entry,

@@ -4,7 +4,53 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::SettingFieldDto;
+use crate::{MarketEntryDto, SettingFieldDto};
+
+/// Optional translated marketplace card text for one locale.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct MarketLocalizationDto {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+impl MarketEntryDto {
+    /// Resolve card text for the client locale, preserving the original per field.
+    #[must_use]
+    pub fn localized(&self, locale: &str) -> Cow<'_, Self> {
+        let mut result = Cow::Borrowed(self);
+        if self.localizations.is_empty() {
+            return result;
+        }
+        let mut name = None;
+        let mut description = None;
+        for candidate in locale_candidates(locale) {
+            let Some((_, text)) = self
+                .localizations
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(&candidate))
+            else {
+                continue;
+            };
+            name = name.or_else(|| text.name.as_deref().filter(|s| !s.trim().is_empty()));
+            description = description
+                .or_else(|| text.description.as_deref().filter(|s| !s.trim().is_empty()));
+            if name.is_some() && description.is_some() {
+                break;
+            }
+        }
+        if let Some(name) = name.filter(|&s| s != self.name) {
+            result.to_mut().name = name.to_owned();
+        }
+        if let Some(description) = description.filter(|&s| s != self.description) {
+            result.to_mut().description = description.to_owned();
+        }
+        result
+    }
+}
 
 /// Optional translated labels for one setting and one locale.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +174,32 @@ mod tests {
     use std::borrow::Cow;
 
     use super::SettingFieldDto;
+
+    #[test]
+    fn marketplace_card_uses_locale_parents_and_preserves_identity() {
+        let entry: super::MarketEntryDto = serde_json::from_value(serde_json::json!({
+            "pluginId": "author@plugin", "version": "1.0.0", "sequence": 1,
+            "contentHash": "sha256:00", "name": "Original", "description": "Original description",
+            "localizations": {
+                "ru": { "name": "Название", "description": "Описание" },
+                "ru-RU": { "name": " " },
+                "ru-KZ": { "name": "Original", "description": "Original description" },
+                "zh-TW": { "name": "繁體", "description": " " }
+            }
+        }))
+        .unwrap();
+        let display = entry.localized("ru-RU");
+        assert_eq!(display.name, "Название");
+        assert_eq!(display.description, "Описание");
+        assert_eq!(display.plugin_id, entry.plugin_id);
+        assert_eq!(entry.localized("de").name, "Original");
+        assert!(matches!(entry.localized("ru-KZ"), Cow::Borrowed(_)));
+        let mut unnamed = entry;
+        unnamed.name.clear();
+        let display = unnamed.localized("zh_Hant_HK");
+        assert_eq!(display.name, "繁體");
+        assert_eq!(display.description, "Original description");
+    }
 
     fn field() -> SettingFieldDto {
         serde_json::from_value(serde_json::json!({

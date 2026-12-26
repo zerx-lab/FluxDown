@@ -5762,6 +5762,15 @@
           "homepage": {
             "type": "string"
           },
+          "localizations": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MarketLocalizationDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "minAppVersion": {
             "type": "string"
           },
@@ -5829,6 +5838,24 @@
               "null"
             ],
             "description": "用户确认权限时看到的版本；最新可装版本与之不一致时拒绝安装（`Conflict`），\n由客户端刷新目录后重新确认。缺省 = 不钉版本。"
+          }
+        }
+      },
+      "MarketLocalizationDto": {
+        "type": "object",
+        "description": "Optional translated marketplace card text for one locale.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

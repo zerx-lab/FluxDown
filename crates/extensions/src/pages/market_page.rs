@@ -214,7 +214,8 @@ impl ExtensionsView {
         let installed = installed_by_id.get(entry.plugin_id.as_str()).copied();
         let action = market_action(entry, installed);
         let pending = self.plugins.market.pending.contains(&entry.plugin_id);
-        let name = entry_name(entry);
+        let display = entry.localized(translator.locale());
+        let name = entry_name(&display);
         let byline = if entry.author.is_empty() {
             format!("v{}", entry.version)
         } else {
@@ -245,7 +246,7 @@ impl ExtensionsView {
                     .child(ui::tile(
                         ui::plugin_glyph(
                             name,
-                            &entry.description,
+                            &display.description,
                             &entry.tags,
                             &entry.permissions,
                             false,
@@ -272,7 +273,7 @@ impl ExtensionsView {
             // 长简介收成三行，全文在详情面板。
             .child(
                 div().w_full().flex_1().child(
-                    ui::meta_text(entry.description.clone(), frame)
+                    ui::meta_text(display.description.clone(), frame)
                         .text_ellipsis()
                         .line_clamp(DESCRIPTION_LINES),
                 ),
@@ -365,7 +366,8 @@ impl ExtensionsView {
         let Frame {
             translator, tokens, ..
         } = frame;
-        let name = entry_name(entry);
+        let display = entry.localized(translator.locale());
+        let name = entry_name(&display);
         let private = is_private_entry(entry);
         let expiry = private
             .then(|| expiry_date(entry.expires_at.as_deref()))
@@ -386,7 +388,7 @@ impl ExtensionsView {
             .child(ui::tile(
                 ui::plugin_glyph(
                     name,
-                    &entry.description,
+                    &display.description,
                     &entry.tags,
                     &entry.permissions,
                     false,
@@ -422,7 +424,7 @@ impl ExtensionsView {
                                 ui::tone_pill(label, tokens.colors.destructive, frame)
                             })),
                     )
-                    .child(ui::meta_text(entry.description.clone(), frame))
+                    .child(ui::meta_text(display.description.clone(), frame))
                     .child(
                         div()
                             .flex()
