@@ -39,7 +39,7 @@
 
 UI 维护边界：PC 默认指 GPUI（`crates/*` 包 `fluxdown_ui_*` + `native/{agent,daemon,protocol}`）；headless Web SPA `web/` 同走 agent `/rpc`。移动端为 `mobile/Android` 与 `mobile/FluxDown`，经 `native/mobile` 的 UniFFI 共享核心。旧 Flutter 工程及 hub 已退役，不要求维护或恢复；共享 assets、当前客户端的旧数据/主题/升级兼容与官网旧主题编辑器保留。Android 正式发布沿用 `ANDROID_NATIVE_*` 原生签名，不能覆盖旧 Flutter APK。
 
-移动端：用户 2026-12-24 决定用 NSH 重写，工程放 `app/`，界面用 TSX，核心仍是 `native/mobile`。界面与交互是全新设计（`app/DESIGN.md`），取代同日较早的「共用 iOS 设计」决定；`mobile/FluxDown` 与 `mobile/Android` 只作功能参考。Android 独有功能和交互必须保留。iOS 的玻璃效果必须是原生组件与原生交互（用户 2026-12-24 晚）：导航层用 NSH 提供的系统组件（`UINavigationBar`、`UITabBar`、`UIMenu`、page sheet、可交互的 `UIGlassEffect`），页面两端共用，分工见 `app/DESIGN.md` §2.5。插件部分本轮两端都不做，Android 后续需要实现；iOS 商店版不含 P2P 与插件的约束不变。分层与桥接协议见 `app/CONTRACT.md`。切换发布前，`mobile/` 仍是线上版本，修复照常进行。Android 内置浏览器：用户 2026-12-24 决定做，排在页面重写之后，取代 #31 里「不做」的建议；决定只涉及 Android；方案见 `app/DESIGN.md` §16 与 `app/CONTRACT.md` §3.11。
+移动端：用户 2026-12-24 决定用 NSH 重写，工程放 `app/`，界面用 TSX，核心仍是 `native/mobile`。界面与交互是全新设计（`app/DESIGN.md`），取代同日较早的「共用 iOS 设计」决定；`mobile/FluxDown` 与 `mobile/Android` 只作功能参考。Android 独有功能和交互必须保留。iOS 的玻璃效果必须是原生组件与原生交互（用户 2026-12-24 晚）：导航层用 NSH 提供的系统组件（`UINavigationBar`、`UITabBar`、`UIMenu`、page sheet、可交互的 `UIGlassEffect`），页面两端共用，分工见 `app/DESIGN.md` §2.5。插件部分本轮两端都不做，Android 后续需要实现；iOS 商店版不含 P2P 与插件的约束不变。分层与桥接协议见 `app/CONTRACT.md`。切换发布前，`mobile/` 仍是线上版本，修复照常进行。Android 内置浏览器：用户 2026-12-24 决定做，排在页面重写之后，取代 #31 里「不做」的建议；决定只涉及 Android；用户 2026-12-26 要求任何内容都能下载，并能设为默认浏览器、有单独的桌面入口；方案见 `app/DESIGN.md` §16 与 `app/CONTRACT.md` §3.11。
 
 ### 下载侧栏
 

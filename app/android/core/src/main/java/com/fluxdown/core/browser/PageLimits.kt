@@ -96,3 +96,16 @@ class RecentPosts {
         const val MAX = 16
     }
 }
+
+/** 网页脚本报告的、与某个地址有关的内容；只留最近的 [max] 个。 */
+class RecentByUrl<T : Any>(private val max: Int) {
+    private val known = LinkedHashMap<String, T>()
+
+    operator fun set(url: String, value: T) {
+        known.remove(url)
+        known[url] = value
+        if (known.size > max) known.remove(known.keys.first())
+    }
+
+    operator fun get(url: String): T? = known[url]
+}

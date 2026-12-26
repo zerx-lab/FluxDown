@@ -103,6 +103,9 @@ internal class BrowserEngine(private val context: HostContext) {
 
     val canMute by lazy { supports(WebViewFeature.MUTE_AUDIO) }
 
+    /** 网页脚本可以直接发来字节，不用转成 base64。 */
+    val canSendBytes by lazy { supports(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER) }
+
     /** 能发现网页没有响应，并且能停止它。 */
     val canStopPages by lazy {
         supports(WebViewFeature.WEB_VIEW_RENDERER_CLIENT_BASIC_USAGE) && supports(WebViewFeature.WEB_VIEW_RENDERER_TERMINATE)

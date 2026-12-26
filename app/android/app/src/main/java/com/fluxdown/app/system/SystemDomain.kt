@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.result.contract.ActivityResultContracts
 import com.fluxdown.app.R
+import com.fluxdown.app.browser.BrowserEntry
 import com.fluxdown.app.host.CallRegistry
 import com.fluxdown.app.host.HostContext
 import com.fluxdown.app.host.HostDomain
@@ -30,6 +31,7 @@ class SystemDomain(private val host: HostContext) : HostDomain {
         calls.on("permission.request") { args -> mapOf("state" to permissions.request(activity, args.string("name"))) }
         calls.on("system.openSettings") { args -> openSettings(activity, args.string("page")) }
         calls.on("system.openUrl") { args -> openUrl(activity, args.string("url")) }
+        calls.on("system.leave") { activity.moveTaskToBack(true) }
         calls.on("system.keepAwake") { args -> keepAwake(activity, args.bool("on")) }
         calls.on("system.background") { background() }
         calls.on("secure.authenticate") { args -> mapOf("ok" to authenticate(args.string("reason"))) }
@@ -70,7 +72,8 @@ class SystemDomain(private val host: HostContext) : HostDomain {
     private fun openUrl(activity: Activity, url: String) {
         val uri = Uri.parse(url.trim()).normalizeScheme()
         if (uri.scheme !in WEB_SCHEMES) throw BridgeException.invalid("url scheme is not allowed")
-        if (!start(activity, Intent(Intent.ACTION_VIEW, uri))) {
+        val intent = BrowserEntry.openElsewhere(activity, Intent(Intent.ACTION_VIEW, uri))
+        if (intent == null || !start(activity, intent)) {
             throw app.failure(Code.NOT_FOUND, "no app can open the link", R.string.mobileNoBrowser)
         }
     }

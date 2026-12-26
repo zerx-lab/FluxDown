@@ -114,7 +114,41 @@ describe("一次发起很多个", () => {
   });
 });
 
-describe("引擎取不到的文件", () => {
+describe("只有网页里才有的文件", () => {
+  const file = { links: [], file: { name: "报表.pdf", size: 2048, inAppFolder: false } };
+
+  test("写明名字、大小与存在哪里；确认后由外壳保存，不打开新建下载", async () => {
+    const { app, fake, until } = await openWeb();
+    app.onDialog(() => "下载");
+    await requestDownload(app, "page-file", file);
+    await until("已开始下载");
+    expect(app.dialogs()[0]?.message).toContain("报表.pdf");
+    expect(app.dialogs()[0]?.message).toContain("2");
+    expect(app.dialogs()[0]?.message).toContain("这部手机");
+    expect(app.dialogs()[0]?.message).not.toContain("卸载");
+    expect(fake.argsOf("browser.saveFile")).toEqual([{ id: "page-file" }]);
+    expect(fake.argsOf("browser.discardFile")).toEqual([]);
+    expect(app.shows(PANEL)).toBe(false);
+  });
+
+  test("会存进应用目录时提醒卸载会一起删除", async () => {
+    const { app } = await openWeb();
+    await requestDownload(app, "page-file", { ...file, file: { ...file.file, inAppFolder: true } });
+    await app.waitUntil(() => app.dialogs().length === 1);
+    expect(app.dialogs()[0]?.message).toContain("卸载");
+  });
+
+  test("取消后外壳丢掉它，后面的下载接着处理", async () => {
+    const { app, fake } = await openWeb();
+    await requestDownload(app, "page-file", file);
+    await requestDownload(app, "one");
+    await shows(app, "one.zip");
+    expect(fake.argsOf("browser.saveFile")).toEqual([]);
+    expect(fake.argsOf("browser.discardFile")).toEqual([{ id: "page-file" }]);
+  });
+});
+
+describe("没能取到的文件", () => {
   const message = "这个文件只存在于网页里，FluxDown 取不到。";
   const refused = { links: [], failure: { code: "unsupported", message: "blob: url", text: message } };
 

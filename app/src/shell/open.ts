@@ -3,6 +3,7 @@ import { untracked } from "nsh";
 import type { OpenTarget } from "../bridge";
 import { t } from "../i18n";
 import { hosts, session } from "../store";
+import { openFromOutside } from "./browser";
 import { hostErrorText } from "./hostText";
 import { router } from "./router";
 import { UPDATE_PAGE } from "./routes";
@@ -19,7 +20,7 @@ export async function openTarget(target: OpenTarget): Promise<void> {
   const request = latest;
   const isLatest = () => request === latest;
   expectSelection(target.target === "selection" ? target : null);
-  if (target.target !== "update" && !(await reachHost(target.hostId, isLatest))) {
+  if ("hostId" in target && !(await reachHost(target.hostId, isLatest))) {
     if (isLatest()) expectSelection(null);
     return;
   }
@@ -58,6 +59,9 @@ function show(target: Exclude<OpenTarget, { target: "selection" }>): void {
       break;
     case "update":
       router.open({ name: "settings", page: UPDATE_PAGE }, "settings");
+      break;
+    case "browser":
+      openFromOutside(target.url);
       break;
   }
 }

@@ -422,8 +422,8 @@ internal class CaptureDomain(private val context: HostContext) : HostDomain {
         return ThisPhone(fingerprint, state, needsFolderGuide(state))
     }
 
-    /** [state] 是本机主机的状态。 */
-    private suspend fun needsFolderGuide(state: HostState): Boolean {
+    /** 还没有选过保存位置，默认的又是应用专属目录，卸载时会一起删除。[state] 是本机主机的状态。 */
+    suspend fun needsFolderGuide(state: HostState): Boolean {
         val appDir = limited(READ_TIMEOUT_MS) { defaultLocalSaveDir(app).path }
         return PublicDownloadGuide.isNeeded(appDir, context.prefs.bool(PublicDownloadGuide.DONE_PREF, false), state)
     }
@@ -590,8 +590,16 @@ internal class CaptureDomain(private val context: HostContext) : HostDomain {
         incoming: Incoming, link: HostLink, result: String, taskId: String?, target: String?, message: String,
     ) {
         incoming.stage = Stage.Settled
+        announce(link.hostId, result, taskId, target, message)
+    }
+
+    /** 内置浏览器写盘的文件，免打扰时已在本机主机建好任务。 */
+    fun announceCreated(taskId: String) =
+        announce(LOCAL_HOST_ID, "created", taskId, target = null, app.str(R.string.mobileDownloadStarted))
+
+    private fun announce(hostId: String, result: String, taskId: String?, target: String?, message: String) {
         AppDiagnostics.event("capture: silent $result")
-        val event = mapOf("result" to result, "hostId" to link.hostId, "taskId" to taskId, "target" to target)
+        val event = mapOf("result" to result, "hostId" to hostId, "taskId" to taskId, "target" to target)
         // 确认窗不显示这个结果，只有它可见时也要弹 Toast。
         val shown = context.ui.mainVisible.value && context.ui.sendToVisible("capture.settled", event)
         if (!shown) showToast(message)

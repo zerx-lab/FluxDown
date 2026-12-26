@@ -63,6 +63,7 @@ data class CaptureRequest(
             "cookies" to first?.cookies?.ifEmpty { null },
             "headers" to first?.headers.orEmpty().filterKeys { it != userAgent?.key },
             "hlsHint" to (first?.hlsHint == true),
+            "form" to first?.form,
             "torrentTokens" to torrents.map { it.toWire() },
             "suggestedTarget" to route.suggestedTarget,
             "routingError" to route.error?.wire,

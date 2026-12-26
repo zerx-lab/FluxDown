@@ -1,11 +1,12 @@
 // 内置浏览器的设置：搜索引擎、拦截与清除，都只存在这部手机上。
 import type { JSX } from "nsh";
-import { batch, signal, untracked, View } from "nsh";
+import { batch, effect, signal, untracked, View } from "nsh";
 import { Haptics } from "nsh/mobile";
+import { type BrowserEntry, native } from "../../../bridge";
 import { t } from "../../../i18n";
-import { confirm, reasonOf, toast } from "../../../shell";
+import { appVisible, confirm, reasonOf, toast, usePageActive } from "../../../shell";
 import { prefs } from "../../../store";
-import { Button, Card, Checkbox, Page, Section, Text } from "../../../ui";
+import { Button, Card, Checkbox, Page, Row, Section, Text } from "../../../ui";
 import { SettingItem } from "../../settings/app/focus";
 import { OptionList, PrefSwitch, Problem } from "../../settings/app/rows";
 import { ENGINE_IDS, type EngineId, ENGINES } from "../address";
@@ -19,9 +20,14 @@ export const POPUPS = "mobile.browser_popups";
 /** 「清除浏览数据」没有对应的偏好。 */
 export const CLEAR_NOW = "browser_clear_now";
 
+/** 状态在系统里，没有对应的偏好。 */
+export const DEFAULT_BROWSER = "browser_default";
+export const BROWSER_ICON = "browser_icon";
+
 export function BrowserSettingsPage(): JSX.Element {
   return (
     <Page title={t("appBrowserSettings")} variant="pushed">
+      <SystemEntry />
       <Engine />
       <Section title={t("appAboutPrivacy")}>
         <PrefSwitch name={THIRD_PARTY_COOKIES} initial={false} title={t("appBrowserThirdParty")} description={t("appBrowserThirdPartyDetail")} />
@@ -30,6 +36,48 @@ export function BrowserSettingsPage(): JSX.Element {
       </Section>
       <ClearNow />
     </Page>
+  );
+}
+
+/** 默认浏览器与桌面图标。用户可能在系统设置里改，每次回到这一页都重新读。 */
+function SystemEntry(): JSX.Element {
+  const entry = signal<BrowserEntry | null>(null);
+  const failure = signal<string | null>(null);
+  const active = usePageActive();
+  const follow = async (change: () => Promise<BrowserEntry>) => {
+    failure.set(null);
+    try {
+      entry.set(await change());
+    } catch (error) {
+      failure.set(reasonOf(error));
+    }
+  };
+  effect(() => {
+    if (active() && appVisible()) untracked(() => void follow(native.browser.entry));
+  });
+  return (
+    <Section title={t("appBrowserSystem")}>
+      <SettingItem id={DEFAULT_BROWSER}>
+        <Row
+          title={t("appBrowserDefault")}
+          description={entry()?.isDefault ? t("appBrowserIsDefault") : t("appBrowserDefaultDetail")}
+          accessory={entry()?.isDefault ? "check" : "chevron"}
+          readOnly={entry()?.isDefault === true}
+          onPress={() => void follow(native.browser.requestDefault)}
+          error={failure()}
+          testID={DEFAULT_BROWSER}
+        />
+      </SettingItem>
+      <SettingItem id={BROWSER_ICON}>
+        <Row
+          title={t("appBrowserIcon")}
+          description={t("appBrowserIconDetail")}
+          toggle={{ checked: entry()?.icon === true, onChange: (on) => void follow(() => native.browser.setIcon({ on })) }}
+          readOnly={entry() === null}
+          testID={BROWSER_ICON}
+        />
+      </SettingItem>
+    </Section>
   );
 }
 

@@ -151,6 +151,18 @@ describe("唤起带来的内容", () => {
     expect({ userAgent, headers, referrer }).toEqual({ ...asked, referrer: referer });
   });
 
+  test("提交表单换来的文件：带上表单内容单独建，不用 GET 去探测", async () => {
+    const opened = await capture({ source: "browser", form: "id=42&type=csv" });
+    await start(opened);
+    await sheetGone(opened);
+    expect(opened.fake.argsOf(METHOD.DAEMON_TASK_CREATE)).toMatchObject([
+      { request: { url: LINK, method: "POST", body: { kind: "urlencoded", raw: "id=42&type=csv" } } },
+    ]);
+    // 主机的批量接口不收表单内容。
+    expect(opened.fake.argsOf(METHOD.DAEMON_TASK_CREATE_MANY)).toEqual([]);
+    expect(opened.fake.argsOf("daemon.link.probe")).toEqual([]);
+  });
+
   test("种子文件：列在面板里，用外壳给的令牌提交", async () => {
     const opened = await capture({ links: [], torrentTokens: [{ token: "tk1", name: "ubuntu.torrent", size: 1024 }] });
     expect(opened.says("ubuntu.torrent")).toBe(true);

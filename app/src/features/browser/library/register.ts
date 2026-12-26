@@ -5,7 +5,7 @@ import { ENGINES } from "../address";
 import { CLEAR_ON_EXIT } from "./clearing";
 import { SEARCH_ENGINE, searchEngine } from "./engine";
 import { saveVisitsInBackground } from "./history";
-import { BrowserSettingsPage, CLEAR_NOW, POPUPS, THIRD_PARTY_COOKIES } from "./SettingsPage";
+import { BROWSER_ICON, BrowserSettingsPage, CLEAR_NOW, DEFAULT_BROWSER, POPUPS, THIRD_PARTY_COOKIES } from "./SettingsPage";
 
 /** 设置页的 id：`router.push({ name: "settings", page: BROWSER_SETTINGS_PAGE })`。 */
 export const BROWSER_SETTINGS_PAGE = "webBrowser";
@@ -23,6 +23,8 @@ export function registerLibrary(available: () => boolean): void {
     title: () => t("appBrowserSettings"),
     icon: "globe",
     keywords: () => [
+      { text: t("appBrowserDefault"), focus: DEFAULT_BROWSER },
+      { text: t("appBrowserIcon"), focus: BROWSER_ICON },
       { text: t("appBrowserEngine"), focus: SEARCH_ENGINE },
       ...aliases(Object.values(ENGINES).map((engine) => t(engine.label)).join(","), SEARCH_ENGINE),
       { text: t("appBrowserThirdParty"), focus: THIRD_PARTY_COOKIES },

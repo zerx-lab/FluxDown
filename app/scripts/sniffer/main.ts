@@ -8,10 +8,7 @@ import { EV_CONFIG, EV_REPORT, decodeDetail, type ReportDetail } from "@/page/br
 import { start } from "@/page/hooks";
 import type { DashManifest } from "@/utils/dash-manifest";
 import { isPageChange } from "@/utils/page-nav";
-
-interface Shell {
-  postMessage(message: string): void;
-}
+import { connectFiles, type Shell } from "./files";
 
 declare global {
   /** 外壳注册的消息对象；系统 WebView 不支持时没有。 */
@@ -136,6 +133,7 @@ function connect(shell: Shell): void {
 
   start();
   configure();
+  connectFiles(shell, send);
 }
 
 try {

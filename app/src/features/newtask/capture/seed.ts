@@ -45,6 +45,7 @@ export function captureContent(request: CaptureRequest): CaptureContent {
       suggested: seed.suggested?.map(([url, name]) => [inText(url), name] as const),
       sizes: seed.sizes?.map(([url, size]) => [inText(url), size] as const),
       streams: seed.streams?.map(inText),
+      forms: seed.forms?.map(([url, body]) => [inText(url), body] as const),
       ...loginOf(seed, urls),
     },
     paste: text,
@@ -86,6 +87,7 @@ function seedFromCapture(request: CaptureRequest): FormSeed {
     suggested: links.flatMap(({ url, fileName }) => (fileName ? [[url, fileName] as const] : [])),
     sizes: links.flatMap(({ url, size }) => (size === null ? [] : [[url, size] as const])),
     streams: request.hlsHint ? urls : [],
+    forms: typeof request.form === "string" ? urls.map((url) => [url, request.form!] as const) : [],
     saveDir: request.saveDir,
     destination: request.suggestedTarget === null ? undefined : [request.suggestedTarget],
     options: {

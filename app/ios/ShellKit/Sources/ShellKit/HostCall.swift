@@ -46,6 +46,8 @@ public enum HostCall: String, CaseIterable, Sendable {
     case permissionRequest = "permission.request"
     case systemOpenSettings = "system.openSettings"
     case systemOpenUrl = "system.openUrl"
+    /// 仅 Android。
+    case systemLeave = "system.leave"
     case systemKeepAwake = "system.keepAwake"
     case systemBackground = "system.background"
     case tileRequest = "tile.request"
@@ -87,6 +89,11 @@ public enum HostCall: String, CaseIterable, Sendable {
     case browserDownload = "browser.download"
     case browserCloseTab = "browser.closeTab"
     case browserClearData = "browser.clearData"
+    case browserSaveFile = "browser.saveFile"
+    case browserDiscardFile = "browser.discardFile"
+    case browserEntry = "browser.entry"
+    case browserRequestDefault = "browser.requestDefault"
+    case browserSetIcon = "browser.setIcon"
 }
 
 /// CONTRACT §3 中 iOS 外壳会发出的事件名。`export.changed`、`update.changed` 是 Android 专有，这里不列。

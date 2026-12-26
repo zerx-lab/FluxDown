@@ -123,7 +123,13 @@ function groupsOf(form: NewTaskForm, defaults: HostDefaults, startPaused: boolea
     return made;
   };
   for (const link of links) {
-    const { group, checksum } = draftOf(form.optionsOf(link.url));
+    const { group: shared, checksum } = draftOf(form.optionsOf(link.url));
+    let group = shared;
+    if (link.form !== null) {
+      // 成批添加时带不了各自的表单内容，单独成组就会单独建。
+      group = { items: [], common: { ...shared.common, method: "POST", body: { kind: "urlencoded", raw: link.form } } };
+      groups.set(`form ${link.url}`, group);
+    }
     group.items.push({
       key: link.url,
       link: linkText(link),
@@ -226,7 +232,9 @@ async function sendLinks(
     try {
       const wanted = wantedOf(item, place, submission.timing);
       hooks.onSending();
-      const made = single && how.again && !known ? await createAgain(target, item, wanted) : await createOnce(target, wanted);
+      // 主机的批量接口不收表单内容；同一个地址换了表单就是另一个文件，也不能按地址认作重复。
+      const separate = item.request.body !== undefined || (single && how.again && !known);
+      const made = separate ? await createSeparately(target, item, wanted) : await createOnce(target, wanted);
       if (made.changes === "finished") {
         const text = t("appNewFinishedBefore", { name: nameOf(item.key) });
         done.push(item.key);
@@ -312,8 +320,8 @@ function wantedOf({ request, hlsHint = false, nameIsHint = false }: BatchItem, p
   };
 }
 
-/** 用户明确要再下一份。这种请求没有编号，没有答复时只能请用户自己看列表。 */
-async function createAgain({ rpc }: TargetSession, item: BatchItem, { params, timing }: Wanted): Promise<Made> {
+/** 用户明确要再下一份，或带着表单内容。这种请求没有编号，没有答复时只能请用户自己看列表。 */
+async function createSeparately({ rpc }: TargetSession, item: BatchItem, { params, timing }: Wanted): Promise<Made> {
   const { hlsHint = false, nameIsHint = false } = item;
   const route = params.categoryRoute === undefined ? {} : { categoryRoute: params.categoryRoute };
   const { taskId } = await answered(rpc.daemon.task.create({ request: item.request, hlsHint, nameIsHint, freshDownload: true, ...route }));

@@ -64,6 +64,15 @@ object BrowserLinks {
         return if (authority.isEmpty()) null else "${schemeOf(url)}://${authority.lowercase()}"
     }
 
+    fun isBlob(url: String): Boolean = schemeOf(url) == "blob"
+
+    /** 生成 `blob:` 地址的网页的来源；沙盒里的网页没有来源，是 `null` 这个词。 */
+    fun blobOriginOf(url: String): String? {
+        if (!isBlob(url)) return null
+        val inner = url.substringAfter(':')
+        return if (inner.startsWith("null/")) "null" else originOf(inner)
+    }
+
     /** 小写主机名，不含端口与 IPv6 的方括号；不是 http(s) 时为 null。 */
     fun hostOf(url: String): String? {
         val authority = originOf(url)?.substringAfter("://") ?: return null

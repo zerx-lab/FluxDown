@@ -220,6 +220,10 @@ export interface CaptureRequest {
   cookies: string | null;
   headers: Record<string, string>;
   hlsHint: boolean;
+  /** 要用 POST 提交的 urlencoded 请求体；没有时是普通的 GET。只有内置浏览器会给。 */
+  form?: string | null;
+  /** 只有网页里才有的文件，内容由外壳取：`links` 为空，用 `browser.saveFile` 或 `browser.discardFile` 答复 `id`。 */
+  file?: { name: string; size: number; /** 会存进应用目录，用户还没有选过保存位置。 */ inAppFolder: boolean } | null;
   torrentTokens: TorrentToken[];
   /** 扩展名规则命中的设备：`cloud:<deviceId>` 或 `link:<指纹>`，供「下载到」预选。 */
   suggestedTarget: string | null;
@@ -250,7 +254,9 @@ export type OpenTarget =
   | { target: "downloads"; hostId: string }
   | { target: "selection"; hostId: string; requestId: string }
   | { target: "export"; hostId: string }
-  | { target: "update" };
+  | { target: "update" }
+  /** 从桌面图标或其他应用的链接进入内置浏览器；`url` 为 null 时回到上次的标签页。仅 Android。 */
+  | { target: "browser"; url: string | null };
 
 // —— 3.8 通知 ——
 
@@ -299,6 +305,14 @@ export interface BrowserFeatures {
   /** 能在网页里识别视频；否则只从网络请求里找。 */
   pageSniffer: boolean;
   webViewVersion: string;
+}
+
+/** 内置浏览器在系统里的入口。 */
+export interface BrowserEntry {
+  /** 是系统的默认浏览器。 */
+  isDefault: boolean;
+  /** 桌面上有单独的浏览器图标。 */
+  icon: boolean;
 }
 
 // —— 调用表与事件表 ——
@@ -360,6 +374,8 @@ export interface HostCalls {
   "permission.request": Call<{ name: PermissionName }, { state: PermissionState }>;
   "system.openSettings": Call<{ page: SystemSettingsPage }, null>;
   "system.openUrl": Call<{ url: string }, null>;
+  /** 仅 Android：退到后台，回到打开这里的那个应用。 */
+  "system.leave": Call<void, null>;
   "system.keepAwake": Call<{ on: boolean }, null>;
   "system.background": Call<void, BackgroundStatus>;
   "tile.request": Call<void, { result: "added" | "alreadyAdded" | "dismissed" | "unsupported" }>;
@@ -395,6 +411,13 @@ export interface HostCalls {
    * 免打扰时直接建任务，否则在标签页的组件上发 `download`。`fileName` 为 null 时由外壳识别。
    */
   "browser.download": Call<{ tabId: string; items: CaptureLink[] }, null>;
+  /** 保存 `CaptureRequest.file`，任务总在本机主机上。失败后可以再试。 */
+  "browser.saveFile": Call<{ id: string }, { hostId: string; taskId: string }>;
+  "browser.discardFile": Call<{ id: string }, null>;
+  "browser.entry": Call<void, BrowserEntry>;
+  /** 请用户设为默认浏览器，用户处理完才返回。 */
+  "browser.requestDefault": Call<void, BrowserEntry>;
+  "browser.setIcon": Call<{ on: boolean }, BrowserEntry>;
   /** 标签页已关闭：释放网页，不留状态。 */
   "browser.closeTab": Call<{ tabId: string }, null>;
   "browser.clearData": Call<{ cookies: boolean; storage: boolean; cache: boolean }, null>;

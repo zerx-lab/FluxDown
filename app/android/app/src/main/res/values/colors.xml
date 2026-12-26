@@ -7,4 +7,6 @@
     <color name="window_background_dark">#FF0B0D11</color>
     <!-- 通知小图标底、进度条与动作文字：DESIGN.md §2.1 的 primary（浅色） -->
     <color name="brand">#FF2563EB</color>
+    <!-- 桌面上浏览器图标的底色，与应用图标相同 -->
+    <color name="browser_icon">#FF3B82F6</color>
 </resources>

@@ -11,6 +11,7 @@ import com.fluxdown.app.host.CallRegistry
 import com.fluxdown.app.host.HostContext
 import com.fluxdown.app.host.HostDomain
 import com.fluxdown.app.host.HostSurface
+import com.fluxdown.app.host.LOCAL_HOST_ID
 import com.fluxdown.app.host.bool
 import com.fluxdown.app.host.domain
 import com.fluxdown.core.bridge.BridgeException
@@ -28,6 +29,9 @@ import kotlinx.coroutines.launch
 internal class BrowserDomain(val context: HostContext) : HostDomain {
     val engine = BrowserEngine(context)
     val capture: CaptureDomain get() = context.app.domain()
+
+    val files = PageFiles(this)
+    private val entry = BrowserEntry(context)
 
     private val components = LinkedHashSet<BrowserComponent>()
 
@@ -74,6 +78,11 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
             val items = args.objects("items").map { BrowserLink(it.string("url"), it.stringOrNull("fileName"), it.longOrNull("size")) }
             (page ?: throw BridgeException.notFound("tab")).download(items)
         }
+        calls.on("browser.saveFile") { args -> mapOf("hostId" to LOCAL_HOST_ID, "taskId" to files.save(args.string("id"))) }
+        calls.on("browser.discardFile") { args -> files.discard(args.string("id")) }
+        calls.on("browser.entry") { entry.status() }
+        calls.on("browser.requestDefault") { entry.requestDefault() }
+        calls.on("browser.setIcon") { args -> entry.setIcon(args.bool("on")) }
         calls.on("browser.closeTab") { args -> closeTab(args.string("tabId")) }
         calls.on("browser.clearData") { args ->
             val cookies = args.bool("cookies")
@@ -114,7 +123,10 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
     /** 网页属于这个界面的 Activity，保存状态后释放。无痕标签页不会在界面重新载入后恢复，随界面一起结束。 */
     override fun onSurfaceDestroyed(surface: HostSurface) {
         if (surface.kind != HostSurface.Kind.Main) return
-        if (main === surface) main = null
+        if (main === surface) {
+            main = null
+            files.discardAll()
+        }
         // 组件在这之后才销毁。
         components.filter { it.surface === surface }.forEach { it.end() }
         releaseKept { it.surface === surface }
@@ -148,14 +160,19 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
         pages += page
     }
 
+    /** 与 [page] 共用数据分区的其他网页。 */
+    fun pagesLike(page: BrowserPage): List<BrowserPage> = pages.filter { it !== page && it.incognito == page.incognito }
+
     /** WebView 已经不能用，它的分区记住的证书也清不掉，留给下一个网页。 */
     fun crashed(page: BrowserPage) {
         pages -= page
+        files.gone(page)
     }
 
     /** @return 是不是所在分区的最后一个网页：是则证书放行作废，WebView 记住的由调用者同时清除。 */
     fun destroyed(page: BrowserPage): Boolean {
         pages -= page
+        files.gone(page)
         if (pages.any { it.incognito == page.incognito }) return false
         partition(page.incognito).certificates.clear()
         return true

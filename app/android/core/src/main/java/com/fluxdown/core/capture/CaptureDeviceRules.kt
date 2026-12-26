@@ -65,6 +65,7 @@ object CaptureDeviceRules {
             (download.headers.isNotEmpty() &&
                 !(download.fallbackUserAgentHint && download.headers.size == 1 && "User-Agent" in download.headers)) ||
             download.contextUnknown || download.hasUnusableRoutingContext || !download.saveDir.isNullOrBlank() ||
+            download.form != null ||
             needsHlsHint(download)
 
     /** Dispatch omits the media hint. Another device can only infer HLS from the URL suffix. */

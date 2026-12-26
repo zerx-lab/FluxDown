@@ -2,6 +2,7 @@
 import { BridgeError } from "../error";
 import type {
   AppUpdateStatus,
+  BrowserEntry,
   HostEventMap,
   HostEventName,
   LaunchParams,
@@ -49,6 +50,7 @@ export function createDeviceCalls(
   const { root, downloads } = storageOf(params.platform);
   let prefs = { ...params.prefs };
   let clipboard: string | null = null;
+  let browserEntry: BrowserEntry = { isDefault: false, icon: false };
   const directories = [`${root}/Download`, `${root}/Movies`, `${root}/Download/FluxDown`];
   const permissions: Record<PermissionName, PermissionState> = {
     notifications: "undetermined",
@@ -154,6 +156,7 @@ export function createDeviceCalls(
     },
     "system.openSettings": () => null,
     "system.openUrl": () => null,
+    "system.leave": () => null,
     "system.keepAwake": () => null,
     "system.background": () => ({
       continuedProcessing: params.platform === "ios",
@@ -193,6 +196,11 @@ export function createDeviceCalls(
     "browser.available": () => ({ available: params.platform === "android" }),
     "browser.features": () => ({ incognito: true, proxy: true, pageSniffer: true, webViewVersion: "143.0.7499.40" }),
     "browser.download": () => null,
+    "browser.saveFile": ({ id }) => ({ hostId: "local", taskId: `t-${id}` }),
+    "browser.discardFile": () => null,
+    "browser.entry": () => browserEntry,
+    "browser.requestDefault": () => (browserEntry = { ...browserEntry, isDefault: true }),
+    "browser.setIcon": ({ on }) => (browserEntry = { ...browserEntry, icon: on }),
     "browser.closeTab": () => null,
     "browser.clearData": () => null,
     "diagnostics.collect": () => ({ device: { model: params.deviceName, os: params.osVersion }, report: "" }),

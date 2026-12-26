@@ -110,6 +110,35 @@ describe("外壳要求关闭标签页", () => {
   });
 });
 
+describe("其他应用交来的网页", () => {
+  test("在新标签页打开；返回时关掉它并回到那个应用，原来的标签页还在", async () => {
+    const { app, fake } = await openFiles();
+    fake.emit("open", { target: "browser", url: NEXT });
+    await app.waitUntil(() => shownUrl(app) === NEXT);
+    await navigate(app, { url: NEXT, title: "第二页" });
+
+    await app.back();
+    await app.waitUntil(() => fake.argsOf("system.leave").length === 1);
+    await app.waitUntil(() => shownUrl(app) === FILES);
+    expect(fake.argsOf("browser.closeTab").length).toBe(1);
+  });
+
+  test("网页自己能后退时先后退；没有别的网页时，下次回到应用是下载页", async () => {
+    const { app, fake } = await enter("打开浏览器");
+    fake.emit("open", { target: "browser", url: NEXT });
+    await app.waitUntil(() => shownUrl(app) === NEXT);
+    await navigate(app, { url: `${NEXT}/2`, canGoBack: true });
+    await app.back();
+    expect(commands(app).at(-1)).toBe("back");
+    expect(fake.argsOf("system.leave")).toEqual([]);
+
+    await navigate(app, { url: NEXT });
+    await app.back();
+    await app.waitUntil(() => fake.argsOf("system.leave").length === 1);
+    await app.waitFor(HOME);
+  });
+});
+
 describe("页内查找", () => {
   test("写出第几处、共几处，能往前往后找", async () => {
     const { app, until, says } = await openFiles();

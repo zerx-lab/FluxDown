@@ -57,6 +57,24 @@ interface HostUpdateLink {
     fun close()
 }
 
+/**
+ * 由内置浏览器写盘的下载（实现在 `:bridge`）：引擎自己取不到这些内容，只登记任务、显示进度，写完后移进
+ * 保存目录。只有本机主机支持。失败抛 [HostException]。
+ */
+interface PageFileHost {
+    /** 登记任务并返回 id；[totalBytes] 未知时为 0。 */
+    suspend fun start(url: String, fileName: String, referrer: String, totalBytes: Long): String
+
+    /** @return 用户是否还要它；为 false 时停止写盘。 */
+    suspend fun progress(taskId: String, downloadedBytes: Long, totalBytes: Long): Boolean
+
+    /** 写完了：把 [sourcePath] 以 [fileName] 移进保存目录。失败时任务已记为失败，源文件由调用方清理。 */
+    suspend fun complete(taskId: String, sourcePath: String, fileName: String)
+
+    /** 写不完了：任务记为失败。 */
+    suspend fun fail(taskId: String, error: String)
+}
+
 /** 免打扰唤起直接建任务时用到的 `CreateTaskRequest` 字段；空串 = 由引擎决定。 */
 data class CreateTaskRequest(
     val url: String,
@@ -75,6 +93,8 @@ data class CreateTaskRequest(
     val unattended: Boolean = false,
     /** 浏览器已识别为 HLS；false 沿用引擎的链接判断。 */
     val hlsHint: Boolean = false,
+    /** 用 POST 提交的 urlencoded 请求体；null 是普通的 GET。 */
+    val form: String? = null,
     /** 文件名只是建议，解析器可以替换。 */
     val nameIsHint: Boolean = false,
 )

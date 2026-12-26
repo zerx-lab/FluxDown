@@ -102,8 +102,8 @@ function clear(): void {
   drafts.write(KEY, null);
 }
 
-/** 能明文落盘的部分：Cookie、密码、请求头与文件凭据都去掉。 */
-export function storable({ files: picked = [], ...seed }: FormSeed): Omit<Draft, "files"> {
+/** 能明文落盘的部分：Cookie、密码、请求头、表单内容与文件凭据都去掉。 */
+export function storable({ files: picked = [], forms = [], ...seed }: FormSeed): Omit<Draft, "files"> {
   const plain = withoutSecrets(seed.text ?? "");
   const text = withoutPasswords(plain.text);
   const clean = (urls: readonly string[] = []) => urls.map(withoutPasswords);
@@ -127,7 +127,7 @@ export function storable({ files: picked = [], ...seed }: FormSeed): Omit<Draft,
     uncertain: (seed.uncertain ?? []).map((item) => ({ ...item, key: withoutPasswords(item.key), link: withoutPasswords(item.link) })),
     missingFiles: [...new Set([...(seed.missingFiles ?? []), ...picked.map((file) => file.item.name)])],
     textTrimmed: seed.textTrimmed === true || plain.trimmed,
-    trimmed: text !== plain.text || secretOptions(seed).length > 0,
+    trimmed: text !== plain.text || secretOptions(seed).length > 0 || forms.length > 0,
   };
 }
 

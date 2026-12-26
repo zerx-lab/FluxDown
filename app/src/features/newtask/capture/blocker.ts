@@ -114,11 +114,14 @@ function lost(form: NewTaskForm, device: string): string[] {
   return [
     ...(names === "" ? [] : [t("appIncomingDeviceDrops", { device, names })]),
     ...(hasHiddenStream(form) ? [t("appIncomingDeviceStream", { device })] : []),
+    ...(hasForm(form) ? [t("appIncomingDeviceForm", { device })] : []),
   ];
 }
 
 /** 来源认定是视频流、但从链接看不出来的；设备只能按链接判断。 */
 const hasHiddenStream = (form: NewTaskForm): boolean => form.links().some(({ url, stream }) => stream && !isPlaylistUrl(url));
+
+const hasForm = (form: NewTaskForm): boolean => form.links().some((link) => link.form !== null);
 
 /** `captureAllowsRemote` 收的是主机上待确认的捕获；这里按表单现在的内容填，用户清掉的项不再算。 */
 function pendingCapture(request: CaptureRequest, form: NewTaskForm): PendingCaptureDto {
@@ -138,6 +141,6 @@ function pendingCapture(request: CaptureRequest, form: NewTaskForm): PendingCapt
     saveDir: "",
     hasCookies: used.some(({ cookies }) => cookies.trim() !== ""),
     ...(suggestedTarget === null ? { referrer, headerNames: names } : { referrer: "", headerNames: [], suggestedTarget }),
-    ...(hasHiddenStream(form) ? { routingError: "captureRoutingContextRequired" } : {}),
+    ...(hasHiddenStream(form) || hasForm(form) ? { routingError: "captureRoutingContextRequired" } : {}),
   };
 }

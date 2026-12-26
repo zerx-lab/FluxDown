@@ -37,6 +37,7 @@ import com.fluxdown.core.browser.RecentPosts
 import com.fluxdown.core.browser.ResourceKind
 import com.fluxdown.core.browser.ScrollDirection
 import com.fluxdown.core.browser.SiteLogins
+import com.fluxdown.core.browser.RecentByUrl
 import com.fluxdown.core.browser.TabCertificates
 import com.fluxdown.core.browser.UserAgents
 import com.fluxdown.core.capture.ExternalIntake
@@ -87,6 +88,10 @@ internal class BrowserPage(
     private val messages = RateLimit(MESSAGE_BURST, MESSAGES_PER_SECOND)
     private val posts = RecentPosts()
 
+    /** 这个网页提交过的表单，与点过的下载链接上写的文件名。 */
+    private val forms = RecentByUrl<PageReport.Form>(MAX_RECENT)
+    private val names = RecentByUrl<String>(MAX_RECENT)
+
     /** 打开这个新窗口的网页地址；新窗口自己还没有地址时用作下载的来源页。 */
     private val sourceUrl: String? = opener?.pageUrl
 
@@ -119,7 +124,7 @@ internal class BrowserPage(
     /** 正在显示的网页；新窗口最初的空白页不算。 */
     private val shownUrl: String? get() = view.url?.takeIf { displayed }
 
-    private val pageUrl: String? get() = shownUrl ?: sourceUrl
+    val pageUrl: String? get() = shownUrl ?: sourceUrl
 
     /** 地址栏里的地址；还没有打开成功时是正在打开的那个。 */
     val address: String get() = (if (failed || shownUrl == null) target else null) ?: shownUrl.orEmpty()
@@ -168,7 +173,8 @@ internal class BrowserPage(
         applySettings()
         if (domain.engine.canStopPages) WebViewCompat.setWebViewRenderProcessClient(view, HangWatch())
         val script = domain.engine.sniffer ?: return
-        WebViewCompat.addWebMessageListener(view, SHELL_OBJECT, ANY_ORIGIN) { _, message, origin, isMainFrame, _ ->
+        WebViewCompat.addWebMessageListener(view, SHELL_OBJECT, ANY_ORIGIN) { _, message, origin, isMainFrame, proxy ->
+            if (destroyed || domain.files.received(this, message, origin.toString(), proxy)) return@addWebMessageListener
             // 解析之前就丢掉超出的，网页不能靠发消息拖慢界面。
             if (!messages.allow(SystemClock.elapsedRealtime())) return@addWebMessageListener
             PageReport.parse(message.data, origin.toString(), isMainFrame, view.url)?.let(::report)
@@ -499,19 +505,37 @@ internal class BrowserPage(
         // 上次下载之后用户没有碰过网页：不让网页自己连续下载。
         val unprompted = !acted
         acted = false
-        val refusal = BrowserLinks.refusal(url, if (posted) "POST" else "GET")
-        if (refusal != null) {
-            val reason = if (refusal == DownloadRefusal.InMemory) R.string.appBrowserInMemory else R.string.appBrowserPostOnly
-            if (!unprompted) emitDownload(BrowserDownload.refused(newId(), pageUrl, refusal, activity.str(reason)))
-            done()
-            return
+        val form = if (posted) recentForm(url) else null
+        val name = disposition?.let(ContentDisposition::fileName)
+        // 简单的表单由引擎照样提交一次，其余的只有网页自己拿得到。
+        when (BrowserLinks.refusal(url, if (posted && form?.body == null) "POST" else "GET")) {
+            null -> Unit
+            DownloadRefusal.PostOnly if form == null -> {
+                if (!unprompted) refuse(DownloadRefusal.PostOnly)
+                done()
+                return
+            }
+            else -> {
+                domain.files.offer(this, url, listOf(name), mime, form, prompted = !unprompted, done)
+                return
+            }
         }
         val kind = ResourceKind.of(url, mime?.substringBefore(';')?.trim()?.lowercase()?.ifEmpty { null })
         val download = BrowserDownload.of(
-            url, disposition?.let(ContentDisposition::fileName), kind, view.settings.userAgentString,
-            cookies.getCookie(url), BrowserDownload.referer(url, pageUrl), logins.authorization(url), unprompted, size,
+            url, name ?: BrowserDownload.chosenName(names[url], url), kind, view.settings.userAgentString,
+            cookies.getCookie(url), BrowserDownload.referer(url, pageUrl), logins.authorization(url), unprompted, size, form,
         )
         domain.capture.offerBrowser(listOf(listOf(download)), done) { emitDownload(it.toWire()) }
+    }
+
+    /** 表单可能由打开这个窗口的网页提交。 */
+    private fun recentForm(url: String): PageReport.Form? =
+        forms[url] ?: domain.pagesLike(this).firstNotNullOfOrNull { it.forms[url] }
+
+    /** 说明没能取到文件，并给出所在网页。 */
+    fun refuse(refusal: DownloadRefusal) {
+        val reason = if (refusal == DownloadRefusal.InMemory) R.string.appBrowserInMemory else R.string.appBrowserPostOnly
+        emitDownload(BrowserDownload.refused(newId(), pageUrl, refusal, activity.str(reason)))
     }
 
     /** 用户在资源列表或长按菜单里点了「下载」（契约 `browser.download`）。 */
@@ -520,10 +544,8 @@ internal class BrowserPage(
         if (items.size > ExternalIntake.MAX_URLS || links.any { BrowserLinks.saveable(it.url) == null }) {
             throw BridgeException.invalid("items cannot be downloaded")
         }
-        if (inMemory.isNotEmpty()) {
-            val text = activity.str(R.string.appBrowserInMemory)
-            emitDownload(BrowserDownload.refused(newId(), pageUrl, DownloadRefusal.InMemory, text))
-        }
+        for ((url, name) in inMemory) domain.files.offer(this, url, listOf(name), mime = null, form = null, prompted = true) {}
+        if (links.isEmpty()) return
         val userAgent = view.settings.userAgentString
         val downloads = links.map { (url, name, size) ->
             val known = resources.find(url)
@@ -538,7 +560,7 @@ internal class BrowserPage(
     }
 
     /** 处理期间用户可能切走或关闭了标签页。 */
-    private fun emitDownload(request: Map<String, Any?>) =
+    fun emitDownload(request: Map<String, Any?>) =
         tell("download", request, "browser.captured", mapOf("request" to request))
 
     // ── 资源 ──
@@ -550,6 +572,8 @@ internal class BrowserPage(
         if (destroyed) return
         when (report) {
             is PageReport.MediaPressed -> mediaPressed(report.url)
+            is PageReport.Named -> names[report.url] = report.name
+            is PageReport.Form -> forms[report.url] = report
             PageReport.PageChanged -> {
                 resources.clear()
                 resourcesChanged()
@@ -569,7 +593,7 @@ internal class BrowserPage(
                 resources.observe(report.seen)
                 resources.link(report.seen.url, report.children, report.segmentDirs)
             }
-            is PageReport.MediaPressed, PageReport.PageChanged -> Unit
+            else -> Unit
         }
     }
 
@@ -683,6 +707,7 @@ internal class BrowserPage(
         const val MESSAGES_PER_SECOND = 100
         const val SCROLL_THRESHOLD_DP = 24
         const val MAX_TEXT = 500
+        const val MAX_RECENT = 16
     }
 }
 
@@ -695,6 +720,12 @@ internal class PageView(activity: ComponentActivity, private val incognito: Bool
 
     /** 最近一次由用户引起的滚动。松手后的惯性滚动接连不断，一旦断开，之后的就是网页自己滚的。 */
     private var userScrollAt = 0L
+
+    /**
+     * 菜单与提示条的玻璃底要取网页的画面。没有自己的图层时，网页会在同一帧里按另一种尺寸再画一次，画面随之整片闪没。
+     * NSH 只给它自带的 `<WebView>` 临时加图层，认不出这里的。不常驻：多一层，滚动与动画的每一帧都更慢。
+     */
+    fun setUnderGlass(on: Boolean) = setLayerType(if (on) LAYER_TYPE_HARDWARE else LAYER_TYPE_NONE, null)
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {

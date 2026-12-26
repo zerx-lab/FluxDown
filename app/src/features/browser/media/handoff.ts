@@ -1,8 +1,9 @@
 // 网页触发的下载：一次处理一个，按先后打开新建下载；引擎取不到的说明原因（DESIGN §16.3）。
 import { cleanup, effect, untracked } from "nsh";
-import { BridgeError, bridge, type CaptureRequest } from "../../../bridge";
+import { BridgeError, bridge, type CaptureRequest, native } from "../../../bridge";
 import { t } from "../../../i18n";
-import { appVisible, confirm, openCapture, openOutside, reasonOf, toast, usePageActive } from "../../../shell";
+import { formatDialogBytes } from "../../../shared/downloads";
+import { appVisible, confirm, openCapture, openOutside, reasonOf, showSettled, toast, usePageActive } from "../../../shell";
 import { logFailure } from "../../../store/log";
 import { isPage, siteOf } from "../address";
 import { tabs } from "../tabs";
@@ -81,7 +82,8 @@ async function handleAll(): Promise<void> {
 }
 
 function handle(request: CaptureRequest): Promise<void> {
-  const { failure, links } = request;
+  const { failure, file, links } = request;
+  if (file) return confirmFile(request, file);
   if (failure?.code === "unsupported" && links.length === 0) {
     return explain(request, reasonOf(new BridgeError(failure.code, failure.message, undefined, failure.text)));
   }
@@ -89,7 +91,27 @@ function handle(request: CaptureRequest): Promise<void> {
   return new Promise((resolve) => openCapture(request, { wait: true, onClosed: resolve }));
 }
 
-/** 只在网页里存在的文件：引擎取不到，换系统浏览器打开同一个网页。 */
+/** 只有网页里才有的文件：外壳已经在取，只问要不要。它总是存在这部手机上，没有别的可选。 */
+async function confirmFile(request: CaptureRequest, { name, size, inAppFolder }: NonNullable<CaptureRequest["file"]>): Promise<void> {
+  const message = t("appWebFileMessage", { name, size: formatDialogBytes(size) });
+  const choice = await confirm({
+    title: t("appWebFileTitle"),
+    message: inAppFolder ? `${message}\n\n${t("appGuideNow")}` : message,
+    actions: [{ id: "save", label: t("rssActionDownload") }],
+  });
+  if (choice === null) {
+    dismiss(request);
+    return;
+  }
+  try {
+    showSettled({ result: "created", ...(await native.browser.saveFile({ id: request.id })), target: null });
+  } catch (error) {
+    toast.show({ tone: "error", text: reasonOf(error) });
+    dismiss(request);
+  }
+}
+
+/** 没能从网页里取到的文件：可以换系统浏览器打开同一个网页。 */
 async function explain(request: CaptureRequest, message: string): Promise<void> {
   const { referer } = request;
   if (referer === null || !isPage(referer)) {
@@ -105,8 +127,9 @@ async function explain(request: CaptureRequest, message: string): Promise<void> 
   dismiss(request);
 }
 
-function dismiss({ id }: CaptureRequest): void {
-  bridge.native.capture.done({ id, result: "dismissed" }).catch((error: unknown) => logFailure(bridge, "capture.done", error));
+function dismiss({ id, file }: CaptureRequest): void {
+  if (file) native.browser.discardFile({ id }).catch((error: unknown) => logFailure(bridge, "browser.discardFile", error));
+  else native.capture.done({ id, result: "dismissed" }).catch((error: unknown) => logFailure(bridge, "capture.done", error));
 }
 
 /** 网页一次发起很多个时，不用逐个关掉。 */

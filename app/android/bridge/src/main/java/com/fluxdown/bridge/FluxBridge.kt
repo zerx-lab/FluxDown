@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.fluxdown.core.host.HostSession as HostPort
 import com.fluxdown.core.host.HostUpdateLink as HostUpdatePort
+import com.fluxdown.core.host.PageFileHost
 
 /** 内嵌引擎的启动参数；引擎已在运行时忽略。 */
 data class LocalEngine(
@@ -62,6 +63,20 @@ object FluxBridge {
     /** 应用进入前台或退到后台：后台期间本机主机暂停探测已配对的设备。 */
     suspend fun setForeground(foreground: Boolean) {
         if (coreState.isInitialized()) io { core.setForeground(foreground) }
+    }
+
+    /** 本机主机里由内置浏览器写盘的下载；本机主机没有运行时各方法都失败。 */
+    val pageFiles: PageFileHost = object : PageFileHost {
+        override suspend fun start(url: String, fileName: String, referrer: String, totalBytes: Long): String =
+            io { core.pageFileStart(url, fileName, referrer, totalBytes) }
+
+        override suspend fun progress(taskId: String, downloadedBytes: Long, totalBytes: Long): Boolean =
+            io { core.pageFileProgress(taskId, downloadedBytes, totalBytes) }
+
+        override suspend fun complete(taskId: String, sourcePath: String, fileName: String) =
+            io { core.pageFileComplete(taskId, sourcePath, fileName) }
+
+        override suspend fun fail(taskId: String, error: String) = io { core.pageFileFail(taskId, error) }
     }
 
     /** 应用更新器，进程内唯一；首次调用的 [config] 生效。 */

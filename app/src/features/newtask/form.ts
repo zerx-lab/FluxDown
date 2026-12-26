@@ -226,7 +226,10 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
   const answer = useLookup(
     () => {
       const [only, ...rest] = links();
-      return active() && only !== undefined && rest.length === 0 && isHttpUrl(only.url) && target.rpc() !== null ? only.url : null;
+      // 探测不带表单内容，答复的不是同一个文件。
+      return active() && only !== undefined && rest.length === 0 && only.form === null && isHttpUrl(only.url) && target.rpc() !== null
+        ? only.url
+        : null;
     },
     async (url: string) => {
       const rpc = untracked(() => target.rpc());

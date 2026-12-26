@@ -23,6 +23,8 @@ export interface LinkSeed {
   sizes?: readonly SizedLink[];
   /** 来源认定是视频流的链接（`hlsHint`）。 */
   streams?: readonly string[];
+  /** 要用 POST 提交的链接与它的 urlencoded 请求体。 */
+  forms?: readonly (readonly [url: string, body: string])[];
 }
 
 export interface FormLink {
@@ -38,6 +40,8 @@ export interface FormLink {
   readonly checksum: string;
   /** 来源认定是视频流。 */
   readonly stream: boolean;
+  /** 要用 POST 提交的 urlencoded 请求体；null 是普通的 GET。 */
+  readonly form: string | null;
   /** 来源已经知道的字节数。 */
   readonly size: number | null;
 }
@@ -93,6 +97,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   const suggested = new Map(initial.suggested);
   const sizes = new Map(initial.sizes);
   const streams = new Set(initial.streams);
+  const forms = new Map(initial.forms);
 
   const recognition = computed(() => recognize({ text: text(), literalUrls: literal() }));
   const links = computed<readonly FormLink[]>(() => {
@@ -110,6 +115,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
           renamed: renamed.has(url),
           checksum,
           stream: streams.has(url),
+          form: forms.get(url) ?? null,
           size: sizes.get(url) ?? null,
         };
       });
@@ -215,6 +221,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
           suggested: [...suggested].filter(listed),
           sizes: [...sizes].filter(([url]) => present.has(url)),
           streams: [...streams].filter((url) => present.has(url)),
+          forms: [...forms].filter(([url]) => present.has(url)),
         };
       }),
   };

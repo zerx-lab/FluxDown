@@ -18,7 +18,7 @@ sealed interface CapturePlan {
 
         /** `DaemonCreateTaskParams`；`_offeredSaveDir` 让 Rust 按分类规则改写保存目录，不会发给主机。 */
         fun paramsJson(): String = jsonObjectOmitNulls(
-            "request" to jsonObject(
+            "request" to jsonObjectOmitNulls(
                 "url" to request.url,
                 "fileName" to request.fileName,
                 "saveDir" to request.saveDir,
@@ -28,6 +28,8 @@ sealed interface CapturePlan {
                 "cookies" to request.cookies,
                 "referrer" to request.referrer,
                 "headers" to request.headers,
+                "method" to request.form?.let { "POST" },
+                "body" to request.form?.let { jsonObject("kind" to "urlencoded", "raw" to it) },
             ),
             "unattended" to request.unattended,
             "hlsHint" to request.hlsHint,

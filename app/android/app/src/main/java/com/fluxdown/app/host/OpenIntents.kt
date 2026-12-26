@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import com.fluxdown.app.HomeActivity
+import com.fluxdown.core.browser.BrowserLinks
 
 /**
  * 点通知打开主界面的 Intent，以及它到 `open` 事件（契约 §3.7）的换算。
@@ -16,6 +17,7 @@ object OpenIntents {
     private const val ACTION_SELECTION = "com.fluxdown.app.action.OPEN_SELECTION"
     private const val ACTION_UPDATE = "com.fluxdown.app.action.OPEN_UPDATE"
     private const val ACTION_EXPORT = "com.fluxdown.app.action.OPEN_EXPORT"
+    private const val ACTION_BROWSER = "com.fluxdown.app.action.OPEN_BROWSER"
 
     private const val EXTRA_HOST = "com.fluxdown.app.extra.HOST_ID"
     private const val EXTRA_TASK = "com.fluxdown.app.extra.TASK_ID"
@@ -45,7 +47,10 @@ object OpenIntents {
     /** 打开「完成后复制」。 */
     fun export(context: Context): PendingIntent = pending(context, 0, intent(context, ACTION_EXPORT, null))
 
-    /** `open` 事件的内容；不是由通知打开时为 null。 */
+    /** 打开内置浏览器；[url] 为 null 时回到上次的标签页。 */
+    fun browserIntent(context: Context, url: Uri?): Intent = intent(context, ACTION_BROWSER, url)
+
+    /** `open` 事件的内容；不是由通知或浏览器入口打开时为 null。 */
     fun parse(intent: Intent): Map<String, Any?>? {
         val hostId = intent.getStringExtra(EXTRA_HOST) ?: LOCAL_HOST_ID
         return when (intent.action) {
@@ -61,6 +66,7 @@ object OpenIntents {
                 mapOf("target" to "selection", "hostId" to hostId, "requestId" to requestId)
             }
             ACTION_UPDATE -> mapOf("target" to "update")
+            ACTION_BROWSER -> mapOf("target" to "browser", "url" to intent.dataString?.takeIf(BrowserLinks::isWebPage))
             // 只管本机的下载，看着别的主机时要先切回来。
             ACTION_EXPORT -> mapOf("target" to "export", "hostId" to LOCAL_HOST_ID)
             else -> null

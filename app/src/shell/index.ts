@@ -10,6 +10,7 @@ export { HostBanner, hostProblem, HostUnreached } from "./HostBanner";
 export { HostScoped, type PageHost, usePageHost } from "./HostScoped";
 export { HostTag } from "./HostTag";
 export { hostErrorText, needsPairing } from "./hostText";
+export { showSettled } from "./notices";
 export { OfflineNotice } from "./OfflineNotice";
 export { lostRequestText, type OfflineReason, offlineReason } from "./offlineReason";
 export { PasteButton, type PasteButtonProps } from "./PasteButton";

@@ -20,6 +20,8 @@ export interface BrowserTab {
   readonly desktopSite: boolean;
   /** 由哪个标签页打开；返回时关掉自己回到它。 */
   readonly opener: string | null;
+  /** 由其他应用打开；返回时关掉自己回到那个应用。重启后不再记得。 */
+  readonly external: boolean;
   /** 网页组件报告之前为 null。 */
   readonly navigation: PageNavigation | null;
   readonly problem: PageProblem | null;
@@ -29,6 +31,7 @@ export interface OpenTabOptions {
   /** 缺省同打开它的标签页，没有时为普通标签页。 */
   incognito?: boolean;
   opener?: string;
+  external?: boolean;
   /** 默认 true：切过去。 */
   foreground?: boolean;
 }
@@ -51,14 +54,16 @@ class Tab implements BrowserTab {
   readonly id: string;
   readonly incognito: boolean;
   readonly opener: string | null;
+  readonly external: boolean;
   readonly state;
   /** 已经记进历史的一次访问，重新接上网页时不再记。 */
   recorded = { url: "", title: "" };
 
-  constructor(from: Pick<BrowserTab, "id" | "url" | "title" | "incognito" | "desktopSite" | "opener">) {
+  constructor(from: Pick<BrowserTab, "id" | "url" | "title" | "incognito" | "desktopSite" | "opener"> & { external?: boolean }) {
     this.id = from.id;
     this.incognito = from.incognito;
     this.opener = from.opener;
+    this.external = from.external ?? false;
     this.state = {
       url: signal(from.url),
       title: signal(from.title),
@@ -126,6 +131,7 @@ export function openTab(url: string | null, options: OpenTabOptions = {}): strin
         // 与打开它的网页一致：不一致时外壳会重新加载，登录弹窗就断了联系。
         desktopSite: opener?.desktopSite ?? false,
         opener: opener?.id ?? null,
+        external: options.external,
       });
       // 同一个网页打开的几个，按打开的先后排在它后面。
       const index =
@@ -232,13 +238,23 @@ export function visit(url: string): void {
   });
 }
 
-/** 从应用别处进入浏览器；不带网址时回到上次的标签页。 */
-export function openBrowser(url?: string): void {
+/** 看完其他应用交来的网页：关掉它，回到那个应用。 */
+export function leaveExternal(id: string): void {
+  closeTab(id);
+  // 没有别的网页可看时，下次打开应用不该停在空的浏览器里。
+  if (untracked(() => list().every((tab) => tab.url === null))) router.pop();
+  native.system.leave().catch((error: unknown) => logFailure(bridge, "system.leave", error));
+}
+
+/** 从应用别处进入浏览器；不带网址时回到上次的标签页。`external`：网址由其他应用交来。 */
+export function openBrowser(url?: string, external = false): void {
   untracked(() =>
     batch(() => {
       restore();
       if (url === undefined) {
         if (list().length === 0) openTab(null);
+      } else if (external) {
+        openTab(url, { external });
       } else {
         const open = list().find((tab) => !tab.incognito && tab.url === url);
         const shown = find(activeId());

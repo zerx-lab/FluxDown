@@ -250,6 +250,10 @@ class CapturePlannerTest {
         assertTrue(params.bool("nameIsHint"))
         assertFalse(params.bool("unattended"))
         assertEquals("/d", params.strOrNull("_offeredSaveDir"))
+        // 提交表单换来的文件带着表单内容重新请求。
+        val form = Json.parse((plan(zip.copy(form = "id=42")) as CapturePlan.Create).paramsJson())["request"]
+        assertEquals("POST", form?.strOrNull("method"))
+        assertEquals(Json.parse("""{"kind":"urlencoded","raw":"id=42"}"""), form?.get("body"))
         // 来源指定的目录不按分类改放。
         val fixed = plan(zip.copy(saveDir = "/d/apps", autoStart = true), dir = SaveDirState.Ready) as CapturePlan.Create
         assertEquals(null, Json.parse(fixed.paramsJson())["_offeredSaveDir"])

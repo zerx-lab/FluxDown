@@ -63,6 +63,7 @@ export interface Native {
   system: {
     openSettings: Invoke<"system.openSettings">;
     openUrl: Invoke<"system.openUrl">;
+    leave: Invoke<"system.leave">;
     keepAwake: Invoke<"system.keepAwake">;
     background: Invoke<"system.background">;
   };
@@ -88,6 +89,11 @@ export interface Native {
     available: Invoke<"browser.available">;
     features: Invoke<"browser.features">;
     download: Invoke<"browser.download">;
+    saveFile: Invoke<"browser.saveFile">;
+    discardFile: Invoke<"browser.discardFile">;
+    entry: Invoke<"browser.entry">;
+    requestDefault: Invoke<"browser.requestDefault">;
+    setIcon: Invoke<"browser.setIcon">;
     closeTab: Invoke<"browser.closeTab">;
     clearData: Invoke<"browser.clearData">;
   };
@@ -166,6 +172,7 @@ export function createNative(port: HostPort): Native {
     system: {
       openSettings: quick("system.openSettings"),
       openUrl: quick("system.openUrl"),
+      leave: quick("system.leave"),
       keepAwake: quick("system.keepAwake"),
       background: quick("system.background"),
     },
@@ -190,6 +197,11 @@ export function createNative(port: HostPort): Native {
       available: quick("browser.available"),
       features: quick("browser.features"),
       download: quick("browser.download"),
+      saveFile: waiting("browser.saveFile"),
+      discardFile: quick("browser.discardFile"),
+      entry: quick("browser.entry"),
+      requestDefault: waiting("browser.requestDefault"),
+      setIcon: quick("browser.setIcon"),
       closeTab: quick("browser.closeTab"),
       clearData: quick("browser.clearData"),
     },

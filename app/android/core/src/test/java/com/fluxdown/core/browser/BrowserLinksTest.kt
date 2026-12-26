@@ -85,6 +85,23 @@ class BrowserLinksTest {
         assertTrue(BrowserDownload.chosenName("长".repeat(9_000), video)!!.length <= ExternalIntake.MAX_NAME_LEN)
     }
 
+    @Test fun filesFromThePageGetAnExtension() {
+        assertEquals("报表.csv", BrowserDownload.pageFileName(listOf(null, " ", "报表"), "csv"))
+        assertEquals("a.pdf", BrowserDownload.pageFileName(listOf("a.pdf", "b.txt"), "bin"))
+        assertEquals("报表 2026.12.xlsx", BrowserDownload.pageFileName(listOf("报表 2026.12"), "xlsx"))
+        assertEquals(".._x.txt", BrowserDownload.pageFileName(listOf("../x"), "txt"))
+        assertEquals("download", BrowserDownload.pageFileName(listOf(null), null))
+    }
+
+    @Test fun aFormStaysOnTheHostThatWasAsked() {
+        val form = PageReport.Form("https://a.test/export", body = "id=42", origin = "https://a.test")
+        val export = BrowserDownload.of("https://a.test/export", null, null, "UA", null, null, form = form)
+        assertEquals("id=42", export.form)
+        assertEquals("https://a.test", export.headers["Origin"])
+        // 设备只收得到链接，拿不到同一个文件。
+        assertFalse(CaptureDeviceRules.canDispatch(export))
+    }
+
     @Test fun refererFollowsTheBrowserDefault() {
         val page = "https://a.test/private?id=1#top"
         assertEquals("https://a.test/private?id=1", BrowserDownload.referer("https://a.test/f.zip", page))

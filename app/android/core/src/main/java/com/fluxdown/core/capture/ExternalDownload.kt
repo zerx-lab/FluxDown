@@ -33,6 +33,8 @@ data class ExternalDownload(
     val incomplete: Boolean = false,
     /** 来源已经知道的字节数，只用于显示。 */
     val size: Long? = null,
+    /** 要用 POST 提交的 urlencoded 请求体；null 是普通的 GET。 */
+    val form: String? = null,
 ) {
     /** 不自动处理，先交给用户确认（契约 §3.7）。 */
     val needsReview: Boolean get() = hasUnusableRoutingContext || incomplete
@@ -485,6 +487,7 @@ data class SilentCapture(val request: CreateTaskRequest) {
                     referrer = download.referrer,
                     headers = download.headers,
                     hlsHint = download.hlsHint,
+                    form = download.form,
                 ),
             )
         }

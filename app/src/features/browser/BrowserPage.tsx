@@ -13,7 +13,7 @@ import { ProblemView } from "./ProblemView";
 import { TabsSheet } from "./TabsSheet";
 import { TabView } from "./TabView";
 import { type BrowserSheet, Toolbar } from "./Toolbar";
-import { activeTab, closeTab, isLoading, mountedTabs, openTab, send, tabs, visit } from "./tabs";
+import { activeTab, closeTab, isLoading, leaveExternal, mountedTabs, openTab, send, tabs, visit } from "./tabs";
 import { refreshFeatures } from "./webview";
 
 /** 工具栏高度，不含安全区。 */
@@ -71,6 +71,7 @@ export function BrowserPage(): JSX.Element {
     if (searching()) return stopFinding;
     if (now.navigation?.canGoBack) return () => send(id, "back");
     if (opener !== null && tabs().some((other) => other.id === opener)) return () => closeTab(id);
+    if (now.external) return () => leaveExternal(id);
     return null;
   };
   const back = () => {

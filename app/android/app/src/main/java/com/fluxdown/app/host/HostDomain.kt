@@ -60,7 +60,7 @@ internal val CONTRACT_CALLS: Set<String> = setOf(
     "files.createDirectory", "files.checkDirectory", "files.storage", "files.pickTorrents", "files.submitTorrents",
     "files.readText", "files.exportText", "export.pickTree", "export.clearTree", "export.retry",
     // 3.6 权限与系统设置
-    "permission.status", "permission.request", "system.openSettings", "system.openUrl", "system.keepAwake",
+    "permission.status", "permission.request", "system.openSettings", "system.openUrl", "system.leave", "system.keepAwake",
     "system.background", "tile.request", "clipboard.read", "clipboard.write",
     // 3.7 唤起
     "app.ready", "capture.done",
@@ -73,4 +73,5 @@ internal val CONTRACT_CALLS: Set<String> = setOf(
     "diagnostics.collect", "diagnostics.exportLogs", "diagnostics.sharedLogs", "diagnostics.pickSharedLogs", "log.write",
     // 3.11 内置浏览器
     "browser.available", "browser.features", "browser.download", "browser.closeTab", "browser.clearData",
+    "browser.saveFile", "browser.discardFile", "browser.entry", "browser.requestDefault", "browser.setIcon",
 )

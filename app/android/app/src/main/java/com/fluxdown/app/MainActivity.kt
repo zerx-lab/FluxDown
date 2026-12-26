@@ -3,7 +3,9 @@ package com.fluxdown.app
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import com.fluxdown.app.browser.BrowserEntry
 import com.fluxdown.app.capture.IntentReader
+import com.fluxdown.app.host.OpenIntents
 import com.fluxdown.core.capture.IntentIntake
 
 /**
@@ -25,6 +27,11 @@ class MainActivity : Activity() {
     }
 
     private fun forward(source: Intent) {
+        if (BrowserEntry.isEntry(source)) {
+            startActivity(OpenIntents.browserIntent(this, source.data))
+            finishAndRemoveTask()
+            return
+        }
         val launch = IntentIntake.isLaunch(IntentReader.read(source))
         val target = if (launch) HomeActivity::class.java else ExternalDownloadActivity::class.java
         val forwarded = Intent(source).setClass(this, target)

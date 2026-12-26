@@ -167,6 +167,7 @@ type PermissionName = "notifications" | "allFiles" | "localNetwork" | "batteryUn
 "permission.request" { name } → 同上   // Android 的 allFiles：11 起打开系统的「所有文件访问」页，之前询问存储权限（系统不再询问时打开应用的设置页）；用户返回后才答复
 "system.openSettings" { page: "app" | "notifications" | "promoted" | "defaultLinks" | "battery" } → null
 "system.openUrl"      { url } → null
+"system.leave"        {} → null   // 仅 Android：退到后台，回到打开这里的那个应用
 "system.keepAwake"    { on: boolean } → null
 "system.background"   {} → { continuedProcessing: boolean; promoted: "on"|"off"|"unsupported"; restricted: boolean }
 "tile.request"        {} → { result: "added" | "alreadyAdded" | "dismissed" | "unsupported" }
@@ -187,6 +188,8 @@ interface CaptureRequest {
   saveDir: string | null; saveDirState: "none" | "ready" | "confirm" | "unwritable";
   userAgent: string | null; referer: string | null; cookies: string | null; headers: Record<string, string>;
   hlsHint: boolean; torrentTokens: { token: string; name: string; size: number }[];
+  form?: string | null;                            // 只有内置浏览器会给：要用 POST 提交的 urlencoded 请求体
+  file?: { name: string; size: number; inAppFolder: boolean } | null;  // 只有内置浏览器会给：内容由外壳取的文件，见 §3.11；inAppFolder = 还没选过保存位置、会存进应用目录
   suggestedTarget: string | null;   // 扩展名规则命中的设备："cloud:<deviceId>" 或 "link:<指纹>"，供「下载到」预选
   routingError: "captureRoutingContextRequired" | "captureRoutingTargetUnavailable" | "captureRoutingDispatchFailed" | null;
   failure: { code: string; message: string; text?: string } | null;   // 免打扰建任务失败、退回确认时的原因
@@ -195,7 +198,7 @@ interface CaptureRequest {
 事件 "capture"   CaptureRequest
 "capture.done"   { id, result: "created" | "dismissed" | "failed" | "uncertain" } → null  // capture 窗据此收尾并回到来源应用
 事件 "capture.settled" { result: "created" | "sent" | "uncertain", hostId, taskId: string | null, target: string | null }  // 免打扰的结果，供 Toast
-事件 "open"      { target: "task", hostId, taskId } | { target: "downloads", hostId } | { target: "selection", hostId, requestId } | { target: "export", hostId } | { target: "update" }
+事件 "open"      { target: "task", hostId, taskId } | { target: "downloads", hostId } | { target: "selection", hostId, requestId } | { target: "export", hostId } | { target: "update" } | { target: "browser", url: string | null }  // browser 仅 Android：从桌面图标或其他应用的链接进入
 事件 "lifecycle" { visible: boolean }
 ```
 
@@ -300,7 +303,10 @@ interface CaptureRequest {
 
 ```ts
 // nativeComponent("fluxdown.browser", …)
-interface BrowserProps { tabId: string; url: string | null; active: boolean; incognito: boolean; desktopSite: boolean }
+interface BrowserProps {
+  tabId: string; url: string | null; active: boolean; incognito: boolean; desktopSite: boolean
+  underGlass: boolean  // 上面浮着玻璃（菜单、提示条）。期间外壳给网页单独的硬件图层，否则玻璃取样会让网页整片闪没；常驻图层则让每一帧都变慢
+}
 interface BrowserResource {
   id: string; url: string; kind: "video" | "audio" | "hls" | "dash" | "file";
   name: string | null; mime: string | null; size: number | null;
@@ -329,6 +335,11 @@ interface BrowserResource {
 "browser.download"  { tabId, items: { url: string; fileName: string | null; size: number | null }[] } → null // 用户在资源列表与长按菜单里点了「下载」
 "browser.closeTab"  { tabId }                  → null                    // 删除该标签页保存的状态
 "browser.clearData" { cookies, storage, cache } → null
+"browser.saveFile"    { id } → { hostId, taskId }   // 保存 CaptureRequest.file；任务总在本机主机上，失败后可以再试
+"browser.discardFile" { id } → null
+"browser.entry"          {} → { isDefault: boolean; icon: boolean }  // 是不是默认浏览器；桌面上有没有单独的图标
+"browser.requestDefault" {} → 同上                   // 请用户设为默认浏览器，用户处理完才返回
+"browser.setIcon"        { on: boolean } → 同上
 ```
 
 - 组件销毁后网页由外壳暂停并留着，同一 `tabId` 的新组件直接接手（表单、播放进度都在），并重新收到当前的 `navigation`、`resources`、`error`、`fullscreen`；新旧组件谁先谁后都可以。组件里的加上留着的最多 3 个，超出时从最久没用的开始释放；`closeTab`、界面销毁、系统内存紧张时也释放。
@@ -343,7 +354,10 @@ interface BrowserResource {
 - 网页接连弹出对话框时，从第 3 个起可选「不再显示」或「关闭标签页」。用户拒绝过的相机、麦克风、位置，在离开该网站或用户自己刷新之前直接拒绝。
 - 显示无痕标签页时最近任务里没有网页截图；Android 12 及以下同时不能截屏。
 - `browser.download` 由外壳补齐 Cookie、Referer、UA，与网页触发的下载走同一条路，每项单独决定能否免打扰。需要确认的在全部处理完后发 `download`：上下文相同的合成一个，不同的分几次。`fileName` 为空时由外壳识别；没有扩展名时从链接补上。`size` 是界面显示的字节数，为 `null` 时用外壳已知的；播放清单的大小是清单自己的，请求里一律为 `null`。地址不能下载时整次以 `invalidArgument` 失败，什么都不建。
-- 引擎取不到的内容（`blob:`、`data:`、只能提交表单取得）：`links` 为空，`failure.code` 是 `unsupported`，`failure.text` 说明原因，`referer` 是所在网页。
+- 只有网页里才有的文件（`blob:`、`data:`，以及带文件、内容过大或不是 urlencoded 的表单换来的文件）：网页脚本 `app/scripts/sniffer/files.ts` 一段一段交出，外壳立即写成临时文件，不等用户确认，因为网页随时可能跳走。请求里 `links` 为空、`file` 是名字与大小，界面用 `browser.saveFile` 或 `browser.discardFile` 答复 `id`，不发 `capture.done`。写完后经 `FluxCore.page_file_*` 移进本机主机的保存目录；其他主机收不到这类文件。
+- 提交 urlencoded 表单换来的文件：请求带 `form` 与 `Origin`，引擎用 POST 重新请求。界面不去探测它，并且逐个用 `daemon.task.create` 建任务（`createMany` 不收 `method` 与 `body`）。不能下发到只收链接的设备。
+- 仍取不到时（网页已经离开，或系统 WebView 不支持网页脚本）：`links` 为空，`failure.code` 是 `unsupported`，`failure.text` 说明原因，`referer` 是所在网页。
+- 其他应用的链接与桌面图标经清单里的别名 `com.fluxdown.app.BrowserLinks`、`com.fluxdown.app.BrowserLauncher` 进入，两个名字发布后不能改。前者必须写在 `ExternalBrowserCompatActivity` 之前：两者匹配程度相同，成为默认浏览器后系统取第一个。`system.openUrl` 在本应用是默认浏览器时交给其他浏览器。
 - `error.message`：`http` 是状态码，`certificate` 是 `expired` / `notYetValid` / `hostMismatch` / `untrusted` / `dateInvalid` / `invalid`。出错时外壳隐藏网页，由界面说明。
 - 本设备偏好 `mobile.browser_third_party_cookies`、`mobile.browser_popups`（布尔，缺省 `false` 即拦截），外壳读，设置页写。
 - `browser.features` 的 `proxy`：网页能否与下载走同一个代理。没有指定代理时为 `true`；系统不支持，或 WebView 用不了当前代理（带密码的 SOCKS）时为 `false`。跟随这台手机的代理设置，与当前主机无关。

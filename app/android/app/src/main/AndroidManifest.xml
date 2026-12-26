@@ -50,6 +50,12 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/x-bittorrent" />
         </intent>
+        <!-- FluxDown 是默认浏览器时，「用系统浏览器打开」要找到其他浏览器 -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
         <!-- 「打开」：判断精确 MIME 是否有应用可处理，否则退回 */* -->
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -88,6 +94,53 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 内置浏览器：打开网页链接，可设为默认浏览器。别名全名不可改（browser/BrowserEntry.kt）。
+             必须写在 ExternalBrowserCompatActivity 之前：两者对网页链接的匹配程度相同，
+             FluxDown 是默认浏览器时系统取同一应用里的第一个。 -->
+        <activity-alias
+            android:name="com.fluxdown.app.BrowserLinks"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_browser"
+            android:label="@string/appBrowserEntry"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="text/html" />
+                <data android:mimeType="application/xhtml+xml" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.APP_BROWSER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 桌面上单独的浏览器图标，由设置「浏览器」启用。 -->
+        <activity-alias
+            android:name="com.fluxdown.app.BrowserLauncher"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_browser"
+            android:label="@string/appBrowserEntry"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- 主界面：仅由 MainActivity 路由与应用内通知启动。
              configChanges 必须写全：Activity 重建会销毁 NSH 界面引擎，页面、草稿与滚动位置全部丢失。 -->

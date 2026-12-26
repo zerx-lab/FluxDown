@@ -6,7 +6,7 @@ import type { IconName } from "../ui";
 import { reasonOf } from "./reasonOf";
 import { toast } from "./toast";
 
-let open: (url?: string) => void = () => {};
+let open: (url?: string, external?: boolean) => void = () => {};
 const available = signal(false);
 
 /** 内置浏览器现在能不能用；为 false 时不显示它的任何入口。 */
@@ -15,8 +15,11 @@ export const browserAvailable = (): boolean => available();
 /** 打开内置浏览器；不带网址时回到上次的标签页。从面板里打开时先关掉面板，否则会盖住网页。 */
 export const openInBrowser = (url?: string): void => open(url);
 
+/** 从桌面图标或其他应用的链接进入；看完链接按返回，回到原来的应用。 */
+export const openFromOutside = (url: string | null): void => (url === null ? open() : open(url, true));
+
 /** 只由 `features/browser` 调用。 */
-export function provideBrowser(how: (url?: string) => void): void {
+export function provideBrowser(how: (url?: string, external?: boolean) => void): void {
   open = how;
 }
 

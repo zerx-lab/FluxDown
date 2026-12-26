@@ -1,5 +1,6 @@
 package com.fluxdown.core.browser
 
+import com.fluxdown.core.capture.ExternalIntake
 import com.fluxdown.core.json.Json
 import com.fluxdown.core.json.JsonValue
 import com.fluxdown.core.json.bool
@@ -21,6 +22,15 @@ sealed interface PageReport {
 
     /** 长按落在正在播放的音视频上。 */
     data class MediaPressed(val url: String) : PageReport
+
+    /** 点了带 `download` 的链接；服务器没有给出文件名时用 [name]。 */
+    data class Named(val url: String, val name: String) : PageReport
+
+    /**
+     * 用 POST 提交了表单。[body] 是 urlencoded 的内容；带文件、用其他编码或太长时为 null，要由 [origin] 的那个网页
+     * 自己再提交一次。
+     */
+    data class Form(val url: String, val body: String?, val origin: String) : PageReport
 
     companion object {
         const val MAX_LENGTH = 64 * 1024
@@ -63,6 +73,13 @@ sealed interface PageReport {
                 }
                 "page" -> PageChanged.takeIf { isMainFrame }
                 "press" -> json.web("url")?.let(::MediaPressed)
+                "name" -> {
+                    val name = json.strOrNull("name")?.takeIf { it.isNotBlank() && it.length <= ExternalIntake.MAX_NAME_LEN } ?: return null
+                    Named(json.web("url") ?: return null, name)
+                }
+                "form" -> Form(
+                    json.web("url") ?: return null, json.strOrNull("body"), BrowserLinks.originOf(origin) ?: return null,
+                )
                 else -> null
             }
         }
