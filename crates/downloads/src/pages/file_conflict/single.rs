@@ -243,7 +243,7 @@ impl FileConflictView {
             .rounded(tokens.radius.md)
             .border(extended.stroke.thin)
             .border_color(border)
-            .bg(tokens.colors.surface)
+            .bg(theme.raised(tokens.colors.surface))
             .when(tone == Tone::Primary, |row| {
                 row.bg(tokens.colors.primary.opacity(0.06))
             })

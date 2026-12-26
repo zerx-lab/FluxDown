@@ -2,7 +2,7 @@ mod motion;
 
 use std::{ops::Range, time::Instant};
 
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{Pane, active_theme};
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, RenderOnce,
@@ -165,6 +165,9 @@ impl EventEmitter<SidebarChange> for SidebarState {}
 /// 可拖拽调宽、可动画收起的侧栏与主内容组合。
 ///
 /// 先创建面板，再根据 [`Self::is_sidebar_visible`] 按需构造侧栏；完全隐藏时不构造导航控件。
+///
+/// 侧栏的 `chrome` 底色由面板铺，侧栏内容不要自己铺：收起动画只淡化内容，底色若一起变淡，
+/// 半透明窗口会直接露出窗口后方。
 #[derive(IntoElement)]
 pub struct SidebarPanel {
     id: ElementId,
@@ -276,6 +279,7 @@ impl SidebarPanel {
 
 impl RenderOnce for SidebarPanel {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let chrome = active_theme(cx).pane(Pane::Chrome);
         if self.amount == 1. {
             let state = self.state;
             return h_resizable(self.id)
@@ -293,7 +297,7 @@ impl RenderOnce for SidebarPanel {
                         .size(self.width)
                         .flex_none()
                         .size_range(self.width_range)
-                        .children(self.sidebar),
+                        .child(div().size_full().bg(chrome).children(self.sidebar)),
                 )
                 .child(resizable_panel().child(self.content))
                 .into_any_element();
@@ -307,13 +311,14 @@ impl RenderOnce for SidebarPanel {
                     .h_full()
                     .flex_none()
                     .overflow_hidden()
+                    .bg(chrome)
+                    .border_r(extended.stroke.thin)
+                    .border_color(extended.colors.hairline)
                     .child(
                         div()
                             .w(self.width)
                             .h_full()
                             .opacity(self.amount)
-                            .border_r(extended.stroke.thin)
-                            .border_color(extended.colors.hairline)
                             .children(self.sidebar),
                     ),
             );
