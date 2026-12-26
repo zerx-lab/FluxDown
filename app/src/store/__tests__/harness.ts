@@ -41,7 +41,12 @@ export interface ManualClock {
   suspend(ms: number): void;
 }
 
-/** 在 `body` 期间由测试控制 `Date.now` 与 `setTimeout`。 */
+/**
+ * 在 `body` 期间由测试控制 `Date.now` 与 `setTimeout`。
+ *
+ * 只等微任务的测试从头到尾算一次 JS 调用，机器慢时会超过 2 秒上限被中断；
+ * 所以每次 `advance` 都用真正的计时器让出一次。
+ */
 export async function withClock(body: (clock: ManualClock) => Promise<void>): Promise<void> {
   const { setTimeout, clearTimeout } = globalThis;
   const realNow = Date.now;
@@ -57,9 +62,14 @@ export async function withClock(body: (clock: ManualClock) => Promise<void>): Pr
   globalThis.clearTimeout = ((id?: number) => {
     if (id !== undefined) timers.delete(id);
   }) as typeof clearTimeout;
+  const nextTurn = (): Promise<void> =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
   try {
     await body({
       async advance(ms) {
+        await nextTurn();
         const end = now + ms;
         for (;;) {
           await settle();
