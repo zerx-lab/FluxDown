@@ -377,14 +377,7 @@ pub fn request_quit(cx: &mut App) {
 
 /// 打开设置「关于」页（菜单与状态栏版本条目共用）。
 pub(crate) fn open_about(cx: &mut App) {
-    crate::windows::settings::reveal(
-        cx,
-        fluxdown_ui_settings::SettingsTarget {
-            page: "about",
-            tab: "",
-            row: None,
-        },
-    );
+    crate::windows::settings::reveal(cx, fluxdown_ui_settings::SettingsTarget::page("about"));
 }
 
 pub(crate) fn open_logs_folder(cx: &mut App) {

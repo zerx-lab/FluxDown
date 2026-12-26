@@ -40,14 +40,13 @@ pub(crate) fn install(
             let row = Desktop::global(cx)
                 .translator
                 .read(cx)
-                .text("apiServiceLanEnable")
+                .text("setApiServiceLanEnable")
                 .to_owned();
             crate::windows::settings::reveal(
                 cx,
                 fluxdown_ui_settings::SettingsTarget {
-                    page: "api",
-                    tab: "",
                     row: Some(row.into()),
+                    ..fluxdown_ui_settings::SettingsTarget::page("api")
                 },
             );
         }

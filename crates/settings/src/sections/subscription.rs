@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use chrono::{Local, TimeZone as _};
 use fluxdown_protocol::method;
-use fluxdown_ui_components::{ButtonVariant, loading_button};
+use fluxdown_ui_components::{ButtonVariant, color_transition, loading_button};
 use fluxdown_ui_theme::{CONTROL_HEIGHT, active_theme};
 use gpui::{
     App, AppContext as _, Entity, IntoElement as _, ParentElement, SharedString, Styled,
@@ -33,7 +33,7 @@ pub(crate) enum ListFormat {
 
 impl ListFormat {
     /// 存储值中的非空条目。
-    fn entries(self, stored: &str) -> impl Iterator<Item = &str> {
+    pub(crate) fn entries(self, stored: &str) -> impl Iterator<Item = &str> {
         let is_separator: fn(char) -> bool = match self {
             Self::Lines => |c| c == '\n' || c == '\r',
             Self::Comma => |c| c == ',' || c.is_whitespace(),
@@ -81,16 +81,16 @@ struct TextareaSlot {
 }
 
 /// 多行文本编辑一个 daemon 列表键；编辑区每行一个条目，改动或失焦即按 `format` 写回。
+/// 文案键按 `name` 约定（见 [`SectionContext::setting`]）。
 pub(crate) fn list_item(
     ctx: &SectionContext,
-    title_key: &str,
-    desc_key: &str,
+    name: &str,
     placeholder_key: &str,
     key: &'static str,
     format: ListFormat,
 ) -> SettingsRow {
     let field = textarea_field(ctx.store(), ctx.t(placeholder_key), key, format);
-    ctx.item(title_key, Some(desc_key), field).vertical()
+    ctx.setting(name, field).vertical()
 }
 
 fn textarea_field(
@@ -286,11 +286,7 @@ impl RefreshStatus {
 }
 
 /// 订阅状态：已订阅条数、更新时间、立即更新。
-pub(crate) fn status_item(
-    ctx: &SectionContext,
-    kind: SubscriptionKind,
-    _cx: &mut App,
-) -> SettingsRow {
+pub(crate) fn status_item(ctx: &SectionContext, kind: SubscriptionKind) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
     let prefix = kind.prefix();
@@ -298,8 +294,7 @@ pub(crate) fn status_item(
     let updating = ctx.t(&format!("{prefix}Updating"));
     let failed = ctx.t(&format!("{prefix}UpdateFailed"));
     let never = ctx.t(&format!("{prefix}NeverUpdated"));
-    SettingsRow::custom(move |_, _, _, cx: &mut App| {
-        let tokens = active_theme(cx).tokens();
+    SettingsRow::custom(move |disabled, key, window: &mut Window, cx: &mut App| {
         let snapshot = store.read(cx);
         let count = kind.count_source().count(snapshot);
         let updated_at = snapshot.daemon_i64(kind.updated_at_key());
@@ -321,6 +316,17 @@ pub(crate) fn status_item(
                 translator.text_with("subscriptionUpdatePartial", &[("error", detail.as_str())]),
             )),
         };
+        let tokens = active_theme(cx).tokens().clone();
+        let time_color = color_transition(
+            SharedString::from(format!("{key}-status-color")),
+            if issue.is_some() {
+                tokens.colors.destructive
+            } else {
+                tokens.colors.muted_foreground
+            },
+            window,
+            cx,
+        );
         let click_store = store.clone();
         h_flex()
             .w_full()
@@ -333,11 +339,7 @@ pub(crate) fn status_item(
                     .child(body_text(cx).child(SharedString::from(status)))
                     .child(
                         meta_text(cx)
-                            .text_color(if issue.is_some() {
-                                tokens.colors.destructive
-                            } else {
-                                tokens.colors.muted_foreground
-                            })
+                            .text_color(time_color)
                             .child(issue.unwrap_or_else(|| SharedString::from(time))),
                     ),
             )
@@ -353,7 +355,7 @@ pub(crate) fn status_item(
                     busy,
                     cx,
                 )
-                .disabled(busy)
+                .disabled(disabled || busy)
                 .on_click(move |_, _, cx| {
                     click_store.update(cx, |store, cx| {
                         store.call_with(

@@ -1,162 +1,485 @@
-//! BitTorrent：常规（开关 + 新任务默认）、连接（监听 / 传输 / 来源 / 上限 / I2P）、
-//! Tracker（列表 + 订阅 + 汇报策略）、做种。
+//! BitTorrent：主页面（总开关、下载、做种、连接与防吸血入口）与子页停止条件、端口与传输、
+//! Tracker 与节点、I2P；防吸血的三个子页见 [`super::bt_guard`]。
+
+use std::collections::HashSet;
+use std::rc::Rc;
 
 use fluxdown_protocol::BtPortStatusDto;
 use fluxdown_ui_components::{FluxIcon, tooltip_view};
-use std::rc::Rc;
-
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    App, InteractiveElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
-use gpui_component::h_flex;
+use gpui_component::{h_flex, v_flex};
 
 use super::{
     SectionContext, bt_guard,
     subscription::{self, ListFormat},
 };
+use crate::store::SettingsStore;
 use crate::ui::{
-    Control, Getter, NUMBER_WIDTH, Setter, SettingsPage, SettingsSection, SettingsTab,
-    UNIT_DROPDOWN_WIDTH, dropdown_button, meta_text, render_number,
+    Control, Getter, NavGroup, NumberText, Setter, SettingsPage, SettingsRow, SettingsSection,
+    SettingsTab, UNIT_DROPDOWN_WIDTH, beside_unit, dropdown_button, meta_text, render_number_text,
 };
 
+const STOP_TAB: &str = "stop";
+/// 「端口与传输」子页；设置视图在它和主页面可见时轮询监听与映射状态
+/// （`SettingsView::sync_port_status_poll`）。
+pub(crate) const PORT_TAB: &str = "port";
+const PEERS_TAB: &str = "peers";
+const I2P_TAB: &str = "i2p";
+
 pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
-    let bt_enabled = ctx.store.read(cx).daemon_bool("bt_enabled");
-    let mut page = SettingsPage::new(
-        "bt",
-        ctx.t("settingsCatBt"),
-        ctx.t("settingsCatBtDesc"),
-        FluxIcon::Magnet,
+    let store = ctx.store.read(cx);
+    let main = SettingsTab::new("", SharedString::default())
+        .sections([
+            enable_section(ctx, store),
+            download_section(ctx),
+            seeding_section(ctx, store),
+            connection_section(ctx, store),
+            bt_guard::entry_section(ctx, store),
+        ])
+        .gated(store.daemon_bool("bt_enabled"));
+    let page = ctx
+        .page("bt", NavGroup::Network, "Bt", FluxIcon::Magnet)
+        .tab(main)
+        .tab(stop_tab(ctx))
+        .tab(port_tab(ctx, store))
+        .tab(peers_tab(ctx, store))
+        .tab(i2p_tab(ctx, store));
+    bt_guard::tabs(ctx, store)
+        .into_iter()
+        .fold(page, SettingsPage::tab)
+}
+
+/// 下拉 / 分段选项：`(wire 值, 文案键)`。
+pub(super) fn options(
+    ctx: &SectionContext,
+    pairs: &[(&'static str, &str)],
+) -> Vec<(SharedString, SharedString)> {
+    pairs
+        .iter()
+        .map(|(value, key)| (SharedString::from(*value), ctx.t(key)))
+        .collect()
+}
+
+// ───────────────────────── 主页面 ─────────────────────────
+
+fn enable_section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    let port = listen_port(store).to_string();
+    SettingsSection::new().row(
+        ctx.setting("BtEnabled", ctx.daemon_switch("bt_enabled"))
+            .description(ctx.t_with("setBtListeningOn", &[("port", &port)])),
     )
-    .tab(
-        SettingsTab::new("basic", ctx.t("settingsTabGeneral"))
-            .section(basic_section(ctx))
-            .section(new_tasks_section(ctx, bt_enabled)),
+}
+
+/// 实际监听端口；会话未运行或尚无快照时取配置的起始端口。
+fn listen_port(store: &SettingsStore) -> i64 {
+    match store.bt_port_status() {
+        Some(status) if status.running && status.listen_port != 0 => i64::from(status.listen_port),
+        _ => store.daemon_i64("bt_port_start"),
+    }
+}
+
+/// 新建任务的默认选片。热更新，不重建 BT 会话。
+fn download_section(ctx: &SectionContext) -> SettingsSection {
+    let piece_order = options(
+        ctx,
+        &[
+            ("rarest", "setOptPieceRarest"),
+            ("sequential", "setOptPieceSequential"),
+        ],
     );
-    if bt_enabled {
-        page = page
-            .tab(
-                SettingsTab::new("connection", ctx.t("settingsTabConnection"))
-                    .section(listen_section(ctx, cx))
-                    .section(transport_section(ctx, cx))
-                    .section(sources_section(ctx))
-                    .section(limits_section(ctx))
-                    .section(i2p_section(ctx, cx)),
-            )
-            .tab(
-                SettingsTab::new("tracker", ctx.t("settingsTabTracker"))
-                    .section(tracker_section(ctx, cx))
-                    .section(announce_section(ctx)),
-            )
-            .tab(
-                SettingsTab::new("seeding", ctx.t("settingsTabSeeding"))
-                    .section(seeding_section(ctx, cx)),
+    ctx.section("BtDownload").rows([
+        ctx.setting(
+            "BtPieceOrder",
+            ctx.daemon_dropdown("bt_piece_order", piece_order),
+        ),
+        ctx.setting(
+            "BtFirstLastPiecesFirstDefault",
+            ctx.daemon_switch("bt_first_last_pieces_first"),
+        ),
+        ctx.setting(
+            "BtSelectionAutoDefault",
+            ctx.daemon_switch("bt_selection_auto_default"),
+        ),
+    ])
+}
+
+fn seeding_section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    ctx.section("Seeding").row(
+        ctx.setting("BtSeedEnabled", ctx.daemon_switch("bt_seed_enabled"))
+            .kids(
+                store.daemon_bool("bt_seed_enabled"),
+                ctx.needs_on("BtSeedEnabled"),
+                [
+                    ctx.setting("BtAutoReseed", ctx.daemon_switch("bt_auto_reseed")),
+                    ctx.setting("BtSeedMaxActive", ctx.daemon_number("bt_seed_max_active")),
+                    ctx.subpage("bt", STOP_TAB, "BtStop", stop_summary(ctx, store)),
+                ],
+            ),
+    )
+}
+
+/// 停止条件摘要：只列出已启用（非 0）的条件，按组合方式连接。
+fn stop_summary(ctx: &SectionContext, store: &SettingsStore) -> SharedString {
+    let mut parts: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("bt_seed_ratio_limit", "setStopRatio"),
+        ("bt_seed_post_ratio_limit", "setStopPostRatio"),
+    ] {
+        let ratio = store.daemon_f64(key);
+        if ratio > 0.0 {
+            // `{:?}` 让整数倍率保留一位小数（`2.0`）。
+            parts.push(
+                ctx.t_with(label, &[("n", &format!("{ratio:?}"))])
+                    .to_string(),
             );
-        for tab in bt_guard::tabs(ctx, cx) {
-            page = page.tab(tab);
         }
     }
-    page
+    let minutes = store.daemon_i64("bt_seed_time_limit_minutes");
+    if minutes > 0 {
+        parts.push(duration_text(
+            ctx,
+            minutes,
+            &store.daemon_str("bt_seed_time_limit_unit"),
+        ));
+    }
+    let inactive = store.daemon_i64("bt_seed_inactive_time_limit_minutes");
+    if inactive > 0 {
+        let time = duration_text(
+            ctx,
+            inactive,
+            &store.daemon_str("bt_seed_inactive_time_limit_unit"),
+        );
+        parts.push(ctx.t_with("setStopInactive", &[("n", &time)]).to_string());
+    }
+    if parts.is_empty() {
+        return ctx.t("setStopNever");
+    }
+    let joiner = ctx.t(if store.daemon_str("bt_seed_limit_operator") == "and" {
+        "setStopAnd"
+    } else {
+        "setStopOr"
+    });
+    let joiner: &str = &joiner;
+    SharedString::from(parts.join(joiner))
 }
 
-fn basic_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("settingsTabGeneral"))
-        .row(ctx.item(
-            "btEnabled",
-            Some("btEnabledDesc"),
-            ctx.daemon_switch("bt_enabled"),
-        ))
+fn duration_text(ctx: &SectionContext, value: i64, unit: &str) -> String {
+    let unit = match unit {
+        "hours" => "timeUnitHours",
+        "days" => "timeUnitDays",
+        _ => "timeUnitMinutes",
+    };
+    format!("{value} {}", ctx.t(unit))
 }
 
-/// 监听端口与端口映射。本页除「连接上限」外的改动都会重建 BT 会话，提示挂在第一组。
-fn listen_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let store = ctx.store.read(cx);
-    let status = store.bt_port_status();
-    let listener = match status {
+fn connection_section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    ctx.section("Connection").rows([
+        ctx.subpage("bt", PORT_TAB, "BtPort", port_summary(ctx, store)),
+        ctx.subpage(
+            "bt",
+            PEERS_TAB,
+            "BtPeers",
+            ctx.t_count("setValueTrackers", tracker_count(store)),
+        ),
+        ctx.subpage(
+            "bt",
+            I2P_TAB,
+            "BtI2p",
+            ctx.on_off(store.daemon_bool("bt_i2p_enabled")),
+        ),
+    ])
+}
+
+/// 「端口与传输」入口：监听端口 + 端口映射结果。
+fn port_summary(ctx: &SectionContext, store: &SettingsStore) -> SharedString {
+    let port = listen_port(store);
+    let mapping = store
+        .bt_port_status()
+        .filter(|status| status.running && store.daemon_bool("bt_enable_upnp"))
+        .and_then(mapping_summary_key);
+    SharedString::from(match mapping {
+        Some(key) => format!("{port} · {}", ctx.t(key)),
+        None => port.to_string(),
+    })
+}
+
+/// 全部映射的汇总状态文案键：任一失败按失败，任一进行中按进行中，全部成功才算已映射。
+fn mapping_summary_key(status: &BtPortStatusDto) -> Option<&'static str> {
+    let any = |state: &str| status.mappings.iter().any(|m| m.state == state);
+    if any("failed") {
+        Some("btPortMappingFailed")
+    } else if any("pending") {
+        Some("btPortMappingPending")
+    } else if !status.mappings.is_empty() && status.mappings.iter().all(|m| m.state == "mapped") {
+        Some("setValueMapped")
+    } else {
+        None
+    }
+}
+
+/// 生效的 Tracker 数：手填列表与订阅缓存（订阅开启时）去重后的非注释行。
+fn tracker_count(store: &SettingsStore) -> usize {
+    let custom = store.daemon_str("bt_custom_trackers");
+    let subscribed = if store.daemon_bool("bt_tracker_sub_enabled") {
+        store.daemon_str("bt_tracker_sub_cache")
+    } else {
+        String::new()
+    };
+    ListFormat::Lines
+        .entries(&custom)
+        .chain(ListFormat::Lines.entries(&subscribed))
+        .filter(|entry| !entry.starts_with('#'))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+// ───────────────────────── 停止条件 ─────────────────────────
+
+fn stop_tab(ctx: &SectionContext) -> SettingsTab {
+    let get = ctx.store();
+    let set = ctx.store();
+    let operator = Control::segmented(
+        options(ctx, &[("or", "setOptMatchAny"), ("and", "setOptMatchAll")]),
+        move |cx: &App| SharedString::from(get.read(cx).daemon_str("bt_seed_limit_operator")),
+        move |value: SharedString, cx: &mut App| {
+            set.update(cx, |store, cx| {
+                store.set_daemon("bt_seed_limit_operator", value.to_string(), cx);
+            });
+        },
+    );
+    let ratio = |name: &str, key: &'static str| {
+        ctx.setting(
+            name,
+            ctx.daemon_number_with(key, 0.1)
+                .unit(ctx.t("btSeedRatioUnit"))
+                .zero(ctx.t("setValueUnlimited")),
+        )
+    };
+    let then_action = options(
+        ctx,
+        &[
+            ("stop", "setOptKeepTask"),
+            ("delete", "btSeedDeleteTask"),
+            ("delete_files", "btSeedDeleteTaskAndFiles"),
+        ],
+    );
+    ctx.subtab(STOP_TAB, "BtStop").sections([
+        SettingsSection::new().rows([
+            ctx.setting(
+                "BtSeedConditionsOperator",
+                ctx.synced("bt_seed_limit_operator", operator),
+            ),
+            ratio("BtSeedRatioLimit", "bt_seed_ratio_limit"),
+            ratio("BtSeedPostRatioLimit", "bt_seed_post_ratio_limit"),
+            ctx.setting(
+                "BtSeedTimeLimit",
+                duration_control(ctx, "bt_seed_time_limit_minutes", "bt_seed_time_limit_unit"),
+            ),
+            ctx.setting(
+                "BtSeedInactiveTimeLimit",
+                duration_control(
+                    ctx,
+                    "bt_seed_inactive_time_limit_minutes",
+                    "bt_seed_inactive_time_limit_unit",
+                ),
+            ),
+        ]),
+        SettingsSection::new().row(ctx.setting(
+            "BtSeedThenAction",
+            ctx.daemon_dropdown("bt_seed_then_action", then_action),
+        )),
+    ])
+}
+
+/// 时长限制：数字 + 单位下拉并排（0 = 不限）。数字按所选单位解读，两者合占分组控件宽度。
+fn duration_control(
+    ctx: &SectionContext,
+    value_key: &'static str,
+    unit_key: &'static str,
+) -> Control {
+    let zero = ctx.t("setValueUnlimited");
+    let store = ctx.store();
+    let units = options(
+        ctx,
+        &[
+            ("minutes", "timeUnitMinutes"),
+            ("hours", "timeUnitHours"),
+            ("days", "timeUnitDays"),
+        ],
+    );
+    Control::field(
+        move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
+            let gap = active_theme(cx).tokens().spacing.xs;
+            let get_store = store.clone();
+            let set_store = store.clone();
+            let get: Getter<f64> =
+                Rc::new(move |cx: &App| get_store.read(cx).daemon_i64(value_key) as f64);
+            let set: Setter<f64> = Rc::new(move |value: f64, cx: &mut App| {
+                set_store.update(cx, |store, cx| {
+                    store.set_daemon_i64(value_key, value.round() as i64, cx);
+                });
+            });
+            let number_width = beside_unit(width, cx);
+            let number = render_number_text(
+                0.0,
+                f64::from(i32::MAX),
+                1.0,
+                &get,
+                &set,
+                disabled,
+                &SharedString::from(format!("{row_key}-{value_key}")),
+                number_width,
+                NumberText {
+                    unit: None,
+                    zero: Some(zero.clone()),
+                },
+                window,
+                cx,
+            );
+            let unit_store = store.clone();
+            let dropdown = dropdown_button(
+                format!("{row_key}-unit"),
+                &units,
+                SharedString::from(store.read(cx).daemon_str(unit_key)),
+                disabled,
+                None,
+                Rc::new(move |value: SharedString, cx: &mut App| {
+                    unit_store.update(cx, |store, cx| {
+                        store.set_daemon(unit_key, value.to_string(), cx);
+                    });
+                }),
+                cx,
+            );
+            h_flex().gap(gap).items_center().child(number).child(
+                div()
+                    .w(active_theme(cx).text_extent(UNIT_DROPDOWN_WIDTH))
+                    .child(dropdown),
+            )
+        },
+    )
+}
+
+// ───────────────────────── 端口与传输 ─────────────────────────
+
+fn port_tab(ctx: &SectionContext, store: &SettingsStore) -> SettingsTab {
+    let mse = options(
+        ctx,
+        &[
+            ("disabled", "setOptMseOff"),
+            ("enabled", "setOptMsePrefer"),
+            ("forced", "setOptMseRequire"),
+        ],
+    );
+    ctx.subtab(PORT_TAB, "BtPort").sections([
+        ctx.section("Port").rows([
+            ctx.setting("BtListenPortStart", ctx.daemon_number("bt_port_start")),
+            ctx.setting("BtListenPortEnd", ctx.daemon_number("bt_port_end")),
+            listener_row(ctx, store),
+            ctx.setting("BtEnableUpnp", ctx.daemon_switch("bt_enable_upnp"))
+                .kids(
+                    store.daemon_bool("bt_enable_upnp"),
+                    ctx.needs_on("BtEnableUpnp"),
+                    [mapping_row(ctx, store)],
+                ),
+        ]),
+        ctx.section("Transport").rows([
+            ctx.setting("BtMseMode", ctx.daemon_dropdown("bt_mse_mode", mse)),
+            ctx.setting("BtEnableUtp", ctx.daemon_switch("bt_enable_utp"))
+                .kids(
+                    store.daemon_bool("bt_enable_utp"),
+                    ctx.needs_on("BtEnableUtp"),
+                    [ctx.setting(
+                        "BtUtpCongestion",
+                        ctx.daemon_enum_dropdown("bt_utp_congestion", "btUtpCongestion"),
+                    )],
+                ),
+        ]),
+        ctx.section("Connections").rows([
+            ctx.setting("BtMaxConnections", ctx.daemon_number("bt_max_connections")),
+            ctx.setting(
+                "BtMaxConnectionsPerTorrent",
+                ctx.daemon_number("bt_max_connections_per_torrent"),
+            ),
+            ctx.setting("BtUploadSlots", ctx.daemon_number("bt_upload_slots")),
+        ]),
+    ])
+}
+
+fn listener_row(ctx: &SectionContext, store: &SettingsStore) -> SettingsRow {
+    let listener = match store.bt_port_status() {
         None => ctx.t("btListenerUnavailable"),
         Some(status) if !status.running => ctx.t("btListenerIdle"),
         Some(status) if status.listen_port == 0 => ctx.t("btListenerNoPort"),
-        Some(status) => SharedString::from(ctx.translator.text_with(
+        Some(status) => ctx.t_with(
             "btListenerActive",
             &[("port", &status.listen_port.to_string())],
-        )),
+        ),
     };
-    let section = SettingsSection::new()
-        .title(ctx.t("btSectionListen"))
-        .subtitle(ctx.t("btSettingsRestartHint"))
-        .row(ctx.item(
-            "btListenPortStart",
-            Some("btListenPortDesc"),
-            ctx.daemon_number("bt_port_start"),
-        ))
-        .row(ctx.item("btListenPortEnd", None, ctx.daemon_number("bt_port_end")))
-        .row(
-            ctx.item(
-                "btListenerStatus",
-                Some("btReachabilityUnverified"),
-                Control::custom(move |_, _, _, cx: &mut App| meta_text(cx).child(listener.clone())),
-            )
-            .vertical(),
-        )
-        .row(ctx.item(
-            "btEnableUpnp",
-            Some("btEnableUpnpDesc"),
-            ctx.daemon_switch("bt_enable_upnp"),
-        ));
-    if !store.daemon_bool("bt_enable_upnp") {
-        return section;
-    }
-    // 快照由设置视图在本页签可见时轮询（`SettingsView::sync_port_status_poll`）；视图观察 store，
-    // 新快照到达即重建本行。尚无快照（首轮在途 / 旧 daemon 无此方法）时行内留空。
-    let segments = status.map(port_mapping_segments).unwrap_or_default();
-    let chips: Vec<(SharedString, Option<SharedString>)> = segments
-        .iter()
-        .map(|segment| port_segment_text(ctx, segment))
-        .collect();
-    section.row(
-        ctx.item(
-            "btPortMappingStatus",
-            None,
-            Control::custom(move |_disabled, row_key, _window, cx: &mut App| {
-                let theme = active_theme(cx);
-                let gap_x = theme.tokens().spacing.md;
-                let gap_y = theme.tokens().spacing.xxs;
-                let max_w = theme.text_extent(PORT_SEGMENT_MAX_WIDTH);
-                h_flex()
-                    .flex_wrap()
-                    .min_w_0()
-                    .gap_x(gap_x)
-                    .gap_y(gap_y)
-                    .children(chips.iter().enumerate().map(|(index, (text, full))| {
-                        let label = meta_text(cx).truncate().child(text.clone());
-                        let chip = div()
-                            .id(SharedString::from(format!("{row_key}-segment-{index}")))
-                            .min_w_0()
-                            .max_w(max_w);
-                        match full {
-                            Some(full) => {
-                                let full = full.clone();
-                                chip.tooltip(move |window, cx| {
-                                    tooltip_view(full.clone(), window, cx)
-                                })
-                                .child(label)
-                            }
-                            None => chip.child(label),
-                        }
-                    }))
-                    .into_any_element()
-            }),
-        )
-        .vertical(),
+    ctx.setting(
+        "BtListenerStatus",
+        Control::custom(move |_, _, _, cx: &mut App| meta_text(cx).child(listener.clone())),
     )
+    .description(ctx.t("btReachabilityUnverified"))
 }
 
 /// 单段状态文字的最大宽度（100% 字号基准）；超出截断，失败原因悬停看全文。
 const PORT_SEGMENT_MAX_WIDTH: f32 = 320.;
 
-/// 端口映射状态行的一段（纯数据，文案在渲染时按语言查表）。
+/// 映射状态行：外网地址作说明，各端口的映射结果靠右逐段列出。
+fn mapping_row(ctx: &SectionContext, store: &SettingsStore) -> SettingsRow {
+    let mut external_ip = None;
+    let mut chips: Vec<(SharedString, Option<SharedString>)> = Vec::new();
+    // 尚无快照（首轮在途 / 旧 daemon 无此方法）时行内留空。
+    for segment in store
+        .bt_port_status()
+        .map(port_mapping_segments)
+        .unwrap_or_default()
+    {
+        let text = port_segment_text(ctx, &segment);
+        if matches!(segment, PortSegment::ExternalIp(_)) {
+            external_ip = Some(text.0);
+        } else {
+            chips.push(text);
+        }
+    }
+    let row = ctx.setting(
+        "BtPortMappingStatus",
+        Control::custom(move |_, row_key, _, cx: &mut App| {
+            let theme = active_theme(cx);
+            let gap = theme.tokens().spacing.xxs;
+            let max_w = theme.text_extent(PORT_SEGMENT_MAX_WIDTH);
+            v_flex()
+                .min_w_0()
+                .items_end()
+                .gap(gap)
+                .children(chips.iter().enumerate().map(|(index, (text, full))| {
+                    let label = meta_text(cx).truncate().child(text.clone());
+                    let chip = div()
+                        .id(SharedString::from(format!("{row_key}-segment-{index}")))
+                        .min_w_0()
+                        .max_w(max_w);
+                    match full {
+                        Some(full) => {
+                            let full = full.clone();
+                            chip.tooltip(move |window, cx| tooltip_view(full.clone(), window, cx))
+                                .child(label)
+                        }
+                        None => chip.child(label),
+                    }
+                }))
+        }),
+    );
+    match external_ip {
+        Some(ip) => row.description(ip),
+        None => row,
+    }
+}
+
+/// 端口映射状态的一段（纯数据，文案在渲染时按语言查表）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PortSegment {
     /// BT 会话未运行：尚未请求映射。
@@ -179,7 +502,7 @@ enum PortSegmentState {
     Other(String),
 }
 
-/// `daemon.bt.portStatus` → 状态行各段：未运行一段「空闲」；否则每个映射一段，
+/// `daemon.bt.portStatus` → 状态各段：未运行一段「空闲」；否则每个映射一段，
 /// 任一映射带外网地址时末尾追加一段（取第一个非空地址）。
 fn port_mapping_segments(status: &BtPortStatusDto) -> Vec<PortSegment> {
     if !status.running {
@@ -237,13 +560,7 @@ fn port_segment_text(
 ) -> (SharedString, Option<SharedString>) {
     match segment {
         PortSegment::Idle => (ctx.t("btPortMappingIdle"), None),
-        PortSegment::ExternalIp(ip) => (
-            SharedString::from(
-                ctx.translator
-                    .text_with("btPortMappingExternalIp", &[("ip", ip)]),
-            ),
-            None,
-        ),
+        PortSegment::ExternalIp(ip) => (ctx.t_with("btPortMappingExternalIp", &[("ip", ip)]), None),
         PortSegment::Mapping { port, state } => {
             let (status, full) = match state {
                 PortSegmentState::Mapped(method) => (
@@ -272,322 +589,64 @@ fn port_segment_text(
     }
 }
 
-/// 传输：uTP 及其拥塞控制、协议加密、上传槽。拥塞控制只在 uTP 开启时有意义。
-fn transport_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let utp_enabled = ctx.store.read(cx).daemon_bool("bt_enable_utp");
-    let mut section = SettingsSection::new()
-        .title(ctx.t("btSectionTransport"))
-        .row(ctx.item(
-            "btEnableUtp",
-            Some("btEnableUtpDesc"),
-            ctx.daemon_switch("bt_enable_utp"),
-        ));
-    if utp_enabled {
-        section = section.row(ctx.item(
-            "btUtpCongestion",
-            Some("btUtpCongestionDesc"),
-            ctx.daemon_enum_dropdown("bt_utp_congestion", "btUtpCongestion"),
-        ));
-    }
-    section
-        .row(ctx.item(
-            "btMseMode",
-            Some("btMseModeDesc"),
-            ctx.daemon_enum_dropdown("bt_mse_mode", "btMseMode"),
-        ))
-        .row(ctx.item(
-            "btUploadSlots",
-            Some("btUploadSlotsDesc"),
-            ctx.daemon_number("bt_upload_slots"),
-        ))
-}
+// ───────────────────────── Tracker 与节点 · I2P ─────────────────────────
 
-/// 节点与数据从哪里来：DHT、局域网发现、种子自带的 HTTP 源。
-fn sources_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btSectionSources"))
-        .row(ctx.item(
-            "btEnableDht",
-            Some("btEnableDhtDesc"),
-            ctx.daemon_switch("bt_enable_dht"),
-        ))
-        .row(ctx.item(
-            "btEnableLsd",
-            Some("btEnableLsdDesc"),
-            ctx.daemon_switch("bt_enable_lsd"),
-        ))
-        .row(ctx.item(
-            "btEnableWebseed",
-            Some("btEnableWebseedDesc"),
-            ctx.daemon_switch("bt_enable_webseed"),
-        ))
-}
-
-/// 连接数上限：热生效，不重建 BT 会话。
-fn limits_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btSectionLimits"))
-        .row(ctx.item(
-            "btMaxConnections",
-            Some("btMaxConnectionsDesc"),
-            ctx.daemon_number("bt_max_connections"),
-        ))
-        .row(ctx.item(
-            "btMaxConnectionsPerTorrent",
-            Some("btMaxConnectionsPerTorrentDesc"),
-            ctx.daemon_number("bt_max_connections_per_torrent"),
-        ))
-}
-
-/// I2P：SAM 桥地址与混合模式只在启用后显示。
-fn i2p_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let enabled = ctx.store.read(cx).daemon_bool("bt_i2p_enabled");
-    let section = SettingsSection::new()
-        .title(ctx.t("btSectionI2p"))
-        .row(ctx.item(
-            "btI2pEnabled",
-            Some("btI2pEnabledDesc"),
-            ctx.daemon_switch("bt_i2p_enabled"),
-        ));
-    if !enabled {
-        return section;
-    }
-    section
-        .row(ctx.item("btI2pSamHost", None, ctx.daemon_input("bt_i2p_sam_host")))
-        .row(ctx.item("btI2pSamPort", None, ctx.daemon_number("bt_i2p_sam_port")))
-        .row(ctx.item(
-            "btI2pMixed",
-            Some("btI2pMixedDesc"),
-            ctx.daemon_switch("bt_i2p_mixed"),
-        ))
-}
-
-/// tracker 汇报策略（BEP 12 的两个开关，对齐 qBittorrent 的同名高级设置）。
-fn announce_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btSectionAnnounce"))
-        .row(ctx.item(
-            "btAnnounceAllTiers",
-            Some("btAnnounceAllTiersDesc"),
-            ctx.daemon_switch("bt_announce_all_tiers"),
-        ))
-        .row(ctx.item(
-            "btAnnounceAllTrackers",
-            Some("btAnnounceAllTrackersDesc"),
-            ctx.daemon_switch("bt_announce_all_trackers"),
-        ))
-}
-
-/// 新建任务的默认选片。热更新，不重建 BT 会话，因此不带重启提示。
-/// BT 关闭时整组隐藏（与基础页其余行同一门槛）。
-fn new_tasks_section(ctx: &SectionContext, bt_enabled: bool) -> SettingsSection {
-    if !bt_enabled {
-        return SettingsSection::new();
-    }
-    SettingsSection::new()
-        .title(ctx.t("btNewTasksSection"))
-        .row(ctx.item(
-            "btPieceOrder",
-            Some("btPieceOrderDesc"),
-            ctx.daemon_enum_dropdown("bt_piece_order", "btPieceOrder"),
-        ))
-        .row(ctx.item(
-            "btFirstLastPiecesFirstDefault",
-            Some("btFirstLastPiecesFirstDefaultDesc"),
-            ctx.daemon_switch("bt_first_last_pieces_first"),
-        ))
-        .row(ctx.item(
-            "btSelectionAutoDefault",
-            Some("btSelectionAutoDefaultDesc"),
-            ctx.daemon_switch("bt_selection_auto_default"),
-        ))
-}
-
-fn tracker_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let sub_enabled = ctx.store.read(cx).daemon_bool("bt_tracker_sub_enabled");
-    SettingsSection::new()
-        .title(ctx.t("settingsTabTracker"))
-        .row(subscription::list_item(
-            ctx,
-            "btTrackerList",
-            "btTrackerListDesc",
-            "btTrackerPlaceholder",
-            "bt_custom_trackers",
-            ListFormat::Lines,
-        ))
-        .row(ctx.item(
-            "btTrackerSub",
-            Some("btTrackerSubDesc"),
-            ctx.daemon_switch("bt_tracker_sub_enabled"),
-        ))
-        .row(
+fn peers_tab(ctx: &SectionContext, store: &SettingsStore) -> SettingsTab {
+    ctx.subtab(PEERS_TAB, "BtPeers").sections([
+        ctx.section("Tracker").rows([
             subscription::list_item(
                 ctx,
-                "btTrackerSubUrls",
-                "btTrackerSubUrlsDesc",
-                "btTrackerSubPlaceholder",
-                "bt_tracker_sub_urls",
+                "BtTrackerList",
+                "btTrackerPlaceholder",
+                "bt_custom_trackers",
                 ListFormat::Lines,
-            )
-            .disabled(!sub_enabled),
-        )
-        .row(subscription::status_item(
-            ctx,
-            subscription::SubscriptionKind::BtTrackers,
-            cx,
-        ))
+            ),
+            ctx.setting("BtTrackerSub", ctx.daemon_switch("bt_tracker_sub_enabled"))
+                .kids(
+                    store.daemon_bool("bt_tracker_sub_enabled"),
+                    ctx.needs_on("BtTrackerSub"),
+                    [
+                        subscription::list_item(
+                            ctx,
+                            "BtTrackerSubUrls",
+                            "btTrackerSubPlaceholder",
+                            "bt_tracker_sub_urls",
+                            ListFormat::Lines,
+                        ),
+                        subscription::status_item(ctx, subscription::SubscriptionKind::BtTrackers),
+                    ],
+                ),
+            ctx.setting(
+                "BtAnnounceAllTiers",
+                ctx.daemon_switch("bt_announce_all_tiers"),
+            ),
+            ctx.setting(
+                "BtAnnounceAllTrackers",
+                ctx.daemon_switch("bt_announce_all_trackers"),
+            ),
+        ]),
+        ctx.section("FindPeers").rows([
+            ctx.setting("BtEnableDht", ctx.daemon_switch("bt_enable_dht")),
+            ctx.setting("BtEnableLsd", ctx.daemon_switch("bt_enable_lsd")),
+            ctx.setting("BtEnableWebseed", ctx.daemon_switch("bt_enable_webseed")),
+        ]),
+    ])
 }
 
-fn seeding_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let store = ctx.store.read(cx);
-    let seed_enabled = store.daemon_bool("bt_seed_enabled");
-    let mut group = SettingsSection::new()
-        .title(ctx.t("settingsTabSeeding"))
-        .row(ctx.item(
-            "btSeedEnabled",
-            Some("btSeedEnabledDesc"),
-            ctx.daemon_switch("bt_seed_enabled"),
-        ));
-    if !seed_enabled {
-        return group;
-    }
-    group = group
-        .row(ctx.item(
-            "btSeedMaxActive",
-            Some("btSeedMaxActiveDesc"),
-            ctx.daemon_number("bt_seed_max_active"),
-        ))
-        .row(ctx.item(
-            "btAutoReseed",
-            Some("btAutoReseedDesc"),
-            ctx.daemon_switch("bt_auto_reseed"),
-        ))
-        .row(
-            ctx.item(
-                "btSeedRatioLimit",
-                None,
-                ctx.daemon_number_with("bt_seed_ratio_limit", 0.1)
-                    .unit(ctx.t("btSeedRatioUnit")),
-            ),
-        )
-        .row(
-            ctx.item(
-                "btSeedPostRatioLimit",
-                None,
-                ctx.daemon_number_with("bt_seed_post_ratio_limit", 0.1)
-                    .unit(ctx.t("btSeedRatioUnit")),
-            ),
-        )
-        .row(ctx.item(
-            "btSeedTimeLimit",
-            None,
-            duration_control(ctx, "bt_seed_time_limit_minutes", "bt_seed_time_limit_unit"),
-        ))
-        .row(ctx.item(
-            "btSeedInactiveTimeLimit",
-            None,
-            duration_control(
-                ctx,
-                "bt_seed_inactive_time_limit_minutes",
-                "bt_seed_inactive_time_limit_unit",
-            ),
-        ))
-        .row(ctx.item(
-            "btSeedConditionsOperator",
-            None,
-            ctx.daemon_dropdown(
-                "bt_seed_limit_operator",
-                vec![
-                    (SharedString::from("or"), ctx.t("btSeedOperatorOr")),
-                    (SharedString::from("and"), ctx.t("btSeedOperatorAnd")),
-                ],
-            ),
-        ))
-        .row(ctx.item(
-            "btSeedThenAction",
-            None,
-            ctx.daemon_dropdown(
-                "bt_seed_then_action",
-                vec![
-                    (SharedString::from("stop"), ctx.t("btSeedStopSeeding")),
-                    (SharedString::from("delete"), ctx.t("btSeedDeleteTask")),
-                    (
-                        SharedString::from("delete_files"),
-                        ctx.t("btSeedDeleteTaskAndFiles"),
-                    ),
-                ],
-            ),
-        ));
-    group
-}
-
-fn time_units(ctx: &SectionContext) -> Vec<(SharedString, SharedString)> {
-    vec![
-        (SharedString::from("minutes"), ctx.t("timeUnitMinutes")),
-        (SharedString::from("hours"), ctx.t("timeUnitHours")),
-        (SharedString::from("days"), ctx.t("timeUnitDays")),
-    ]
-}
-
-/// 时长限制：数字 + 单位下拉并排（0 = 不限）。数字按所选单位解读，单位与数字同行，
-/// 用户一眼可见量纲。数字框取 Tab 统一字段宽度，单位下拉跟在右侧。
-fn duration_control(
-    ctx: &SectionContext,
-    value_key: &'static str,
-    unit_key: &'static str,
-) -> Control {
-    let store = ctx.store();
-    let options = time_units(ctx);
-    Control::field(
-        NUMBER_WIDTH,
-        move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
-            let gap = active_theme(cx).tokens().spacing.sm;
-            let get_store = store.clone();
-            let set_store = store.clone();
-            let get: Getter<f64> =
-                Rc::new(move |cx: &App| get_store.read(cx).daemon_i64(value_key) as f64);
-            let set: Setter<f64> = Rc::new(move |value: f64, cx: &mut App| {
-                set_store.update(cx, |store, cx| {
-                    store.set_daemon_i64(value_key, value.round() as i64, cx);
-                });
-            });
-            let number = render_number(
-                0.0,
-                f64::from(i32::MAX),
-                1.0,
-                &get,
-                &set,
-                disabled,
-                &SharedString::from(format!("{row_key}-{value_key}")),
-                width,
-                window,
-                cx,
-            );
-            let unit_store = store.clone();
-            let dropdown = dropdown_button(
-                format!("{row_key}-unit"),
-                &options,
-                SharedString::from(store.read(cx).daemon_str(unit_key)),
-                disabled,
-                None,
-                Rc::new(move |value: SharedString, cx: &mut App| {
-                    unit_store.update(cx, |store, cx| {
-                        store.set_daemon(unit_key, value.to_string(), cx);
-                    });
-                }),
-                cx,
-            );
-            h_flex()
-                .gap(gap)
-                .items_center()
-                .child(number)
-                .child(
-                    div()
-                        .w(active_theme(cx).text_extent(UNIT_DROPDOWN_WIDTH))
-                        .child(dropdown),
-                )
-                .into_any_element()
-        },
+fn i2p_tab(ctx: &SectionContext, store: &SettingsStore) -> SettingsTab {
+    ctx.subtab(I2P_TAB, "BtI2p").section(
+        SettingsSection::new().row(
+            ctx.setting("BtI2pEnabled", ctx.daemon_switch("bt_i2p_enabled"))
+                .kids(
+                    store.daemon_bool("bt_i2p_enabled"),
+                    ctx.needs_on("BtI2pEnabled"),
+                    [
+                        ctx.setting("BtI2pSamHost", ctx.daemon_input("bt_i2p_sam_host")),
+                        ctx.setting("BtI2pSamPort", ctx.daemon_number("bt_i2p_sam_port")),
+                        ctx.setting("BtI2pMixed", ctx.daemon_switch("bt_i2p_mixed")),
+                    ],
+                ),
+        ),
     )
 }
 

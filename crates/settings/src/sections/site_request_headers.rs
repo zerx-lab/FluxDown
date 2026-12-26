@@ -3,14 +3,15 @@
 use std::collections::BTreeMap;
 
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, DialogIntent, button, dialog_scroll_body, dialog_title,
-    field_error, form, form_field, tooltip_view,
+    ButtonVariant, ControlExt as _, DialogIntent, FluxIcon, button, dialog_scroll_body,
+    dialog_title, field_error, form, form_field, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{
     WindowExt as _, h_flex,
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::SectionContext;
 use crate::store::SettingsStore;
 use crate::ui::{
-    SettingsRow, SettingsSection, body_text, dialog_footer, row_button, row_danger_button,
+    SettingsRow, body_text, dialog_footer, empty_state, row_button, row_danger_button,
 };
 
 const KEY: &str = "site_request_headers";
@@ -108,69 +109,80 @@ fn patch(
     });
 }
 
-pub(super) fn group(ctx: &SectionContext, cx: &App) -> Option<SettingsSection> {
-    ctx.store.read(cx).daemon_value(KEY)?;
+/// 规则条数；`None` = 后台服务版本过旧，没有这项设置。
+pub(super) fn rule_count(ctx: &SectionContext, cx: &App) -> Option<usize> {
+    ctx.store
+        .read(cx)
+        .daemon_value(KEY)
+        .map(|raw| parse_list(raw).map_or(0, |rules| rules.len()))
+}
+
+/// 页标题右侧的「添加规则」。
+pub(super) fn add_action(ctx: &SectionContext) -> impl Fn(&mut App) -> AnyElement + 'static {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let add = ctx.t("siteRequestHeadersAdd");
+    let add = ctx.t("proxyRulesAdd");
+    move |cx: &mut App| {
+        let state = store.read(cx);
+        let ready = state.daemon_connected()
+            && state
+                .daemon_value(KEY)
+                .is_some_and(|raw| parse_list(raw).is_ok());
+        let add_store = store.clone();
+        let add_translator = translator.clone();
+        button("site-headers-add", add.clone(), ButtonVariant::Primary, cx)
+            .disabled(!ready)
+            .on_click(move |_, window, cx| {
+                Editor::open(add_store.clone(), add_translator.clone(), None, window, cx);
+            })
+            .into_any_element()
+    }
+}
+
+pub(super) fn row(ctx: &SectionContext) -> SettingsRow {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
     let invalid = ctx.t("siteRequestHeadersInvalid");
-    Some(
-        SettingsSection::new()
-            .title(ctx.t("siteRequestHeadersTitle"))
-            .subtitle(ctx.t("siteRequestHeadersDesc"))
-            .row(
-                SettingsRow::custom(move |disabled, _, _, cx| {
-                    let tokens = active_theme(cx).tokens();
-                    let state = store.read(cx);
-                    let Some(raw) = state.daemon_value(KEY) else {
-                        return div().into_any_element();
-                    };
-                    let list = parse_list(raw);
-                    let disabled = disabled || !state.daemon_connected() || list.is_err();
-                    let mut column = v_flex().w_full().gap(tokens.spacing.xxs);
-                    match list {
-                        Ok(list) => {
-                            for (index, rule) in list.into_iter().enumerate() {
-                                column = column.child(rule_row(
-                                    index,
-                                    rule,
-                                    &store,
-                                    &translator,
-                                    disabled,
-                                    cx,
-                                ));
-                            }
-                        }
-                        Err(_) => column = column.child(field_error(invalid.clone(), cx)),
-                    }
-                    let add_store = store.clone();
-                    let add_translator = translator.clone();
-                    column
-                        .child(
-                            h_flex().w_full().pt(tokens.spacing.sm).justify_end().child(
-                                button("site-headers-add", add.clone(), ButtonVariant::Primary, cx)
-                                    .disabled(disabled)
-                                    .on_click(move |_, window, cx| {
-                                        Editor::open(
-                                            add_store.clone(),
-                                            add_translator.clone(),
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            ),
-                        )
-                        .into_any_element()
-                })
-                .keywords([
-                    ctx.t("siteRequestHeadersTitle"),
-                    ctx.t("siteRequestHeadersDesc"),
-                    ctx.t("siteRequestHeadersOrigin"),
-                    ctx.t("siteRequestHeadersReferer"),
-                    ctx.t("siteRequestHeadersExtra"),
-                ]),
-            ),
+    let empty_title = ctx.t("setRulesEmpty");
+    let empty_desc = ctx.t("setSiteHeadersEmptyDesc");
+    ctx.describe(
+        "SiteRequestHeadersTitle",
+        SettingsRow::custom(move |disabled, _, _, cx| {
+            let state = store.read(cx);
+            let Some(raw) = state.daemon_value(KEY) else {
+                return div().into_any_element();
+            };
+            let list = parse_list(raw);
+            let disabled = disabled || !state.daemon_connected() || list.is_err();
+            let column = v_flex().w_full();
+            let list = match list {
+                Ok(list) => list,
+                Err(_) => {
+                    return column
+                        .child(field_error(invalid.clone(), cx))
+                        .into_any_element();
+                }
+            };
+            if list.is_empty() {
+                return empty_state(FluxIcon::Code, empty_title.clone(), empty_desc.clone(), cx)
+                    .into_any_element();
+            }
+            let hairline = active_theme(cx).extended().colors.hairline;
+            let count = list.len();
+            column
+                .children(list.into_iter().enumerate().map(|(index, rule)| {
+                    rule_row(index, rule, &store, &translator, disabled, cx)
+                        .when(index + 1 < count, |row| {
+                            row.border_b_1().border_color(hairline)
+                        })
+                }))
+                .into_any_element()
+        })
+        .keywords([
+            ctx.t("siteRequestHeadersOrigin"),
+            ctx.t("siteRequestHeadersReferer"),
+            ctx.t("siteRequestHeadersExtra"),
+        ]),
     )
 }
 
@@ -195,8 +207,9 @@ fn rule_row(
     let delete_translator = translator.clone();
     h_flex()
         .w_full()
+        .items_center()
         .gap(tokens.spacing.sm)
-        .py(tokens.spacing.xxs)
+        .py(tokens.spacing.xs)
         .child(
             body_text(cx)
                 .id(("site-headers-origin", index))

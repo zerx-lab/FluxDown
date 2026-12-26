@@ -6,7 +6,9 @@ use std::sync::Arc;
 use fluxdown_ui_account::{AccountView, ReferralView};
 use fluxdown_ui_extensions::{ExtensionsEvent, ExtensionsView};
 use fluxdown_ui_i18n::keys;
-use fluxdown_ui_settings::{SettingsContentSlots, SettingsTarget, SettingsView, VisibleSlot};
+use fluxdown_ui_settings::{
+    CrumbSlot, SettingsContentSlots, SettingsTarget, SettingsView, VisibleSlot,
+};
 use fluxdown_ui_shell::{AuxiliaryWindowView, auxiliary_window_options};
 use gpui::{App, AppContext as _, px, size};
 use gpui_component::Root;
@@ -50,7 +52,10 @@ pub fn open(cx: &mut App) {
                 settings_store,
                 SettingsContentSlots {
                     account: Some(account.clone().into()),
-                    extensions: Some(extensions.clone().into()),
+                    extensions: Some(CrumbSlot {
+                        view: extensions.clone().into(),
+                        crumb: extensions.read(cx).crumb(),
+                    }),
                     referral: Some(VisibleSlot {
                         view: referral.clone().into(),
                         visible: referral_visibility,

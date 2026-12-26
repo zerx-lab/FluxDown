@@ -1,23 +1,23 @@
-//! 关于：版本、软件更新、日志导出、浏览器扩展一键安装与捐赠链接。
+//! 关于：版本与应用内更新、更新渠道、自动检查，以及官网 / 捐赠 / 推荐软件 / 开源许可入口。
 
-use fluxdown_protocol::browser_extension::{BrowserExtensionEntryDto, BrowserKind};
-use fluxdown_protocol::{ReleaseNoteDto, UpdateInstallKind, UpdatePhase, method};
+use fluxdown_protocol::{ReleaseNoteDto, UpdateInstallKind, UpdatePhase};
 use fluxdown_ui_components::{
-    ButtonVariant, FluxIcon, button, icon_button, loading_button, tooltip_view,
+    ButtonVariant, FluxIcon, Reveal, button, dialog_title, level_transition, loading_button,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, FontWeight, Image, ImageFormat, IntoElement as _, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, div, img, prelude::FluentBuilder as _, px, relative,
+    App, Entity, FontWeight, Image, ImageFormat, ParentElement, SharedString, Styled, Window, div,
+    img, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::text::TextView;
-use gpui_component::{Icon, h_flex, v_flex};
-use serde_json::json;
+use gpui_component::{WindowExt as _, h_flex, v_flex};
 use std::sync::{Arc, LazyLock};
 
 use super::SectionContext;
-use crate::store::{BROWSER_EXTENSION_INSTALL, BROWSER_EXTENSION_LOAD};
-use crate::ui::{Control, SettingsPage, SettingsRow, SettingsSection, body_text, meta_text};
+use crate::store::SettingsStore;
+use crate::ui::{
+    Control, NavGroup, SettingsPage, SettingsRow, SettingsSection, body_text, meta_text,
+};
 use crate::update_view;
 
 pub(crate) const APP_VERSION: &str = fluxdown_protocol::APP_VERSION;
@@ -25,11 +25,21 @@ const WEBSITE: &str = "https://fluxdown.com";
 const DONATE: &str = "https://fluxdown.com/sponsor";
 const DB_IP: &str = "https://db-ip.com";
 const FLAG_ICONS: &str = "https://github.com/lipis/flag-icons";
-/// 设备本地偏好：为真时关于页不显示「推荐软件」区块（用户点了关闭）。
+const AUTO_CHECK_PREF: &str = "general.auto_check_update";
+const CHANNEL_PREF: &str = "general.update_channel";
+/// 设备本地偏好：为真时不显示「推荐软件」入口（用户在对话框里点了不再显示）。
 const HIDE_RECOMMENDED_PREF: &str = "ui.hide_about_recommended";
 
-/// 关于页「推荐软件」的一项。`os` 取 `std::env::consts::OS` 的值（`windows` / `macos` / `linux`），
-/// 只在列出的平台显示；当前平台没有任何一项时整块不显示。
+/// 版本卡片上的应用图标，进程内只解码一次。
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../../../../assets/logo/fluxdown_logo.png").to_vec(),
+    ))
+});
+
+/// 「推荐软件」的一项。`os` 取 `std::env::consts::OS` 的值（`windows` / `macos` / `linux`），
+/// 只在列出的平台显示；当前平台没有任何一项时整个入口不显示。
 struct RecommendedApp {
     id: &'static str,
     name_key: &'static str,
@@ -70,134 +80,20 @@ fn recommended_for(os: &str) -> Vec<usize> {
 const RELEASE_NOTES_LINE_HEIGHT: f32 = 1.6;
 
 pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
-    let hidden = ctx
-        .store()
-        .read(cx)
-        .pref(HIDE_RECOMMENDED_PREF)
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let recommended = if hidden {
-        Vec::new()
-    } else {
-        recommended_for(std::env::consts::OS)
-    };
-    SettingsPage::new(
-        "about",
-        ctx.t("settingsCatAbout"),
-        ctx.t("settingsCatAboutDesc"),
-        FluxIcon::Info,
-    )
-    .sections(
-        [
-            Some(version_section(ctx)),
-            Some(update_section(ctx, cx)),
-            Some(logs_section(ctx, cx)),
-            Some(browser_extension_section(ctx, cx)),
-            Some(links_section(ctx)),
-            (!recommended.is_empty()).then(|| recommended_section(ctx, &recommended)),
-            Some(open_source_section(ctx)),
-        ]
-        .into_iter()
-        .flatten(),
-    )
+    ctx.page("about", NavGroup::System, "About", FluxIcon::Info)
+        .sections([
+            SettingsSection::new().row(version_row(ctx)),
+            updates_section(ctx, cx),
+            links_section(ctx, cx),
+        ])
 }
 
-fn version_section(ctx: &SectionContext) -> SettingsSection {
-    let version = SharedString::from(format!("v{APP_VERSION}"));
-    let protocol = SharedString::from(fluxdown_protocol::PROTOCOL_VERSION.to_string());
-    let store = ctx.store();
-    let translator = ctx.translator.clone();
-    let copy = ctx.t("copyDiagnosticInfo");
-    SettingsSection::new()
-        .title(SharedString::from("FluxDown"))
-        .row(ctx.item(
-            "currentVersion",
-            None,
-            Control::custom(move |_, _, _, cx: &mut App| {
-                let store = store.clone();
-                let translator = translator.clone();
-                h_flex()
-                    .gap(active_theme(cx).tokens().spacing.sm)
-                    .items_center()
-                    .child(body_text(cx).child(version.clone()))
-                    .child(
-                        button(
-                            "about-copy-diagnostics",
-                            copy.clone(),
-                            ButtonVariant::Secondary,
-                            cx,
-                        )
-                        .on_click(move |_, window, cx| {
-                            crate::version_button::copy_diagnostics(
-                                &store,
-                                &translator,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-            }),
-        ))
-        .row(ctx.item(
-            "protocolVersionLabel",
-            None,
-            Control::custom(move |_, _, _, cx: &mut App| body_text(cx).child(protocol.clone())),
-        ))
-}
-
-fn update_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
-    let channels = vec![
-        (SharedString::from("stable"), ctx.t("updateChannelStable")),
-        (
-            SharedString::from("frontier"),
-            ctx.t("updateChannelFrontier"),
-        ),
-    ];
-    let store = ctx.store.read(cx);
-    let silent_supported = matches!(
-        store.update_status().install_kind,
-        UpdateInstallKind::WindowsSetup
-            | UpdateInstallKind::WindowsPortable
-            | UpdateInstallKind::MacosApp
-            | UpdateInstallKind::LinuxAppImage
-            | UpdateInstallKind::LinuxPortable
-    );
-    let auto_check = store.pref_bool("general.auto_check_update", true);
-    let mut section = SettingsSection::new()
-        .title(ctx.t("softwareUpdate"))
-        .row(ctx.item(
-            "updateChannel",
-            Some("updateChannelDesc"),
-            ctx.pref_dropdown("general.update_channel", "stable", channels),
-        ))
-        .row(ctx.item(
-            "autoCheckUpdate",
-            Some("autoCheckUpdateBackgroundDesc"),
-            ctx.pref_switch("general.auto_check_update", true),
-        ));
-    if silent_supported {
-        section = section.row(
-            ctx.item(
-                "silentAutoUpdate",
-                Some("silentAutoUpdateDesc"),
-                ctx.pref_switch("general.silent_auto_update", false),
-            )
-            .disabled(!auto_check),
-        );
-    }
-    section.row(ctx.item(
-        "checkUpdate",
-        Some("checkUpdateDesc"),
-        check_update_control(ctx),
-    ))
-}
-
-fn check_update_control(ctx: &SectionContext) -> Control {
+/// 版本卡片：图标、版本与更新状态，右侧操作按钮；下方是手动升级说明与下载进度。
+fn version_row(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
     let open_update_prompt = ctx.open_update_prompt.clone();
-    Control::custom(move |disabled, _key, _window, cx: &mut App| {
-        let tokens = active_theme(cx).tokens();
+    let mut row = SettingsRow::custom(move |disabled, key, window: &mut Window, cx: &mut App| {
         let (status, busy_checking, installing, cancelling) = {
             let store = store.read(cx);
             (
@@ -207,18 +103,62 @@ fn check_update_control(ctx: &SectionContext) -> Control {
                 store.is_busy("updateCancel"),
             )
         };
-        // 后台自动检查也让按钮转圈；「检查中」状态行由按钮 loading 承担，不再单独显示。
+        // 后台自动检查也让按钮转圈；「检查中」状态文字由按钮 loading 承担，不再单独显示。
         let checking = busy_checking || status.phase == UpdatePhase::Checking;
-        let lines: Vec<SharedString> = [
-            update_view::status_line(&status).filter(|_| status.phase != UpdatePhase::Checking),
-            update_view::manual_line(&status),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|line| SharedString::from(line.text(&translator)))
-        .collect();
+        let version = match update_view::status_line(&status)
+            .filter(|_| status.phase != UpdatePhase::Checking)
+        {
+            Some(line) => format!("v{APP_VERSION} · {}", line.text(&translator)),
+            None => format!("v{APP_VERSION}"),
+        };
+        let manual = update_view::manual_line(&status)
+            .map(|line| SharedString::from(line.text(&translator)));
         let manual_url = update_view::manual_url(&status).map(str::to_owned);
-        let mut buttons = h_flex().gap(tokens.spacing.sm).items_center();
+        let downloading = status.phase == UpdatePhase::Downloading;
+        let manual_level = level_transition(
+            SharedString::from(format!("{key}-manual")),
+            if manual.is_some() { 1. } else { 0. },
+            window,
+            cx,
+        );
+        let bar_level = level_transition(
+            SharedString::from(format!("{key}-bar")),
+            if downloading { 1. } else { 0. },
+            window,
+            cx,
+        );
+        let filled = level_transition(
+            SharedString::from(format!("{key}-filled")),
+            f32::from(update_view::download_percent(&status)) / 100.,
+            window,
+            cx,
+        );
+        let theme = active_theme(cx);
+        let tokens = theme.tokens();
+
+        let copy_store = store.clone();
+        let copy_translator = translator.clone();
+        let mut buttons = h_flex()
+            .flex_wrap()
+            .justify_end()
+            .gap(tokens.spacing.sm)
+            .items_center()
+            .child(
+                button(
+                    "about-copy-diagnostics",
+                    SharedString::from(translator.text("copyDiagnosticInfo").to_owned()),
+                    ButtonVariant::Ghost,
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    crate::version_button::copy_diagnostics(
+                        &copy_store,
+                        &copy_translator,
+                        window,
+                        cx,
+                    );
+                }),
+            );
         // 更新日志在独立的更新窗口里滚动阅读，关于页只放入口，不在这里展开长列表。
         if let Some(open) = open_update_prompt
             .clone()
@@ -289,17 +229,324 @@ fn check_update_control(ctx: &SectionContext) -> Control {
             .disabled(disabled || checking)
             .on_click(move |_, _, cx| {
                 check_store.update(cx, |store, cx| {
-                    let channel = store.pref_str("general.update_channel", "stable");
+                    let channel = store.pref_str(CHANNEL_PREF, "stable");
                     store.check_update(Some(channel), cx);
                 });
             }),
         );
+
+        let bar = (bar_level > 0.).then(|| {
+            div()
+                .w_full()
+                .pt(tokens.spacing.sm)
+                .opacity(bar_level)
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(tokens.colors.muted)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(filled))
+                                .rounded(px(2.))
+                                .bg(tokens.colors.primary),
+                        ),
+                )
+        });
+        let manual = manual.filter(|_| manual_level > 0.).map(|line| {
+            meta_text(cx)
+                .pt(tokens.spacing.sm)
+                .opacity(manual_level)
+                .child(line)
+        });
         v_flex()
-            .gap(tokens.spacing.xs)
-            .items_end()
-            .children(lines.into_iter().map(|line| meta_text(cx).child(line)))
-            .child(buttons)
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(tokens.spacing.md)
+                    .child(img(LOGO.clone()).size(theme.text_extent(40.)).flex_none())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(theme.text_extent(160.))
+                            .gap(tokens.spacing.xxs)
+                            .child(
+                                body_text(cx)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("FluxDown"),
+                            )
+                            .child(meta_text(cx).child(SharedString::from(version))),
+                    )
+                    .child(buttons),
+            )
+            .child(Reveal::new(
+                SharedString::from(format!("{key}-manual-reveal")),
+                manual_level,
+                div().w_full().children(manual),
+            ))
+            .child(Reveal::new(
+                SharedString::from(format!("{key}-bar-reveal")),
+                bar_level,
+                div().w_full().children(bar),
+            ))
     })
+    .keywords([
+        ctx.t("checkUpdate"),
+        ctx.t("viewReleaseNotes"),
+        ctx.t("copyDiagnosticInfo"),
+    ]);
+    row.title = ctx.t("currentVersion");
+    row
+}
+
+fn updates_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+    let channels = vec![
+        (SharedString::from("stable"), ctx.t("updateChannelStable")),
+        (
+            SharedString::from("frontier"),
+            ctx.t("updateChannelFrontier"),
+        ),
+    ];
+    let get = ctx.store();
+    let set = ctx.store();
+    let channel = ctx.synced(
+        CHANNEL_PREF,
+        Control::segmented(
+            channels,
+            move |cx: &App| SharedString::from(get.read(cx).pref_str(CHANNEL_PREF, "stable")),
+            move |value: SharedString, cx: &mut App| {
+                set.update(cx, |store, cx| {
+                    store.set_pref_str(CHANNEL_PREF, value.to_string(), cx)
+                });
+            },
+        ),
+    );
+    let store = ctx.store.read(cx);
+    let silent_supported = matches!(
+        store.update_status().install_kind,
+        UpdateInstallKind::WindowsSetup
+            | UpdateInstallKind::WindowsPortable
+            | UpdateInstallKind::MacosApp
+            | UpdateInstallKind::LinuxAppImage
+            | UpdateInstallKind::LinuxPortable
+    );
+    let auto_check = store.pref_bool(AUTO_CHECK_PREF, true);
+    ctx.section("Updates")
+        .row(ctx.setting("UpdateChannel", channel))
+        .row(
+            ctx.setting("AutoCheckUpdate", ctx.pref_switch(AUTO_CHECK_PREF, true))
+                .kids(
+                    auto_check,
+                    ctx.needs_on("AutoCheckUpdate"),
+                    silent_supported.then(|| {
+                        ctx.setting(
+                            "SilentAutoUpdate",
+                            ctx.pref_switch("general.silent_auto_update", false),
+                        )
+                    }),
+                ),
+        )
+}
+
+fn links_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+    let open_url = |url: &'static str| {
+        Control::link(ctx.t("setOpen"), move |_, cx: &mut App| cx.open_url(url))
+    };
+    let protocol = SharedString::from(fluxdown_protocol::PROTOCOL_VERSION.to_string());
+    let hidden = ctx
+        .store
+        .read(cx)
+        .pref(HIDE_RECOMMENDED_PREF)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let recommended = if hidden {
+        Vec::new()
+    } else {
+        recommended_for(std::env::consts::OS)
+    };
+    let mut section = SettingsSection::new()
+        .row(ctx.setting("OfficialWebsite", open_url(WEBSITE)))
+        .row(ctx.setting("DonateTitle", open_url(DONATE)));
+    if !recommended.is_empty() {
+        section = section.row(recommended_row(ctx, recommended));
+    }
+    section.row(open_source_row(ctx)).row(ctx.setting(
+        "ProtocolVersionLabel",
+        Control::custom(move |_, _, _, cx: &mut App| meta_text(cx).child(protocol.clone())),
+    ))
+}
+
+/// 推荐软件对话框里一项的已翻译文案。
+#[derive(Clone)]
+struct RecommendedEntry {
+    id: &'static str,
+    url: &'static str,
+    logo: Arc<Image>,
+    name: SharedString,
+    desc: SharedString,
+}
+
+/// `apps` 为当前平台可见项的下标，调用方保证非空。
+fn recommended_row(ctx: &SectionContext, apps: Vec<usize>) -> SettingsRow {
+    let entries: Vec<RecommendedEntry> = apps
+        .into_iter()
+        .filter_map(|index| {
+            let app = RECOMMENDED_APPS.get(index)?;
+            Some(RecommendedEntry {
+                id: app.id,
+                url: app.url,
+                logo: RECOMMENDED_LOGOS.get(index)?.clone(),
+                name: ctx.t(app.name_key),
+                desc: ctx.t(app.desc_key),
+            })
+        })
+        .collect();
+    let names: Vec<SharedString> = entries.iter().map(|entry| entry.name.clone()).collect();
+    let store = ctx.store();
+    let title = ctx.t("setAboutRecommendedApps");
+    let visit = ctx.t("aboutRecommendVisit");
+    let hide = ctx.t("aboutRecommendHide");
+    ctx.setting(
+        "AboutRecommendedApps",
+        Control::link(ctx.t("setView"), move |window, cx| {
+            open_recommended(
+                store.clone(),
+                title.clone(),
+                entries.clone(),
+                visit.clone(),
+                hide.clone(),
+                window,
+                cx,
+            );
+        }),
+    )
+    .keywords(names)
+}
+
+fn open_recommended(
+    store: Entity<SettingsStore>,
+    title: SharedString,
+    entries: Vec<RecommendedEntry>,
+    visit: SharedString,
+    hide: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (store, entries, visit, hide) =
+            (store.clone(), entries.clone(), visit.clone(), hide.clone());
+        dialog
+            .title(dialog_title(title.clone(), cx))
+            .w(active_theme(cx).text_extent(440.))
+            .content(move |content, _, cx| {
+                let tokens = active_theme(cx).tokens().clone();
+                let store = store.clone();
+                let rows = entries.iter().map(|entry| {
+                    let url = entry.url;
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(tokens.spacing.md)
+                        .child(img(entry.logo.clone()).w(px(32.)).h(px(28.)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(body_text(cx).child(entry.name.clone()))
+                                .child(meta_text(cx).child(entry.desc.clone())),
+                        )
+                        .child(
+                            button(
+                                SharedString::from(format!("about-recommend-{}", entry.id)),
+                                visit.clone(),
+                                ButtonVariant::Secondary,
+                                cx,
+                            )
+                            .flex_shrink_0()
+                            .on_click(move |_, _, cx| cx.open_url(url)),
+                        )
+                });
+                let rows: Vec<_> = rows.collect();
+                content.child(
+                    v_flex()
+                        .w_full()
+                        .gap(tokens.spacing.md)
+                        .children(rows)
+                        .child(
+                            h_flex().w_full().justify_end().child(
+                                button(
+                                    "about-recommend-hide",
+                                    hide.clone(),
+                                    ButtonVariant::Ghost,
+                                    cx,
+                                )
+                                .on_click(move |_, window, cx| {
+                                    store.update(cx, |store, cx| {
+                                        store.set_pref_bool(HIDE_RECOMMENDED_PREF, true, cx)
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                            ),
+                        ),
+                )
+            })
+    });
+}
+
+/// 第三方数据 / 素材署名：对端国家来自 DB-IP lite（CC BY 4.0，要求署名并链接），旗帜为 flag-icons（MIT）。
+/// 两者都是专有名词署名行，按原文显示，不走翻译。
+const OPEN_SOURCE: &[(&str, &str, &str)] = &[
+    ("IP Geolocation by DB-IP", "db-ip.com", DB_IP),
+    ("flag-icons (MIT)", "GitHub", FLAG_ICONS),
+];
+
+fn open_source_row(ctx: &SectionContext) -> SettingsRow {
+    let title = ctx.t("setMobileOpenSource");
+    ctx.setting(
+        "MobileOpenSource",
+        Control::link(ctx.t("setView"), move |window, cx| {
+            open_open_source(title.clone(), window, cx);
+        }),
+    )
+    .keywords(OPEN_SOURCE.iter().map(|(name, _, _)| *name))
+}
+
+fn open_open_source(title: SharedString, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(dialog_title(title.clone(), cx))
+            .w(active_theme(cx).text_extent(440.))
+            .content(move |content, _, cx| {
+                let spacing = active_theme(cx).tokens().spacing;
+                let rows: Vec<_> = OPEN_SOURCE
+                    .iter()
+                    .map(|&(name, label, url)| {
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(spacing.md)
+                            .child(body_text(cx).min_w_0().child(name))
+                            .child(
+                                button(
+                                    SharedString::from(format!("about-link-{url}")),
+                                    label,
+                                    ButtonVariant::Secondary,
+                                    cx,
+                                )
+                                .flex_shrink_0()
+                                .on_click(move |_, _, cx| cx.open_url(url)),
+                            )
+                    })
+                    .collect();
+                content.child(v_flex().w_full().gap(spacing.sm).children(rows))
+            })
+    });
 }
 
 /// 更新说明列表（最多 10 个版本，按界面语言取对应段落）；由独立的更新窗口展示。
@@ -436,450 +683,11 @@ fn localized_release_body<'a>(body: &'a str, locale: &str) -> &'a str {
         .unwrap_or(body)
 }
 
-fn logs_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
-    const LOG_LEVEL_PREF: &str = "diagnostics.log_level";
-    let size = ctx
-        .daemon_number("log_max_size_mb")
-        .unit(fluxdown_ui_components::size_units::labels()[2]);
-    let mut section = SettingsSection::new()
-        .title(ctx.t("logExport"))
-        .subtitle(ctx.t("logExportDesc"));
-    if ctx.store.read(cx).pref(LOG_LEVEL_PREF).is_some() {
-        let options = [
-            ("auto", "diagnosticsLogLevelAuto"),
-            ("debug", "diagnosticsLogLevelDebug"),
-            ("info", "diagnosticsLogLevelInfo"),
-            ("warn", "diagnosticsLogLevelWarn"),
-            ("error", "diagnosticsLogLevelError"),
-        ]
-        .into_iter()
-        .map(|(value, label)| (SharedString::from(value), ctx.t(label)))
-        .collect();
-        section = section.row(ctx.item(
-            "diagnosticsLogLevel",
-            Some("diagnosticsLogLevelDesc"),
-            ctx.pref_dropdown(LOG_LEVEL_PREF, "auto", options),
-        ));
-    }
-    section
-        .row(ctx.item("logMaxSize", Some("logMaxSizeDesc"), size))
-        .row(ctx.item("logExportButton", None, export_control(ctx)))
-}
-
-fn export_control(ctx: &SectionContext) -> Control {
-    let store = ctx.store();
-    let export = ctx.t("logExportButton");
-    let open = ctx.t("doctorActionOpenLogDir");
-    Control::custom(move |disabled, _key, _window, cx: &mut App| {
-        let tokens = active_theme(cx).tokens();
-        let busy = store.read(cx).is_busy("logExport");
-        let opening = store.read(cx).is_busy_tagged("logExport", "openLogDir");
-        let exporting = store.read(cx).is_busy_tagged("logExport", "exportLogs");
-        let export_store = store.clone();
-        let open_store = store.clone();
-        h_flex()
-            .gap(tokens.spacing.sm)
-            .child(
-                loading_button(
-                    "about-open-log-dir",
-                    open.clone(),
-                    ButtonVariant::Secondary,
-                    opening,
-                    cx,
-                )
-                .disabled(disabled || opening)
-                .on_click(move |_, _, cx| {
-                    open_store.update(cx, |store, cx| {
-                        store.call_with(
-                            "logExport",
-                            method::AGENT_DIAGNOSTICS_LOG_PATHS,
-                            json!({}),
-                            cx,
-                            |store, result, cx| {
-                                if let Ok(value) = result
-                                    && let Some(dir) = value
-                                        .get("agentLogDir")
-                                        .and_then(serde_json::Value::as_str)
-                                        .filter(|dir| !dir.is_empty())
-                                {
-                                    store.call_simple(
-                                        "logExport",
-                                        method::AGENT_PLATFORM_OPEN_PATH,
-                                        json!({ "path": dir, "reveal": false }),
-                                        None,
-                                        cx,
-                                    );
-                                    store.tag_busy("logExport", "openLogDir");
-                                }
-                            },
-                        );
-                        store.tag_busy("logExport", "openLogDir");
-                    });
-                }),
-            )
-            .child(
-                loading_button(
-                    "about-export-logs",
-                    export.clone(),
-                    ButtonVariant::Primary,
-                    exporting,
-                    cx,
-                )
-                .disabled(disabled || busy)
-                .on_click(move |_, _, cx| {
-                    let store = export_store.clone();
-                    let receiver =
-                        cx.prompt_for_new_path(&std::env::temp_dir(), Some("fluxdown-logs.zip"));
-                    cx.spawn(async move |cx| {
-                        if let Ok(Ok(Some(path))) = receiver.await {
-                            let target = path.display().to_string();
-                            store.update(cx, |store, cx| {
-                                store.call_simple(
-                                    "logExport",
-                                    method::AGENT_DIAGNOSTICS_EXPORT_LOGS,
-                                    json!({ "targetPath": target }),
-                                    Some("logExportSuccessNotice"),
-                                    cx,
-                                );
-                                store.tag_busy("logExport", "exportLogs");
-                            });
-                        }
-                    })
-                    .detach();
-                }),
-            )
-    })
-}
-
-fn links_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new().row(link_item(
-        ctx,
-        "donateTitle",
-        &[("donateButton", DONATE), ("officialWebsite", WEBSITE)],
-    ))
-}
-
-/// 浏览器扩展：每个浏览器一行（安装状态 + 一键安装 + 前往商店）。进入时按需检测；每次打开设置
-/// 窗口重新放行一次（扩展可能已在浏览器里启用 / 移除），旧结果保留到新结果到达。断线只读时
-/// 不发，失败后本轮不再重发。
-fn browser_extension_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let store = ctx.store.read(cx);
-    if !store.is_read_only()
-        && !store.in_flight(BROWSER_EXTENSION_LOAD)
-        && !store.load_attempted(BROWSER_EXTENSION_LOAD)
-        && ctx
-            .store
-            .update(cx, |store, _| store.begin_load(BROWSER_EXTENSION_LOAD))
-    {
-        ctx.store
-            .update(cx, |store, cx| store.load_browser_extensions(cx));
-    }
-    let status = ctx.store.read(cx).browser_extensions().cloned();
-    let section = BrowserKind::ALL.into_iter().fold(
-        SettingsSection::new()
-            .title(ctx.t("extensionCardTitle"))
-            .subtitle(ctx.t("browserExtensionInstallDesc")),
-        |section, kind| {
-            let entry = status
-                .as_ref()
-                .and_then(|status| status.browsers.iter().find(|entry| entry.browser == kind));
-            section.row(browser_extension_row(ctx, kind, entry))
-        },
-    );
-    section.row(ctx.item(
-        "browserExtensionRefresh",
-        Some("browserExtensionRefreshDesc"),
-        browser_extension_refresh_control(ctx),
-    ))
-}
-
-/// 在浏览器里启用 / 移除扩展后无需重开设置：手动重新检测。
-fn browser_extension_refresh_control(ctx: &SectionContext) -> Control {
-    let store = ctx.store();
-    let label = ctx.t("browserExtensionRefreshButton");
-    Control::custom(move |disabled, _key, _window, cx: &mut App| {
-        let (checking, read_only) = {
-            let store = store.read(cx);
-            (store.is_busy(BROWSER_EXTENSION_LOAD), store.is_read_only())
-        };
-        let refresh_store = store.clone();
-        loading_button(
-            "about-ext-refresh",
-            label.clone(),
-            ButtonVariant::Secondary,
-            checking,
-            cx,
-        )
-        .disabled(disabled || checking || read_only)
-        .on_click(move |_, _, cx| {
-            refresh_store.update(cx, |store, cx| store.load_browser_extensions(cx));
-        })
-    })
-}
-
-/// 状态说明的 i18n 键与版本参数；状态未加载时为 `None`。
-fn browser_extension_state(
-    entry: Option<&BrowserExtensionEntryDto>,
-) -> Option<(&'static str, Option<&str>)> {
-    let entry = entry?;
-    Some(if !entry.browser_installed {
-        ("browserExtensionBrowserMissing", None)
-    } else if let Some(version) = entry.extension_version.as_deref() {
-        ("browserExtensionInstalledVersion", Some(version))
-    } else if entry.external_registered {
-        ("browserExtensionPendingEnable", None)
-    } else if entry.external_supported {
-        ("browserExtensionNotInstalled", None)
-    } else {
-        ("browserExtensionNotInstalledStoreOnly", None)
-    })
-}
-
-/// 安装按钮的形态：未安装「安装」；已登记但未检测到扩展（提示被忽略、浏览器未重启）可「重新安装」；
-/// 已安装只显示状态（扩展由商店自动更新；在浏览器里移除后回到前两种）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExtensionAction {
-    Install,
-    Pending,
-    Installed,
-}
-
-fn browser_extension_action(entry: Option<&BrowserExtensionEntryDto>) -> ExtensionAction {
-    match entry {
-        Some(entry) if entry.extension_version.is_some() => ExtensionAction::Installed,
-        Some(entry) if entry.external_registered => ExtensionAction::Pending,
-        _ => ExtensionAction::Install,
-    }
-}
-
-fn browser_extension_install_variant(
-    action: ExtensionAction,
-    browser_installed: bool,
-) -> ButtonVariant {
-    if action == ExtensionAction::Install && browser_installed {
-        ButtonVariant::Primary
-    } else {
-        ButtonVariant::Secondary
-    }
-}
-
-fn browser_extension_row(
-    ctx: &SectionContext,
-    kind: BrowserKind,
-    entry: Option<&BrowserExtensionEntryDto>,
-) -> SettingsRow {
-    let store = ctx.store();
-    let browser_installed = entry.is_some_and(|entry| entry.browser_installed);
-    let action = browser_extension_action(entry);
-    let install_label = ctx.t(match action {
-        ExtensionAction::Install => "browserExtensionInstall",
-        ExtensionAction::Pending => "browserExtensionReinstall",
-        ExtensionAction::Installed => "browserExtensionInstalledButton",
-    });
-    let store_label = ctx.t("browserExtensionOpenStore");
-    let mut row = SettingsRow::new(
-        SharedString::from(kind.label()),
-        Control::custom(move |disabled, _key, _window, cx: &mut App| {
-            let tokens = active_theme(cx).tokens();
-            let (installing, busy) = {
-                let store = store.read(cx);
-                (
-                    store.is_busy_tagged(BROWSER_EXTENSION_INSTALL, kind.as_str()),
-                    store.in_flight(BROWSER_EXTENSION_INSTALL),
-                )
-            };
-            let install_store = store.clone();
-            let store_url = kind.store_url();
-            h_flex()
-                .gap(tokens.spacing.sm)
-                .child(
-                    button(
-                        SharedString::from(format!("about-ext-store-{}", kind.as_str())),
-                        store_label.clone(),
-                        ButtonVariant::Secondary,
-                        cx,
-                    )
-                    .on_click(move |_, _, cx| cx.open_url(store_url)),
-                )
-                .child(
-                    loading_button(
-                        SharedString::from(format!("about-ext-install-{}", kind.as_str())),
-                        install_label.clone(),
-                        browser_extension_install_variant(action, browser_installed),
-                        installing,
-                        cx,
-                    )
-                    // 已安装时不重复安装（由商店自动更新；在浏览器里移除后会回到可安装）。
-                    .disabled(
-                        disabled
-                            || busy
-                            || !browser_installed
-                            || action == ExtensionAction::Installed,
-                    )
-                    .on_click(move |_, _, cx| {
-                        install_store
-                            .update(cx, |store, cx| store.install_browser_extension(kind, cx));
-                    }),
-                )
-        }),
-    )
-    .keywords(["extensionCardTitle".to_owned(), kind.label().to_owned()]);
-    if let Some((key, version)) = browser_extension_state(entry) {
-        let text = match version {
-            Some(version) => ctx.translator.text_with(key, &[("version", version)]),
-            None => ctx.translator.text(key).to_owned(),
-        };
-        row = row.description(text);
-    }
-    row
-}
-
-/// 推荐软件：每项图标 + 名称 + 简介 + 官网按钮；标题行的关闭按钮写设备本地偏好后整块不再显示。
-/// `apps` 为当前平台可见项的下标，调用方保证非空。
-fn recommended_section(ctx: &SectionContext, apps: &[usize]) -> SettingsSection {
-    let visit = ctx.t("aboutRecommendVisit");
-    let hide = ctx.t("aboutRecommendHide");
-    let store = ctx.store();
-    let section = SettingsSection::new()
-        .title(ctx.t("aboutRecommendedApps"))
-        .action(move |cx: &mut App| {
-            let store = store.clone();
-            let icon_size = active_theme(cx).extended().icon.md;
-            let tip = hide.clone();
-            icon_button(
-                "about-recommend-hide",
-                hide.clone(),
-                Icon::new(FluxIcon::X).size(icon_size),
-                ButtonVariant::Ghost,
-                cx,
-            )
-            .tooltip(move |window, cx| tooltip_view(tip.clone(), window, cx))
-            .on_click(move |_, _, cx| {
-                store.update(cx, |store, cx| {
-                    store.set_pref_bool(HIDE_RECOMMENDED_PREF, true, cx)
-                });
-            })
-            .into_any_element()
-        });
-    apps.iter().fold(section, |section, &index| {
-        let (Some(app), Some(logo)) = (RECOMMENDED_APPS.get(index), RECOMMENDED_LOGOS.get(index))
-        else {
-            return section;
-        };
-        section.row(recommended_row(ctx, app, logo.clone(), visit.clone()))
-    })
-}
-
-fn recommended_row(
-    ctx: &SectionContext,
-    app: &'static RecommendedApp,
-    logo: Arc<Image>,
-    visit: SharedString,
-) -> SettingsRow {
-    let name = ctx.t(app.name_key);
-    let desc = ctx.t(app.desc_key);
-    let url = app.url;
-    SettingsRow::custom(move |_, _, _, cx: &mut App| {
-        let tokens = active_theme(cx).tokens();
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(tokens.spacing.md)
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(tokens.spacing.md)
-                    .child(img(logo.clone()).w(px(32.)).h(px(28.)))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .child(body_text(cx).child(name.clone()))
-                            .child(meta_text(cx).child(desc.clone())),
-                    ),
-            )
-            .child(
-                button(
-                    SharedString::from(format!("about-recommend-{}", app.id)),
-                    visit.clone(),
-                    ButtonVariant::Secondary,
-                    cx,
-                )
-                .on_click(move |_, _, cx| cx.open_url(url)),
-            )
-            .into_any_element()
-    })
-    .keywords(["aboutRecommendedApps".to_owned(), app.name_key.to_owned()])
-}
-
-/// 第三方数据 / 素材署名：对端国家来自 DB-IP lite（CC BY 4.0，要求署名并链接），旗帜为 flag-icons（MIT）。
-/// 两者都是专有名词署名行，按原文显示，不走翻译（`link_item` 对非目录键回落为键名本身）。
-fn open_source_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("mobileOpenSource"))
-        .row(link_item(
-            ctx,
-            "IP Geolocation by DB-IP",
-            &[("db-ip.com", DB_IP)],
-        ))
-        .row(link_item(
-            ctx,
-            "flag-icons (MIT)",
-            &[("GitHub", FLAG_ICONS)],
-        ))
-}
-
-fn link_item(
-    ctx: &SectionContext,
-    title_key: &str,
-    links: &[(&'static str, &'static str)],
-) -> SettingsRow {
-    let links: Vec<(SharedString, &'static str)> = links
-        .iter()
-        .map(|(label, url)| {
-            let text = ctx.translator.text(label);
-            (SharedString::from(text.to_owned()), *url)
-        })
-        .collect();
-    let title = ctx.t(title_key);
-    SettingsRow::custom(move |_, _, _, cx: &mut App| {
-        let tokens = active_theme(cx).tokens();
-        h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(tokens.spacing.md)
-            .child(body_text(cx).child(title.clone()))
-            .child(
-                h_flex()
-                    .gap(tokens.spacing.sm)
-                    .children(links.iter().map(|(label, url)| {
-                        let url = *url;
-                        button(
-                            SharedString::from(format!("about-link-{url}")),
-                            label.clone(),
-                            ButtonVariant::Secondary,
-                            cx,
-                        )
-                        .on_click(move |_, _, cx| cx.open_url(url))
-                    })),
-            )
-            .into_any_element()
-    })
-    .keywords([title_key.to_owned()])
-}
-
 #[cfg(test)]
 mod tests {
-    use fluxdown_protocol::browser_extension::{BrowserExtensionEntryDto, BrowserKind};
-
-    use fluxdown_ui_components::ButtonVariant;
-
     use super::{
-        ExtensionAction, RECOMMENDED_APPS, browser_extension_action,
-        browser_extension_install_variant, browser_extension_state, localized_release_body,
-        recommended_for, release_date, strip_version_heading,
+        RECOMMENDED_APPS, localized_release_body, recommended_for, release_date,
+        strip_version_heading,
     };
 
     #[test]
@@ -891,96 +699,6 @@ mod tests {
         assert_eq!(windows, ["guohe-view"]);
         assert!(recommended_for("macos").is_empty());
         assert!(recommended_for("linux").is_empty());
-    }
-
-    #[test]
-    fn browser_extension_install_button_only_offers_install_when_nothing_is_added() {
-        let entry = |version: Option<&str>, registered: bool| BrowserExtensionEntryDto {
-            browser: BrowserKind::Edge,
-            browser_installed: true,
-            extension_version: version.map(str::to_owned),
-            external_registered: registered,
-            external_supported: true,
-        };
-        assert_eq!(browser_extension_action(None), ExtensionAction::Install);
-        assert_eq!(
-            browser_extension_action(Some(&entry(None, false))),
-            ExtensionAction::Install
-        );
-        assert_eq!(
-            browser_extension_action(Some(&entry(None, true))),
-            ExtensionAction::Pending
-        );
-        assert_eq!(
-            browser_extension_action(Some(&entry(Some("0.6.8"), true))),
-            ExtensionAction::Installed
-        );
-    }
-
-    #[test]
-    fn browser_extension_install_variant_uses_primary_only_when_installable() {
-        assert_eq!(
-            browser_extension_install_variant(ExtensionAction::Install, true),
-            ButtonVariant::Primary
-        );
-        assert_eq!(
-            browser_extension_install_variant(ExtensionAction::Install, false),
-            ButtonVariant::Secondary
-        );
-        assert_eq!(
-            browser_extension_install_variant(ExtensionAction::Pending, true),
-            ButtonVariant::Secondary
-        );
-        assert_eq!(
-            browser_extension_install_variant(ExtensionAction::Installed, true),
-            ButtonVariant::Secondary
-        );
-    }
-
-    #[test]
-    fn browser_extension_state_prefers_missing_then_installed_then_pending() {
-        let entry = |installed: bool, version: Option<&str>, registered: bool, supported: bool| {
-            BrowserExtensionEntryDto {
-                browser: BrowserKind::Chrome,
-                browser_installed: installed,
-                extension_version: version.map(str::to_owned),
-                external_registered: registered,
-                external_supported: supported,
-            }
-        };
-        assert_eq!(browser_extension_state(None), None);
-        let cases = [
-            (
-                entry(false, Some("0.6.8"), true, true),
-                "browserExtensionBrowserMissing",
-            ),
-            (
-                entry(true, Some("0.6.8"), true, true),
-                "browserExtensionInstalledVersion",
-            ),
-            (
-                entry(true, None, true, true),
-                "browserExtensionPendingEnable",
-            ),
-            (
-                entry(true, None, false, true),
-                "browserExtensionNotInstalled",
-            ),
-            (
-                entry(true, None, false, false),
-                "browserExtensionNotInstalledStoreOnly",
-            ),
-        ];
-        for (entry, key) in cases {
-            assert_eq!(
-                browser_extension_state(Some(&entry)).map(|(k, _)| k),
-                Some(key)
-            );
-        }
-        assert_eq!(
-            browser_extension_state(Some(&entry(true, Some("0.6.8"), false, true))),
-            Some(("browserExtensionInstalledVersion", Some("0.6.8")))
-        );
     }
 
     #[test]

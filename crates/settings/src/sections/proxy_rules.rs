@@ -1,18 +1,19 @@
-//! 站点代理规则：列表（拖动排序）、测试网址与作用范围说明。
+//! 按网站设置代理：规则列表（拖动排序）、作用范围说明与网址查询。
 
 use fluxdown_protocol::proxy_rules::{
     PROXY_RULES_KEY, ProxyRuleSpec, encode_proxy_rules, parse_proxy_rules, proxy_display_endpoint,
 };
 use fluxdown_protocol::{ProxyRouteResponse, ProxyRuleIssueDto, method};
 use fluxdown_ui_components::{
-    ButtonVariant, DialogIntent, FluxIcon, button, dialog_title, loading_button, tooltip_view,
+    ButtonVariant, DialogIntent, FluxIcon, Reveal, button, color_transition, dialog_title,
+    level_transition, loading_button, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
-    Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
     Disableable as _, Icon, WindowExt as _, h_flex,
@@ -26,7 +27,8 @@ use super::proxy::info_line;
 use super::{SectionContext, proxy_rule_dialog};
 use crate::store::{SettingsStore, rpc_error_text};
 use crate::ui::{
-    SettingsRow, SettingsSection, body_text, empty_state, meta_text, row_button, row_danger_button,
+    Control, SettingsRow, SettingsSection, body_text, empty_state, meta_text, row_button,
+    row_danger_button,
 };
 
 /// 「测试网址」结果在 `transient` 里的键。
@@ -156,7 +158,7 @@ pub(crate) fn issue_text(translator: &Translator, issue: &ProxyRuleIssueDto) -> 
 }
 
 /// 单条结果的展示内容：第一行（可无）与第二行。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RouteLines {
     /// `(文案, 是否强调色)`。
     pub title: Option<(String, bool)>,
@@ -270,13 +272,38 @@ fn render_route_lines(lines: &RouteLines, cx: &App) -> Div {
 
 // ───────────────────────── 分区 ─────────────────────────
 
-pub(crate) fn group(ctx: &SectionContext, _cx: &mut App) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("proxyRulesTitle"))
-        .subtitle(ctx.t("proxyRulesDesc"))
-        .row(list_item(ctx))
-        .row(route_test_item(ctx))
-        .row(scope_item(ctx))
+/// 「按网站设置」子页：规则列表（含作用范围）与网址查询。
+pub(crate) fn sections(ctx: &SectionContext) -> [SettingsSection; 2] {
+    [
+        SettingsSection::new()
+            .subtitle(ctx.t("setSubProxyRulesNote"))
+            .row(list_item(ctx))
+            .row(scope_item(ctx)),
+        SettingsSection::new().row(route_test_item(ctx)),
+    ]
+}
+
+/// 页标题右侧的「添加规则」。
+pub(crate) fn add_action(ctx: &SectionContext) -> impl Fn(&mut App) -> AnyElement + 'static {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
+    let add = ctx.t("proxyRulesAdd");
+    move |cx: &mut App| {
+        let add_store = store.clone();
+        let add_translator = translator.clone();
+        button("proxy-rule-add", add.clone(), ButtonVariant::Primary, cx)
+            .disabled(!store.read(cx).daemon_connected())
+            .on_click(move |_, window, cx| {
+                proxy_rule_dialog::open(
+                    add_store.clone(),
+                    add_translator.clone(),
+                    None,
+                    window,
+                    cx,
+                );
+            })
+            .into_any_element()
+    }
 }
 
 fn scope_item(ctx: &SectionContext) -> SettingsRow {
@@ -317,11 +344,10 @@ impl Render for DraggedProxyRule {
 fn list_item(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let empty_title = ctx.t("proxyRulesEmptyTitle");
+    let empty_title = ctx.t("setRulesEmpty");
     let empty_desc = ctx.t("proxyRulesEmptyDesc");
-    let add = ctx.t("proxyRulesAdd");
-    SettingsRow::custom(
-        move |disabled: bool, _key: &SharedString, _window: &mut Window, cx: &mut App| {
+    let mut row = SettingsRow::custom(
+        move |disabled: bool, _key: &SharedString, window: &mut Window, cx: &mut App| {
             let tokens = active_theme(cx).tokens().clone();
             let (list, connected, manual_missing) = {
                 let state = store.read(cx);
@@ -352,28 +378,11 @@ fn list_item(ctx: &SectionContext) -> SettingsRow {
                     &translator,
                     disabled,
                     manual_missing,
+                    window,
                     cx,
                 ));
             }
-            let add_store = store.clone();
-            let add_translator = translator.clone();
-            column
-                .child(
-                    h_flex().w_full().pt(tokens.spacing.sm).justify_end().child(
-                        button("proxy-rule-add", add.clone(), ButtonVariant::Primary, cx)
-                            .disabled(disabled)
-                            .on_click(move |_, window, cx| {
-                                proxy_rule_dialog::open(
-                                    add_store.clone(),
-                                    add_translator.clone(),
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    ),
-                )
-                .into_any_element()
+            column.into_any_element()
         },
     )
     .keywords([
@@ -384,7 +393,10 @@ fn list_item(ctx: &SectionContext) -> SettingsRow {
         ctx.t("proxyRuleActionSystem"),
         ctx.t("proxyRuleActionManual"),
         ctx.t("proxyRuleActionCustom"),
-    ])
+    ]);
+    // 自渲染不丢失设置搜索所需的标题。
+    row.title = ctx.t("setSubProxyRules");
+    row
 }
 
 /// 行内小标签：`fg` 为文字色，`border` 为描边色（透明则只有底色）。
@@ -404,6 +416,7 @@ fn tag(text: SharedString, fg: gpui::Hsla, border: Option<gpui::Hsla>, cx: &App)
         .child(text)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rule_row(
     index: usize,
     rule: &ProxyRuleSpec,
@@ -411,18 +424,37 @@ fn rule_row(
     translator: &Translator,
     disabled: bool,
     manual_missing: bool,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui::Stateful<Div> {
+    let id = rule.id.clone();
+    // 启停规则时名称与匹配文字淡变。
+    let (title_target, detail_target) = {
+        let theme = active_theme(cx);
+        if rule.enabled {
+            let colors = &theme.tokens().colors;
+            (colors.foreground, colors.muted_foreground)
+        } else {
+            let disabled = theme.extended().colors.text_tertiary;
+            (disabled, disabled)
+        }
+    };
+    let title_color = color_transition(
+        SharedString::from(format!("proxy-rule-title-{id}")),
+        title_target,
+        window,
+        cx,
+    );
+    let detail_color = color_transition(
+        SharedString::from(format!("proxy-rule-detail-{id}")),
+        detail_target,
+        window,
+        cx,
+    );
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     let extended = theme.extended();
-    let id = rule.id.clone();
     let name = SharedString::from(display_name(rule));
-    let text_color = if rule.enabled {
-        None
-    } else {
-        Some(extended.colors.text_tertiary)
-    };
     let match_label = SharedString::from(
         translator
             .text(if rule.match_kind == "regex" {
@@ -526,18 +558,13 @@ fn rule_row(
                 .flex_1()
                 .min_w_0()
                 .gap(tokens.spacing.xxs)
-                .child(
-                    body_text(cx)
-                        .truncate()
-                        .when_some(text_color, |title, color| title.text_color(color))
-                        .child(name),
-                )
+                .child(body_text(cx).truncate().text_color(title_color).child(name))
                 .child(
                     meta_text(cx)
                         .flex()
                         .items_center()
                         .gap(tokens.spacing.xs)
-                        .when_some(text_color, |line, color| line.text_color(color))
+                        .text_color(detail_color)
                         .child(tag(match_label, tokens.colors.muted_foreground, None, cx))
                         .child(
                             div()
@@ -647,7 +674,15 @@ pub(crate) fn confirm_delete(
 
 struct RouteSlot {
     input: Entity<InputState>,
+    /// 最近一次展示的结果；结果失效后收起动画期间仍按它绘制。
+    shown: Option<RouteOutcome>,
     _subscription: Subscription,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RouteOutcome {
+    Error(String),
+    Lines(RouteLines),
 }
 
 /// 结果与「当时的模式 + 规则原文」绑定；两者任一变化后旧结果自动隐藏。
@@ -691,15 +726,11 @@ fn run_route_check(
 fn route_test_item(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let title = ctx.t("proxyRouteTest");
-    let description = ctx.t("proxyRouteTestDesc");
     let placeholder = ctx.t("proxyRouteUrlPlaceholder");
-    let check = ctx.t("proxyRouteCheck");
+    let check = ctx.t("setActionTest");
     let checking = ctx.t("proxyRouteChecking");
-    let render_title = title.clone();
-    let render_description = description.clone();
-    let mut row = SettingsRow::custom(
-        move |disabled: bool, key: &SharedString, window: &mut Window, cx: &mut App| {
+    let control = Control::field(
+        move |disabled: bool, key: &SharedString, _, window: &mut Window, cx: &mut App| {
             let tokens = active_theme(cx).tokens().clone();
             let slot = window.use_keyed_state(
                 ElementId::from(SharedString::from(format!("{key}-url"))),
@@ -725,6 +756,7 @@ fn route_test_item(ctx: &SectionContext) -> SettingsRow {
                         );
                         RouteSlot {
                             input,
+                            shown: None,
                             _subscription,
                         }
                     }
@@ -744,9 +776,27 @@ fn route_test_item(ctx: &SectionContext) -> SettingsRow {
             };
             let disabled = disabled || !connected;
             let stamp = route_stamp(&mode, &rules_raw);
-            let result = stored
+            let outcome = stored
                 .as_ref()
-                .and_then(|value| render_result(value, &stamp, &translator, cx));
+                .and_then(|value| route_outcome(value, &stamp, &translator));
+            if outcome.is_some() && slot.read(cx).shown != outcome {
+                let outcome = outcome.clone();
+                slot.update(cx, |slot, _| slot.shown = outcome);
+            }
+            let progress = level_transition(
+                SharedString::from(format!("{key}-result")),
+                if outcome.is_some() { 1. } else { 0. },
+                window,
+                cx,
+            );
+            let result = (progress > 0.)
+                .then(|| slot.read(cx).shown.clone())
+                .flatten()
+                .map(|outcome| {
+                    render_outcome(&outcome, cx)
+                        .opacity(progress)
+                        .pt(tokens.spacing.sm)
+                });
             let click_store = store.clone();
             let click_translator = translator.clone();
             let click_input = input.clone();
@@ -776,47 +826,47 @@ fn route_test_item(ctx: &SectionContext) -> SettingsRow {
             v_flex()
                 .w_full()
                 .min_w_0()
-                .gap(tokens.spacing.sm)
-                .child(
-                    v_flex()
-                        .gap(tokens.spacing.xxs)
-                        .child(body_text(cx).child(render_title.clone()))
-                        .child(meta_text(cx).child(render_description.clone())),
-                )
                 .child(controls)
-                .children(result)
+                .child(Reveal::new(
+                    SharedString::from(format!("{key}-result-reveal")),
+                    progress,
+                    div().w_full().children(result),
+                ))
                 .into_any_element()
         },
     );
-    // 自渲染不丢失设置搜索所需的标题与说明。
-    row.title = title;
-    row.description(description)
+    ctx.setting("ProxyRouteTest", control).vertical()
 }
 
-/// 仅在 stamp 与当前一致时渲染结果。
-fn render_result(
+/// 仅在 stamp 与当前一致时给出结果。
+fn route_outcome(
     stored: &Value,
     current_stamp: &str,
     translator: &Translator,
-    cx: &App,
-) -> Option<Div> {
+) -> Option<RouteOutcome> {
     if stored.get("stamp").and_then(Value::as_str) != Some(current_stamp) {
         return None;
     }
     if let Some(error) = stored.get("error").and_then(Value::as_str) {
-        let color = active_theme(cx).extended().colors.warning;
-        return Some(
-            div().child(
-                meta_text(cx)
-                    .text_color(color)
-                    .child(SharedString::from(error.to_owned())),
-            ),
-        );
+        return Some(RouteOutcome::Error(error.to_owned()));
     }
     let response: ProxyRouteResponse =
         serde_json::from_value(stored.get("response")?.clone()).ok()?;
-    let lines = route_lines(translator, &response)?;
-    Some(render_route_lines(&lines, cx))
+    route_lines(translator, &response).map(RouteOutcome::Lines)
+}
+
+fn render_outcome(outcome: &RouteOutcome, cx: &App) -> Div {
+    match outcome {
+        RouteOutcome::Error(error) => {
+            let color = active_theme(cx).extended().colors.warning;
+            div().child(
+                meta_text(cx)
+                    .text_color(color)
+                    .child(SharedString::from(error.clone())),
+            )
+        }
+        RouteOutcome::Lines(lines) => render_route_lines(lines, cx),
+    }
 }
 
 #[cfg(test)]

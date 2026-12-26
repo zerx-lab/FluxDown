@@ -1,9 +1,9 @@
-//! API 服务：本机网关的功能开关、端口、访问令牌与 LAN 暴露。
+//! API 服务：本机网关的端口、访问令牌、局域网暴露与各接口开关；
+//! 油猴脚本接管行（[`takeover_row`]）显示在「添加下载」页。
 
 use fluxdown_protocol::GatewayPatchParams;
-use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, FluxIcon, button, icon_button, loading_icon_button,
+    ButtonVariant, ControlExt as _, FluxIcon, button, icon_button, loading_icon_button, toast,
     tooltip_view,
 };
 use fluxdown_ui_theme::active_theme;
@@ -17,49 +17,52 @@ use gpui_component::{
 };
 
 use super::SectionContext;
-use crate::ui::{Control, INPUT_WIDTH, NUMBER_WIDTH, SettingsPage, SettingsSection, body_text};
+use super::proxy::reveal_note;
+use crate::store::SettingsStore;
+use crate::ui::{
+    CONTROL_WIDTH, Control, NavGroup, SettingsPage, SettingsRow, SettingsSection,
+    WIDE_CONTROL_WIDTH, body_text,
+};
 
 mod userscript;
 
 pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
-    SettingsPage::new(
-        "api",
-        ctx.t("settingsCatApiService"),
-        ctx.t("settingsCatApiServiceDesc"),
-        FluxIcon::Code,
-    )
-    .sections([service_section(ctx, cx), features_section(ctx)])
+    ctx.page("api", NavGroup::System, "Api", FluxIcon::Code)
+        .sections([access_section(ctx, cx), interfaces_section(ctx)])
 }
 
-fn service_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
-    let gateway = ctx.store.read(cx).gateway().clone();
+/// 油猴脚本接管开关，从属脚本代码复制。
+pub(super) fn takeover_row(ctx: &SectionContext, cx: &mut App) -> SettingsRow {
+    let enabled = ctx.store.read(cx).gateway().takeover_enabled;
+    ctx.setting(
+        "ApiServiceTakeover",
+        gateway_switch(ctx, GatewayFlag::Takeover),
+    )
+    .kids(
+        enabled,
+        ctx.needs_on("ApiServiceTakeover"),
+        [ctx.setting("ApiServiceUserscript", userscript_control(ctx))
+            .help(ctx.t("apiServiceUserscriptDesc"))],
+    )
+}
+
+fn access_section(ctx: &SectionContext, cx: &App) -> SettingsSection {
+    let gateway = ctx.store.read(cx).gateway();
     let address = SharedString::from(format!("http://127.0.0.1:{}", gateway.port));
-    let address_for_copy = address.clone();
-    let copied = ctx.t("apiServiceCopied");
+    let port_editable = gateway.port_editable;
+    let lan_note = gateway
+        .lan_enabled
+        .then(|| ctx.t("apiServiceLanRestartHint"));
     let copy_label = ctx.t("apiServiceCopy");
 
-    SettingsSection::new()
-        .title(ctx.t("settingsCatApiService"))
+    ctx.section("Access")
+        .width(WIDE_CONTROL_WIDTH)
         .row(
-            ctx.item("apiServicePort", None, port_field(ctx))
-                .description(SharedString::from(format!(
-                    "{} {}",
-                    ctx.t("apiServicePortDesc"),
-                    if gateway.port_editable {
-                        ctx.t("apiServicePortRestartHint")
-                    } else {
-                        ctx.t("apiServicePortFixed")
-                    },
-                )))
-                .disabled(!gateway.port_editable),
-        )
-        .row(
-            ctx.item(
-                "apiServiceAddress",
-                None,
+            ctx.setting(
+                "ApiServiceAddress",
                 Control::custom(move |_, _, _, cx: &mut App| {
                     let tokens = active_theme(cx).tokens();
-                    let address = address_for_copy.clone();
+                    let address = address.clone();
                     h_flex()
                         .gap(tokens.spacing.sm)
                         .items_center()
@@ -79,62 +82,40 @@ fn service_section(ctx: &SectionContext, cx: &mut App) -> SettingsSection {
                         )
                 }),
             )
-            .keywords([copied.clone()]),
+            .keywords([ctx.t("apiServiceCopied")]),
         )
         .row(
-            // agent 只在启动时按此开关绑定监听地址，切换后要重启本机服务才生效。
-            ctx.item(
-                "apiServiceLanEnable",
-                None,
-                gateway_switch(ctx, GatewayFlag::Lan),
-            )
-            .description(SharedString::from(format!(
-                "{} {}",
-                ctx.t("apiServiceLanEnableDesc"),
-                ctx.t("apiServiceLanRestartHint"),
-            ))),
+            ctx.setting("ApiServicePort", port_field(ctx))
+                .description(ctx.t(if port_editable {
+                    "setApiServicePortDesc"
+                } else {
+                    "apiServicePortFixed"
+                }))
+                .help(ctx.t("apiServicePortDesc"))
+                .disabled(!port_editable),
         )
-        .row(ctx.item(
-            "apiServiceToken",
-            Some("apiServiceTokenDesc"),
-            token_field(ctx),
-        ))
+        .row(ctx.setting("ApiServiceToken", token_field(ctx)))
+        .row(
+            // agent 只在启动时按此开关绑定监听地址，切换后要重启本机服务才生效。
+            ctx.setting("ApiServiceLanEnable", gateway_switch(ctx, GatewayFlag::Lan))
+                .footer(move |_, key, window, cx| {
+                    reveal_note(
+                        SharedString::from(format!("{key}-restart")),
+                        lan_note.clone(),
+                        window,
+                        cx,
+                    )
+                }),
+        )
 }
 
-fn features_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("apiServiceFeaturesTitle"))
-        .subtitle(ctx.t("apiServiceFeaturesDesc"))
-        .row(ctx.item(
-            "apiServiceTakeover",
-            Some("apiServiceTakeoverDesc"),
-            gateway_switch(ctx, GatewayFlag::Takeover),
-        ))
-        .row(ctx.item(
-            "apiServiceUserscript",
-            Some("apiServiceUserscriptDesc"),
-            userscript_field(ctx),
-        ))
-        .row(ctx.item(
-            "apiServiceJsonrpc",
-            Some("apiServiceJsonrpcDesc"),
-            gateway_switch(ctx, GatewayFlag::Jsonrpc),
-        ))
-        .row(ctx.item(
-            "apiServiceApi",
-            Some("apiServiceApiDesc"),
-            gateway_switch(ctx, GatewayFlag::Api),
-        ))
-        .row(ctx.item(
-            "apiServiceMcp",
-            Some("apiServiceMcpDesc"),
-            gateway_switch(ctx, GatewayFlag::Mcp),
-        ))
-        .row(ctx.item(
-            "apiServiceCorsAllowAll",
-            Some("apiServiceCorsAllowAllDesc"),
-            gateway_switch(ctx, GatewayFlag::Cors),
-        ))
+fn interfaces_section(ctx: &SectionContext) -> SettingsSection {
+    let row = |name: &str, flag: GatewayFlag| ctx.setting(name, gateway_switch(ctx, flag));
+    ctx.section("Interfaces")
+        .row(row("ApiServiceJsonrpc", GatewayFlag::Jsonrpc))
+        .row(row("ApiServiceApi", GatewayFlag::Api))
+        .row(row("ApiServiceMcp", GatewayFlag::Mcp))
+        .row(row("ApiServiceCorsAllowAll", GatewayFlag::Cors))
 }
 
 struct PortSlot {
@@ -148,7 +129,6 @@ fn port_field(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     let invalid = ctx.t("apiServicePortInvalid");
     Control::field(
-        NUMBER_WIDTH,
         move |disabled, key, width, window: &mut Window, cx: &mut App| {
             let snapshot = store.read(cx);
             let gateway = snapshot.gateway();
@@ -218,17 +198,25 @@ fn port_field(ctx: &SectionContext) -> Control {
             });
             Input::new(&slot.read(cx).input)
                 .control(cx)
-                .w(width.unwrap_or_else(|| active_theme(cx).text_extent(NUMBER_WIDTH)))
+                .w(width.unwrap_or_else(|| active_theme(cx).text_extent(CONTROL_WIDTH)))
                 .disabled(disabled || busy)
         },
     )
 }
 
-fn userscript_field(ctx: &SectionContext) -> Control {
+/// 按需读取访问令牌（不走快照）；脚本生成与令牌框都依赖它。
+fn reveal_token(store: &Entity<SettingsStore>, cx: &mut App) {
+    if store.read(cx).should_reveal_gateway_token() {
+        store.update(cx, |store, cx| store.reveal_gateway_token(cx));
+    }
+}
+
+fn userscript_control(ctx: &SectionContext) -> Control {
     let store = ctx.store();
-    let label = ctx.t("apiServiceCopyScript");
+    let label = ctx.t("apiServiceCopy");
     let copied = ctx.t("apiServiceScriptCopied");
     Control::custom(move |disabled, _, _, cx: &mut App| {
+        reveal_token(&store, cx);
         let snapshot = store.read(cx);
         let port = snapshot.gateway().port;
         let token = snapshot
@@ -308,8 +296,7 @@ struct TokenSlot {
     _subscription: gpui::Subscription,
 }
 
-/// 令牌：可见可编辑（回车/失焦提交自定义值）+ 复制 / 生成 / 清空。
-/// 文本经 `agent.gateway.revealToken` 按需读取，不走快照。
+/// 令牌：默认掩码、可显示可编辑（回车/失焦提交自定义值）+ 复制 / 生成 / 清空。
 fn token_field(ctx: &SectionContext) -> Control {
     let store = ctx.store();
     let generate = ctx.t("apiServiceTokenGenerate");
@@ -318,8 +305,8 @@ fn token_field(ctx: &SectionContext) -> Control {
     let copied = ctx.t("apiServiceCopied");
     let placeholder = ctx.t("proxyNotConfigured");
     Control::field(
-        INPUT_WIDTH,
         move |disabled, key, width, window: &mut Window, cx: &mut App| {
+            reveal_token(&store, cx);
             let theme = active_theme(cx);
             let tokens = theme.tokens().clone();
             let icon_size = theme.extended().icon.md;
@@ -336,9 +323,6 @@ fn token_field(ctx: &SectionContext) -> Control {
                 .transient("gateway_token_copied")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            if snapshot.should_reveal_gateway_token() {
-                store.update(cx, |store, cx| store.reveal_gateway_token(cx));
-            }
 
             let slot = window.use_keyed_state(SharedString::from(format!("{key}-token")), cx, {
                 let store = store.clone();
@@ -349,6 +333,7 @@ fn token_field(ctx: &SectionContext) -> Control {
                         InputState::new(window, cx)
                             .default_value(token.clone())
                             .placeholder(placeholder)
+                            .masked(true)
                     });
                     let _subscription = cx.subscribe(
                         &input,
@@ -399,21 +384,28 @@ fn token_field(ctx: &SectionContext) -> Control {
             let generate_tooltip = generate.clone();
             let clear_tooltip = clear.clone();
             h_flex()
-                .flex_1()
+                .w(width.unwrap_or_else(|| active_theme(cx).text_extent(WIDE_CONTROL_WIDTH)))
                 .min_w_0()
                 .items_center()
-                .gap(tokens.spacing.sm)
+                .gap(tokens.spacing.xs)
                 .child(
                     Input::new(&input)
                         .control(cx)
-                        .w(width.unwrap_or_else(|| active_theme(cx).text_extent(INPUT_WIDTH)))
+                        .mask_toggle()
+                        .flex_1()
+                        .min_w_0()
                         .disabled(disabled || busy),
                 )
                 .child(
                     icon_button(
                         "api-token-copy",
                         copy.clone(),
-                        Icon::new(FluxIcon::Copy).size(icon_size),
+                        Icon::new(if just_copied {
+                            FluxIcon::Check
+                        } else {
+                            FluxIcon::Copy
+                        })
+                        .size(icon_size),
                         ButtonVariant::Secondary,
                         cx,
                     )

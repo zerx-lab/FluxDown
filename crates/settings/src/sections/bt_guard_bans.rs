@@ -13,8 +13,8 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
-    ButtonVariant, CheckState, ControlExt as _, FluxIcon, card, check_mark, loading_button,
-    tabular_numbers, tooltip_view,
+    ButtonVariant, CheckState, ControlExt as _, FluxIcon, card, check_mark, level_transition,
+    loading_button, tabular_numbers, tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -33,9 +33,9 @@ use gpui_component::{
 };
 use serde_json::{Value, json};
 
+use super::SectionContext;
 use super::bt_guard::{action_chip, label_or_raw};
 use super::subscription::format_unix;
-use super::{SectionContext, bt_guard_add_dialog};
 use crate::model::bt_guard::{
     CLOUD_LAYER, DurationChoice, EvidenceField, RULE_FILTERS, duration_units, entries_params,
     evidence_fields, live_remaining, pick_static, reload_limit, removable_ids, retain_selected,
@@ -43,10 +43,12 @@ use crate::model::bt_guard::{
 use crate::port::PortFuture;
 use crate::store::{SettingsStore, rpc_error_text};
 use crate::ui::{
-    DROPDOWN_MIN_WIDTH, SettingsRow, SettingsSection, body_text, dropdown_button, empty_state,
-    meta_text, row_button, row_loading_button,
+    SettingsRow, SettingsSection, body_text, dropdown_button, empty_state, meta_text, row_button,
+    row_loading_button,
 };
 
+/// 筛选下拉的最小宽度（界面缩放前的 px）。
+const FILTER_DROPDOWN_WIDTH: f32 = 120.;
 /// 搜索框输入后等待多久再请求，避免逐字符打 RPC。
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 导出默认文件名。
@@ -65,19 +67,19 @@ const COL_REMAINING: f32 = 96.;
 pub(crate) fn section(ctx: &SectionContext) -> SettingsSection {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    SettingsSection::new().row(
-        SettingsRow::custom(move |_, key, window: &mut Window, cx: &mut App| {
-            let panel =
-                window.use_keyed_state(SharedString::from(format!("{key}-bt-guard-bans")), cx, {
-                    let store = store.clone();
-                    let translator = translator.clone();
-                    move |window, cx| BansPanel::new(store, translator, window, cx)
-                });
-            panel.update(cx, |panel, cx| panel.sync_translator(&translator, cx));
-            panel.into_any_element()
-        })
-        .keywords([ctx.t("btGuardTabBans"), ctx.t("btGuardKeywords")]),
-    )
+    let mut row = SettingsRow::custom(move |_, key, window: &mut Window, cx: &mut App| {
+        let panel =
+            window.use_keyed_state(SharedString::from(format!("{key}-bt-guard-bans")), cx, {
+                let store = store.clone();
+                let translator = translator.clone();
+                move |window, cx| BansPanel::new(store, translator, window, cx)
+            });
+        panel.update(cx, |panel, cx| panel.sync_translator(&translator, cx));
+        panel.into_any_element()
+    })
+    .keywords([ctx.t("btGuardKeywords")]);
+    row.title = ctx.t("setSubBtBans");
+    SettingsSection::new().row(row)
 }
 
 pub(crate) struct BansPanel {
@@ -537,7 +539,7 @@ impl BansPanel {
             &options,
             SharedString::from(current.unwrap_or_default()),
             false,
-            Some(active_theme(cx).text_extent(DROPDOWN_MIN_WIDTH)),
+            Some(active_theme(cx).text_extent(FILTER_DROPDOWN_WIDTH)),
             Rc::new(move |value: SharedString, cx: &mut App| {
                 view.update(cx, |this, cx| apply(this, &value, cx));
             }),
@@ -545,8 +547,17 @@ impl BansPanel {
         )
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> Div {
-        let tokens = active_theme(cx).tokens();
+    fn toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (selected_ids, _) = removable_ids(&self.items, &self.selected);
+        let selected_count = selected_ids.len();
+        // 批量操作随勾选淡入淡出。
+        let selection_level = level_transition(
+            "bt-guard-selection",
+            if selected_count > 0 { 1. } else { 0. },
+            window,
+            cx,
+        );
+        let gap = active_theme(cx).tokens().spacing.sm;
         let mut layers = vec![(SharedString::default(), self.t("btGuardLayerAll"))];
         layers.extend(BT_GUARD_LAYERS.iter().map(|layer| {
             (
@@ -561,16 +572,13 @@ impl BansPanel {
                 label_or_raw(&self.translator, "btGuardRule", rule),
             )
         }));
-        let (selected_ids, _) = removable_ids(&self.items, &self.selected);
-        let selected_count = selected_ids.len();
         let connected = self.connected;
-        let store = self.store.clone();
         let translator = self.translator.clone();
         h_flex()
             .w_full()
             .flex_wrap()
             .items_center()
-            .gap(tokens.spacing.sm)
+            .gap(gap)
             .child(self.filter_dropdown("bt-guard-layer", layers, self.layer, Self::set_layer, cx))
             .child(self.filter_dropdown("bt-guard-rule", rules, self.rule, Self::set_rule, cx))
             .child(
@@ -579,40 +587,36 @@ impl BansPanel {
                     .child(Input::new(&self.query).control(cx).w_full().cleanable(true)),
             )
             .child(div().flex_1())
-            .when(selected_count > 0, |bar| {
-                bar.child(meta_text(cx).child(SharedString::from(translator.text_with(
-                    "btGuardSelectedCount",
-                    &[("n", &selected_count.to_string())],
-                ))))
-                .child(
-                    row_loading_button(
-                        "bt-guard-release-selected",
-                        SharedString::from(translator.text("btGuardReleaseSelected").to_owned()),
-                        ButtonVariant::Secondary,
-                        self.releasing,
-                        cx,
-                    )
-                    .disabled(!connected || self.allowing)
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            let (ids, _) = removable_ids(&this.items, &this.selected);
-                            this.release(ids, window, cx);
-                        },
-                    )),
+            .when(selection_level > 0., |bar| {
+                bar.child(
+                    h_flex()
+                        .items_center()
+                        .gap(gap)
+                        .opacity(selection_level)
+                        .child(meta_text(cx).child(SharedString::from(translator.text_with(
+                            "btGuardSelectedCount",
+                            &[("n", &selected_count.to_string())],
+                        ))))
+                        .child(
+                            row_loading_button(
+                                "bt-guard-release-selected",
+                                SharedString::from(
+                                    translator.text("btGuardReleaseSelected").to_owned(),
+                                ),
+                                ButtonVariant::Secondary,
+                                self.releasing,
+                                cx,
+                            )
+                            .disabled(!connected || self.allowing || selected_count == 0)
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    let (ids, _) = removable_ids(&this.items, &this.selected);
+                                    this.release(ids, window, cx);
+                                },
+                            )),
+                        ),
                 )
             })
-            .child(
-                row_button(
-                    "bt-guard-add",
-                    self.t("btGuardAddEntry"),
-                    ButtonVariant::Primary,
-                    cx,
-                )
-                .disabled(!connected)
-                .on_click(move |_, window, cx| {
-                    bt_guard_add_dialog::open(store.clone(), translator.clone(), window, cx);
-                }),
-            )
             .child(
                 row_loading_button(
                     "bt-guard-export",
@@ -989,12 +993,12 @@ impl BansPanel {
 }
 
 impl Render for BansPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = active_theme(cx).tokens().clone();
         v_flex()
             .w_full()
             .gap(tokens.spacing.md)
-            .child(self.toolbar(cx))
+            .child(self.toolbar(window, cx))
             .child(self.body(cx))
             .when(self.failed && !self.items.is_empty(), |column| {
                 column.child(

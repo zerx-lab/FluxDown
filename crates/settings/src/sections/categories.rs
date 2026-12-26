@@ -1,21 +1,22 @@
 //! 自定义分类：持久化 JSON 模型与列表分区。
 
 use fluxdown_ui_components::{
-    ButtonVariant, DialogIntent, FluxIcon, button, category_icon, dialog_title,
+    ButtonVariant, DialogIntent, FluxIcon, StateLayer, button, category_icon, dialog_title,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
     App, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::{Icon, WindowExt as _, h_flex, v_flex};
 
 use super::{SectionContext, category_dialog};
 use crate::store::SettingsStore;
 use crate::ui::{
-    SettingsRow, SettingsSection, body_text, meta_text, row_button, row_danger_button,
+    Control, SettingsRow, SettingsSection, SettingsTab, body_text, meta_text, row_button,
+    row_danger_button,
 };
 
 pub(crate) use fluxdown_protocol::CUSTOM_CATEGORIES_PREF_KEY as CATEGORIES_KEY;
@@ -92,11 +93,95 @@ impl Render for DraggedCategory {
     }
 }
 
-pub(crate) fn group(ctx: &SectionContext, _cx: &mut App) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("customCategories"))
-        .subtitle(ctx.t("categoryPriorityDragNote"))
-        .row(list_item(ctx))
+pub(crate) fn tab(ctx: &SectionContext, id: &'static str) -> SettingsTab {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
+    ctx.subtab(id, "Categories")
+        .action(move |cx| {
+            let store = store.clone();
+            let translator = translator.clone();
+            button(
+                "category-add",
+                translator.text("addCategory").to_owned(),
+                ButtonVariant::Primary,
+                cx,
+            )
+            .disabled(store.read(cx).is_read_only())
+            .on_click(move |_, window, cx| {
+                category_dialog::open(store.clone(), translator.clone(), None, window, cx);
+            })
+            .into_any_element()
+        })
+        .sections([
+            SettingsSection::new()
+                .subtitle(ctx.t("setSubCategoriesNote"))
+                .row(list_item(ctx)),
+            SettingsSection::new()
+                .row(ctx.setting("AutoCategoryDirs", auto_dirs_control(ctx)))
+                .row(ctx.setting("ResetBuiltinCategories", reset_control(ctx))),
+        ])
+}
+
+fn auto_dirs_control(ctx: &SectionContext) -> Control {
+    let store = ctx.store();
+    let label = ctx.t("setApply");
+    Control::custom(move |disabled, _, _, cx| {
+        let store = store.clone();
+        row_button(
+            "category-auto-dirs",
+            label.clone(),
+            ButtonVariant::Secondary,
+            cx,
+        )
+        .disabled(disabled)
+        .on_click(move |_, _, cx| store.update(cx, apply_auto_dirs))
+    })
+}
+
+fn reset_control(ctx: &SectionContext) -> Control {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
+    let label = ctx.t("setRestore");
+    Control::custom(move |disabled, _, _, cx| {
+        let store = store.clone();
+        let title = SharedString::from(translator.text("setResetBuiltinCategories").to_owned());
+        let description =
+            SharedString::from(translator.text("resetAllCategoriesConfirm").to_owned());
+        let cancel = SharedString::from(translator.text("cancel").to_owned());
+        let confirm = label.clone();
+        row_button(
+            "category-reset",
+            label.clone(),
+            ButtonVariant::Secondary,
+            cx,
+        )
+        .disabled(disabled)
+        .on_click(move |_, window, cx| {
+            let store = store.clone();
+            let title = title.clone();
+            let description = description.clone();
+            let cancel = cancel.clone();
+            let confirm = confirm.clone();
+            window.open_alert_dialog(cx, move |alert, _, cx| {
+                let store = store.clone();
+                alert
+                    .title(dialog_title(title.clone(), cx))
+                    .description(description.clone())
+                    .footer(fluxdown_ui_components::dialog_footer(
+                        Some(cancel.clone()),
+                        confirm.clone(),
+                        DialogIntent::Destructive,
+                        cx,
+                    ))
+                    .on_ok(move |_, _, cx| {
+                        store.update(cx, |store, cx| {
+                            write_categories(store, CategoryEntry::builtin_defaults(), cx);
+                        });
+                        true
+                    })
+            });
+        })
+    })
 }
 
 fn list_item(ctx: &SectionContext) -> SettingsRow {
@@ -106,9 +191,6 @@ fn list_item(ctx: &SectionContext) -> SettingsRow {
     let custom = ctx.t("customCategory");
     let edit = ctx.t("editCategory");
     let delete = ctx.t("delete");
-    let add = ctx.t("addCategory");
-    let reset = ctx.t("resetBuiltinCategories");
-    let auto_dirs = ctx.t("autoCategoryDirs");
     let regex_label = ctx.t("regexLabel");
     let url_label = ctx.t("urlPatternLabel");
     SettingsRow::custom(
@@ -159,7 +241,11 @@ fn list_item(ctx: &SectionContext) -> SettingsRow {
                         .rounded(tokens.radius.md)
                         .border_1()
                         .border_color(gpui::transparent_black())
-                        .hover(|style| style.bg(extended.colors.row_hover))
+                        .relative()
+                        .child(
+                            StateLayer::new((tokens.radius.md - px(1.)).max(px(0.)))
+                                .hover(extended.colors.row_hover),
+                        )
                         // 整行是落点；只有左侧抓手可发起拖拽。禁用态不可拖。
                         .when(!disabled, |row| {
                             row.drag_over::<DraggedCategory>(move |style, _, _, _| {
@@ -254,13 +340,14 @@ fn list_item(ctx: &SectionContext) -> SettingsRow {
                                 );
                             }),
                         )
-                        .child(
+                        // 内置分类不能删除，不摆一排灰掉的按钮。
+                        .children((!entry.is_builtin).then(|| {
                             row_danger_button(
                                 SharedString::from(format!("category-delete-{}", entry.id)),
                                 delete.clone(),
                                 cx,
                             )
-                            .disabled(disabled || entry.is_builtin)
+                            .disabled(disabled)
                             .on_click(move |_, _, cx| {
                                 let id = id_delete.clone();
                                 delete_store.update(cx, |store, cx| {
@@ -270,96 +357,11 @@ fn list_item(ctx: &SectionContext) -> SettingsRow {
                                         .collect();
                                     write_categories(store, list, cx);
                                 });
-                            }),
-                        ),
+                            })
+                        })),
                 );
             }
-            let reset_store = store.clone();
-            let auto_store = store.clone();
-            let add_store = store.clone();
-            let add_translator = translator.clone();
-            column
-                .child(
-                    h_flex()
-                        .w_full()
-                        .pt(tokens.spacing.sm)
-                        .justify_end()
-                        .gap(tokens.spacing.sm)
-                        .child(
-                            button(
-                                "category-auto-dirs",
-                                auto_dirs.clone(),
-                                ButtonVariant::Secondary,
-                                cx,
-                            )
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                auto_store.update(cx, apply_auto_dirs);
-                            }),
-                        )
-                        .child(
-                            button(
-                                "category-reset",
-                                reset.clone(),
-                                ButtonVariant::Secondary,
-                                cx,
-                            )
-                            .disabled(disabled)
-                            .on_click({
-                                let reset_translator = translator.clone();
-                                move |_, window, cx| {
-                                    let store = reset_store.clone();
-                                    let title = SharedString::from(
-                                        reset_translator.text("resetBuiltinCategories").to_owned(),
-                                    );
-                                    let description = SharedString::from(
-                                        reset_translator
-                                            .text("resetAllCategoriesConfirm")
-                                            .to_owned(),
-                                    );
-                                    let cancel = SharedString::from(
-                                        reset_translator.text("cancel").to_owned(),
-                                    );
-                                    window.open_alert_dialog(cx, move |alert, _, cx| {
-                                        let store = store.clone();
-                                        alert
-                                            .title(dialog_title(title.clone(), cx))
-                                            .description(description.clone())
-                                            .footer(fluxdown_ui_components::dialog_footer(
-                                                Some(cancel.clone()),
-                                                title.clone(),
-                                                DialogIntent::Destructive,
-                                                cx,
-                                            ))
-                                            .on_ok(move |_, _, cx| {
-                                                store.update(cx, |store, cx| {
-                                                    write_categories(
-                                                        store,
-                                                        CategoryEntry::builtin_defaults(),
-                                                        cx,
-                                                    );
-                                                });
-                                                true
-                                            })
-                                    });
-                                }
-                            }),
-                        )
-                        .child(
-                            button("category-add", add.clone(), ButtonVariant::Primary, cx)
-                                .disabled(disabled)
-                                .on_click(move |_, window, cx| {
-                                    category_dialog::open(
-                                        add_store.clone(),
-                                        add_translator.clone(),
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                        ),
-                )
-                .into_any_element()
+            column.into_any_element()
         },
     )
     .keywords([ctx.t("customCategories"), ctx.t("customCategory")])
