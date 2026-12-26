@@ -7,7 +7,7 @@ import { FolderSheet, reasonOf, useFolderPicker } from "../../../shell";
 import { hosts, prefs } from "../../../store";
 import { Banner, Button, Sheet, Text } from "../../../ui";
 import type { NewTaskForm } from "../form";
-import { DEFAULT_DIR, GUIDE_DONE, isAppDir, loadStorage, needsFolderGuide, storage } from "./rule";
+import { DEFAULT_DIR, GUIDE_DONE, isAppDir, loadStorage, needsFolderGuide, sharedDir, storage } from "./rule";
 
 export interface FolderGuideProps {
   open: boolean;
@@ -20,8 +20,8 @@ export interface FolderGuideProps {
 
 export function FolderGuide(props: FolderGuideProps): JSX.Element {
   void loadStorage();
-  /** 引导正在退场，退完再打开选目录的面板，不叠三层。 */
-  const leaving = signal(false);
+  /** 引导正在退场，退完再用推荐的目录或打开选目录的面板，不叠三层。 */
+  const leaving = signal<"shared" | "browse" | null>(null);
   const saving = signal(false);
   const failure = signal<string | null>(null);
 
@@ -53,13 +53,13 @@ export function FolderGuide(props: FolderGuideProps): JSX.Element {
     onPick: (path) => void save(path),
     host: () => props.form.target.session(),
   });
-  const pick = () =>
+  const leave = (next: "shared" | "browse") =>
     batch(() => {
       failure.set(null);
-      leaving.set(true);
+      leaving.set(next);
     });
   /** 选择、确认与保存期间引导让开；没选成时带着原因回来。 */
-  const away = () => leaving() || picker.browsing() !== null || picker.busy() || saving();
+  const away = () => leaving() !== null || picker.browsing() !== null || picker.busy() || saving();
 
   return (
     <>
@@ -67,22 +67,39 @@ export function FolderGuide(props: FolderGuideProps): JSX.Element {
         open={props.open && !away()}
         onClose={props.onCancel}
         onExited={() => {
-          if (!untracked(leaving)) return;
+          const next = untracked(leaving);
+          if (next === null) return;
+          const shared = untracked(sharedDir);
           batch(() => {
-            leaving.set(false);
-            picker.open();
+            leaving.set(null);
+            if (next === "shared" && shared !== null) picker.use(shared);
+            else picker.open();
           });
         }}
         title={t("appGuideTitle")}
         description={t("appGuideNow")}
         footer={
           <View class="gap-2">
-            <Button block label={t("webFsPickTitle")} onPress={pick} testID="guide-pick" />
+            <If when={sharedDir() !== null}>
+              <Button block label={t("appGuideShared")} onPress={() => leave("shared")} testID="guide-shared" />
+            </If>
+            <Button
+              block
+              variant={sharedDir() === null ? "primary" : "secondary"}
+              label={t("webFsPickTitle")}
+              onPress={() => leave("browse")}
+              testID="guide-pick"
+            />
             <Button block variant="ghost" label={t("appGuideSkip")} onPress={finish} testID="guide-skip" />
           </View>
         }
         testID="folder-guide"
       >
+        <If when={sharedDir() !== null}>
+          <Text variant="meta" tone="muted">
+            {t("appGuideSharedDesc")}
+          </Text>
+        </If>
         <Text variant="meta" tone="muted">
           {t("appGuideLater")}
         </Text>

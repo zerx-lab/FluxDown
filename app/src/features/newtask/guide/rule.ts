@@ -21,6 +21,12 @@ export async function loadStorage(): Promise<void> {
   }
 }
 
+/** 引导首选的目录：公共下载目录里的 FluxDown，文件管理器看得到，卸载后文件还在。没有公共下载目录时为 null。 */
+export function sharedDir(): string | null {
+  const publicDir = storage()?.publicDir;
+  return publicDir ? `${publicDir.replace(/\/+$/, "")}/FluxDown` : null;
+}
+
 /** 是不是应用专属的默认目录：卸载时由系统一起删除。 */
 export function isAppDir(dir: string): boolean {
   const [given, own] = [dir, storage()?.defaultDir ?? ""].map((path) => path.trim().replace(/\/+$/, ""));

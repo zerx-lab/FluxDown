@@ -6,6 +6,7 @@ import { overflowing } from "../../task/__tests__/harness";
 import { APP_DIR, LINK, type Opened, type OpenOptions, openNewTask, openSheet, openWith, settle, sheetGone } from "./harness";
 
 const DEFAULT_DIR = "/storage/emulated/0/Download";
+const SHARED_DIR = `${DEFAULT_DIR}/FluxDown`;
 const SOURCE_DIR = "/storage/emulated/0/Browser";
 const SOURCE_NAME = "内部存储 › Browser";
 const MOVIES = "/storage/emulated/0/Movies";
@@ -352,6 +353,45 @@ describe("保存位置引导", () => {
     return opened;
   }
 
+  test("保存到 Download/FluxDown：不用逐级选，存为默认位置并接着下载", async () => {
+    const opened = await guided();
+    await opened.app.press("id:guide-shared");
+    await sheetGone(opened);
+    expect(defaultDir(opened)).toBe(SHARED_DIR);
+    expect(isDone(opened)).toBe(true);
+    expect(saveDirs(opened)).toEqual([SHARED_DIR]);
+  });
+
+  /** 没有「所有文件访问」，去授权后的结果由 `state` 决定。 */
+  const lacksAccess = (state: "granted" | "denied") => (fake: FakeHost) => {
+    let granted = false;
+    fake.handlers["files.checkDirectory"] = () =>
+      Promise.resolve({ writable: granted, needsAccess: !granted, removable: false, freeBytes: null });
+    fake.handlers["permission.request"] = () => {
+      granted = state === "granted";
+      return Promise.resolve({ state });
+    };
+  };
+
+  test("保存到 Download/FluxDown 还缺权限：授权后接着下载", async () => {
+    const opened = await guided(lacksAccess("granted"));
+    answer(opened, { agree: true });
+    await opened.app.press("id:guide-shared");
+    await sheetGone(opened);
+    expect(saveDirs(opened)).toEqual([SHARED_DIR]);
+  });
+
+  test("保存到 Download/FluxDown 没有授权：引导回来，不改默认位置，也不下载", async () => {
+    const opened = await guided(lacksAccess("denied"));
+    answer(opened, { agree: true });
+    await opened.app.press("id:guide-shared");
+    await opened.until("保存位置没有更改");
+    expect(opened.app.shows("id:folder-guide")).toBe(true);
+    expect(defaultDir(opened)).toBe(APP_DIR);
+    expect(isDone(opened)).toBe(false);
+    expect(opened.requests()).toEqual([]);
+  });
+
   test("选好文件夹：存为默认位置，接着开始这次下载", async () => {
     const opened = await guided(picks(MOVIES));
     await pick(opened);
@@ -371,7 +411,7 @@ describe("保存位置引导", () => {
     expect(opened.requests()).toEqual([]);
   });
 
-  test("小屏大字号：写不进去的原因出现后，两个动作仍整个露在画面里", async () => {
+  test("小屏大字号：写不进去的原因出现后，三个动作仍整个露在画面里", async () => {
     const [width, height] = [320, 568];
     const opened = await submit({
       before: (fake) => [inAppDir(), picks(MOVIES, { writable: false })].forEach((step) => step(fake)),
@@ -382,7 +422,7 @@ describe("保存位置引导", () => {
     await opened.until("无法保存到这个文件夹，请换一个。");
     await settle(opened);
     expect(overflowing(opened, width)).toEqual([]);
-    for (const id of ["id:guide-pick", "id:guide-skip"]) {
+    for (const id of ["id:guide-shared", "id:guide-pick", "id:guide-skip"]) {
       const button = opened.app.layout(id)!;
       expect(button.y).toBeGreaterThan(0);
       expect(button.y + button.height).toBeLessThanOrEqual(height);
