@@ -6,7 +6,7 @@ dotenv: [".env"]
 
 tasks:
   app:ios:
-    desc: "把 NSH 移动端（真实核心与外壳）装到已启动的 iOS 模拟器并打开，参数 -- --flavor store|full --release"
+    desc: "把 NSH 移动端（真实核心与外壳）装到 iOS 模拟器并打开，没有已启动的就自动启动一台，参数 -- --flavor store|full --release"
     cmds:
       - app/ios/scripts/build-core.sh --run {{.CLI_ARGS}}
 
