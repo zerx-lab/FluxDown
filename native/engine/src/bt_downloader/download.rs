@@ -2558,7 +2558,7 @@ pub(super) async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, D
                     let session_transport_fail_rate =
                         session_transport_window.and_then(|(success, failure)| {
                             let completed = success.saturating_add(failure);
-                            (completed > 0).then(|| failure as f64 / completed as f64)
+                            (completed > 0).then_some(failure as f64 / completed as f64)
                         });
                     tracing::info!(
                         task_id = short_id(&task_id),

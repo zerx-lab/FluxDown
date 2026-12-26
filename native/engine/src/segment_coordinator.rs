@@ -1339,7 +1339,7 @@ pub async fn run_coordinated_download(
                                     .filter(|s| s.state == SegState::Active)
                                     .count();
                                 conn_bps_hint = (throughput > 0.0 && transferring > 0)
-                                    .then(|| throughput / transferring as f64);
+                                    .then_some(throughput / transferring as f64);
                                 last_throughput_bytes = current_bytes;
                                 last_throughput_time = now;
                             }
