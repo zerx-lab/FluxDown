@@ -45,17 +45,17 @@
 .fluxdown-dot.right { left: calc(100% - 18px); --fd-dot-shift: -26px; }
 .fluxdown-dot.left { left: -18px; --fd-dot-shift: 26px; }
 /* 滑出用 transform 而非 left 位移；::before 把热区延伸到圆点滑走后留下的空隙，
- * 光标停留在原边缘位置仍处于 hover 内，避免滑出→hover 丢失→缩回的来回抖动 */
+ * 光标停留在原边缘位置仍处于 hover 内，避免滑出→hover 丢失→缩回的来回抖动。
+ * 热区从圆心铺起并盖住边框：只从外缘接起时，圆弧上下两角会漏出月牙形空隙 */
 .fluxdown-dot.right::before,
 .fluxdown-dot.left::before {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 26px;
+  top: -2px;
+  bottom: -2px;
 }
-.fluxdown-dot.right::before { right: -26px; }
-.fluxdown-dot.left::before { left: -26px; }
+.fluxdown-dot.right::before { left: 50%; right: -26px; }
+.fluxdown-dot.left::before { left: -26px; right: 50%; }
 .fluxdown-dot.right.active,
 .fluxdown-dot.left.active { transform: translateX(var(--fd-dot-shift, 0px)); }
 .fluxdown-dot.right:hover,
