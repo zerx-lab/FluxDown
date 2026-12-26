@@ -131,6 +131,65 @@ describe("时刻", () => {
   });
 });
 
+describe("自绘控件", () => {
+  const drawn = () => start({}, { platform: "android" });
+  const thumb = (id: string) => `id:${id} >> id:drawn-switch`;
+  const checked = (app: App, selector: string) => app.accessibility(selector)?.checked;
+
+  test("开关拖过半才切换，不采纳时不变", async () => {
+    const app = await drawn();
+    await app.drag(thumb("switch"), { x: -7 }, { hold: 200 });
+    expect(checked(app, "id:switch")).toBe("true");
+    await app.drag(thumb("switch"), { x: -18 }, { hold: 200 });
+    expect(checked(app, "id:switch")).toBe("false");
+    await app.drag(thumb("switch"), { x: 60 }, { hold: 200 });
+    expect(checked(app, "id:switch")).toBe("true");
+    await app.press(thumb("switch"));
+    expect(checked(app, "id:switch")).toBe("false");
+
+    await app.drag(thumb("switch-refused"), { x: -30 }, { hold: 200 });
+    expect(app.texts("id:log")).toEqual(["refused"]);
+    expect(checked(app, "id:switch-refused")).toBe("true");
+  });
+
+  test("停用的开关与分段拖不动", async () => {
+    const app = await drawn();
+    await app.press("id:lock");
+    await app.drag(thumb("switch"), { x: -30 }, { hold: 200 });
+    expect(checked(app, "id:switch")).toBe("true");
+    await app.drag("role:radio[跟随系统]", { x: 240 }, { hold: 200 });
+    expect(checked(app, "role:radio[跟随系统]")).toBe("true");
+  });
+
+  test("分段拖到别的项松手才选中，拖出去又拖回不算", async () => {
+    const app = await drawn();
+    const at = (name: string) => app.layout(`role:radio[${name}]`)!.x;
+    const far = at("深色") - at("跟随系统");
+    await app.dragAndHold("role:radio[跟随系统]", { x: far });
+    expect(checked(app, "role:radio[跟随系统]")).toBe("true");
+    await app.drop();
+    await app.waitUntil(() => checked(app, "role:radio[深色]") === "true");
+
+    await app.drag("role:radio[保持选中]", { x: at("选不上") - at("保持选中") }, { hold: 200 });
+    expect(app.texts("id:log")).toEqual(["segment refused"]);
+    expect(checked(app, "role:radio[保持选中]")).toBe("true");
+  });
+
+  test("按住步进器增减，松手才保存；到上限后不能再加", async () => {
+    const app = await drawn();
+    await app.press("label:增加 同时下载");
+    expect(app.texts("id:log")).toEqual(["saved 4"]);
+    await app.press("label:减少 同时下载");
+    expect(app.texts("id:log")).toEqual(["saved 3"]);
+    // 长按不会再报告一次点按，保存来自松手。
+    await app.longPress("label:增加 同时下载");
+    expect(app.texts("id:log")).toEqual(["saved 4"]);
+    await app.press("label:增加 同时下载");
+    expect(app.texts("id:log")).toEqual(["saved 5"]);
+    expect(app.enabled("label:增加 同时下载")).toBe(false);
+  });
+});
+
 test("外壳没有说明时全部自绘", async () => {
   const app = await start({});
   await app.press("id:switch");

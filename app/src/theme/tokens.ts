@@ -10,6 +10,10 @@ export const easeOut = Easing.bezier(0, 0, 0.2, 1);
 /** 跟手元素：临界阻尼（damping = 2 × √stiffness），不过冲。 */
 export const spring = { stiffness: 400, damping: 40, mass: 1 } as const;
 
+/** 底部栏的透镜：滑到另一项时微微过冲（阻尼比约 0.85），浮起更快更脆。 */
+export const lensSpring = { stiffness: 380, damping: 33, mass: 1 } as const;
+export const lensLift = { stiffness: 700, damping: 40, mass: 1 } as const;
+
 /** 大字号角色的放大上限。 */
 export const maxFontScale = { metric: 1.3, title: 1.3 } as const;
 

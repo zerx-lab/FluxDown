@@ -4,6 +4,7 @@ import { announce, createAnimatedValue, effect, platform, safeArea, signal, untr
 import { duration, ease, settle } from "../theme";
 import { Button } from "./Button";
 import { isLargeText } from "./env";
+import { GlassBed, isTranslucent } from "./glass";
 import { Icon } from "./Icon";
 import type { IconName } from "./icons.gen";
 import { EDGE } from "./ios/TabDockFrame";
@@ -40,7 +41,7 @@ const RISE = 16;
 
 /** iOS 是系统玻璃：圆角是一行时高度的一半，一行正好是胶囊，多行是圆角矩形。 */
 const isGlass = platform.os === "ios";
-const SURFACE = isGlass ? "rounded-[24px] pl-5 pr-3" : "rounded-control border-border bg-raised pl-4 pr-2 shadow-float";
+const SURFACE = isGlass ? "rounded-[24px] pl-5 pr-3" : "rounded-control border-border pl-4 pr-2 shadow-glass";
 /** 左右留白：iOS 与标签栏的胶囊对齐。 */
 const SIDE = isGlass ? EDGE : 16;
 
@@ -88,11 +89,14 @@ export function Toast(props: ToastProps): JSX.Element {
               else void settle(drag, 0, velocity.y);
             }}
             style={{
-              ...(isGlass ? { glassEffect: "regular" } : { borderWidth: hairline() }),
+              ...(isGlass ? { glassEffect: "regular" } : { borderWidth: isTranslucent ? 0 : hairline() }),
               opacity: presence,
               translate: [0, presence.interpolate({ inputRange: [0, 1], outputRange: [RISE, 0] }).add(drag)],
             }}
           >
+            <If when={!isGlass}>
+              <GlassBed class="rounded-control" />
+            </If>
             {/* 与动作在一行放不下时，动作换到下一行，不挤压文字。 */}
             <View
               class={`min-w-0 shrink grow flex-row items-center gap-3 py-1.5 pr-2 ${toast().action ? (isLargeText() ? "basis-full" : "basis-40") : ""}`}

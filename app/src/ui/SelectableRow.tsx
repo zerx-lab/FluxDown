@@ -5,6 +5,7 @@ import { Checkbox as BaseCheckbox } from "nsh/base";
 import { Haptics } from "nsh/mobile";
 import { Icon } from "./Icon";
 import type { RowMargin } from "./pageHost";
+import { CHECK_POP } from "./press";
 
 export interface SelectableRowProps {
   /** 是否正在多选。 */
@@ -113,7 +114,7 @@ export function SelectableRow(props: SelectableRowProps): JSX.Element {
           class={`absolute inset-0 flex-row items-center pl-4 active:bg-foreground/5 ${props.margin === "page" ? "@[600px]:pl-6" : ""}`}
           indicatorClass="group size-6 shrink-0 items-center justify-center rounded-full border-2 border-muted-foreground transition-colors duration-120 ease-out checked:border-primary checked:bg-primary"
           indicator={
-            <View class="hidden text-primary-foreground group-checked:flex">
+            <View class={CHECK_POP}>
               <Icon name="check" size={16} />
             </View>
           }

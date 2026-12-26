@@ -478,7 +478,11 @@
 - **同一个 `batchId` 再发一次，引擎原样返回第一次的结果，不看这次的参数**（记录留 7 天）：建任务的请求没有答复时要用原编号再问，换编号就会建两份；改过目录等选项的，按任务的实际值说明改动有没有应用。编号在发请求之前就要存本机，外部确认窗一关界面就结束了 → `native/engine/src/download_manager/create.rs::create_tasks_inner`、`app/src/features/newtask/pending.ts`。
 - **用户关掉通知权限后，系统会拦下后台应用新发的 Toast**：结果提示要在窗口关闭之前发 → Android `capture/CaptureDomain.kt::finish`。
 - **`enableEdgeToEdge` 改不动 NSH 界面的系统栏图标**：NSH 载入时用系统 `WindowInsetsController` 接管了图标颜色，此后旧标志位被忽略，运行中切换深浅色会得到深底深字。Android 11 起要用同一个控制器再设一次；它还会在配置变化时用第一次传入的闭包重放，闭包要读现在的值 → `app/android/.../host/WindowAppearance.kt`。
-- **NSH 在 Android 上的 `glass` 不分深浅**，总是往白色混：深色时底色要垫到 90%，否则整条发灰、次要文字看不清 → `app/src/ui/nav.tsx`。
+- **NSH 在 Android 上的 `glass` 不分深浅**，总是往白色混：靠垫厚底色遮住会变成一块灰板。深色用 `backdrop-blur` 压暗后叠 `glass-clear` → `app/src/ui/glass.tsx`。
+- **NSH 的 `Shader` 在 Android 上取背景（`sample_backdrop`）是软件回读，晚一两帧**：滚动内容上的玻璃用 `glass` / `backdrop-blur`，不要自己写着色器。
+- **NSH 在 Android 上把半透明的视图裁到自身边界**：探出去的角标、投影在淡入淡出途中会缺一块，全透明与不透明时都看不出来。角标不放进淡化的那一层，投影外面留够空白 → `app/src/ui/GlassDock.tsx`。
+- **NSH 在 Android 上带 `pan` 的视图会吞掉落在它上面的轻点**，外层的 `onPress` 收不到，无头测试里却能到：能拖的部分自己也接 `onPress`；反过来把 `pan` 放在外层、可按的放里面则没有这个问题 -> `app/src/ui/toggles.tsx::DrawnSwitch`。
+- **NSH 弹出菜单的子视图在弹层内边距以内**：`absolute inset-0` 的底铺不到边，会露一圈；内边距放到里层 → `app/src/ui/menus.tsx`。
 - **双栏里不能按窗口宽度排版**：页边距、换行这类选择用 `@container` 查所在栏的宽度，页面最外层就是容器；`wide:` 只用来决定要不要双栏 → `app/src/ui/pageHost.ts::PAGE_MARGIN`。
 - **通知上点「暂停」时任务可能刚好完成**：暂停之后要再查一次状态，确实停住才发「已暂停」，否则会与「下载完成」同时出现 → `DownloadService.kt::pause`。
 - **iOS 更新应用会换沙盒路径**：agent 偏好里新增任何存本机目录的键，都要加进 `DIRECTORY_KEYS`，否则最近目录会指向不存在的旧路径 → `native/agent/src/embedded/ios_paths.rs`。界面自己存的草稿与批次记录不迁移，建任务时才换算 → `native/daemon/src/actor.rs::resolve_save_dir`。

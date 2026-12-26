@@ -82,6 +82,21 @@ for (const os of ["android", "ios"] as const) {
 }
 
 describe("Android 的底部栏", () => {
+  test("按住滑到别的项，松手才选中，透镜随后收起", async () => {
+    const app = await phone("android");
+    const at = (name: string) => {
+      const box = app.layout(name)!;
+      return box.x + box.width / 2;
+    };
+    const far = at("role:tab[设置]") - at("role:tab[下载]");
+    await app.dragAndHold("role:tab[下载]", { x: far });
+    expect(app.texts()).not.toContain("切到 settings");
+    expect(app.count("id:dock-lens")).toBe(1);
+    await app.drop();
+    await app.waitUntil(() => app.texts().includes("切到 settings"));
+    expect(spoken(app)).toContain("tab 设置 已选");
+    await app.waitUntil(() => app.count("id:dock-lens") === 0);
+  });
   test("长按新建按钮给出菜单", async () => {
     const app = await phone("android");
     await app.longPress("role:button[新建下载]");

@@ -59,13 +59,15 @@ export function isLargeText(): boolean {
   return fontScale() >= stackedFontScale;
 }
 
-/** 自绘的浮层用得上系统的玻璃材质（Android 13+）；没有时用 `raised` 实底。iOS 的浮层一律是系统玻璃，不看它。 */
-export const hasGlass = platform.os === "android" && Number.parseFloat(platform.version) >= 33;
-
 /** 自绘底部栏的高度，以及它到屏幕底边的距离。iOS 的标签栏由系统排版，见 `ios/TabDockFrame.ts`。 */
-export const DOCK_HEIGHT = 64;
+export const DOCK_HEIGHT = 56;
+/** 自绘底部栏到屏幕两侧的距离：比列表的页边距多缩进一点，才像浮在内容上面。 */
+export const DOCK_MARGIN = 20;
+/** 手势条矮，栏直接贴着它的上沿；三键导航是一整排按钮，要隔开。 */
+const GESTURE_BAR = 32;
 export function dockOffset(): number {
-  return Math.max(12, bottomSafeArea() + 8);
+  const bottom = bottomSafeArea();
+  return bottom > GESTURE_BAR ? bottom + 8 : Math.max(16, bottom);
 }
 
 /** 底部栏占用的高度（含安全区、上方留白，以及 iOS 的传输胶囊）；滚动内容按它留出底部空白。有侧栏时没有底部栏。 */

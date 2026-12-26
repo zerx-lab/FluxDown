@@ -48,10 +48,12 @@
       "body-strong": [17, 1.2941],
       "body": [16, 1.375],
       "meta": [14, 1.3571],
-      "caption": [12, 1.3333]
+      "caption": [12, 1.3333],
+      "tab": [10, 1.2]
     },
     "shadow": {
-      "float": "0 8px 24px rgb(0 0 0 / 0.12), 0 1px 3px rgb(0 0 0 / 0.08)"
+      "float": "0 8px 24px rgb(0 0 0 / 0.12), 0 1px 3px rgb(0 0 0 / 0.08)",
+      "glass": "0 0 0 0.5px rgb(0 0 0 / 0.1), 0 6px 20px rgb(0 0 0 / 0.1)"
     }
   },
   "theme": {

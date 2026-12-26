@@ -4,7 +4,7 @@ import { Canvas, Path2D } from "nsh";
 import { ICONS, type IconName } from "./icons.gen";
 import { TONES, type TextTone } from "./Text";
 
-export type IconSize = 14 | 16 | 20 | 24 | 32;
+export type IconSize = 14 | 16 | 20 | 22 | 24 | 32;
 
 export interface IconProps {
   name: IconName;

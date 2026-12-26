@@ -3,7 +3,7 @@ import type { JSX } from "nsh";
 import { Text as BaseText } from "nsh";
 import { maxFontScale } from "../theme/tokens";
 
-export type TextVariant = "metric" | "title" | "heading" | "body-strong" | "body" | "meta" | "caption";
+export type TextVariant = "metric" | "title" | "heading" | "body-strong" | "body" | "meta" | "caption" | "tab";
 
 export type TextTone =
   | "default"
@@ -51,6 +51,7 @@ const VARIANTS: Record<TextVariant, string> = {
   body: "text-body",
   meta: "text-meta",
   caption: "text-caption font-medium",
+  tab: "text-tab font-semibold",
 };
 
 /** 语义文字色；图标用同一张表。 */

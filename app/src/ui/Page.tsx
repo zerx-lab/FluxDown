@@ -1,13 +1,15 @@
 // 页面外壳。根页：大标题随内容滚走，标题栏随后显出紧凑标题；二级页：返回按钮加标题；`bare`：没有标题栏。
 // 默认整页滚动，长列表放在里面用 `<List viewport="parent">`；要用自带滚动的 `List` 时传 `scroll={false}`。
 // iOS 用系统标题栏，见 `ios/Page.tsx`；这里是 Android 自绘的一套。
-import type { JSX, ScrollRef } from "nsh";
-import { cleanup, computed, effect, platform, safeArea, Scroll, signal, View } from "nsh";
+import type { JSX, ScrollRef, Signal } from "nsh";
+import { cleanup, computed, createAnimatedValue, effect, platform, safeArea, Scroll, signal, View } from "nsh";
 import { NavPage } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
+import { settle } from "../theme/motion";
 import { BarActions } from "./BarActions";
 import { Button, IconButton } from "./Button";
-import { bottomSafeArea, dockInset, hasRail, isCramped, keyboardHeight, keyboardPadding } from "./env";
+import { bottomSafeArea, DOCK_HEIGHT, DOCK_MARGIN, dockInset, dockOffset, hasRail, isCramped, keyboardHeight, keyboardPadding } from "./env";
+import { GlassBed } from "./glass";
 import { SystemPage } from "./ios/Page";
 import { hairline } from "./marks";
 import { PAGE_COLUMN, PAGE_MARGIN, PageHostContext, type PageProps, type PageSelection } from "./pageHost";
@@ -90,8 +92,15 @@ function PageBody(props: { page: PageProps }): JSX.Element {
   const onScroll = () => (variant() === "pushed" && props.page.compactTitle !== undefined ? cover : undefined);
   const hasDock = () => props.page.dock ?? host?.dock ?? false;
   const embedded = () => props.page.embedded ?? host?.embedded ?? false;
-  const bottomInset = () => (footer.filled() ? 24 : hasDock() ? dockInset() + 12 : bottomSafeArea() + 24);
-  const scrollbarInset = () => ({ top: topInset(), bottom: hasDock() ? dockInset() : 0 });
+  /** 多选的操作条接替底部栏：同一个位置、同一种玻璃，内容从下面滚过。 */
+  const floats = () => footer.filled() && hasDock() && !hasRail() && Boolean(props.page.selection);
+  const footerHeight = signal(0);
+  const bottomInset = () => {
+    if (floats()) return footerHeight() + 24;
+    if (footer.filled()) return 24;
+    return hasDock() ? dockInset() + 12 : bottomSafeArea() + 24;
+  };
+  const scrollbarInset = () => ({ top: topInset(), bottom: floats() ? footerHeight() : hasDock() ? dockInset() : 0 });
 
   const Actions = () => (
     <View class="-mr-3 shrink-0 flex-row items-center" onLayout={({ bounds }) => actionsWidth.set(Math.max(0, bounds.size.width - 12))}>
@@ -215,7 +224,9 @@ function PageBody(props: { page: PageProps }): JSX.Element {
           </If>
         </View>
         <If when={footer.filled()}>
-          <Footer hidden={cramped()}>{footer.view()}</Footer>
+          <Footer hidden={cramped()} height={footerHeight} floats={floats()}>
+            {footer.view()}
+          </Footer>
         </If>
       </View>
     </PageFrameContext.Provider>
@@ -223,12 +234,17 @@ function PageBody(props: { page: PageProps }): JSX.Element {
 }
 
 /** 收起时只是不显示，里面的状态还在。 */
-function Footer(props: { hidden: boolean; children: JSX.Element }): JSX.Element {
+function Footer(props: { hidden: boolean; floats: boolean; height: Signal<number>; children: JSX.Element }): JSX.Element {
   const host = PageHostContext();
-  const height = signal(0);
-  effect(() => host?.onFooter(props.hidden ? 0 : height()));
+  effect(() => host?.onFooter(props.hidden ? 0 : props.height()));
   cleanup(() => host?.onFooter(0));
-  return (
+  /** 浮着的操作条进场：底部栏同时往下离开。 */
+  const presence = createAnimatedValue(0);
+  effect(() => {
+    if (props.floats) void settle(presence, 1);
+    else presence.set(0);
+  });
+  const Solid = () => (
     <View
       class="border-border bg-background pt-3"
       style={{
@@ -236,10 +252,30 @@ function Footer(props: { hidden: boolean; children: JSX.Element }): JSX.Element 
         borderTopWidth: hairline(),
         paddingBottom: 12 + (keyboardHeight() > 0 ? 0 : safeArea().bottom),
       }}
-      onLayout={({ bounds }) => height.set(bounds.size.height)}
+      onLayout={({ bounds }) => props.height.set(bounds.size.height)}
     >
       <View class={`gap-2 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>{props.children}</View>
     </View>
+  );
+  return (
+    <If when={props.floats} else={<Solid />}>
+      <View
+        class="absolute bottom-0 left-0 right-0 items-center"
+        style={{
+          paddingBottom: dockOffset(),
+          paddingLeft: Math.max(DOCK_MARGIN, safeArea().left),
+          paddingRight: Math.max(DOCK_MARGIN, safeArea().right),
+          pointerEvents: "box-none",
+          translate: [0, presence.interpolate({ inputRange: [0, 1], outputRange: [DOCK_HEIGHT + dockOffset(), 0] })],
+        }}
+        onLayout={({ bounds }) => props.height.set(bounds.size.height)}
+      >
+        <View class="w-full max-w-120 justify-center rounded-[28px] px-2 py-1 shadow-glass" style={{ minHeight: DOCK_HEIGHT }}>
+          <GlassBed class="rounded-[28px]" />
+          {props.children}
+        </View>
+      </View>
+    </If>
   );
 }
 

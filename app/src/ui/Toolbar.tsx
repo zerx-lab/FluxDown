@@ -12,7 +12,7 @@ export interface ToolbarProps {
   testID?: string;
 }
 
-/** iOS 的操作区没有底，工具条自己是一块玻璃，只有一排按钮时正好是胶囊；Android 的操作区已有实底。 */
+/** iOS 的操作区没有底，工具条自己是一块玻璃，只有一排按钮时正好是胶囊；Android 的底由 `Page` 的操作区给。 */
 const LOOK =
   platform.os === "ios"
     ? { bar: "rounded-[28px] px-2 py-1", notes: "px-4 pt-2", style: { glassEffect: "regular" } as const }

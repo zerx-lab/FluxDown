@@ -1,8 +1,9 @@
 // 菜单：按钮弹出的操作菜单，以及长按弹出的上下文菜单。
 import type { JSX } from "nsh";
-import { platform, View } from "nsh";
+import { platform, signal, untracked, View } from "nsh";
 import { ContextMenu as BaseContextMenu, Menu, MenuItem, MenuSeparator } from "nsh/base";
-import { isWide } from "./env";
+import { hasRail, isWide } from "./env";
+import { GlassBed } from "./glass";
 import { Icon } from "./Icon";
 import { SystemActionMenu, SystemContextMenu } from "./ios/menus";
 import { hairline } from "./marks";
@@ -10,8 +11,16 @@ import { uiStrings } from "./strings";
 import { Text } from "./Text";
 import type { ActionEntry, ActionItem } from "./types";
 
-const POPOVER = "min-w-56 max-w-80 rounded-container bg-raised p-1.5 shadow-float transition duration-120 ease-out";
-const POPOVER_HIDDEN = "opacity-0 scale-[0.96] motion-reduce:scale-100";
+const POPOVER = "min-w-56 max-w-80 rounded-container shadow-glass transition duration-200 ease-out";
+/** 弹层的内边距留在里面，玻璃底才铺得到边。 */
+const POPOVER_BODY = "p-1.5";
+/** 从触发件那一角展开，收回更快。 */
+const POPOVER_STARTING = "opacity-0 scale-[0.8] motion-reduce:scale-100";
+const POPOVER_ENDING = "opacity-0 scale-[0.9] duration-120 motion-reduce:scale-100";
+const ORIGINS = {
+  bottom: { start: "origin-top-left", center: "origin-top", end: "origin-top-right" },
+  top: { start: "origin-bottom-left", center: "origin-bottom", end: "origin-bottom-right" },
+};
 const SHEET = "rounded-t-container bg-raised px-1.5 pt-2 pb-[env(safe-area-inset-bottom)] shadow-float";
 
 export interface ActionMenuProps {
@@ -30,6 +39,8 @@ export interface ActionMenuProps {
 export const ActionMenu = platform.os === "ios" ? SystemActionMenu : DrawnActionMenu;
 
 function DrawnActionMenu(props: ActionMenuProps): JSX.Element {
+  /** 实际弹在哪一侧；放不下时与 `placement` 相反。 */
+  const side = signal<"top" | "bottom">(untracked(() => props.placement ?? "bottom"));
   return (
     <Menu
       presentation="popover"
@@ -38,11 +49,15 @@ function DrawnActionMenu(props: ActionMenuProps): JSX.Element {
       offset={6}
       margin={8}
       trigger={props.trigger}
-      popupClass={POPOVER}
-      popupStartingClass={POPOVER_HIDDEN}
-      popupEndingClass={POPOVER_HIDDEN}
+      popupClass={`${POPOVER} ${ORIGINS[side()][props.align ?? "end"]}`}
+      popupStartingClass={POPOVER_STARTING}
+      popupEndingClass={POPOVER_ENDING}
+      onPosition={({ placement }) => side.set(placement === "top" ? "top" : "bottom")}
     >
-      <MenuBody title={props.title} items={props.items} />
+      <GlassBed class="rounded-container" />
+      <View class={POPOVER_BODY}>
+        <MenuBody title={props.title} items={props.items} />
+      </View>
     </Menu>
   );
 }
@@ -66,6 +81,8 @@ export const ContextMenu = platform.os === "ios" ? SystemContextMenu : DrawnCont
 
 function DrawnContextMenu(props: ContextMenuProps): JSX.Element {
   const popover = () => isWide() || props.popover === true;
+  // 底部栏的新建按钮在右下角，菜单往左上展开；其余从手指处往右下展开。
+  const origin = () => (props.popover && !hasRail() ? ORIGINS.top.end : ORIGINS.bottom.start);
   return (
     <BaseContextMenu
       presentation={popover() ? "popover" : "sheet"}
@@ -74,13 +91,18 @@ function DrawnContextMenu(props: ContextMenuProps): JSX.Element {
       grabber={!popover()}
       grabberClass="mb-1 h-1 w-9 self-center rounded-full bg-border"
       grabberAccessibilityLabel={uiStrings().close}
-      popupClass={popover() ? POPOVER : SHEET}
-      popupStartingClass={popover() ? POPOVER_HIDDEN : ""}
-      popupEndingClass={popover() ? POPOVER_HIDDEN : ""}
+      popupClass={popover() ? `${POPOVER} ${origin()}` : SHEET}
+      popupStartingClass={popover() ? POPOVER_STARTING : ""}
+      popupEndingClass={popover() ? POPOVER_ENDING : ""}
       backdropClass="bg-scrim"
       onOpenChange={({ open }) => props.onOpenChange?.(open)}
     >
-      <MenuBody title={props.title} items={props.items} />
+      <If when={popover()}>
+        <GlassBed class="rounded-container" />
+      </If>
+      <View class={popover() ? POPOVER_BODY : ""}>
+        <MenuBody title={props.title} items={props.items} />
+      </View>
     </BaseContextMenu>
   );
 }
@@ -117,7 +139,7 @@ function MenuAction(props: { item: ActionItem }): JSX.Element {
       checked={props.item.checked ?? null}
       accessibilityLabel={props.item.label}
       accessibilityDescription={props.item.detail}
-      class={`min-h-12 flex-row items-center gap-3 rounded-control px-3 py-2 transition-colors duration-120 active:bg-muted focus:bg-muted ${props.item.destructive ? "text-destructive" : "text-foreground"}`}
+      class={`min-h-12 flex-row items-center gap-3 rounded-control px-3 py-2 transition-colors duration-120 active:bg-foreground/8 focus:bg-foreground/8 ${props.item.destructive ? "text-destructive" : "text-foreground"}`}
     >
       <If when={props.item.icon}>{(name) => <Icon name={name()} size={20} class={props.item.disabled ? "opacity-40" : ""} />}</If>
       <View class="shrink grow gap-0.5">

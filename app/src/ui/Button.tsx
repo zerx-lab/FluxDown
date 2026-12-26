@@ -7,6 +7,7 @@ import type { IconName } from "./icons.gen";
 import { type ButtonLook, glassLook } from "./ios/controlsButton";
 import { describeTrigger } from "./ios/menusTrigger";
 import { Spinner } from "./marks";
+import { PRESS, PRESS_ICON, PRESS_WIDE } from "./press";
 import { Text } from "./Text";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "destructive";
@@ -52,7 +53,7 @@ export function Button(props: ButtonProps): JSX.Element {
   const look = (): ButtonLook => {
     const variant = props.variant ?? "primary";
     if (glass) return glassLook(variant, props.disabled === true);
-    return { classes: props.disabled ? `${VARIANTS[variant]} opacity-40` : VARIANTS[variant] };
+    return { classes: `${props.block ? PRESS_WIDE : PRESS} ${VARIANTS[variant]} ${props.disabled ? "opacity-40" : ""}` };
   };
   return (
     <BaseButton
@@ -63,7 +64,7 @@ export function Button(props: ButtonProps): JSX.Element {
       accessibilityLabel={props.label}
       accessibilityHint={props.accessibilityHint}
       testID={props.testID}
-      class={`max-w-full shrink-0 flex-row items-center justify-center gap-2 transition-colors duration-120 ease-out ${SHAPE} ${SIZES[props.size ?? "md"]} ${look().classes} ${props.block ? "self-stretch" : ""}`}
+      class={`max-w-full shrink-0 flex-row items-center justify-center gap-2 ${SHAPE} ${SIZES[props.size ?? "md"]} ${look().classes} ${props.block ? "self-stretch" : ""}`}
       style={look().style}
     >
       <If when={props.busy} else={<If when={props.icon}>{(name) => <Icon name={name()} size={20} />}</If>}>
@@ -81,6 +82,9 @@ export interface IconButtonProps {
   /** 读屏名称。 */
   label: string;
   onPress?: () => void;
+  /** 按下，以及这次按下结束（松开、滑开或被打断）；给按住连续动作的按钮用。 */
+  onPressDown?: () => void;
+  onPressUp?: () => void;
   tone?: "default" | "muted" | "primary" | "destructive";
   /** 开关式按钮的当前状态（如筛选已打开）。 */
   selected?: boolean;
@@ -98,13 +102,15 @@ export function IconButton(props: IconButtonProps): JSX.Element {
   return (
     <BaseButton
       onPress={() => props.onPress?.()}
+      onPressDown={props.onPressDown}
+      onPressUp={props.onPressUp}
       disabled={props.disabled || props.busy}
       busy={props.busy}
       selected={props.selected}
       accessibilityLabel={props.label}
       accessibilityHint={props.accessibilityHint}
       testID={props.testID}
-      class="size-12 shrink-0 items-center justify-center rounded-full transition-colors duration-120 ease-out active:bg-muted selected:bg-primary-soft disabled:opacity-40"
+      class={`size-12 shrink-0 items-center justify-center rounded-full ${PRESS_ICON} active:bg-foreground/8 selected:bg-primary-soft disabled:opacity-40`}
     >
       <If when={props.busy} else={<Icon name={props.icon} size={24} tone={props.selected ? "primary" : (props.tone ?? "default")} />}>
         <Spinner size={20} tone="muted" accessibilityLabel={null} />
@@ -124,7 +130,7 @@ export interface RoundButtonProps {
   /** 默认 `soft`：弱强调底；`primary` 只给新建按钮。 */
   tone?: "primary" | "soft" | "muted";
   /** 直径，默认 44（触控区补到 48）。 */
-  size?: 44 | 48 | 56 | 64;
+  size?: 44 | 48 | 56;
   busy?: boolean;
   disabled?: boolean;
   accessibilityHint?: string;
@@ -137,14 +143,13 @@ const ROUND_TONES = {
   muted: "bg-muted text-foreground active:bg-border",
 };
 
-/** 圆形按钮：按下缩到 0.96；玻璃的按压由系统给出。 */
+/** 圆形按钮；玻璃的按压由系统给出。 */
 export function RoundButton(props: RoundButtonProps): JSX.Element {
   describeTrigger(() => ({ label: props.label, hint: props.accessibilityHint, disabled: props.disabled === true || props.busy === true }));
   const glass = platform.os === "ios" && FloatingActions();
   const look = (): ButtonLook => {
     if (glass) return glassLook(props.tone === "primary" ? "primary" : "secondary", props.disabled === true);
-    const press = "transition duration-120 ease-out active:scale-[0.96] motion-reduce:active:scale-100 disabled:opacity-40";
-    return { classes: `${press} ${ROUND_TONES[props.tone ?? "soft"]}` };
+    return { classes: `${PRESS} disabled:opacity-40 ${ROUND_TONES[props.tone ?? "soft"]}` };
   };
   return (
     <BaseButton

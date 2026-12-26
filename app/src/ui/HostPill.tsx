@@ -3,6 +3,7 @@ import type { JSX } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon } from "./Icon";
 import { StatusDot } from "./marks";
+import { PRESS } from "./press";
 import { Text } from "./Text";
 import type { StatusTone } from "./types";
 
@@ -30,7 +31,7 @@ export function HostPill(props: HostPillProps): JSX.Element {
       accessibilityLabel={props.name}
       accessibilityDescription={props.detail}
       accessibilityHint={props.accessibilityHint}
-      class={`min-h-9 max-w-full shrink flex-row items-center gap-2 self-start rounded-full py-1.5 pl-3 pr-2.5 transition-colors duration-120 ease-out active:bg-border ${backgroundOf(props.status)}`}
+      class={`min-h-9 max-w-full shrink flex-row items-center gap-2 self-start rounded-full py-1.5 pl-3 pr-2.5 ${PRESS} active:bg-border ${backgroundOf(props.status)}`}
     >
       <StatusDot status={props.status} />
       <Text variant="meta" weight="medium" lines={1} class="shrink">

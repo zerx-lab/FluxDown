@@ -5,6 +5,7 @@ import { Button as BaseButton } from "nsh/base";
 import { Icon } from "./Icon";
 import type { IconName } from "./icons.gen";
 import { Spinner } from "./marks";
+import { PRESS_WIDE } from "./press";
 import { Sheet, type SheetProps } from "./Sheet";
 import { Text } from "./Text";
 
@@ -64,7 +65,7 @@ function ActionCard(props: { action: ConfirmAction; locked: boolean }): JSX.Elem
       busy={props.action.busy}
       accessibilityLabel={props.action.label}
       accessibilityDescription={props.action.detail}
-      class={`min-h-14 flex-row items-center gap-3 rounded-control px-4 py-3 transition-colors duration-120 ease-out ${ink()} ${surface()}`}
+      class={`min-h-14 flex-row items-center gap-3 rounded-control px-4 py-3 ${PRESS_WIDE} ${ink()} ${surface()}`}
     >
       <If when={props.action.busy} else={<If when={props.action.icon}>{(name) => <Icon name={name()} size={24} class={faded()} />}</If>}>
         <Spinner size={24} accessibilityLabel={null} />
