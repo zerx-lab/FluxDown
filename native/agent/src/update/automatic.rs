@@ -262,6 +262,7 @@ mod tests {
                 egress: Egress::system_default(),
                 member: crate::update::MemberCredentials::none(),
                 request_restart: Box::new(|| panic!("invalid package must not restart")),
+                metered: Arc::new(|| false),
             },
             "1.0.0",
             release::Endpoint::with_bases(&["http://127.0.0.1:9"], true, Duration::ZERO),

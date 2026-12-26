@@ -1935,6 +1935,8 @@
   "updateRestartNow": "Update & Restart",
   "updateReadyToast": "FluxDown v{v} is ready. Restart to finish updating.",
   "updateDownloadingProgress": "Downloading v{v}… {percent}%",
+  "updatePausedMetered": "Automatic download paused: metered connection detected",
+  "updatePausedMeteredShort": "Auto-download paused: metered connection",
   "updateInstalling": "Installing the update. FluxDown will restart…",
   "updateInstalledToast": "FluxDown has been updated to v{v}.",
   "updateRestartingTitle": "Updating FluxDown",

@@ -111,13 +111,15 @@ fn version_row(ctx: &SectionContext) -> SettingsRow {
             Some(line) => format!("v{APP_VERSION} · {}", line.text(&translator)),
             None => format!("v{APP_VERSION}"),
         };
-        let manual = update_view::manual_line(&status)
+        // 计费网络暂停只出现在可一键更新的版本上，与手动升级说明不会同时出现，共用一行。
+        let note = update_view::paused_line(&status)
+            .or_else(|| update_view::manual_line(&status))
             .map(|line| SharedString::from(line.text(&translator)));
         let manual_url = update_view::manual_url(&status).map(str::to_owned);
         let downloading = status.phase == UpdatePhase::Downloading;
-        let manual_level = level_transition(
-            SharedString::from(format!("{key}-manual")),
-            if manual.is_some() { 1. } else { 0. },
+        let note_level = level_transition(
+            SharedString::from(format!("{key}-note")),
+            if note.is_some() { 1. } else { 0. },
             window,
             cx,
         );
@@ -255,10 +257,10 @@ fn version_row(ctx: &SectionContext) -> SettingsRow {
                         ),
                 )
         });
-        let manual = manual.filter(|_| manual_level > 0.).map(|line| {
+        let note = note.filter(|_| note_level > 0.).map(|line| {
             meta_text(cx)
                 .pt(tokens.spacing.sm)
-                .opacity(manual_level)
+                .opacity(note_level)
                 .child(line)
         });
         v_flex()
@@ -285,9 +287,9 @@ fn version_row(ctx: &SectionContext) -> SettingsRow {
                     .child(buttons),
             )
             .child(Reveal::new(
-                SharedString::from(format!("{key}-manual-reveal")),
-                manual_level,
-                div().w_full().children(manual),
+                SharedString::from(format!("{key}-note-reveal")),
+                note_level,
+                div().w_full().children(note),
             ))
             .child(Reveal::new(
                 SharedString::from(format!("{key}-bar-reveal")),

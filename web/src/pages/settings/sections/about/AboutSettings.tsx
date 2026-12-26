@@ -14,7 +14,7 @@ import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { localizedReleaseBody, releaseDate, releaseNoteBlocks, stripVersionHeading } from '../../../../lib/releaseNotes'
 import { prefSyncKey } from '../../../../lib/settingsCatalog'
 import { useUpdateStatus } from '../../../../lib/update'
-import { canCancel, canInstall, downloadPercent, manualLine, manualUrl, statusLine, updateLineText } from '../../../../lib/updateView'
+import { canCancel, canInstall, downloadPercent, manualLine, manualUrl, pausedLine, statusLine, updateLineText } from '../../../../lib/updateView'
 import {
   PrefSwitchRow,
   SettingsCustomRow,
@@ -86,7 +86,7 @@ function ReleaseNote({ note, locale, divided }: { note: ReleaseNoteDto; locale: 
   )
 }
 
-/** 版本卡片：图标、版本与更新状态，右侧操作按钮；下方是手动升级说明与下载进度。 */
+/** 版本卡片：图标、版本与更新状态，右侧操作按钮；下方是计费网络暂停或手动升级说明，以及下载进度。 */
 function VersionRow() {
   const t = useT()
   const { locale } = useI18n()
@@ -114,7 +114,8 @@ function VersionRow() {
   const checking = busy === 'check' || status?.phase === 'checking'
   // 「检查中」由检查按钮的 loading 承担，状态文字不再重复显示。
   const line = status && !checking ? statusLine(status) : null
-  const manual = status ? manualLine(status) : null
+  // 计费网络暂停只出现在可一键更新的版本上，与手动升级说明不会同时出现，共用一行。
+  const note = status ? (pausedLine(status) ?? manualLine(status)) : null
   const percent = status?.phase === 'downloading' ? downloadPercent(status) : null
   const url = status ? manualUrl(status) : null
   const notes = status?.notes ?? []
@@ -170,7 +171,7 @@ function VersionRow() {
             </Button>
           </div>
         </div>
-        {manual ? <p className="pt-2 text-xs text-muted-foreground">{updateLineText(t, manual)}</p> : null}
+        {note ? <p className="pt-2 text-xs text-muted-foreground">{updateLineText(t, note)}</p> : null}
         {percent === null ? null : (
           <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} className="mt-2 h-1 w-full overflow-hidden rounded-sm bg-nav-hover">
             <div className="h-full rounded-sm bg-primary transition-[width]" style={{ width: `${percent}%` }} />

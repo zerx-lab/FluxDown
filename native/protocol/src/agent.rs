@@ -1891,6 +1891,10 @@ pub struct UpdateStatusDto {
     /// 下载完成后立即安装（用户已点「更新并重启」，包仍在下载）。
     #[serde(default)]
     pub install_pending: bool,
+    /// 最近一次自动检查因系统网络按流量计费而没有自动下载；仅 `available` 阶段有意义。
+    /// 用户仍可手动下载，之后的自动检查发现网络不计费时照常下载。
+    #[serde(default)]
+    pub auto_download_paused: bool,
     /// 手动升级用的资产直链（官方分发域）；无可用资产时为空串。
     #[serde(default)]
     pub download_url: String,
