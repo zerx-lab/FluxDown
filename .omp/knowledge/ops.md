@@ -156,6 +156,7 @@ iOS job 跑在 `runs-on: xcode-27`（GitHub 的 Xcode 27 镜像）：工程是 X
 > ⚠️ `docs/` 在 `.gitignore` 里（零文件入库），下列设计文档**只存在于本机工作副本**；契约与不变式一律写回 `AGENTS.md` / 本目录，别只留在 `docs/`。
 
 避免混淆——**已实现** vs **仅设计**：
+- **仅调研（2026-12-26，方案待用户确认）**：插件界面多端统一（`plugin-cross-platform-ui-research.md`，原型在 `docs/plugin-ui-research/`）：gpui-shell 无 Android 后端，NSH 嵌入在 GPUI / Web sandbox iframe / Android 跑通原型；PC 接入前须统一 QuickJS 版本。上游缺陷 longbridge/nsh#8320。
 - **已实施（2026-12-22）**：下载引擎架构优化（`download-engine-architecture-design.md`：单一终态提交点、运行登记、单一事件循环、分层断环）与移植改动 PR 计划（`download-engine-port-plan.md`，来源 `gulanthys/fluxdown` 的 `refactor/download-engine`，只取思路不合并）。切环模拟脚本在 `docs/engine-layer-sim/`。
 - **已实现**：多文件任务组（`multi-file-task-group-design.md`）、插件系统 + 去中心化市场（`fluxdown-plugin-marketplace-plan.md` 等）、GPUI 应用图标自定义（`app-icon-customization-design.md`，落点见 clients.md「应用图标」与 hosts-and-api.md `agent.platform.setAppIcon`）。
 - **部分实现（客户端 + agent）**：多设备协作 / FluxCloud 配置同步（`multi-device-collab-design.md`）——`native/agent` 的云同步 / 远程任务 / 设备元数据已落地，GPUI / Web / 原生移动端通过同一 agent 协议使用；LAN 设备互联 L1（配对 / mDNS / 直连下发）在 agent 实现（协议 crate `native/link`）；L2 跨网发现 / 打洞 / 中继与 E2E 仍在设计阶段（FluxCloud 无对应端点）。
