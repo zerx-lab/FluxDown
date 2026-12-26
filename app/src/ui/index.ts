@@ -85,6 +85,7 @@ export { Row, type RowAction, type RowProps, type RowToggle } from "./Row";
 
 // 浮层
 export { type ConfirmAction, ConfirmPanel, type ConfirmPanelProps } from "./ConfirmPanel";
+export { glassFloating } from "./glass";
 export { ActionMenu, type ActionMenuProps, ContextMenu, type ContextMenuProps } from "./menus";
 export { type SelectOption, SelectSheet, type SelectSheetProps } from "./SelectSheet";
 export { Sheet, type SheetCloseReason, type SheetProps } from "./Sheet";

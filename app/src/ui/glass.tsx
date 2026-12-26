@@ -1,6 +1,6 @@
 // Android 自绘浮层的玻璃底。iOS 的浮层用系统玻璃，不用它。
 import type { JSX } from "nsh";
-import { platform, View } from "nsh";
+import { cleanup, computed, platform, signal, View } from "nsh";
 
 const api = platform.os === "android" ? Number.parseFloat(platform.version) : 0;
 
@@ -15,6 +15,20 @@ export const isTranslucent = MATERIAL !== "solid";
  * 没有玻璃材质时是实底，靠投影与栏分开。
  */
 export const LENS = MATERIAL === "solid" ? "bg-raised" : "border border-raised bg-raised/85 dark:border-foreground/20 dark:bg-foreground/20";
+
+const floating = signal(0);
+
+/** 有没有玻璃浮在页面内容上（菜单、提示条），包括进出场期间。自带绘制的原生内容要据此配合取样。 */
+export const glassFloating = computed(() => floating() > 0);
+
+/** 浮在页面内容上的 `GlassBed`：菜单与提示条用它。 */
+export function FloatingGlassBed(props: { class: string }): JSX.Element {
+  if (isTranslucent) {
+    floating.update((count) => count + 1);
+    cleanup(() => floating.update((count) => count - 1));
+  }
+  return <GlassBed class={props.class} />;
+}
 
 /**
  * 铺在浮层最底下的一层，作为它的第一个子视图；圆角由 `class` 给，与浮层相同。浮层自己只留圆角与投影，不设底色：弹出菜单会裁掉子视图的投影。

@@ -4,7 +4,7 @@ import { announce, createAnimatedValue, effect, platform, safeArea, signal, untr
 import { duration, ease, settle } from "../theme";
 import { Button } from "./Button";
 import { isLargeText } from "./env";
-import { GlassBed, isTranslucent } from "./glass";
+import { FloatingGlassBed, isTranslucent } from "./glass";
 import { Icon } from "./Icon";
 import type { IconName } from "./icons.gen";
 import { EDGE } from "./ios/TabDockFrame";
@@ -95,7 +95,7 @@ export function Toast(props: ToastProps): JSX.Element {
             }}
           >
             <If when={!isGlass}>
-              <GlassBed class="rounded-control" />
+              <FloatingGlassBed class="rounded-control" />
             </If>
             {/* 与动作在一行放不下时，动作换到下一行，不挤压文字。 */}
             <View

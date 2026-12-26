@@ -3,7 +3,7 @@ import type { JSX } from "nsh";
 import { platform, signal, untracked, View } from "nsh";
 import { ContextMenu as BaseContextMenu, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { hasRail, isWide } from "./env";
-import { GlassBed } from "./glass";
+import { FloatingGlassBed } from "./glass";
 import { Icon } from "./Icon";
 import { SystemActionMenu, SystemContextMenu } from "./ios/menus";
 import { hairline } from "./marks";
@@ -54,7 +54,7 @@ function DrawnActionMenu(props: ActionMenuProps): JSX.Element {
       popupEndingClass={POPOVER_ENDING}
       onPosition={({ placement }) => side.set(placement === "top" ? "top" : "bottom")}
     >
-      <GlassBed class="rounded-container" />
+      <FloatingGlassBed class="rounded-container" />
       <View class={POPOVER_BODY}>
         <MenuBody title={props.title} items={props.items} />
       </View>
@@ -98,7 +98,7 @@ function DrawnContextMenu(props: ContextMenuProps): JSX.Element {
       onOpenChange={({ open }) => props.onOpenChange?.(open)}
     >
       <If when={popover()}>
-        <GlassBed class="rounded-container" />
+        <FloatingGlassBed class="rounded-container" />
       </If>
       <View class={popover() ? POPOVER_BODY : ""}>
         <MenuBody title={props.title} items={props.items} />

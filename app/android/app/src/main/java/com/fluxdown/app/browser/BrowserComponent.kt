@@ -34,6 +34,7 @@ internal class BrowserComponent(
     private var active = false
     private var incognito = false
     private var desktopSite = false
+    private var underGlass = false
 
     /** 正在打开或已经打开的标签页。 */
     private var openedTab: String? = null
@@ -72,6 +73,12 @@ internal class BrowserComponent(
             "active" -> active = value == true
             "incognito" -> incognito = value == true
             "desktopSite" -> desktopSite = value == true
+            "underGlass" -> {
+                // 要赶在玻璃画第一帧之前，不等其他属性。
+                underGlass = value == true
+                page?.view?.setUnderGlass(underGlass)
+                return
+            }
             else -> return
         }
         // 属性逐个到达，凑齐之后再打开。
@@ -190,6 +197,7 @@ internal class BrowserComponent(
         page.onStopped = ::pageStopped
         frame.addView(page.view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         page.setDesktopSite(desktopSite)
+        page.view.setUnderGlass(underGlass)
         domain.trim()
         domain.refresh()
         page.announce()

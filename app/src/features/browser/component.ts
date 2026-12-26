@@ -10,6 +10,8 @@ export interface PageProps {
   active: boolean;
   incognito: boolean;
   desktopSite: boolean;
+  /** 上面浮着玻璃，它要取网页的画面来模糊。 */
+  underGlass: boolean;
 }
 
 export interface PageNavigation {
@@ -81,7 +83,7 @@ export interface PageEvents {
 }
 
 export const WebPage = nativeComponent<PageProps, PageEvents>("fluxdown.browser", {
-  props: ["tabId", "url", "active", "incognito", "desktopSite"],
+  props: ["tabId", "url", "active", "incognito", "desktopSite", "underGlass"],
   events: [
     "navigation",
     "resources",

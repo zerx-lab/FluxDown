@@ -2,6 +2,7 @@
 import type { JSX } from "nsh";
 import { cleanup, untracked } from "nsh";
 import { usePageActive } from "../../shell";
+import { glassFloating } from "../../ui";
 import { type PageEvents, WebPage } from "./component";
 import { askExternal, receiveDownload, receiveResources, showPressMenu } from "./media";
 import { attachPage, type BrowserTab, failed, navigated, openTab, pageClosed, send } from "./tabs";
@@ -36,6 +37,7 @@ export function TabView(props: TabViewProps): JSX.Element {
       active={props.shown && active()}
       incognito={tab.incognito}
       desktopSite={tab.desktopSite}
+      underGlass={props.shown && glassFloating()}
       onNavigation={(navigation) => navigated(id, navigation)}
       onError={(problem) => failed(id, problem)}
       onOpenTab={({ url, foreground }) => openTab(url, { opener: id, foreground })}

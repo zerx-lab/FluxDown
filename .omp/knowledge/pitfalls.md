@@ -482,6 +482,7 @@
 - **NSH 的 `Shader` 在 Android 上取背景（`sample_backdrop`）是软件回读，晚一两帧**：滚动内容上的玻璃用 `glass` / `backdrop-blur`，不要自己写着色器。
 - **NSH 在 Android 上把半透明的视图裁到自身边界**：探出去的角标、投影在淡入淡出途中会缺一块，全透明与不透明时都看不出来。角标不放进淡化的那一层，投影外面留够空白 → `app/src/ui/GlassDock.tsx`。
 - **NSH 在 Android 上带 `pan` 的视图会吞掉落在它上面的轻点**，外层的 `onPress` 收不到，无头测试里却能到：能拖的部分自己也接 `onPress`；反过来把 `pan` 放在外层、可按的放里面则没有这个问题 -> `app/src/ui/toggles.tsx::DrawnSwitch`。
+- **自己注册的 `android.webkit.WebView` 上浮着 NSH 玻璃会整片闪没**：玻璃取样时把网页在同一帧里再画一次；NSH 只给自带的 `<WebView>` 临时加硬件图层。浮层期间给网页 `LAYER_TYPE_HARDWARE`，不要常驻（每帧明显变慢）；浮在内容上的新玻璃用 `FloatingGlassBed` → `app/src/ui/glass.tsx`、`BrowserPage.kt::setUnderGlass`。
 - **NSH 弹出菜单的子视图在弹层内边距以内**：`absolute inset-0` 的底铺不到边，会露一圈；内边距放到里层 → `app/src/ui/menus.tsx`。
 - **双栏里不能按窗口宽度排版**：页边距、换行这类选择用 `@container` 查所在栏的宽度，页面最外层就是容器；`wide:` 只用来决定要不要双栏 → `app/src/ui/pageHost.ts::PAGE_MARGIN`。
 - **通知上点「暂停」时任务可能刚好完成**：暂停之后要再查一次状态，确实停住才发「已暂停」，否则会与「下载完成」同时出现 → `DownloadService.kt::pause`。
