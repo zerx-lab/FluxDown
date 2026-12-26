@@ -11,7 +11,7 @@
 #                    产物旁写 CoreBindings/Artifacts/flavor 标记；store 的 App 另需 xcodebuild 传 FLUX_FLAVOR_CONDITIONS=（置空）。
 #   --cloud-url URL  FluxCloud 地址，编译期写入核心（等价于导出 FLUXCLOUD_BASE_URL；参数优先）。
 #                    都未提供时核心回退到 http://127.0.0.1:8720（本机 FluxCloud 开发服务），脚本会提示。
-#   --run            核心构建完后顺带构建 App，安装并重启到已启动的模拟器（无需再回 Xcode 点运行）；flavor 与 App 一致。
+#   --run            核心构建完后顺带构建 App，安装并重启到模拟器，没有已启动的就自动启动一台 iPhone（无需再回 Xcode 点运行）；flavor 与 App 一致。
 # 可选 FLUXDOWN_APP_VERSION：编译期产品版本，缺省由核心取仓库版本。
 set -euo pipefail
 
@@ -91,16 +91,23 @@ echo "==> done: $XCFRAMEWORK ($PROFILE_DIR, flavor $FLAVOR)"
 
 [ "$RUN_APP" = 1 ] || exit 0
 
-# ── 构建 App 并刷新到已启动的模拟器 ──
+# ── 构建 App 并刷新到模拟器：优先用已启动的，没有则启动一台 iPhone ──
 # 不带 -derivedDataPath：与 Xcode 共用同一份 DerivedData，之后在 Xcode 里增量构建不会重来。
-UDID="$(xcrun simctl list devices booted -j | /usr/bin/python3 -c '
+UDID="$(xcrun simctl list devices available -j | /usr/bin/python3 -c '
 import json, sys
-devices = [d for runtime in json.load(sys.stdin)["devices"].values() for d in runtime if d.get("state") == "Booted"]
-print(devices[0]["udid"] if devices else "")')"
+devices = [d for runtime, found in json.load(sys.stdin)["devices"].items() if ".iOS-" in runtime for d in found]
+booted = [d for d in devices if d.get("state") == "Booted"]
+iphones = [d for d in devices if d["name"].startswith("iPhone")]
+print(booted[0]["udid"] if booted else iphones[-1]["udid"] if iphones else "")')"
 if [ -z "$UDID" ]; then
-  echo "no booted simulator; start one (open -a Simulator) and rerun with --run" >&2
+  echo "no available iPhone simulator; add one in Xcode > Settings > Components" >&2
   exit 1
 fi
+# -b：未启动则启动，并等到系统就绪；已启动时立即返回。
+xcrun simctl bootstatus "$UDID" -b
+# 显示设备画面：Xcode 27 起是 DeviceHub，之前是 Simulator。打不开窗口不影响安装。
+open -a DeviceHub 2>/dev/null || open -a Simulator 2>/dev/null \
+  || echo "warning: cannot open DeviceHub or Simulator; the simulator runs without a window" >&2
 CONFIG="Debug"
 [ "$PROFILE_DIR" = "release" ] && CONFIG="Release"
 
