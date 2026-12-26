@@ -11,8 +11,8 @@ use std::{
 use fluxdown_protocol::{PluginDto, RpcErrorData, SettingFieldDto};
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
-    ControlExt as _, FluxIcon, field_error, form, form_field, input_with_action, option_group,
-    option_row,
+    ControlExt as _, FluxIcon, dropdown_trigger, field_error, form, form_field, input_with_action,
+    option_group, option_row,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -229,7 +229,7 @@ impl PluginSettingsForm {
         }
     }
 
-    /// 校验并提交；校验失败只标红字段，成功后关闭所在对话框。
+    /// 校验并提交；校验失败只标红字段，成功后提示已保存（面板保持打开）。
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -260,7 +260,14 @@ impl PluginSettingsForm {
             let Ok(()) = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match result {
-                    Ok(_) => window.close_dialog(cx),
+                    Ok(_) => {
+                        let message = this
+                            .translator
+                            .read(cx)
+                            .text("pluginSettingsSavedToast")
+                            .to_owned();
+                        window.push_notification(toast::success(message), cx);
+                    }
                     Err(error) => this.apply_server_error(&error, cx),
                 }
                 cx.notify();
@@ -359,37 +366,39 @@ impl PluginSettingsForm {
                     .collect::<Vec<_>>();
                 let current = value.clone();
                 let form = cx.entity();
-                Button::new(("plugin-setting-select", index))
-                    .outline()
-                    .label(label)
-                    .dropdown_caret(true)
-                    .control(cx)
-                    .w_full()
-                    .disabled(disabled)
-                    .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                        options
-                            .iter()
-                            .fold(menu, |menu, (option_value, option_label)| {
-                                let checked = *option_value == current;
-                                let form = form.clone();
-                                let option_value = option_value.clone();
-                                menu.item(
-                                    PopupMenuItem::new(option_label.clone())
-                                        .checked(checked)
-                                        .on_click(move |_, _, cx| {
-                                            form.update(cx, |form, cx| {
-                                                form.controls[index] =
-                                                    FieldControl::Select(option_value.clone());
-                                                form.clear_error(index);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                            })
-                            .scrollable(true)
-                            .max_h(control_height * 8.)
-                    })
-                    .into_any_element()
+                dropdown_trigger(
+                    Button::new(("plugin-setting-select", index))
+                        .outline()
+                        .control(cx),
+                    label,
+                    cx,
+                )
+                .w_full()
+                .disabled(disabled)
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                    options
+                        .iter()
+                        .fold(menu, |menu, (option_value, option_label)| {
+                            let checked = *option_value == current;
+                            let form = form.clone();
+                            let option_value = option_value.clone();
+                            menu.item(
+                                PopupMenuItem::new(option_label.clone())
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        form.update(cx, |form, cx| {
+                                            form.controls[index] =
+                                                FieldControl::Select(option_value.clone());
+                                            form.clear_error(index);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
+                        .scrollable(true)
+                        .max_h(control_height * 8.)
+                })
+                .into_any_element()
             }
             FieldControl::Folder(path) => {
                 let translator = self.translator.read(cx);
@@ -589,6 +598,10 @@ impl PluginSettingsTabs {
             form,
             selected: 0,
         }
+    }
+
+    pub(crate) fn form(&self) -> Option<Entity<PluginSettingsForm>> {
+        self.form.clone()
     }
 
     /// 当前显示的是否为基础设置表单。

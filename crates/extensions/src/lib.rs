@@ -2,6 +2,7 @@
 
 mod components;
 mod controller;
+mod list_motion;
 mod market;
 mod pages;
 mod ui;
@@ -12,22 +13,21 @@ use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, ApplicationErrorCode, ErrorReason, PluginFailureDetail,
     RpcErrorData, ServiceEvent,
 };
-use fluxdown_ui_components::segmented_tabs;
-use fluxdown_ui_components::toast;
+use fluxdown_ui_components::{SlideFrom, slide_in, toast};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement,
     Render, SharedString, Styled, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{WindowExt as _, h_flex, v_flex};
+use gpui_component::{WindowExt as _, v_flex};
 
-use components::plugin_live::LivePlugins;
+use components::{plugin_audit::PluginAudit, plugin_live::LivePlugins};
 use controller::{COMPONENT_KINDS, component_slot};
 pub use controller::{ExtensionsController, ExtensionsSignal};
 use pages::{
     managed_components::{ComponentMirrorUi, ComponentUi},
-    plugins::PluginsUi,
+    plugins::{PluginsUi, plugin_choices},
 };
 
 pub type PortFuture<T> = Pin<Box<dyn Future<Output = Result<T, RpcErrorData>> + Send + 'static>>;
@@ -40,7 +40,7 @@ pub enum PluginViewSlot {
 }
 
 /// 由 app 注入的插件视图工厂：`(插件, 视图声明, 任务 id, 承载位置, window, cx)` → 视图。
-/// 扩展页的插件设置对话框与登录对话框用它渲染 `location == "settings"` / `"auth"` 的视图。
+/// 插件详情面板的设置与登录分区用它渲染 `location == "settings"` / `"auth"` 的视图。
 pub type PluginViewFactory = Rc<
     dyn Fn(
         &fluxdown_protocol::PluginDto,
@@ -66,22 +66,30 @@ pub trait ExtensionsPort: Send + Sync {
     ) -> PortFuture<serde_json::Value>;
 }
 
-/// 扩展分类的子页：插件、站点默认插件与受管组件。
+/// 插件设置页当前显示的页面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExtensionsTab {
-    Plugins,
-    SiteDefaults,
+enum ExtensionsPage {
+    Home,
+    Market,
+    /// 默认插件（按网站）。
+    Sites,
     Components,
-}
-
-impl ExtensionsTab {
-    const ALL: [Self; 3] = [Self::Plugins, Self::SiteDefaults, Self::Components];
+    /// 操作记录。
+    Activity,
 }
 
 pub struct ExtensionsView {
     translator: Entity<Translator>,
     controller: ExtensionsController,
-    tab: ExtensionsTab,
+    page: ExtensionsPage,
+    /// 当前子页名，由宿主显示在页标题里；宿主写回 `None` 即返回首页。
+    crumb: Entity<Option<SharedString>>,
+    /// 进入页面时的滑入方向；首次显示不播放。
+    page_motion: Option<SlideFrom>,
+    /// 换页计数：滑入动画按它重新播放。
+    page_seq: usize,
+    /// 操作记录子页打开期间的视图。
+    activity: Option<Entity<PluginAudit>>,
     last_error: Option<String>,
     plugins: PluginsUi,
     components: [ComponentUi; 2],
@@ -111,11 +119,26 @@ impl ExtensionsView {
         port: Arc<dyn ExtensionsPort>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&translator, |_, _, cx| cx.notify()).detach();
+        cx.observe(&translator, |this, _, cx| {
+            this.sync_crumb(cx);
+            cx.notify();
+        })
+        .detach();
+        let crumb = cx.new(|_| None);
+        cx.observe(&crumb, |this, crumb, cx| {
+            if crumb.read(cx).is_none() {
+                this.show_page(ExtensionsPage::Home, cx);
+            }
+        })
+        .detach();
         Self {
             translator,
             controller: ExtensionsController::new(port),
-            tab: ExtensionsTab::Plugins,
+            page: ExtensionsPage::Home,
+            crumb,
+            page_motion: None,
+            page_seq: 0,
+            activity: None,
             last_error: None,
             plugins: PluginsUi::default(),
             components: [ComponentUi::default(), ComponentUi::default()],
@@ -215,15 +238,57 @@ impl ExtensionsView {
         cx.notify();
     }
 
-    pub(crate) fn show_tab(&mut self, tab: ExtensionsTab, cx: &mut Context<Self>) {
-        if self.tab != tab {
-            self.tab = tab;
-            // 每次进入站点默认子页都重新读取（下载过程中可能新增自动记录）。
-            if tab == ExtensionsTab::SiteDefaults {
-                self.invalidate_site_defaults();
-            }
-            cx.notify();
+    fn show_page(&mut self, page: ExtensionsPage, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
         }
+        self.page = page;
+        self.page_motion = Some(if page == ExtensionsPage::Home {
+            SlideFrom::Left
+        } else {
+            SlideFrom::Right
+        });
+        self.page_seq = self.page_seq.wrapping_add(1);
+        self.activity = (page == ExtensionsPage::Activity).then(|| {
+            PluginAudit::create(
+                plugin_choices(self.controller.plugins()),
+                None,
+                false,
+                self.translator.clone(),
+                self.controller.port().clone(),
+                cx,
+            )
+        });
+        // 每次进入默认插件子页都重新读取（下载过程中可能新增自动记录）。
+        if page == ExtensionsPage::Sites {
+            self.invalidate_site_defaults();
+        }
+        self.sync_crumb(cx);
+        cx.notify();
+    }
+
+    /// 当前子页名（见 [`Self::crumb`] 字段），供宿主拼进页标题。
+    #[must_use]
+    pub fn crumb(&self) -> Entity<Option<SharedString>> {
+        self.crumb.clone()
+    }
+
+    fn sync_crumb(&self, cx: &mut Context<Self>) {
+        let key = match self.page {
+            ExtensionsPage::Home => None,
+            ExtensionsPage::Market => Some("marketSectionTitle"),
+            ExtensionsPage::Sites => Some("pluginHubSites"),
+            ExtensionsPage::Components => Some("settingsCatComponents"),
+            ExtensionsPage::Activity => Some("pluginActivityTitle"),
+        };
+        let label =
+            key.map(|key| SharedString::from(self.translator.read(cx).text(key).to_owned()));
+        self.crumb.update(cx, |crumb, cx| {
+            if *crumb != label {
+                *crumb = label;
+                cx.notify();
+            }
+        });
     }
 
     pub(crate) fn toast_success(
@@ -304,42 +369,24 @@ fn plugin_detail_text(translator: &Translator, detail: &PluginFailureDetail) -> 
 
 impl Render for ExtensionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 站点默认子页只在有记录时出现：常驻读取（仅失效后重读），当前停留在该页时保留标签，
-        // 避免移除最后一条记录时被弹走。
-        self.ensure_site_defaults_loaded(window, cx);
-        let show_site_defaults = !self.plugins.site_defaults.entries.is_empty()
-            || self.tab == ExtensionsTab::SiteDefaults;
-        let visible: Vec<ExtensionsTab> = ExtensionsTab::ALL
-            .into_iter()
-            .filter(|tab| *tab != ExtensionsTab::SiteDefaults || show_site_defaults)
-            .collect();
-        let tab = self.tab;
-        let body = match tab {
-            ExtensionsTab::Plugins => self.render_plugins(window, cx).into_any_element(),
-            ExtensionsTab::SiteDefaults => self.render_site_defaults(window, cx).into_any_element(),
-            ExtensionsTab::Components => self.render_components(window, cx).into_any_element(),
+        // 安装 / 更新后的授权流程在任何子页都要接着走。
+        self.schedule_ready_consents(window, cx);
+        let body = match self.page {
+            ExtensionsPage::Home => Some(self.render_home(window, cx).into_any_element()),
+            ExtensionsPage::Market => Some(self.render_market_page(window, cx).into_any_element()),
+            ExtensionsPage::Sites => Some(self.render_site_defaults(window, cx).into_any_element()),
+            ExtensionsPage::Components => {
+                Some(self.render_components(window, cx).into_any_element())
+            }
+            ExtensionsPage::Activity => self.activity.clone().map(IntoElement::into_any_element),
         };
-        let translator = self.translator.read(cx);
-        let labels: Vec<SharedString> = visible
-            .iter()
-            .map(|tab| {
-                let key = match tab {
-                    ExtensionsTab::Plugins => "settingsCatPlugins",
-                    ExtensionsTab::SiteDefaults => "pluginSiteDefaultsTab",
-                    ExtensionsTab::Components => "settingsCatComponents",
-                };
-                SharedString::from(translator.text(key).to_owned())
-            })
-            .collect();
-        let selected = visible.iter().position(|t| *t == tab).unwrap_or(0);
         let tokens = active_theme(cx).tokens();
         let (spacing, typography, destructive) = (
             tokens.spacing,
             tokens.typography.xs,
             tokens.colors.destructive,
         );
-        let view = cx.entity().downgrade();
-        v_flex()
+        let content = v_flex()
             .w_full()
             .gap(spacing.md)
             .when_some(self.last_error.clone(), |this, error| {
@@ -351,22 +398,17 @@ impl Render for ExtensionsView {
                         .child(error),
                 )
             })
-            // 标签条左对齐、保持自然宽度（外层行吸收纵向容器的横向拉伸）。
-            .child(h_flex().w_full().child(segmented_tabs(
-                "extensions-tabs",
-                labels,
-                selected,
-                move |index, _, cx| {
-                    if let Some(tab) = visible.get(index) {
-                        let Ok(()) = view.update(cx, |this, cx| this.show_tab(*tab, cx)) else {
-                            // 扩展视图已释放，结束回调，不再更新状态。
-                            return;
-                        };
-                    }
-                },
+            .children(body);
+        match self.page_motion {
+            Some(from) => slide_in(
+                SharedString::from(format!("plugin-page:{}", self.page_seq)),
+                from,
+                content,
                 cx,
-            )))
-            .child(body)
+            )
+            .into_any_element(),
+            None => content.into_any_element(),
+        }
     }
 }
 

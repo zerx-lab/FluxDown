@@ -1,5 +1,5 @@
-//! 插件子页：已安装插件管理（启用 / 设置 / 更新 / 卸载）+ 安装区（zip / 开发目录）
-//! + 插件市场浏览与安装。
+//! 插件写操作与市场数据：安装 / 更新 / 卸载 / 启停 / 重载、权限确认与授权流程、
+//! 详情面板与操作记录页的入口。页面渲染见 `home` / `market_page`。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -8,59 +8,42 @@ use std::{
 };
 
 use fluxdown_protocol::{InstalledPlugin, MarketEntryDto, PluginDto, PrivatePluginListDto, method};
-use fluxdown_ui_components::{
-    BusyExt as _, BusyHold, ControlExt as _, FluxIcon, IconControlExt as _, card, form, form_field,
-    input_with_action, tabular_numbers, toast, tooltip_view,
-};
-use fluxdown_ui_theme::active_theme;
-use gpui::{
-    AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
-};
+use fluxdown_ui_components::{BusyHold, toast};
+use gpui::{AppContext as _, Context, Entity, SharedString, Window};
 use gpui_component::{
-    Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::DialogFooter,
-    h_flex,
+    WindowExt as _,
     input::{InputEvent, InputState},
-    link::Link,
-    switch::Switch,
-    v_flex,
 };
 
 use super::{
-    Frame,
-    private_plugins::{expiry_date, parse_private_list},
-    sync_consent::{self, SyncConsentUi},
+    private_plugins::parse_private_list, resolver_conflicts::AskCard, sync_consent::SyncConsentUi,
 };
 use crate::{
-    ExtensionsTab, ExtensionsView, PluginViewSlot,
+    ExtensionsPage, ExtensionsView, PluginViewSlot,
     components::{
-        plugin_audit::open_plugin_audit,
+        panel::{
+            AuthSection, PanelParts, PanelRequest, PanelTab, PanelTarget, PluginPanel,
+            open_panel_dialog,
+        },
+        plugin_audit::PluginAudit,
         plugin_auth::PluginAuthDialog,
-        plugin_consent::{ConsentAction, ConsentRequest, open_consent_dialog},
-        plugin_detail::{OpenAudit, PluginDetail, open_plugin_detail, yanked_label},
-        plugin_live::CloseWhenRemoved,
+        plugin_consent::{ConsentAction, ConsentRequest, ConsentSection},
+        plugin_detail::{DetailBody, PluginDetail},
         plugin_settings::{PluginSettingsForm, PluginSettingsTabs},
     },
     controller::{COMPONENT_KINDS, component_wire_name, grant_plugin_consent},
     error_text,
+    list_motion::ListMotion,
     market::{
-        ConsentFlow, MarketAction, MarketChannel, MarketSort, arrange_market, available_update,
-        confirmation_holds, consent_flow, filter_market, hosts_to_confirm,
-        installed_version_yanked, is_private_entry, is_private_install, latest_per_plugin,
-        market_action, market_needs_load, page_of, permissions_to_confirm, replaces_local_plugin,
+        ConsentFlow, MarketChannel, MarketSort, confirmation_holds, consent_flow, hosts_to_confirm,
+        latest_per_plugin, market_needs_load, permissions_to_confirm, replaces_local_plugin,
         risk_of,
     },
-    plugin_detail_text, ui,
+    plugin_detail_text,
 };
 
 /// 市场列表每次展开的条数。
 pub const MARKET_PAGE_SIZE: usize = 50;
-
-/// 市场行「安装 / 更新 / 已安装」按钮的最小宽度：不同文案的按钮列保持同宽对齐。
-const MARKET_ACTION_MIN_WIDTH: f32 = 76.;
 
 /// 插件写操作类型；结果提示按此分流。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +90,10 @@ pub(crate) struct PluginsUi {
     pub market_confirmed: HashMap<String, ConfirmedSets>,
     /// 其他设备同步来、等待本机授权的插件（置顶并提示）。
     pub sync_consent: SyncConsentUi,
+    /// 已安装列表的增减动画。
+    pub rows: ListMotion<PluginDto>,
+    /// 首页「多个插件可用」提示卡的增减动画（按站点）。
+    pub conflict_cards: ListMotion<AskCard>,
 }
 
 pub(crate) struct MarketUi {
@@ -151,183 +138,8 @@ impl Default for MarketUi {
 }
 
 impl ExtensionsView {
-    pub(crate) fn render_plugins(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        self.ensure_market_loaded(window, cx);
-        self.ensure_favorites_loaded(window, cx);
-        self.ensure_private_loaded(window, cx);
-        self.ensure_sync_consent(cx);
-        let search = self.ensure_market_search(window, cx);
-        self.schedule_ready_consents(window, cx);
-        let query = search.read(cx).value().to_string();
-        let private_query = self.private_query(window, cx);
-        let theme = active_theme(cx);
-        let frame = Frame {
-            translator: self.translator.read(cx),
-            tokens: theme.tokens(),
-            extended: theme.extended(),
-            components: theme.components(),
-            stale: self.controller.is_stale(),
-        };
-        let Frame {
-            translator,
-            tokens,
-            stale,
-            ..
-        } = frame;
-
-        let plugins = self.controller.plugins();
-        let market = &self.plugins.market;
-        let private = &self.plugins.private;
-        let catalog_by_id = market
-            .catalog
-            .iter()
-            .map(|entry| (entry.plugin_id.as_str(), entry))
-            .collect::<HashMap<_, _>>();
-        let private_by_id = private
-            .catalog()
-            .iter()
-            .map(|entry| (entry.plugin_id.as_str(), entry))
-            .collect::<HashMap<_, _>>();
-        let sync_status = self.controller.sync_status();
-        let sync_waiting = self.plugins.sync_consent.waiting(sync_status);
-        let sync_waiting_count = sync_consent::waiting_count(plugins, sync_waiting);
-        let installed = sync_consent::display_order(plugins, sync_waiting)
-            .into_iter()
-            .map(|index| (index, &plugins[index]))
-            .map(|(index, plugin)| {
-                // 私有商店安装的插件只对账私有目录（更新 / 撤回），公开目录对它不可见。
-                let id = plugin.identity.as_str();
-                let update = available_update(
-                    plugin,
-                    catalog_by_id.get(id).copied(),
-                    private_by_id.get(id).copied(),
-                );
-                let yanked_source: &[MarketEntryDto] = if is_private_install(plugin) {
-                    private.entries()
-                } else {
-                    &market.entries
-                };
-                let yanked = installed_version_yanked(yanked_source, plugin);
-                self.render_plugin_row(index, plugin, update, yanked, frame, cx)
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-        let installed_by_id = plugins
-            .iter()
-            .map(|plugin| (plugin.identity.as_str(), plugin))
-            .collect::<HashMap<_, _>>();
-        let market_refreshing = market.loading || self.plugins.market_hold.is_held();
-
-        v_flex()
-            .w_full()
-            .gap(tokens.spacing.md)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .child(ui::title_text(
-                        translator.text("pluginsSectionTitle").to_owned(),
-                        frame,
-                    ))
-                    .child(
-                        h_flex()
-                            .gap(tokens.spacing.sm)
-                            .items_center()
-                            .child(
-                                Button::new("plugin-audit-open")
-                                    .ghost()
-                                    .control(cx)
-                                    .label(translator.text("pluginAuditOpenAll").to_owned())
-                                    .disabled(stale)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_audit_dialog(None, window, cx);
-                                    })),
-                            )
-                            .child(ui::meta_text(
-                                translator.text("pluginDevModeSwitch").to_owned(),
-                                frame,
-                            ))
-                            .child(
-                                Switch::new("plugin-dev-mode")
-                                    .checked(self.plugins.dev_mode)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.plugins.dev_mode = *checked;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .when_some(self.plugins.install_error.as_ref(), |this, error| {
-                this.child(Self::plugin_failure(error, None, frame, cx))
-            })
-            .children(self.render_install_area(frame, cx))
-            .children(self.render_resolver_conflicts(frame, cx))
-            .when(sync_waiting_count > 0, |this| {
-                this.child(ui::status_line(
-                    FluxIcon::Cloud,
-                    frame.extended.colors.warning,
-                    translator.text_with(
-                        "syncConsentPendingHint",
-                        &[("count", &sync_waiting_count.to_string())],
-                    ),
-                    frame,
-                ))
-            })
-            .child(if installed.is_empty() {
-                ui::empty_state(
-                    FluxIcon::Package,
-                    translator.text("pluginsEmpty").to_owned(),
-                    None,
-                    frame,
-                )
-            } else {
-                list_card(installed, frame, cx)
-            })
-            .children(self.render_private_plugins(&installed_by_id, &private_query, frame, cx))
-            .child(
-                v_flex()
-                    .w_full()
-                    .pt(tokens.spacing.lg)
-                    .gap(tokens.spacing.xxs)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(ui::title_text(
-                                translator.text("marketSectionTitle").to_owned(),
-                                frame,
-                            ))
-                            .child(
-                                Button::new("market-refresh")
-                                    .ghost()
-                                    .control(cx)
-                                    .label(translator.text("marketRefreshTooltip").to_owned())
-                                    .busy(market_refreshing)
-                                    .disabled(market_refreshing || stale)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.plugins.market_hold.start(cx);
-                                        this.load_market(window, cx);
-                                        // 「刷新」= 公开市场 + 专属目录一起重拉（云端刚授权的插件立刻出现）。
-                                        this.load_private(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(ui::meta_text(
-                        translator.text("marketSectionDesc").to_owned(),
-                        frame,
-                    )),
-            )
-            .child(self.render_market(&search, &query, &installed_by_id, frame, cx))
-    }
-
     /// 同步状态变过之后重新拉取待处理项里「等待授权」的插件；渲染中只做判定与派发。
-    fn ensure_sync_consent(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_sync_consent(&mut self, cx: &mut Context<Self>) {
         let status = self.controller.sync_status();
         if !self
             .plugins
@@ -355,7 +167,7 @@ impl ExtensionsView {
         .detach();
     }
 
-    fn ensure_market_search(
+    pub(crate) fn ensure_market_search(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -380,668 +192,7 @@ impl ExtensionsView {
         search
     }
 
-    /// 手动安装区：仅开发模式显示（不占位、不留空卡片）。zip 安装按钮与「从目录安装」
-    /// 同卡片并排：zip 按钮在上，目录字段在下。
-    fn render_install_area(
-        &self,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        if !self.plugins.dev_mode {
-            return None;
-        }
-        let Frame {
-            translator,
-            tokens,
-            stale,
-            ..
-        } = frame;
-        let dev_dir = self.plugins.dev_dir.clone();
-        let dev_dir_empty = dev_dir.is_empty();
-        // 安装区：zip 安装按钮 + 「从目录安装」字段：只读路径框 +
-        // 选择目录 / 安装 同行按钮，全部统一控件档。
-        Some(
-            card(cx)
-                .w_full()
-                .p(tokens.spacing.md)
-                .child(
-                    form(cx)
-                        .child(
-                            h_flex().child(
-                                Button::new("plugin-install-zip")
-                                    .outline()
-                                    .icon(FluxIcon::FolderOpen)
-                                    .label(translator.text("pluginInstallZipButton").to_owned())
-                                    .control(cx)
-                                    .busy(self.plugins.installing_file)
-                                    .disabled(stale || self.plugins.installing_file)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_plugin_zip(window, cx);
-                                    })),
-                            ),
-                        )
-                        .child({
-                            let display = if dev_dir_empty {
-                                translator.text("pluginInstallDirPlaceholder").to_owned()
-                            } else {
-                                dev_dir
-                            };
-                            form_field(
-                                translator.text("pluginInstallDirLabel").to_owned(),
-                                input_with_action(
-                                    ui::path_box(display, dev_dir_empty, active_theme(cx)),
-                                    h_flex()
-                                        .gap(tokens.spacing.sm)
-                                        .items_center()
-                                        .child(
-                                            Button::new("plugin-pick-dev-dir")
-                                                .outline()
-                                                .icon(FluxIcon::FolderOpen)
-                                                .control_icon(cx)
-                                                .tooltip(
-                                                    translator
-                                                        .text("pluginInstallDirPlaceholder")
-                                                        .to_owned(),
-                                                )
-                                                .disabled(self.plugins.installing_dir)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.pick_dev_dir(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("plugin-install-dev-dir")
-                                                .primary()
-                                                .label(
-                                                    translator
-                                                        .text("pluginInstallDirButton")
-                                                        .to_owned(),
-                                                )
-                                                .control(cx)
-                                                .busy(self.plugins.installing_dir)
-                                                .disabled(
-                                                    stale
-                                                        || dev_dir_empty
-                                                        || self.plugins.installing_dir,
-                                                )
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.install_dev_dir(window, cx);
-                                                })),
-                                        ),
-                                    cx,
-                                ),
-                                None,
-                                cx,
-                            )
-                        }),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_plugin_row(
-        &self,
-        index: usize,
-        plugin: &PluginDto,
-        update: Option<&MarketEntryDto>,
-        yanked: Option<&str>,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let Frame {
-            translator, tokens, ..
-        } = frame;
-        let destructive = tokens.colors.destructive;
-        let load_failed = plugin.load_status == "Failed";
-        // 颜色是信号：只有加载失败 / 熔断停用着 destructive，其余状态中性。
-        let badges = [
-            plugin
-                .dev_mode
-                .then(|| ui::neutral_pill(translator.text("pluginDevModeBadge").to_owned(), frame)),
-            Some(if load_failed {
-                ui::tone_pill(
-                    translator.text("pluginLoadStatusFailed").to_owned(),
-                    destructive,
-                    frame,
-                )
-            } else {
-                ui::neutral_pill(translator.text("pluginLoadStatusLoaded").to_owned(), frame)
-            }),
-            (plugin.disabled_reason == "Manual").then(|| {
-                ui::neutral_pill(translator.text("pluginDisabledManual").to_owned(), frame)
-            }),
-            (plugin.disabled_reason == "CircuitBreaker").then(|| {
-                ui::tone_pill(
-                    translator.text("pluginDisabledCircuitBreaker").to_owned(),
-                    destructive,
-                    frame,
-                )
-            }),
-            (plugin.disabled_reason == "Revoked").then(|| {
-                ui::tone_pill(
-                    translator.text("pluginDisabledRevoked").to_owned(),
-                    destructive,
-                    frame,
-                )
-            }),
-            (!load_failed && has_pending_consent(plugin)).then(|| {
-                ui::tone_pill(
-                    translator.text("pluginDisabledConsentRequired").to_owned(),
-                    frame.extended.colors.warning,
-                    frame,
-                )
-            }),
-            yanked
-                .and_then(|yanked| yanked_label(translator, yanked))
-                .map(|label| {
-                    ui::tone_pill(
-                        translator.text_with("pluginInstalledVersionYanked", &[("label", &label)]),
-                        destructive,
-                        frame,
-                    )
-                }),
-            update.map(|entry| {
-                ui::tone_pill(
-                    translator.text_with("pluginUpdateAvailable", &[("version", &entry.version)]),
-                    frame.extended.colors.info,
-                    frame,
-                )
-            }),
-        ];
-        list_row(frame)
-            .child(
-                row_text(
-                    row_title(plugin.name.clone(), &plugin.version, frame)
-                        .children(badges.into_iter().flatten())
-                        .children(ui::risk_pill(("plugin-risk", index), &plugin.risk, frame)),
-                    row_source(("plugin-homepage", index), "", &plugin.homepage, frame),
-                    row_description(("plugin-desc", index), &plugin.description, frame),
-                    frame,
-                )
-                .when(load_failed, |this| {
-                    let load_error = plugin
-                        .load_detail
-                        .as_ref()
-                        .and_then(|detail| plugin_detail_text(translator, detail))
-                        .unwrap_or_else(|| {
-                            translator.text("pluginDiagnosticLoadFailed").to_owned()
-                        });
-                    let load_error_tooltip = load_error.clone();
-                    this.child(
-                        ui::meta_text(load_error, frame)
-                            .id(("plugin-load-error", index))
-                            .w_full()
-                            .truncate()
-                            .text_color(destructive)
-                            .tooltip(move |window, cx| {
-                                tooltip_view(load_error_tooltip.clone(), window, cx)
-                            }),
-                    )
-                })
-                .when_some(
-                    self.plugins.reload_errors.get(&plugin.identity),
-                    |this, error| {
-                        this.child(Self::plugin_failure(
-                            error,
-                            Some(plugin.identity.clone()),
-                            frame,
-                            cx,
-                        ))
-                    },
-                ),
-            )
-            .child(self.render_plugin_actions(index, plugin, update, frame, cx))
-    }
-
-    fn plugin_failure(
-        error: &str,
-        identity: Option<String>,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let error = error.to_owned();
-        let id = identity.as_deref().unwrap_or("install");
-        let buttons = h_flex();
-        #[cfg(test)]
-        let buttons = buttons.debug_selector(|| format!("plugin-failure-buttons-{id}"));
-        v_flex().child(ui::meta_text(error.clone(), frame)).child(
-            buttons
-                .child(
-                    Button::new(SharedString::from(format!("copy-plugin-failure-{id}")))
-                        .outline()
-                        .control(cx)
-                        .label(frame.translator.text("pluginLoadErrorCopy").to_owned())
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(error.clone()));
-                        }),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("close-plugin-failure-{id}")))
-                        .ghost()
-                        .control(cx)
-                        .label(frame.translator.text("close").to_owned())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(identity) = &identity {
-                                this.plugins.reload_errors.remove(identity);
-                            } else {
-                                this.plugins.install_error = None;
-                            }
-                            cx.notify();
-                        })),
-                ),
-        )
-    }
-
-    /// 已安装行的操作区：文字按钮与按插件出现的图标在左，「详情 / 卸载 / 启用开关」
-    /// 固定在最右，保证各行尾部三列对齐。
-    fn render_plugin_actions(
-        &self,
-        index: usize,
-        plugin: &PluginDto,
-        update: Option<&MarketEntryDto>,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let Frame {
-            translator,
-            tokens,
-            stale,
-            ..
-        } = frame;
-        let identity = plugin.identity.clone();
-        let busy = stale || self.plugins.busy.contains(&plugin.identity);
-        let load_failed = plugin.load_status == "Failed";
-        let detail_identity = identity.clone();
-        let consent_pending = !load_failed && has_pending_consent(plugin);
-        h_flex()
-            .flex_none()
-            .pl(tokens.spacing.md)
-            .gap(tokens.spacing.xs)
-            .items_center()
-            .when(consent_pending, |this| {
-                let identity = identity.clone();
-                this.child(
-                    Button::new(("plugin-consent", index))
-                        .primary()
-                        .control(cx)
-                        .label(translator.text("pluginConsentButton").to_owned())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(plugin) = this.controller.plugin(&identity).cloned() {
-                                this.open_consent(plugin, window, cx);
-                            }
-                        })),
-                )
-            })
-            .when_some(update, |this, entry| {
-                let pending = self.plugins.market.pending.contains(&entry.plugin_id);
-                let entry = entry.clone();
-                this.child(
-                    Button::new(("plugin-update", index))
-                        .outline()
-                        .control(cx)
-                        .label(
-                            translator
-                                .text(if pending {
-                                    "marketUpdatingButton"
-                                } else {
-                                    "marketUpdateButton"
-                                })
-                                .to_owned(),
-                        )
-                        .busy(pending)
-                        .disabled(busy || pending)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_market_install(entry.clone(), window, cx);
-                        })),
-                )
-            })
-            .when(!load_failed && plugin.auth_supported, |this| {
-                let identity = identity.clone();
-                this.child(
-                    Button::new(("plugin-auth", index))
-                        .outline()
-                        .control(cx)
-                        .label(translator.text("pluginAuthButton").to_owned())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_plugin_auth(&identity, window, cx);
-                        })),
-                )
-            })
-            .when(plugin.dev_mode, |this| {
-                let identity = identity.clone();
-                let reloading = self.plugins.reloading.contains(&plugin.identity)
-                    || self
-                        .plugins
-                        .reload_holds
-                        .get(&plugin.identity)
-                        .is_some_and(BusyHold::is_held);
-                this.child(
-                    Button::new(("plugin-reload", index))
-                        .ghost()
-                        .control_icon(cx)
-                        .icon(FluxIcon::RotateCw)
-                        .tooltip(translator.text("pluginReloadTooltip").to_owned())
-                        .busy(reloading)
-                        .disabled(busy || reloading)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.reload_plugin(identity.clone(), window, cx);
-                        })),
-                )
-            })
-            .children(
-                plugin
-                    .contributions
-                    .views
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, view)| {
-                        !load_failed
-                            && plugin.enabled
-                            && plugin.package_dir.is_some()
-                            && view.location == "window"
-                            && view.desktop.is_some()
-                    })
-                    .map(|(view_index, view)| {
-                        let target = plugin.clone();
-                        let view_id = view.id.clone();
-                        // views ≤ 16（manifest 校验），index * 16 + view_index 唯一。
-                        Button::new(("plugin-window", index * 16 + view_index))
-                            .ghost()
-                            .control_icon(cx)
-                            .icon(FluxIcon::AppWindow)
-                            .tooltip(view.title.clone())
-                            .disabled(busy)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(crate::ExtensionsEvent::OpenPluginView {
-                                    plugin: Box::new(target.clone()),
-                                    view: view_id.clone(),
-                                });
-                            }))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .when(
-                !load_failed
-                    && (!plugin.settings.is_empty() || self.settings_view(plugin).is_some()),
-                |this| {
-                    let identity = identity.clone();
-                    this.child(
-                        Button::new(("plugin-settings", index))
-                            .ghost()
-                            .control_icon(cx)
-                            .icon(FluxIcon::Settings)
-                            .tooltip(translator.text("pluginSettingsTooltip").to_owned())
-                            .disabled(busy || load_failed)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_plugin_settings(&identity, window, cx);
-                            })),
-                    )
-                },
-            )
-            .child(
-                Button::new(("plugin-detail", index))
-                    .ghost()
-                    .control_icon(cx)
-                    .icon(FluxIcon::Info)
-                    .tooltip(translator.text("pluginDetailDescription").to_owned())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_plugin_detail(&detail_identity, window, cx);
-                    })),
-            )
-            .child(
-                Button::new(("plugin-uninstall", index))
-                    .ghost()
-                    .control_icon(cx)
-                    .icon(FluxIcon::Trash2)
-                    .tooltip(translator.text("pluginUninstallTooltip").to_owned())
-                    .busy(self.plugins.uninstalling.contains(&plugin.identity))
-                    .disabled(busy)
-                    .on_click({
-                        let name = plugin.name.clone();
-                        let identity = identity.clone();
-                        cx.listener(move |this, _, window, cx| {
-                            this.confirm_uninstall_plugin(
-                                identity.clone(),
-                                name.clone(),
-                                window,
-                                cx,
-                            );
-                        })
-                    }),
-            )
-            .child(div().w(tokens.spacing.xs).flex_none())
-            .child(
-                Switch::new(("plugin-enabled", index))
-                    .checked(plugin.enabled && !load_failed)
-                    .disabled(busy || load_failed || consent_pending)
-                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                        let future = this
-                            .controller
-                            .set_plugin_enabled(identity.clone(), *checked);
-                        this.run_plugin_op(
-                            identity.clone(),
-                            PluginOp::SetEnabled(*checked),
-                            future,
-                            window,
-                            cx,
-                        );
-                    })),
-            )
-    }
-
-    fn render_market(
-        &self,
-        search: &Entity<InputState>,
-        query: &str,
-        installed_by_id: &HashMap<&str, &PluginDto>,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let Frame {
-            translator, tokens, ..
-        } = frame;
-        let market = &self.plugins.market;
-        let mut root = v_flex().w_full().gap(tokens.spacing.sm);
-        if market.loading && market.entries.is_empty() {
-            return root.child(ui::meta_text(
-                translator.text("pluginCommonLoading").to_owned(),
-                frame,
-            ));
-        }
-        if let Some(error) = &market.error {
-            return root.child(ui::status_line(
-                FluxIcon::CircleAlert,
-                tokens.colors.destructive,
-                translator.text_with("marketLoadFailed", &[("message", error)]),
-                frame,
-            ));
-        }
-        if market.catalog.is_empty() {
-            return root.child(ui::empty_state(
-                FluxIcon::Package,
-                translator.text("marketEmpty").to_owned(),
-                None,
-                frame,
-            ));
-        }
-        root = root
-            .child(self.render_market_toolbar(search, frame, cx))
-            .children(self.favorites_load_failed_hint(frame));
-        let favorites = &market.favorites;
-        let favorites_only = market.favorites_only && favorites.signed_in && !favorites.load_failed;
-        let filtered = arrange_market(
-            filter_market(&market.catalog, query),
-            market.sort,
-            &favorites.counts,
-            &favorites.mine,
-            favorites_only,
-        );
-        if filtered.is_empty() {
-            let (icon, key) = if favorites_only {
-                (FluxIcon::Star, "marketFavoritesEmpty")
-            } else {
-                (FluxIcon::Search, "marketSearchNoResult")
-            };
-            return root.child(ui::empty_state(
-                icon,
-                translator.text(key).to_owned(),
-                None,
-                frame,
-            ));
-        }
-        let (visible, remaining) = page_of(&filtered, market.limit);
-        let rows = visible
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                let installed = installed_by_id.get(entry.plugin_id.as_str()).copied();
-                let action = market_action(entry, installed);
-                let pending = market.pending.contains(&entry.plugin_id);
-                self.render_market_row(index, entry, action, pending, frame, cx)
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-        root.child(list_card(rows, frame, cx))
-            .when(remaining > 0, |this| {
-                this.child(
-                    h_flex().justify_center().child(
-                        Button::new("market-show-more")
-                            .ghost()
-                            .control(cx)
-                            .label(
-                                translator.text_with(
-                                    "marketShowMore",
-                                    &[("count", &remaining.to_string())],
-                                ),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plugins.market.limit += MARKET_PAGE_SIZE;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
-    }
-
-    /// 公开市场与专属插件区共用的目录行；私有条目（`channel == "private"`）加「专属」角标与
-    /// 授权到期，且没有收藏星标（收藏只属于公开市场）。
-    pub(super) fn render_market_row(
-        &self,
-        index: usize,
-        entry: &MarketEntryDto,
-        action: MarketAction,
-        pending: bool,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let Frame {
-            translator,
-            tokens,
-            stale,
-            ..
-        } = frame;
-        let name = if entry.name.is_empty() {
-            entry.plugin_id.clone()
-        } else {
-            entry.name.clone()
-        };
-        let yanked = yanked_label(translator, &entry.yanked);
-        let detail = PluginDetail::from_market(entry, translator);
-        let detail_translator = translator.clone();
-        let install_key = match (action, pending) {
-            (MarketAction::Install, false) => "marketInstallButton",
-            (MarketAction::Install, true) => "marketInstallingButton",
-            (MarketAction::Update, false) => "marketUpdateButton",
-            (MarketAction::Update, true) => "marketUpdatingButton",
-            (MarketAction::Installed, _) => "marketInstalledButton",
-            (MarketAction::Unavailable, _) => "marketUnavailableButton",
-        };
-        let install_label = translator.text(install_key).to_owned();
-        let actionable = matches!(action, MarketAction::Install | MarketAction::Update);
-        let target = entry.clone();
-        let private = is_private_entry(entry);
-        let expiry = private
-            .then(|| expiry_date(entry.expires_at.as_deref()))
-            .flatten()
-            .map(|date| translator.text_with("privatePluginExpires", &[("date", &date)]));
-        list_row(frame)
-            .child(
-                row_text(
-                    row_title(name, &entry.version, frame)
-                        .children(private.then(|| {
-                            ui::tone_pill(
-                                translator.text("privatePluginBadge").to_owned(),
-                                tokens.colors.primary,
-                                frame,
-                            )
-                        }))
-                        .children(
-                            yanked.map(|label| {
-                                ui::tone_pill(label, tokens.colors.destructive, frame)
-                            }),
-                        )
-                        .children(ui::risk_pill(
-                            ("market-risk", index),
-                            risk_of(&entry.permissions),
-                            frame,
-                        )),
-                    row_source(
-                        ("market-homepage", index),
-                        &entry.author,
-                        &entry.homepage,
-                        frame,
-                    ),
-                    row_description(("market-desc", index), &entry.description, frame),
-                    frame,
-                )
-                .when_some(expiry, |this, text| this.child(ui::meta_text(text, frame))),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .pl(tokens.spacing.md)
-                    .gap(tokens.spacing.xs)
-                    .items_center()
-                    .children(
-                        (!private).then(|| {
-                            self.render_favorite_button(index, &entry.plugin_id, frame, cx)
-                        }),
-                    )
-                    .child(
-                        Button::new(("market-detail", index))
-                            .ghost()
-                            .control_icon(cx)
-                            .icon(FluxIcon::Info)
-                            .tooltip(translator.text("pluginDetailDescription").to_owned())
-                            .on_click(move |_, window, cx| {
-                                open_plugin_detail(
-                                    detail.clone(),
-                                    detail_translator.clone(),
-                                    None,
-                                    None,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(
-                        Button::new(("market-install", index))
-                            .outline()
-                            .control(cx)
-                            .min_w(px(MARKET_ACTION_MIN_WIDTH))
-                            .label(install_label)
-                            .busy(pending)
-                            .disabled(!actionable || pending || stale)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.request_market_install(target.clone(), window, cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn ensure_market_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_market_loaded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.controller.is_stale() || self.plugins.market.loading {
             return;
         }
@@ -1058,7 +209,7 @@ impl ExtensionsView {
         self.load_market(window, cx);
     }
 
-    fn load_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let market = &mut self.plugins.market;
         market.requested = true;
         market.loading = true;
@@ -1099,7 +250,7 @@ impl ExtensionsView {
         .detach();
     }
 
-    fn pick_plugin_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick_plugin_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.plugins.installing_file {
             return;
         }
@@ -1149,7 +300,7 @@ impl ExtensionsView {
         .detach();
     }
 
-    fn pick_dev_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick_dev_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -1174,7 +325,7 @@ impl ExtensionsView {
         .detach();
     }
 
-    fn install_dev_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn install_dev_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.plugins.dev_dir.is_empty() || self.plugins.installing_dir {
             return;
         }
@@ -1204,7 +355,7 @@ impl ExtensionsView {
     /// 市场安装 / 更新入口：daemon / agent 会重新拉取目录并安装当时最新条目，因此先按条目所属
     /// 渠道（公开市场 / 专属插件）拉取最新目录，按最新条目确认权限（新装确认全部权限，
     /// 更新只确认新增权限）；无需确认时直接执行。
-    fn request_market_install(
+    pub(crate) fn request_market_install(
         &mut self,
         entry: MarketEntryDto,
         window: &mut Window,
@@ -1339,9 +490,9 @@ impl ExtensionsView {
         .detach();
     }
 
-    /// 市场安装 / 更新前的权限确认：与授权对话框同一组件，展示权限、网络主机与风险等级。
+    /// 市场安装 / 更新前的权限确认：在详情面板里展示权限、网络主机与风险等级。
     fn confirm_market_permissions(
-        &self,
+        &mut self,
         entry: MarketEntryDto,
         op: PluginOp,
         permissions: Vec<String>,
@@ -1350,26 +501,12 @@ impl ExtensionsView {
         cx: &mut Context<Self>,
     ) {
         let translator = self.translator.read(cx);
-        let name = if entry.name.is_empty() {
-            entry.plugin_id.clone()
+        let (body_key, ok_key) = if op == PluginOp::Update {
+            ("pluginPermConfirmUpdateBody", "pluginPermConfirmUpdateOk")
         } else {
-            entry.name.clone()
-        };
-        let (title_key, body_key, ok_key) = if op == PluginOp::Update {
-            (
-                "pluginPermConfirmUpdateTitle",
-                "pluginPermConfirmUpdateBody",
-                "pluginPermConfirmUpdateOk",
-            )
-        } else {
-            (
-                "pluginPermConfirmInstallTitle",
-                "pluginPermConfirmInstallBody",
-                "pluginPermConfirmInstallOk",
-            )
+            ("pluginPermConfirmInstallBody", "pluginPermConfirmInstallOk")
         };
         let request = ConsentRequest {
-            title: translator.text_with(title_key, &[("name", &name)]).into(),
             intro: {
                 let mut intro = translator
                     .text_with(body_key, &[("version", &entry.version)])
@@ -1389,9 +526,9 @@ impl ExtensionsView {
         let view = cx.entity().downgrade();
         let target = MarketTarget {
             channel: MarketChannel::of(&entry),
-            plugin_id: entry.plugin_id,
+            plugin_id: entry.plugin_id.clone(),
         };
-        let version = entry.version;
+        let version = entry.version.clone();
         let on_confirm = Rc::new(move |window: &mut Window, cx: &mut gpui::App| {
             // 页面已释放时未提交安装，不能报告确认成功。
             view.update(cx, |this, cx| {
@@ -1407,10 +544,13 @@ impl ExtensionsView {
             })
             .is_ok()
         });
-        open_consent_dialog(
-            request,
-            ConsentAction::Confirm(on_confirm),
-            self.translator.clone(),
+        self.open_panel(
+            PanelRequest {
+                target: PanelTarget::Market(Box::new(entry)),
+                tab: PanelTab::Overview,
+                consent: Some((request, ConsentAction::Confirm(on_confirm))),
+                arm_uninstall: false,
+            },
             window,
             cx,
         );
@@ -1516,7 +656,54 @@ impl ExtensionsView {
         .detach();
     }
 
-    fn reload_plugin(&mut self, identity: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_enabled(
+        &mut self,
+        identity: String,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let future = self
+            .controller
+            .set_plugin_enabled(identity.clone(), enabled);
+        self.run_plugin_op(identity, PluginOp::SetEnabled(enabled), future, window, cx);
+    }
+
+    /// 重新加载按钮是否转圈（请求在途或最短转圈保持中）。
+    pub(crate) fn is_reloading(&self, identity: &str) -> bool {
+        self.plugins.reloading.contains(identity)
+            || self
+                .plugins
+                .reload_holds
+                .get(identity)
+                .is_some_and(BusyHold::is_held)
+    }
+
+    pub(crate) fn reload_error(&self, identity: &str) -> Option<&str> {
+        self.plugins.reload_errors.get(identity).map(String::as_str)
+    }
+
+    pub(crate) fn install_error(&self) -> Option<&str> {
+        self.plugins.install_error.as_deref()
+    }
+
+    /// 关闭安装 / 重载失败提示。
+    pub(crate) fn dismiss_failure(&mut self, identity: Option<&str>, cx: &mut Context<Self>) {
+        match identity {
+            Some(identity) => {
+                self.plugins.reload_errors.remove(identity);
+            }
+            None => self.plugins.install_error = None,
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_plugin(
+        &mut self,
+        identity: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.plugins.busy.contains(&identity) {
             return;
         }
@@ -1697,68 +884,148 @@ impl ExtensionsView {
                 ))
                 .on_ok(move |_, _, cx| {
                     // 页面已释放时无法跳转，不能报告确认成功。
-                    view.update(cx, |this, cx| this.show_tab(ExtensionsTab::Components, cx))
-                        .is_ok()
-                })
-        });
-    }
-
-    fn confirm_uninstall_plugin(
-        &self,
-        identity: String,
-        name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let translator = self.translator.read(cx);
-        let title = SharedString::from(translator.text("pluginUninstallTitle").to_owned());
-        let body =
-            SharedString::from(translator.text_with("pluginUninstallMsg", &[("name", &name)]));
-        let ok = SharedString::from(translator.text("pluginUninstallTooltip").to_owned());
-        let cancel = SharedString::from(translator.text("cancel").to_owned());
-        let view = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let view = view.clone();
-            let identity = identity.clone();
-            alert
-                .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
-                .description(body.clone())
-                .footer(fluxdown_ui_components::dialog_footer(
-                    Some(cancel.clone()),
-                    ok.clone(),
-                    fluxdown_ui_components::DialogIntent::Destructive,
-                    cx,
-                ))
-                .on_ok(move |_, window, cx| {
-                    // 页面已释放时未提交卸载，不能报告确认成功。
                     view.update(cx, |this, cx| {
-                        let future = this.controller.uninstall_plugin(identity.clone());
-                        this.run_plugin_op(
-                            identity.clone(),
-                            PluginOp::Uninstall,
-                            future,
-                            window,
-                            cx,
-                        );
+                        this.show_page(ExtensionsPage::Components, cx)
                     })
                     .is_ok()
                 })
         });
     }
 
-    fn open_plugin_settings(&self, identity: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plugin) = self.controller.plugin(identity) else {
-            return;
+    pub(crate) fn uninstall_plugin(
+        &mut self,
+        identity: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let future = self.controller.uninstall_plugin(identity.clone());
+        self.run_plugin_op(identity, PluginOp::Uninstall, future, window, cx);
+    }
+
+    /// 打开详情面板；已安装插件有待授权项时自动带上授权区。
+    pub(crate) fn open_panel(
+        &mut self,
+        request: PanelRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PanelRequest {
+            target,
+            tab,
+            mut consent,
+            arm_uninstall,
+        } = request;
+        let translator = self.translator.read(cx).clone();
+        let mut tabs = vec![PanelTab::Overview];
+        let (identity, detail, market, live, port) = match target {
+            PanelTarget::Installed(identity) => {
+                let Some(plugin) = self.controller.plugin(&identity) else {
+                    return;
+                };
+                let mut detail = PluginDetail::from_plugin(plugin);
+                detail.stale = self.controller.is_stale();
+                detail.sync_enabled = self.controller.sync_status().enabled;
+                let failed = plugin.load_status == "Failed";
+                if !failed && (!plugin.settings.is_empty() || self.settings_view(plugin).is_some())
+                {
+                    tabs.push(PanelTab::Settings);
+                }
+                if !failed && plugin.auth_supported {
+                    tabs.push(PanelTab::Auth);
+                }
+                tabs.push(PanelTab::Activity);
+                if consent.is_none() && !failed && has_pending_consent(plugin) {
+                    consent = Some(self.grant_request(plugin.clone(), cx));
+                }
+                (
+                    identity,
+                    detail,
+                    None,
+                    Some(self.live_plugins.clone()),
+                    Some(self.controller.port().clone()),
+                )
+            }
+            PanelTarget::Market(entry) => {
+                let detail = PluginDetail::from_market(&entry, &translator);
+                (entry.plugin_id.clone(), detail, Some(entry), None, None)
+            }
         };
-        let translator = self.translator.read(cx);
-        let title = SharedString::from(
-            translator.text_with("pluginSettingsDialogTitle", &[("name", &plugin.name)]),
+        let hide_access = consent.as_ref().is_some_and(|(request, _)| {
+            detail
+                .permissions
+                .iter()
+                .all(|permission| request.permissions.contains(permission))
+                && detail
+                    .network_hosts
+                    .iter()
+                    .all(|host| request.network_hosts.contains(host))
+        });
+        let tab = if tabs.contains(&tab) {
+            tab
+        } else {
+            PanelTab::Overview
+        };
+        let detail = DetailBody::create(detail, translator, live, port, hide_access, window, cx);
+        let consent = consent.map(|(request, action)| {
+            ConsentSection::create(request, action, self.translator.clone(), window, cx)
+        });
+        let settings = (tab == PanelTab::Settings)
+            .then(|| self.build_settings_section(&identity, window, cx))
+            .flatten();
+        let auth = (tab == PanelTab::Auth)
+            .then(|| self.build_auth_section(&identity, window, cx))
+            .flatten();
+        let activity =
+            (tab == PanelTab::Activity).then(|| self.build_activity_section(&identity, cx));
+        let view = cx.entity();
+        let panel = PluginPanel::create(
+            &view,
+            self.translator.clone(),
+            PanelParts {
+                identity,
+                market,
+                detail,
+                consent,
+                tabs,
+                tab,
+                settings,
+                auth,
+                activity,
+                arm_uninstall,
+            },
+            cx,
         );
-        let save = SharedString::from(translator.text("pluginSettingsSaveButton").to_owned());
-        let saving = SharedString::from(translator.text("pluginSettingsSaving").to_owned());
-        let cancel = SharedString::from(translator.text("cancel").to_owned());
-        let translator_entity = self.translator.clone();
-        let port = self.controller.port().clone();
+        open_panel_dialog(panel, window, cx);
+    }
+
+    /// 已安装插件的详情面板。
+    pub(crate) fn show_plugin(
+        &mut self,
+        identity: String,
+        tab: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_panel(
+            PanelRequest {
+                target: PanelTarget::Installed(identity),
+                tab,
+                consent: None,
+                arm_uninstall: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 设置分区：「插件设置」（插件视图）与「基础设置」（manifest 表单）。
+    pub(crate) fn build_settings_section(
+        &mut self,
+        identity: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<PluginSettingsTabs>> {
+        let plugin = self.controller.plugin(identity)?;
         let view = match (self.settings_view(plugin), &self.plugin_view_factory) {
             (Some(decl), Some(factory)) => Some(factory(
                 plugin,
@@ -1770,129 +1037,59 @@ impl ExtensionsView {
             )),
             _ => None,
         };
+        let port = self.controller.port().clone();
+        let translator = self.translator.clone();
+        // 设置表单刻意保留打开时的快照，避免编辑中途被覆盖。
         let form = (!plugin.settings.is_empty()).then(|| {
-            cx.new(|cx| {
-                PluginSettingsForm::new(translator_entity.clone(), port, plugin, window, cx)
-            })
+            cx.new(|cx| PluginSettingsForm::new(translator.clone(), port, plugin, window, cx))
         });
-        let tabs = cx.new(|_| PluginSettingsTabs::new(translator_entity.clone(), view, form));
-        // 设置表单刻意保留打开时的快照（避免编辑中途被覆盖），但插件被卸载时关闭对话框。
-        let guard = CloseWhenRemoved::wrap(
-            tabs.clone(),
-            plugin.identity.clone(),
-            &self.live_plugins,
-            window,
-            cx,
-        );
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let (is_saving, active_form) = {
-                let tabs = tabs.read(cx);
-                (tabs.is_saving(cx), tabs.active_form())
-            };
-            let tabs_for_content = guard.clone();
-            let footer = DialogFooter::new()
-                .gap(active_theme(cx).tokens().spacing.sm)
-                .child(
-                    Button::new("plugin-settings-cancel")
-                        .outline()
-                        .control(cx)
-                        .label(cancel.clone())
-                        .disabled(is_saving)
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                )
-                .when_some(active_form, |footer, form| {
-                    footer.child(
-                        Button::new("plugin-settings-save")
-                            .primary()
-                            .control(cx)
-                            .label(if is_saving {
-                                saving.clone()
-                            } else {
-                                save.clone()
-                            })
-                            .busy(is_saving)
-                            .disabled(is_saving)
-                            .on_click(move |_, window, cx| {
-                                form.update(cx, |form, cx| form.submit(window, cx));
-                            }),
-                    )
-                });
-            dialog
-                .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
-                .w(active_theme(cx).text_extent(560.))
-                .overlay_closable(!is_saving)
-                // min_h_0：窗口矮于对话框时让内容区收缩，交给表单内部滚动。
-                .content(move |content, _, _| content.min_h_0().child(tabs_for_content.clone()))
-                .footer(footer)
-        });
+        Some(cx.new(|_| PluginSettingsTabs::new(translator, view, form)))
     }
 
-    fn open_plugin_auth(&self, identity: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plugin) = self.controller.plugin(identity) else {
-            return;
-        };
-        let title = SharedString::from(
-            self.translator
-                .read(cx)
-                .text_with("pluginAuthDialogTitle", &[("name", &plugin.name)]),
-        );
-        // 插件自绘登录界面：弹窗只承载该视图（插件经 `ctx.close()` 自行关闭弹窗）。
+    /// 登录分区：插件自绘登录界面（经 `ctx.close()` 自行关闭面板），否则固定登录流程。
+    pub(crate) fn build_auth_section(
+        &mut self,
+        identity: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AuthSection> {
+        let plugin = self.controller.plugin(identity)?;
         if let (Some(decl), Some(factory)) = (self.auth_view(plugin), &self.plugin_view_factory) {
-            let view = factory(plugin, decl, None, PluginViewSlot::Dialog, window, cx);
-            let view = CloseWhenRemoved::wrap(
-                view,
-                plugin.identity.clone(),
-                &self.live_plugins,
-                window,
-                cx,
-            );
-            window.open_dialog(cx, move |dialog_view, _, cx| {
-                let view = view.clone();
-                dialog_view
-                    .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
-                    .w(active_theme(cx).text_extent(520.))
-                    .content(move |content, _, cx| {
-                        content.min_h_0().child(
-                            div()
-                                .w_full()
-                                .h(active_theme(cx).text_extent(420.))
-                                .overflow_hidden()
-                                .child(view.clone()),
-                        )
-                    })
+            return Some(AuthSection {
+                view: factory(plugin, decl, None, PluginViewSlot::Dialog, window, cx),
+                session: None,
             });
-            return;
         }
         let translator = self.translator.clone();
         let port = self.controller.port().clone();
         let identity = plugin.identity.clone();
-        let dialog = cx.new(|cx| PluginAuthDialog::new(translator, port, identity, window, cx));
-        let guard = CloseWhenRemoved::wrap(
-            dialog.clone(),
-            plugin.identity.clone(),
-            &self.live_plugins,
-            window,
+        let session = cx.new(|cx| PluginAuthDialog::new(translator, port, identity, window, cx));
+        Some(AuthSection {
+            view: session.clone().into(),
+            session: Some(session),
+        })
+    }
+
+    /// 本插件的操作记录分区。
+    pub(crate) fn build_activity_section(
+        &mut self,
+        identity: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<PluginAudit> {
+        PluginAudit::create(
+            plugin_choices(self.controller.plugins()),
+            Some(identity.to_owned()),
+            true,
+            self.translator.clone(),
+            self.controller.port().clone(),
             cx,
-        );
-        let dialog_for_cancel = dialog.clone();
-        window.open_dialog(cx, move |dialog_view, _, cx| {
-            let dialog_for_content = guard.clone();
-            let dialog_for_cancel = dialog_for_cancel.clone();
-            dialog_view
-                .title(fluxdown_ui_components::dialog_title(title.clone(), cx))
-                .w(active_theme(cx).text_extent(520.))
-                .on_cancel(move |_, _, cx| {
-                    dialog_for_cancel.update(cx, |this, cx| this.cancel_session(cx));
-                    true
-                })
-                .content(move |content, _, _| content.min_h_0().child(dialog_for_content.clone()))
-        });
+        )
     }
 }
 
 impl ExtensionsView {
     /// 插件的 settings 位置视图（需要 app 已注入视图工厂且插件已启用）。
-    fn settings_view<'a>(
+    pub(crate) fn settings_view<'a>(
         &self,
         plugin: &'a PluginDto,
     ) -> Option<&'a fluxdown_protocol::PluginViewDeclDto> {
@@ -1937,62 +1134,35 @@ impl ExtensionsView {
             })
     }
 
-    fn open_consent(&self, plugin: PluginDto, window: &mut Window, cx: &mut Context<Self>) {
+    fn grant_request(
+        &self,
+        plugin: PluginDto,
+        cx: &Context<Self>,
+    ) -> (ConsentRequest, ConsentAction) {
         let request = ConsentRequest::for_plugin(&plugin, self.translator.read(cx));
         let action = ConsentAction::Grant {
             port: self.controller.port().clone(),
             plugin: Box::new(plugin),
             live: self.live_plugins.clone(),
         };
-        open_consent_dialog(request, action, self.translator.clone(), window, cx);
+        (request, action)
     }
 
-    /// 打开审计对话框；`filter` = 预选插件。
-    fn open_audit_dialog(
-        &self,
-        filter: Option<String>,
+    pub(crate) fn open_consent(
+        &mut self,
+        plugin: PluginDto,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        open_plugin_audit(
-            plugin_choices(self.controller.plugins()),
-            filter,
-            self.translator.clone(),
-            self.controller.port().clone(),
-            window,
-            cx,
-        );
-    }
-
-    fn show_plugin_detail(&self, identity: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plugin) = self.controller.plugin(identity) else {
-            return;
-        };
-        let mut detail = PluginDetail::from_plugin(plugin);
-        detail.stale = self.controller.is_stale();
-        detail.sync_enabled = self.controller.sync_status().enabled;
-        let translator = self.translator.read(cx).clone();
-        let choices = plugin_choices(self.controller.plugins());
-        let audit_translator = self.translator.clone();
-        let port = self.controller.port().clone();
-        let archive_port = port.clone();
-        let identity = identity.to_owned();
-        let open_audit: OpenAudit = Rc::new(move |window, cx| {
-            open_plugin_audit(
-                choices.clone(),
-                Some(identity.clone()),
-                audit_translator.clone(),
-                port.clone(),
-                window,
-                cx,
-            );
-        });
-        open_plugin_detail(
-            detail,
-            translator,
-            Some(open_audit),
-            Some(self.live_plugins.clone()),
-            Some(archive_port),
+        let identity = plugin.identity.clone();
+        let consent = self.grant_request(plugin, cx);
+        self.open_panel(
+            PanelRequest {
+                target: PanelTarget::Installed(identity),
+                tab: PanelTab::Overview,
+                consent: Some(consent),
+                arm_uninstall: false,
+            },
             window,
             cx,
         );
@@ -2027,7 +1197,7 @@ impl ExtensionsView {
     }
 
     /// 渲染中只读判定；有待处理项时经 `defer_in` 在渲染之外弹窗 / 调用授权。
-    fn schedule_ready_consents(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_ready_consents(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.plugins.awaiting_consent.is_empty()
             || self.controller.is_stale()
             || self.ready_consents().is_empty()
@@ -2092,12 +1262,12 @@ impl ExtensionsView {
 }
 
 /// 插件有待授权的权限或网络主机。
-fn has_pending_consent(plugin: &PluginDto) -> bool {
+pub(crate) fn has_pending_consent(plugin: &PluginDto) -> bool {
     !plugin.consent_pending.is_empty() || !plugin.consent_pending_hosts.is_empty()
 }
 
 /// 审计筛选候选：（identity，展示名）。
-fn plugin_choices(plugins: &[PluginDto]) -> Vec<(String, String)> {
+pub(crate) fn plugin_choices(plugins: &[PluginDto]) -> Vec<(String, String)> {
     plugins
         .iter()
         .map(|plugin| (plugin.identity.clone(), plugin.name.clone()))
@@ -2128,134 +1298,6 @@ fn parse_market_entries(
     })
 }
 
-/// 列表卡片：一张 surface 卡片内纵向排列各行，行间 hairline 分隔（与下载表格同一「少线」风格）。
-pub(super) fn list_card(rows: Vec<gpui::AnyElement>, frame: Frame<'_>, cx: &gpui::App) -> Div {
-    let count = rows.len();
-    card(cx)
-        .w_full()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .children(rows.into_iter().enumerate().flat_map(move |(index, row)| {
-            let divider = (index + 1 < count).then(|| ui::divider(frame).into_any_element());
-            std::iter::once(row).chain(divider)
-        }))
-}
-
-/// 列表行：横向排布、行内控件间距 `spacing.sm`，内边距 md / sm，悬停 `row_hover`。
-pub(super) fn list_row(frame: Frame<'_>) -> Div {
-    let hover = frame.extended.colors.row_hover;
-    h_flex()
-        .w_full()
-        .gap(frame.tokens.spacing.sm)
-        .items_center()
-        .px(frame.tokens.spacing.md)
-        .py(frame.tokens.spacing.sm)
-        .hover(move |style| style.bg(hover))
-}
-
-/// 插件行文字区：标题行 / 来源行 / 描述行纵向排列，占满操作区以外的宽度。
-fn row_text(
-    title: Div,
-    source: Option<Div>,
-    description: Option<gpui::Stateful<Div>>,
-    frame: Frame<'_>,
-) -> Div {
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .gap(frame.tokens.spacing.xxs)
-        .child(title)
-        .children(source)
-        .children(description)
-}
-
-/// 标题行：名称 + 版本 + 徽标单行排布；空间不足时只截断名称，徽标与版本保持完整。
-fn row_title(name: impl Into<SharedString>, version: &str, frame: Frame<'_>) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(frame.tokens.spacing.sm)
-        .items_center()
-        .child(ui::title_text(name, frame).min_w_0().truncate())
-        .child(
-            ui::meta_text(format!("v{version}"), frame)
-                .flex_none()
-                .font_features(tabular_numbers()),
-        )
-}
-
-/// 来源行：作者 · 主页（去协议的短地址，过长截断）；两者皆空时不渲染。
-/// 只有 http(s) 主页可点击（见 [`ui::is_web_url`]），平时保持二级文字色，悬停才显示链接色。
-fn row_source(
-    id: impl Into<gpui::ElementId>,
-    author: &str,
-    homepage: &str,
-    frame: Frame<'_>,
-) -> Option<Div> {
-    let homepage = homepage.trim();
-    if author.is_empty() && homepage.is_empty() {
-        return None;
-    }
-    let xs = frame.tokens.typography.xs;
-    let muted = frame.tokens.colors.muted_foreground;
-    let link = (!homepage.is_empty()).then(|| {
-        let text = ui::display_url(homepage).to_owned();
-        if ui::is_web_url(homepage) {
-            Link::new(id)
-                .href(homepage.to_owned())
-                .min_w_0()
-                .truncate()
-                .text_size(xs.size)
-                .line_height(xs.line_height)
-                .text_color(muted)
-                .text_decoration_color(muted.opacity(0.4))
-                .child(text)
-                .into_any_element()
-        } else {
-            ui::meta_text(text, frame)
-                .min_w_0()
-                .truncate()
-                .into_any_element()
-        }
-    });
-    let has_author = !author.is_empty();
-    Some(
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .gap(frame.tokens.spacing.xs)
-            .items_center()
-            .when(has_author, |this| {
-                this.child(ui::meta_text(author.to_owned(), frame).flex_none())
-            })
-            .when(has_author && link.is_some(), |this| {
-                this.child(ui::meta_text("·", frame).flex_none())
-            })
-            .children(link),
-    )
-}
-
-/// 描述行：单行截断，悬停显示全文。
-fn row_description(
-    id: impl Into<gpui::ElementId>,
-    description: &str,
-    frame: Frame<'_>,
-) -> Option<gpui::Stateful<Div>> {
-    if description.is_empty() {
-        return None;
-    }
-    let tooltip = SharedString::from(description.to_owned());
-    Some(
-        ui::meta_text(tooltip.clone(), frame)
-            .id(id)
-            .w_full()
-            .truncate()
-            .tooltip(move |window, cx| tooltip_view(tooltip.clone(), window, cx)),
-    )
-}
-
 #[cfg(all(test, debug_assertions))]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -2263,9 +1305,9 @@ mod tests {
 
     use fluxdown_protocol::{ApplicationErrorCode, ErrorReason, PluginFailureDetail, RpcErrorData};
     use fluxdown_ui_i18n::I18nCatalog;
-    use gpui::{AppContext as _, Modifiers, TestAppContext};
+    use gpui::{AppContext as _, Modifiers, TestAppContext, px};
 
-    use super::{ExtensionsView, PluginOp, px};
+    use super::{ExtensionsView, PluginOp};
     use crate::{ExtensionsPort, PortFuture};
 
     struct OfflinePort;

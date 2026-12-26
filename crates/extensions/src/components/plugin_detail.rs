@@ -1,4 +1,5 @@
-//! 插件详情对话框：已安装插件与市场条目共用（manifest 级信息 + 权限 + 页面脚本 + 使用须知）。
+//! 详情面板的「概览」分区：已安装插件与市场条目共用（描述、权限、访问的网站、页面脚本、
+//! 归档规则、云同步、manifest 信息与使用须知）。
 
 use std::{rc::Rc, sync::Arc};
 
@@ -6,16 +7,16 @@ use fluxdown_protocol::{
     ApplicationErrorCode, MarketEntryDto, PluginArchiveRulesDto, PluginDto,
     PluginPageScriptDeclDto, RpcErrorData, SyncLocalOnlyParams, SyncPrefer, SyncScopeDto, method,
 };
-use fluxdown_ui_components::{BusyExt as _, ControlExt as _, dialog_scroll_body, tabular_numbers};
+use fluxdown_ui_components::{ButtonVariant, FluxIcon, button, loading_button};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
+    AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, Window, div,
 };
 use gpui_component::{
-    Disableable as _, WindowExt as _, button::Button, dialog::DialogFooter, h_flex, link::Link,
-    switch::Switch, v_flex,
+    Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, link::Link, switch::Switch,
+    v_flex,
 };
 
 use super::{
@@ -24,9 +25,10 @@ use super::{
 };
 use crate::{pages::Frame, ui};
 
-/// 详情对话框的数据；调用侧从各自 DTO 拆字段。
+/// 详情面板的数据；调用侧从各自 DTO 拆字段。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginDetail {
+    pub dev_mode: bool,
     pub name: String,
     pub version: String,
     pub identity: String,
@@ -58,6 +60,7 @@ pub struct PluginDetail {
 impl PluginDetail {
     pub fn from_plugin(plugin: &PluginDto) -> Self {
         Self {
+            dev_mode: plugin.dev_mode,
             name: plugin.name.clone(),
             version: plugin.version.clone(),
             identity: plugin.identity.clone(),
@@ -170,17 +173,16 @@ pub fn permission_label(translator: &Translator, permission: &str) -> (String, S
     }
 }
 
-/// 详情对话框「审计记录」入口回调；仅已安装插件提供。
-pub type OpenAudit = Rc<dyn Fn(&mut Window, &mut App)>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArchiveRulesNotice {
     Success,
     Error,
 }
 
-struct DetailBody {
-    detail: PluginDetail,
+pub(crate) struct DetailBody {
+    pub(crate) detail: PluginDetail,
+    /// 权限 / 网站 / 页面脚本已由授权区完整展示时不重复。
+    hide_access: bool,
     translator: Translator,
     port: Option<Arc<dyn crate::ExtensionsPort>>,
     archive_rules_status: Option<PluginArchiveRulesDto>,
@@ -357,131 +359,178 @@ impl Render for DetailBody {
     }
 }
 
-/// 打开详情对话框。`live` 仅已安装插件提供：详情随最新列表刷新，插件被卸载时关闭对话框。
-pub fn open_plugin_detail(
-    detail: PluginDetail,
-    translator: Translator,
-    open_audit: Option<OpenAudit>,
-    live: Option<Entity<LivePlugins>>,
-    port: Option<Arc<dyn crate::ExtensionsPort>>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let audit_label = SharedString::from(translator.text("pluginAuditOpenForPlugin").to_owned());
-    let installed = live.is_some() && port.is_some() && detail.sync_enabled;
-    let has_archive_rules =
-        detail.archive_rules && detail.enabled && !detail.stale && port.is_some();
-    let body = cx.new(|_| DetailBody {
-        detail,
-        translator,
-        port,
-        archive_rules_status: None,
-        archive_rules_error: None,
-        archive_rules_notice: None,
-        archive_rules_loading: false,
-        copied: false,
-        sync_installed: installed,
-        sync: PluginSync::default(),
-        sync_busy: false,
-        sync_error: None,
-        closed: false,
-        _live: None,
-    });
-    if has_archive_rules {
-        body.update(cx, |this, cx| this.load_archive_rules(false, cx));
-    }
-    if installed {
-        body.update(cx, |this, cx| this.load_sync(cx));
-    }
-    if let Some(live) = live {
-        body.update(cx, |this, cx| {
-            this._live = Some(cx.observe_in(&live, window, |this, live, window, cx| {
-                let Some(plugin) = live.read(cx).plugin(&this.detail.identity) else {
-                    if !this.closed {
-                        this.closed = true;
-                        window.close_dialog(cx);
-                    }
-                    return;
-                };
-                let mut next = PluginDetail::from_plugin(plugin);
-                next.stale = live.read(cx).is_stale();
-                let should_load_archive_rules =
-                    next.enabled && !next.stale && (!this.detail.enabled || this.detail.stale);
-                if next == this.detail {
-                    return;
-                }
-                // 标题在对话框构造器里每帧重建：改名时整窗重绘才能带上新标题。
-                if next.name != this.detail.name {
-                    window.refresh();
-                }
-                this.detail = next;
-                if should_load_archive_rules {
-                    this.load_archive_rules(false, cx);
-                }
-                cx.notify();
-            }));
+impl DetailBody {
+    /// `live` 仅已安装插件提供：详情随最新列表刷新，插件被卸载时关闭面板。
+    pub(crate) fn create(
+        detail: PluginDetail,
+        translator: Translator,
+        live: Option<Entity<LivePlugins>>,
+        port: Option<Arc<dyn crate::ExtensionsPort>>,
+        hide_access: bool,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> Entity<Self> {
+        let installed = live.is_some() && port.is_some() && detail.sync_enabled;
+        let has_archive_rules =
+            detail.archive_rules && detail.enabled && !detail.stale && port.is_some();
+        let body = cx.new(|_| Self {
+            detail,
+            hide_access,
+            translator,
+            port,
+            archive_rules_status: None,
+            archive_rules_error: None,
+            archive_rules_notice: None,
+            archive_rules_loading: false,
+            copied: false,
+            sync_installed: installed,
+            sync: PluginSync::default(),
+            sync_busy: false,
+            sync_error: None,
+            closed: false,
+            _live: None,
         });
+        if has_archive_rules {
+            body.update(cx, |this, cx| this.load_archive_rules(false, cx));
+        }
+        if installed {
+            body.update(cx, |this, cx| this.load_sync(cx));
+        }
+        if let Some(live) = live {
+            body.update(cx, |this, cx| {
+                this._live = Some(cx.observe_in(&live, window, |this, live, window, cx| {
+                    let Some(plugin) = live.read(cx).plugin(&this.detail.identity) else {
+                        if !this.closed {
+                            this.closed = true;
+                            window.close_dialog(cx);
+                        }
+                        return;
+                    };
+                    let mut next = PluginDetail::from_plugin(plugin);
+                    next.stale = live.read(cx).is_stale();
+                    next.sync_enabled = this.detail.sync_enabled;
+                    let should_load_archive_rules =
+                        next.enabled && !next.stale && (!this.detail.enabled || this.detail.stale);
+                    if next == this.detail {
+                        return;
+                    }
+                    this.detail = next;
+                    if should_load_archive_rules {
+                        this.load_archive_rules(false, cx);
+                    }
+                    cx.notify();
+                }));
+            });
+        }
+        body
     }
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let name = body.read(cx).detail.name.clone();
-        let content = body.clone();
-        let open_audit = open_audit.clone();
-        dialog
-            .title(fluxdown_ui_components::dialog_title(name, cx))
-            .w(active_theme(cx).text_extent(480.))
-            .content(move |root, _, cx| {
-                root.min_h_0().child(dialog_scroll_body(
-                    "plugin-detail-body",
-                    None,
-                    content.clone(),
-                    cx,
-                ))
-            })
-            .footer(
-                DialogFooter::new()
-                    .when_some(body.read(cx).port.clone(), |footer, port| {
-                        let body = body.clone();
-                        let label = body
-                            .read(cx)
-                            .translator
-                            .text("plugFeedbackTitle")
-                            .to_owned();
-                        footer.child(
-                            Button::new("plugin-detail-feedback")
-                                .outline()
-                                .control(cx)
-                                .label(label)
-                                .on_click(move |_, window, cx| {
-                                    let form = body.read(cx);
-                                    super::plugin_feedback::open(
-                                        form.detail.identity.clone(),
-                                        form.detail.version.clone(),
-                                        form.detail
-                                            .feedback_available
-                                            .then_some(form.detail.feedback_load_status),
-                                        form.translator.clone(),
-                                        port.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                        )
-                    })
-                    .when_some(open_audit, |footer, open_audit| {
-                        footer.child(
-                            Button::new("plugin-detail-audit")
-                                .outline()
-                                .control(cx)
-                                .label(audit_label.clone())
-                                .on_click(move |_, window, cx| open_audit(window, cx)),
-                        )
-                    }),
-            )
-    });
+
+    /// 打开反馈对话框；只有带端口（已安装插件）时可用。
+    pub(crate) fn open_feedback(&self, window: &mut Window, cx: &mut gpui::App) {
+        let Some(port) = self.port.clone() else {
+            return;
+        };
+        super::plugin_feedback::open(
+            self.detail.identity.clone(),
+            self.detail.version.clone(),
+            self.detail
+                .feedback_available
+                .then_some(self.detail.feedback_load_status),
+            self.translator.clone(),
+            port,
+            window,
+            cx,
+        );
+    }
 }
 
 /// 信息行标签列宽：容纳「最低应用版本」等最长标签。
 const LABEL_WIDTH: f32 = 96.;
+
+/// 权限图标；`true` 表示高风险能力（着强调色）。
+fn permission_icon(permission: &str) -> (FluxIcon, bool) {
+    match permission {
+        "desktop" => (FluxIcon::AppWindow, true),
+        "auth" => (FluxIcon::CircleUser, false),
+        "tasks" => (FluxIcon::ClipboardList, false),
+        "browserRules" => (FluxIcon::Search, false),
+        "intercept" => (FluxIcon::Zap, false),
+        "pageScripts" => (FluxIcon::Code, false),
+        "ffmpeg" => (FluxIcon::Film, false),
+        "ytdlp" => (FluxIcon::Download, false),
+        "background" => (FluxIcon::Moon, false),
+        "archive" => (FluxIcon::Folder, false),
+        _ => (FluxIcon::Shield, false),
+    }
+}
+
+/// 权限行：图标 + 名称 + 说明；授权区与概览共用。
+pub(crate) fn permission_rows(permissions: &[String], frame: Frame<'_>) -> Vec<gpui::Div> {
+    permissions
+        .iter()
+        .map(|permission| {
+            let (name, description) = permission_label(frame.translator, permission);
+            let (icon, hot) = permission_icon(permission);
+            let color = if hot {
+                frame.extended.colors.warning
+            } else {
+                frame.tokens.colors.muted_foreground
+            };
+            h_flex()
+                .w_full()
+                .gap(frame.tokens.spacing.sm)
+                .items_start()
+                .child(
+                    div().flex_none().pt(frame.tokens.spacing.xxs).child(
+                        Icon::new(icon)
+                            .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                            .text_color(color),
+                    ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(frame.tokens.spacing.xxs)
+                        .child(ui::title_text(name, frame))
+                        .child(ui::meta_text(description, frame)),
+                )
+        })
+        .collect()
+}
+
+/// 网络主机胶囊；未声明时给出说明。
+pub(crate) fn host_chips(hosts: &[String], frame: Frame<'_>) -> gpui::Div {
+    if hosts.is_empty() {
+        return ui::meta_text(
+            frame
+                .translator
+                .text("pluginConsentNoNetworkHosts")
+                .to_owned(),
+            frame,
+        );
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(frame.tokens.spacing.xs)
+        .children(
+            hosts
+                .iter()
+                .map(|host| ui::neutral_pill(host.clone(), frame)),
+        )
+}
+
+/// 分区标题：caption MEDIUM + 三级文字色。
+pub(crate) fn section_title(label: impl Into<SharedString>, frame: Frame<'_>) -> gpui::Div {
+    div()
+        .pt(frame.tokens.spacing.sm)
+        .text_size(frame.extended.caption.size)
+        .line_height(frame.extended.caption.line_height)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(frame.extended.colors.text_tertiary)
+        .child(label.into())
+}
 
 fn render_detail(body: &DetailBody, cx: &mut Context<DetailBody>) -> impl IntoElement {
     let detail = &body.detail;
@@ -509,127 +558,28 @@ fn render_detail(body: &DetailBody, cx: &mut Context<DetailBody>) -> impl IntoEl
             .child(label_cell(label))
             .child(ui::body_text(value, frame).flex_1().min_w_0())
     };
-    // 分区标题：caption MEDIUM + 三级文字色。
-    let section_title = |label: SharedString| {
-        div()
-            .pt(tokens.spacing.sm)
-            .text_size(frame.extended.caption.size)
-            .line_height(frame.extended.caption.line_height)
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(frame.extended.colors.text_tertiary)
-            .child(label)
-    };
-    let permissions = detail
-        .permissions
-        .iter()
-        .map(|permission| {
-            let (name, description) = permission_label(translator, permission);
-            v_flex()
-                .w_full()
-                .gap(tokens.spacing.xxs)
-                .child(ui::title_text(name, frame))
-                .child(ui::meta_text(description, frame))
-        })
-        .collect::<Vec<_>>();
-    let mut content = v_flex().w_full().gap(tokens.spacing.sm).child(
-        h_flex()
-            .gap(tokens.spacing.sm)
-            .items_center()
-            .flex_wrap()
-            .child(
-                ui::meta_text(format!("v{}", detail.version), frame)
-                    .font_features(tabular_numbers()),
-            )
-            .children(
-                detail
-                    .yanked_label
-                    .clone()
-                    .map(|label| ui::tone_pill(label, tokens.colors.destructive, frame)),
-            )
-            .children(ui::risk_pill("plugin-detail-risk", &detail.risk, frame))
-            .children(
-                detail
-                    .tags
-                    .iter()
-                    .cloned()
-                    .map(|tag| ui::neutral_pill(tag, frame)),
-            ),
-    );
-    content = content.child(info_row(
-        text("pluginDetailIdentity"),
-        detail.identity.clone(),
-    ));
-    if !detail.author.is_empty() {
-        content = content.child(info_row(text("pluginDetailAuthor"), detail.author.clone()));
-    }
-    if ui::is_web_url(&detail.homepage) {
-        content = content.child(
-            h_flex()
-                .w_full()
-                .gap(tokens.spacing.md)
-                .items_baseline()
-                .child(label_cell(text("pluginDetailHomepage")))
-                .child(
-                    Link::new("plugin-detail-homepage")
-                        .href(detail.homepage.clone())
-                        .text_size(tokens.typography.sm.size)
-                        .child(detail.homepage.clone()),
-                ),
-        );
-    } else if !detail.homepage.is_empty() {
-        content = content.child(info_row(
-            text("pluginDetailHomepage"),
-            detail.homepage.clone(),
-        ));
-    }
-    if !detail.publish_time.is_empty() {
-        content = content.child(info_row(
-            text("pluginDetailPublishTime"),
-            detail.publish_time.clone(),
-        ));
-    }
-    if !detail.min_app_version.is_empty() {
-        content = content.child(info_row(
-            text("pluginDetailMinAppVersion"),
-            detail.min_app_version.clone(),
-        ));
-    }
-    if detail.settings_count > 0 {
-        content = content.child(info_row(
-            text("pluginDetailSettings"),
-            translator.text_with(
-                "pluginDetailSettingsCount",
-                &[("count", &detail.settings_count.to_string())],
-            ),
-        ));
-    }
+    let mut content = v_flex().w_full().gap(tokens.spacing.sm);
     if !detail.description.is_empty() {
-        content = content
-            .child(section_title(text("pluginDetailDescription")))
-            .child(ui::body_text(detail.description.clone(), frame));
+        content = content.child(ui::body_text(detail.description.clone(), frame));
     }
-    if !permissions.is_empty() {
+    if !body.hide_access {
+        content = content.child(section_title(text("pluginDetailPermissions"), frame));
+        content = if detail.permissions.is_empty() {
+            content.child(ui::meta_text(text("pluginRiskTooltipStandard"), frame))
+        } else {
+            content.children(permission_rows(&detail.permissions, frame))
+        };
         content = content
-            .child(section_title(text("pluginDetailPermissions")))
-            .children(permissions);
-    }
-    if !detail.page_scripts.is_empty() {
-        content = content
-            .child(section_title(text("pluginConsentPageScripts")))
-            .children(page_script_rows(&detail.page_scripts, frame));
-    }
-    if !detail.network_hosts.is_empty() {
-        content = content
-            .child(section_title(text("pluginConsentNetworkHosts")))
-            .children(
-                detail
-                    .network_hosts
-                    .iter()
-                    .map(|host| ui::body_text(host.clone(), frame)),
-            );
+            .child(section_title(text("pluginConsentNetworkHosts"), frame))
+            .child(host_chips(&detail.network_hosts, frame));
+        if !detail.page_scripts.is_empty() {
+            content = content
+                .child(section_title(text("pluginConsentPageScripts"), frame))
+                .children(page_script_rows(&detail.page_scripts, frame));
+        }
     }
     if detail.archive_rules {
-        content = content.child(section_title(text("pluginArchiveRulesTitle")));
+        content = content.child(section_title(text("pluginArchiveRulesTitle"), frame));
         if body.archive_rules_loading && body.archive_rules_status.is_none() {
             content = content.child(ui::meta_text(text("pluginArchiveRulesRefreshing"), frame));
         }
@@ -680,36 +630,38 @@ fn render_detail(body: &DetailBody, cx: &mut Context<DetailBody>) -> impl IntoEl
                     .child(label_cell(text("pluginArchiveRulesPublicKey")))
                     .child(ui::body_text(key, frame).flex_1().min_w_0())
                     .child(
-                        Button::new("plugin-archive-rules-copy")
-                            .outline()
-                            .control(cx)
-                            .label(text(if body.copied {
+                        button(
+                            "plugin-archive-rules-copy",
+                            text(if body.copied {
                                 "pluginArchiveRulesCopied"
                             } else {
                                 "pluginArchiveRulesCopy"
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let Some(status) = &this.archive_rules_status else {
+                            }),
+                            ButtonVariant::Secondary,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(status) = &this.archive_rules_status else {
+                                return;
+                            };
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                status.public_key.clone(),
+                            ));
+                            this.copied = true;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(1500))
+                                    .await;
+                                let Ok(()) = this.update(cx, |this, cx| {
+                                    this.copied = false;
+                                    cx.notify();
+                                }) else {
                                     return;
                                 };
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    status.public_key.clone(),
-                                ));
-                                this.copied = true;
-                                cx.notify();
-                                cx.spawn(async move |this, cx| {
-                                    cx.background_executor()
-                                        .timer(std::time::Duration::from_millis(1500))
-                                        .await;
-                                    let Ok(()) = this.update(cx, |this, cx| {
-                                        this.copied = false;
-                                        cx.notify();
-                                    }) else {
-                                        return;
-                                    };
-                                })
-                                .detach();
-                            })),
+                            })
+                            .detach();
+                        })),
                     ),
             );
         }
@@ -724,23 +676,27 @@ fn render_detail(body: &DetailBody, cx: &mut Context<DetailBody>) -> impl IntoEl
             content = content.child(ui::meta_text(text(key), frame));
         }
         content = content.child(
-            Button::new("plugin-archive-rules-refresh")
-                .outline()
-                .control(cx)
-                .busy(body.archive_rules_loading)
+            h_flex().child(
+                loading_button(
+                    "plugin-archive-rules-refresh",
+                    text(if body.archive_rules_loading {
+                        "pluginArchiveRulesRefreshing"
+                    } else {
+                        "pluginArchiveRulesRefresh"
+                    }),
+                    ButtonVariant::Secondary,
+                    body.archive_rules_loading,
+                    cx,
+                )
                 .disabled(!detail.enabled || detail.stale || body.archive_rules_loading)
-                .label(text(if body.archive_rules_loading {
-                    "pluginArchiveRulesRefreshing"
-                } else {
-                    "pluginArchiveRulesRefresh"
-                }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.load_archive_rules(true, cx);
                 })),
+            ),
         );
     }
     if !body.sync.is_empty() {
-        content = content.child(section_title(text("cloudSyncTitle")));
+        content = content.child(section_title(text("cloudSyncTitle"), frame));
         for kind in SyncKind::ALL {
             let Some(row) = body.sync.row(kind) else {
                 continue;
@@ -773,8 +729,70 @@ fn render_detail(body: &DetailBody, cx: &mut Context<DetailBody>) -> impl IntoEl
             content = content.child(ui::body_text(error.clone(), frame));
         }
     }
+    content = content
+        .child(section_title(text("pluginDetailInfo"), frame))
+        .child(info_row(
+            text("pluginDetailIdentity"),
+            detail.identity.clone(),
+        ));
+    if !detail.author.is_empty() {
+        content = content.child(info_row(text("pluginDetailAuthor"), detail.author.clone()));
+    }
+    if ui::is_web_url(&detail.homepage) {
+        content = content.child(
+            h_flex()
+                .w_full()
+                .gap(tokens.spacing.md)
+                .items_baseline()
+                .child(label_cell(text("pluginDetailHomepage")))
+                .child(
+                    Link::new("plugin-detail-homepage")
+                        .href(detail.homepage.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens.typography.sm.size)
+                        .child(detail.homepage.clone()),
+                ),
+        );
+    } else if !detail.homepage.is_empty() {
+        content = content.child(info_row(
+            text("pluginDetailHomepage"),
+            detail.homepage.clone(),
+        ));
+    }
+    if !detail.publish_time.is_empty() {
+        content = content.child(info_row(
+            text("pluginDetailPublishTime"),
+            detail.publish_time.clone(),
+        ));
+    }
+    if !detail.min_app_version.is_empty() {
+        content = content.child(info_row(
+            text("pluginDetailMinAppVersion"),
+            detail.min_app_version.clone(),
+        ));
+    }
+    if detail.settings_count > 0 {
+        content = content.child(info_row(
+            text("pluginDetailSettings"),
+            translator.text_with(
+                "pluginDetailSettingsCount",
+                &[("count", &detail.settings_count.to_string())],
+            ),
+        ));
+    }
+    if !detail.tags.is_empty() {
+        content = content.child(
+            div().flex().flex_wrap().gap(tokens.spacing.xs).children(
+                detail
+                    .tags
+                    .iter()
+                    .map(|tag| ui::neutral_pill(tag.clone(), frame)),
+            ),
+        );
+    }
     content
-        .child(section_title(text("pluginDetailUsage")))
+        .child(section_title(text("pluginDetailUsage"), frame))
         .child(ui::meta_text(text("pluginDetailUsageBody"), frame))
 }
 
