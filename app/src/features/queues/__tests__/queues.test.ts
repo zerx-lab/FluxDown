@@ -218,6 +218,8 @@ describe("队列页", () => {
     expect(taskIds.filter((id) => !id.startsWith("t-"))).toEqual(["甲", "丙", "乙"]);
     expect(taskIds).toContain("t-paused");
     fake.fail("daemon.queue.reorder", new BridgeError("timeout", "timeout"));
+    // 上一个菜单退场完才打开下一个，否则屏幕上有两个「上移」。
+    await app.waitUntil(() => !app.shows("上移"));
     await app.press("label:排序 乙.bin");
     await app.press("上移");
     await app.waitUntil(() => fake.argsOf("daemon.queue.reorder").length === 2);

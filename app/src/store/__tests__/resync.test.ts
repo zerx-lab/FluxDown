@@ -67,28 +67,32 @@ function shown({ session, downloads }: TestStore) {
 describe("重新同步", () => {
   // 一批带全的小表，与分页到达的大表。
   for (const count of [300, 1300]) {
-    test(`断线期间没有变化，界面一处也不更新（${count} 个任务）`, async () => {
-      const store = await open(world(count, dice(3)));
-      const { data } = store.session.current();
-      const { downloads } = store;
-      const updates = countUpdates(() => [
-        data.daemonField("tasks"),
-        data.daemonField("queuePositions"),
-        data.daemonField("groups"),
-        data.agentField("preferences"),
-        data.task("t7"),
-        data.groupTaskIds("g1"),
-        data.transfers.ids(),
-        downloads.history(),
-        downloads.panel(),
-        downloads.count("all"),
-        downloads.group("g1"),
-      ]);
-      store.fake.core().disconnect();
-      expect(store.session.phase()).toBe("stale");
-      store.fake.core().reconnect();
-      expect([store.session.phase(), updates()]).toEqual(["ready", 0]);
-    });
+    test(`断线期间没有变化，界面一处也不更新（${count} 个任务）`, () =>
+      withClock(async (clock) => {
+        const store = await open(world(count, dice(3)));
+        // 大表的列表分段整理，等首次整理完再开始计数。
+        await clock.advance(5000);
+        const { data } = store.session.current();
+        const { downloads } = store;
+        const updates = countUpdates(() => [
+          data.daemonField("tasks"),
+          data.daemonField("queuePositions"),
+          data.daemonField("groups"),
+          data.agentField("preferences"),
+          data.task("t7"),
+          data.groupTaskIds("g1"),
+          data.transfers.ids(),
+          downloads.history(),
+          downloads.panel(),
+          downloads.count("all"),
+          downloads.group("g1"),
+        ]);
+        store.fake.core().disconnect();
+        expect(store.session.phase()).toBe("stale");
+        store.fake.core().reconnect();
+        await clock.advance(5000);
+        expect([store.session.phase(), updates()]).toEqual(["ready", 0]);
+      }));
   }
 
   test("只更新变过的任务，其余沿用原来的对象", async () => {

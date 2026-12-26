@@ -64,13 +64,16 @@ struct LocalHostSmokeTests {
             url: url, fileName: "duplicate.bin", checksum: "sha256=\(digest)"
         ))
         #expect(await awaitCompletion(duplicate))
-        #expect(!FileManager.default.fileExists(atPath: file.deletingLastPathComponent().appendingPathComponent("duplicate.bin").path))
-        // The snapshot can predate the duplicate flag. Only the daemon can authorize recreation.
+        // Identical content still keeps its own name.
+        let duplicateFile = file.deletingLastPathComponent().appendingPathComponent("duplicate.bin")
+        #expect(try Data(contentsOf: duplicateFile) == Self.payload)
+        // Its file is in place, so the daemon recreates the task under a new id.
         let restarted = try await host.redownloadTask(
-            duplicate, request: CreateTaskRequest(url: url, fileName: file.lastPathComponent, saveDir: saveDir)
+            duplicate, request: CreateTaskRequest(url: url, fileName: duplicateFile.lastPathComponent, saveDir: saveDir)
         )
-        #expect(restarted == duplicate)
+        #expect(restarted != duplicate)
         #expect(await awaitCompletion(restarted))
+        #expect(try Data(contentsOf: duplicateFile) == Self.payload)
         #expect(try Data(contentsOf: file) == Self.payload)
 
         // Leave an eligible local copy after removal so matching bytes alone
