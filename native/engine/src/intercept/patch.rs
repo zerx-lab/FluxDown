@@ -344,13 +344,8 @@ pub fn apply_request_patch(
             }) {
                 continue;
             }
-            if let Some(session) = &mut spec.session_cookies
-                && rule
-                    .headers
-                    .keys()
-                    .any(|key| key.eq_ignore_ascii_case("cookie"))
-            {
-                session.reset_origin(&origin);
+            if let Some(session) = &mut spec.session_cookies {
+                session.reset_origin_cookie(&origin, &rule.headers);
             }
             let idx = match spec.origin_headers.iter().position(|r| r.origin == origin) {
                 Some(i) => i,
@@ -465,7 +460,9 @@ pub fn apply_request_patch(
 
     // 仅显式重设 Cookie 才清除响应会话。刷新其它站点的令牌不撤销轮换和删除记录。
     if spec.session_cookies.is_some() && changes_global_cookie(patch) {
-        spec.session_cookies = Some(Default::default());
+        spec.session_cookies = Some(crate::request_spec::SessionCookies::for_origins(
+            &spec.origin_headers,
+        ));
     }
 
     // 全部通过：一次性提交。

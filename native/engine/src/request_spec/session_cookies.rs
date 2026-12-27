@@ -63,7 +63,19 @@ impl SessionCookies {
         self.generation = generation;
     }
 
-    pub(crate) fn reset_origin(&mut self, origin: &str) {
+    pub(crate) fn for_origins(rules: &[super::OriginHeaders]) -> Self {
+        let mut session = Self::default();
+        for rule in rules {
+            session.reset_origin_cookie(&rule.origin, &rule.headers);
+        }
+        session
+    }
+
+    pub(crate) fn reset_origin_cookie(&mut self, origin: &str, headers: &HashMap<String, String>) {
+        // Cookie 的默认作用域不区分端口，插件指定的精确来源必须从首次请求起独立。
+        if !headers.keys().any(|key| key.eq_ignore_ascii_case("cookie")) {
+            return;
+        }
         Arc::make_mut(self.scoped.get_or_insert_default())
             .insert(origin.to_owned(), Arc::default());
     }

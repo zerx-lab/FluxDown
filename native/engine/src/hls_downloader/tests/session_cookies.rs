@@ -188,6 +188,68 @@ async fn origin_cookie_rotates_and_expires_without_restoring_the_scoped_value() 
 }
 
 #[tokio::test]
+async fn explicit_port_cookie_is_isolated_at_start_and_after_global_reset() -> TestResult {
+    let playlist = Origin::bind("hls-ports.test").await?;
+    let cdn = Origin::bind("hls-ports.test").await?;
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::Db::connect("sqlite::memory:").await?;
+    let (mut params, _) = super::token_params(
+        "ports",
+        playlist.manifest.as_str(),
+        dir.path(),
+        &db,
+        Some(r#"{"cookies":"sid=fresh"}"#),
+    )?;
+    params.spec.cookies = "sid=initial".into();
+    params
+        .spec
+        .origin_headers
+        .push(crate::site_request_headers::OriginHeaders {
+            origin: crate::credential_scope::site_key_for_url(&cdn.manifest).ok_or("cdn origin")?,
+            headers: [("cOoKie".into(), "sid=cdn".into())].into(),
+        });
+    let spec = DownloadSpec::for_hls(params.spec.clone()).with_refresher(
+        crate::intercept::Refresher::for_params(&params, crate::url_kind::ProtocolKind::Hls),
+    );
+    for initial in ["sid=initial", "sid=fresh"] {
+        if initial == "sid=fresh" {
+            spec.refresh_after_rejection(
+                &spec.current(),
+                reqwest::StatusCode::FORBIDDEN,
+                Some(&playlist.manifest),
+            )
+            .await?
+            .ok_or("missing global reset")?;
+        }
+        for (expected, response_headers) in [
+            (initial, "Set-Cookie: sid=playlist; Path=/\r\n"),
+            ("sid=playlist", "Set-Cookie: sid=; Max-Age=0; Path=/\r\n"),
+        ] {
+            playlist
+                .get(
+                    &spec,
+                    &[Hop {
+                        path: "/master.m3u8",
+                        cookies: &[expected],
+                        response_headers,
+                    }],
+                )
+                .await?;
+            cdn.get(
+                &spec,
+                &[Hop {
+                    path: "/segment",
+                    cookies: &["sid=cdn"],
+                    response_headers: "",
+                }],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_header_changes_preserve_current_session() -> TestResult {
     let origin = Origin::bind("hls-blank.test").await?;
     let dir = tempfile::tempdir()?;
