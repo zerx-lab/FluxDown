@@ -1173,11 +1173,12 @@ impl DownloadManager {
         // 删除可能失败并留下暂停的任务，重启不得把它拉起来。
         self.forget_startup_resume(task_id).await;
         let deadline = tokio::time::Instant::now() + DELETE_HANDLE_WAIT;
-        if let Some(mut handle) = self.runs.discard(task_id)
-            && wait_for_download_exit(&mut handle, deadline, "wait for deleted download").await
-        {
-            self.runs.restore_worker(task_id, handle);
-            unfinished = true;
+        if let Some(mut handle) = self.runs.discard(task_id) {
+            let wait = wait_for_download_exit(&mut handle, deadline, "wait for deleted download");
+            if self.receipts.collect_while(wait).await {
+                self.runs.restore_worker(task_id, handle);
+                unfinished = true;
+            }
         }
         if !unfinished {
             match self.settle_stopped_workers(&[task_id], deadline).await {

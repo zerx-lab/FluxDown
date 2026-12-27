@@ -2,6 +2,86 @@
 
 use super::*;
 
+/// 回执通道只有一个槽且已被占满；worker 取消后必须先送出终态才会退出。
+async fn saturated_deletion_manager(ids: &[&'static str]) -> DownloadManager {
+    let db = Db::connect("sqlite::memory:").await.expect("db");
+    let mut manager = sched_manager(&db, ids.len());
+    let (tx, rx) = mpsc::channel(1);
+    manager.receipts = Receipts::new(rx);
+    manager.done_tx = tx;
+    for &id in ids {
+        insert_task_at_status(&db, id, "/tmp", id, 1).await;
+        insert_placeholder_active(&mut manager, id, "");
+        let run = manager.runs.active_mut(id).expect("registered worker");
+        run.is_bt = id == "bt";
+        let token = run.token.clone();
+        let generation = run.generation;
+        let tx = manager.done_tx.clone();
+        run.handle = Some(tokio::spawn(async move {
+            token.cancelled().await;
+            let done = TaskDone::finished(id.to_owned(), generation, WorkerOutcome::Cancelled);
+            assert!(send_task_done(&tx, done).await);
+        }));
+    }
+    manager
+        .receipts
+        .push(TaskDone::committed("older".into(), 1));
+    manager
+        .done_tx
+        .try_send(TaskDone {
+            task_id: "bt".into(),
+            generation: 1,
+            phase: TaskDonePhase::AwaitingDecision,
+        })
+        .expect("decision takes the last slot");
+    manager
+}
+
+fn assert_stopped_receipts(manager: &mut DownloadManager, ids: &[&str]) {
+    assert_eq!(manager.receipts.try_next().expect("older").task_id, "older");
+    let decision = manager.receipts.try_next().expect("decision");
+    assert!(matches!(decision.phase, TaskDonePhase::AwaitingDecision));
+    let mut finished = Vec::new();
+    while let Some(done) = manager.receipts.try_next() {
+        assert!(matches!(
+            done.phase,
+            TaskDonePhase::Finished(WorkerOutcome::Cancelled)
+        ));
+        finished.push(done.task_id);
+    }
+    finished.sort();
+    assert_eq!(finished, ids);
+}
+
+#[tokio::test]
+async fn single_delete_collects_saturated_worker_receipts() {
+    let mut manager = saturated_deletion_manager(&["bt"]).await;
+    manager.delete_task("bt", false).await.expect("delete");
+    assert!(manager.db.load_task_by_id("bt").await.unwrap().is_none());
+    assert_stopped_receipts(&mut manager, &["bt"]);
+}
+
+#[tokio::test]
+async fn batch_delete_collects_saturated_mixed_worker_receipts() {
+    let mut manager = saturated_deletion_manager(&["bt", "http"]).await;
+    let result = manager
+        .delete_tasks_batch(&["bt".into(), "http".into()], false)
+        .await
+        .expect("batch delete");
+    assert_eq!(result.deleted, 2);
+    for id in ["bt", "http"] {
+        assert!(manager.db.load_task_by_id(id).await.unwrap().is_none());
+    }
+    assert_stopped_receipts(&mut manager, &["bt", "http"]);
+}
+
+#[tokio::test]
+async fn shutdown_collects_saturated_mixed_worker_receipts() {
+    let mut manager = saturated_deletion_manager(&["bt", "http"]).await;
+    manager.shutdown().await;
+    assert_stopped_receipts(&mut manager, &["bt", "http"]);
+}
+
 #[cfg(feature = "plugins")]
 #[tokio::test]
 async fn download_failure_diagnostics_flush_unreported_failures_and_forget_deleted_tasks() {

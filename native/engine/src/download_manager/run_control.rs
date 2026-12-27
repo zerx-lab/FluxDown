@@ -1203,9 +1203,9 @@ impl DownloadManager {
         }
         let mut timed_out = HashSet::new();
         for (task_id, mut handle) in handles {
-            if wait_for_download_exit(&mut handle, deadline, "wait for batch deleted download")
-                .await
-            {
+            let wait =
+                wait_for_download_exit(&mut handle, deadline, "wait for batch deleted download");
+            if self.receipts.collect_while(wait).await {
                 timed_out.insert(task_id);
                 self.runs.restore_worker(task_id, handle);
             }
@@ -1697,7 +1697,8 @@ impl DownloadManager {
     /// 取消所有在途任务并等待下载 task 与 BT/DHT 持久化退出。
     pub async fn shutdown(&mut self) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-        self.begin_shutdown(deadline).await.await;
+        let wait = self.begin_shutdown(deadline).await;
+        self.receipts.collect_while(wait).await;
         let deadline = tokio::time::Instant::now() + SESSION_STOP_BUDGET;
         if !self.finish_shutdown(deadline).await {
             crate::logger::log_warn!("[manager] BT session did not stop in time");
