@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use fluxdown_protocol::method::{SYSTEM_SNAPSHOT, SYSTEM_TASK_PAGE};
-use fluxdown_protocol::{RpcRequest, ServiceHello, ServiceRole, TablePage, TableSection};
+use fluxdown_protocol::{
+    RpcErrorObject, RpcRequest, ServiceHello, ServiceRole, TablePage, TableSection,
+};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -16,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::driver::Timing;
 use crate::error::FluxError;
 use crate::link::{
-    Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
+    CallError, Caller, CloseInfo, ConnectFailure, Connector, Established, EventSource, LinkEvent,
 };
 use crate::projection::fixtures::{EPOCH, daemon_frame, header, snapshot, task};
 use crate::session::{HostSession, open_session};
@@ -25,7 +27,7 @@ use crate::session::{HostSession, open_session};
 #[derive(Default)]
 pub(crate) struct Recorder {
     calls: Mutex<Vec<(String, Value)>>,
-    replies: Mutex<HashMap<String, Result<Value, FluxError>>>,
+    replies: Mutex<HashMap<String, Result<Value, CallError>>>,
     snapshot_calls: AtomicUsize,
     snapshot_replies: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Result<Value, FluxError>>>>,
     /// `system.taskPage` 的脚本化应答（按调用顺序消费）与收到的请求参数。
@@ -35,6 +37,15 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     pub(crate) fn reply(&self, method: &str, reply: Result<Value, FluxError>) {
+        self.script(method, reply.map_err(CallError::from));
+    }
+
+    /// 主机以协议错误答复。
+    pub(crate) fn refuse(&self, method: &str, error: RpcErrorObject) {
+        self.script(method, Err(error.into()));
+    }
+
+    fn script(&self, method: &str, reply: Result<Value, CallError>) {
         self.replies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -66,7 +77,7 @@ struct MockCaller(Arc<Recorder>);
 
 #[async_trait]
 impl Caller for MockCaller {
-    async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, CallError> {
         if method == SYSTEM_TASK_PAGE {
             self.0
                 .page_requests
@@ -80,7 +91,8 @@ impl Caller for MockCaller {
                     .await
                     .unwrap_or_else(|| Err(FluxError::transport("page script ended"))),
                 None => Err(FluxError::transport("no page script")),
-            };
+            }
+            .map_err(CallError::from);
         }
         if method == SYSTEM_SNAPSHOT {
             self.0.snapshot_calls.fetch_add(1, Ordering::SeqCst);
@@ -91,7 +103,8 @@ impl Caller for MockCaller {
                     .await
                     .unwrap_or_else(|| Err(FluxError::transport("script ended"))),
                 None => Err(FluxError::transport("no snapshot script")),
-            };
+            }
+            .map_err(CallError::from);
         }
         self.0
             .calls
@@ -234,19 +247,34 @@ pub(crate) fn mock_link(hello: ServiceHello) -> (MockLink, LinkHandle) {
     )
 }
 
+/// 一次连接尝试的脚本。
+enum Attempt {
+    Done(Result<MockLink, ConnectFailure>),
+    /// 一直没有结果，直到被放弃。
+    Hang,
+}
+
 /// 按顺序吐出预置的连接 / 失败。
 #[derive(Default)]
 pub(crate) struct ScriptedConnector {
-    queue: Mutex<VecDeque<Result<MockLink, ConnectFailure>>>,
+    queue: Mutex<VecDeque<Attempt>>,
     connects: AtomicUsize,
 }
 
 impl ScriptedConnector {
     pub(crate) fn push(&self, item: Result<MockLink, ConnectFailure>) {
+        self.script(Attempt::Done(item));
+    }
+
+    pub(crate) fn push_hang(&self) {
+        self.script(Attempt::Hang);
+    }
+
+    fn script(&self, attempt: Attempt) {
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back(item);
+            .push_back(attempt);
     }
 
     pub(crate) fn connects(&self) -> usize {
@@ -264,12 +292,13 @@ impl Connector for ScriptedConnector {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front();
         match next {
-            Some(Ok(link)) => Ok(Established {
+            Some(Attempt::Done(Ok(link))) => Ok(Established {
                 hello: link.hello,
                 caller: Arc::new(MockCaller(link.recorder)),
                 events: Box::new(MockEvents(link.events)),
             }),
-            Some(Err(failure)) => Err(failure),
+            Some(Attempt::Done(Err(failure))) => Err(failure),
+            Some(Attempt::Hang) => std::future::pending().await,
             None => Err(ConnectFailure::Retry("script exhausted".to_owned())),
         }
     }

@@ -58,10 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(&nodes_dat);
     engine.db.set_config("ed2k_nodes_dat_cache", &b64).await?;
 
-    let mut done_rx = engine
-        .manager
-        .take_done_rx()
-        .ok_or("take_done_rx should return Some on first call")?;
+    engine.start(fluxdown_engine::LoopOptions::ONE_SHOT).await;
 
     engine
         .manager
@@ -73,11 +70,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
 
     let started = std::time::Instant::now();
-    let done = tokio::time::timeout(Duration::from_secs(600), done_rx.recv())
+    let finished = async {
+        loop {
+            let wake = engine.next().await;
+            if engine.handle(wake).await.finished.is_some() {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(600), finished)
         .await
-        .map_err(|_| "timed out (600s) waiting for ed2k download")?
-        .ok_or("done channel closed unexpectedly")?;
-    engine.manager.on_task_done(&done).await;
+        .map_err(|_| "timed out (600s) waiting for ed2k download")?;
+    let report = engine.stop().await;
+    if !report.errors.is_empty() {
+        return Err(report.errors.join("; ").into());
+    }
 
     let dest = work_dir.join("eMule0.50a.zip");
     let bytes = tokio::fs::read(&dest).await?;

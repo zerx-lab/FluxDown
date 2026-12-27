@@ -18,12 +18,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::downloader::DownloadError;
 use crate::ed2k::proto::{
     self, Ed2kMessage, LOWID_THRESHOLD, MAX_SERVER_FRAME, OP_GETSOURCES, OP_LOGINREQUEST,
     SRV_TCPFLG_AUXPORT, SRV_TCPFLG_COMPRESSION, SRV_TCPFLG_LARGEFILES, SRV_TCPFLG_NEWTAGS,
     SRV_TCPFLG_UNICODE,
 };
+use crate::error::DownloadError;
 
 /// 单服务器连接+登录+找源的总超时。
 const SERVER_TIMEOUT: Duration = Duration::from_secs(8);

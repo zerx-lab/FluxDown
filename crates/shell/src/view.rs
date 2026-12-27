@@ -6,16 +6,17 @@ use fluxdown_ui_components::{
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{Pane, active_theme, backdrop_image};
 use gpui::{
-    AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Context, DragMoveEvent, Empty,
-    Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Bounds, Context, DragMoveEvent,
+    Empty, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, px,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, point, px, size,
 };
 use gpui_component::{Icon, TitleBar, h_flex, menu::AppMenuBar, v_flex};
 use serde_json::Value;
 
 use crate::assets::app_logo_source;
 use crate::chrome::{ACTIVITY_BUTTON_SIZE, LayoutChangeHandler, ShellChrome, ShellWidget};
+use crate::entrance::{Entrance, Region};
 use crate::window_controls::CustomTitleBar;
 use crate::{ChromeFamilies, ChromeItemSpec, ChromeLayout, ChromeZone};
 
@@ -569,6 +570,7 @@ pub struct ShellView {
     side_panel_width: Pixels,
     /// 面板左缘拖动条的焦点（Tab 可达；聚焦时方向键调宽）。
     side_panel_resizer_focus: FocusHandle,
+    entrance: Entrance,
 }
 
 impl ShellView {
@@ -613,7 +615,46 @@ impl ShellView {
             side_panel_open: false,
             side_panel_width: SIDE_PANEL_WIDTH,
             side_panel_resizer_focus: cx.focus_handle().tab_stop(true),
+            entrance: Entrance::default(),
         }
+    }
+
+    /// 各区域自窗口四周依次弹到位；减弱动态效果时直接显示。
+    pub fn play_entrance(&mut self, cx: &mut Context<Self>) {
+        if !cx.reduce_motion() {
+            self.entrance.play(cx.background_executor().now());
+            cx.notify();
+        }
+    }
+
+    /// 最近一次布局后各区域的外框（窗口坐标）：顶栏、活动栏、状态栏、侧栏与内容；未显示的不含。
+    pub fn region_bounds(&self, cx: &App) -> Vec<Bounds<Pixels>> {
+        let chrome = [Region::TitleBar, Region::Rail, Region::StatusBar]
+            .into_iter()
+            .filter_map(|region| self.entrance.bounds(region));
+        let sidebar = self
+            .active_route
+            .as_ref()
+            .and_then(|active| self.routes.iter().find(|route| route.id == *active))
+            .and_then(|route| route.sidebar.as_ref())
+            .map(|sidebar| sidebar.read(cx))
+            .filter(|sidebar| sidebar.is_available() && !sidebar.is_collapsed())
+            .map(SidebarState::width);
+        let content = self
+            .entrance
+            .bounds(Region::Content)
+            .into_iter()
+            .flat_map(|content| match sidebar {
+                Some(width) if width < content.size.width => vec![
+                    Bounds::new(content.origin, size(width, content.size.height)),
+                    Bounds::new(
+                        point(content.origin.x + width, content.origin.y),
+                        size(content.size.width - width, content.size.height),
+                    ),
+                ],
+                _ => vec![content],
+            });
+        chrome.chain(content).collect()
     }
 
     /// 注入右侧面板（默认收起）。
@@ -1058,6 +1099,26 @@ impl Render for ShellView {
         let activity_bar = self.render_activity_bar(window, cx);
         let status_bar = self.render_status_bar(window, cx);
         let side_panel = self.render_side_panel(window, cx);
+        let content = self.active_content();
+        let entrance = self.entrance.frame(cx.background_executor().now());
+        if entrance.is_moving() {
+            window.request_animation_frame();
+        }
+        let title_bar = entrance
+            .region(Region::TitleBar)
+            .w_full()
+            .flex_none()
+            .child(title_bar);
+        let rail = entrance.region(Region::Rail).h_full().flex_none();
+        let activity_bar = activity_bar.map(|activity_bar| rail.child(activity_bar));
+        let footer = entrance.region(Region::StatusBar).w_full().flex_none();
+        let status_bar = status_bar.map(|status_bar| footer.child(status_bar));
+        let content = entrance
+            .region(Region::Content)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(content);
         let main = v_flex()
             .h_full()
             .flex_1()
@@ -1077,13 +1138,7 @@ impl Render for ShellView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .child(self.active_content()),
-                            )
+                            .child(content)
                             .children(status_bar),
                     ),
             );
@@ -1111,7 +1166,7 @@ impl Render for ShellView {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::Cell, rc::Rc, time::Duration};
 
     use fluxdown_ui_components::FluxIcon;
     use fluxdown_ui_i18n::I18nCatalog;
@@ -1207,6 +1262,77 @@ mod tests {
             shell.update(cx, |shell, _| shell.window = Some(handle));
             Host { shell }
         })
+    }
+
+    /// 以 shell 为窗口内容，供需要真实布局的测试使用。
+    struct Framed(Entity<ShellView>);
+
+    impl Render for Framed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn regions_follow_the_layout_and_settle_after_the_entrance() {
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let mut win = app.open_window(|_, cx| {
+            let catalog = I18nCatalog::load_embedded().expect("embedded translations");
+            let translator = cx.new(|_| catalog.translator("en"));
+            let sidebar = cx.new(|cx| SidebarState::new(px(200.), px(100.)..px(400.), cx));
+            let routes = vec![
+                route(cx, "plugin:a:one").with_sidebar(sidebar),
+                route(cx, "plugin:a:two"),
+            ];
+            let spec = |id, zone| ChromeItemSpec::new(id, zone, ChromeFamilies::ALL);
+            let chrome = ShellChrome {
+                widgets: vec![ShellWidget::new("status", "downloads", |_, _, _| {
+                    Some(div().size(px(8.)).into_any_element())
+                })],
+                catalog: vec![
+                    spec("plugin:a:one", ChromeZone::RailTop),
+                    spec("plugin:a:two", ChromeZone::RailTop),
+                    spec("status", ChromeZone::StatusLeading),
+                ],
+                on_layout_change: Rc::new(|_, _| {}),
+            };
+            Framed(cx.new(|cx| ShellView::new(translator, routes, Vec::new(), chrome, cx)))
+        });
+        win.draw();
+        let view = win.update(|_, window, _| window.viewport_size());
+        let regions = |win: &gpui::TestAppWindow<Framed>| {
+            win.read(|host, cx| host.0.read(cx).region_bounds(cx))
+        };
+        let settled = regions(&win);
+        let [title, rail, status, sidebar, content] = settled[..] else {
+            panic!("unexpected regions: {settled:?}");
+        };
+        assert_eq!((title.top(), title.size.width), (px(0.), view.width));
+        assert_eq!((rail.top(), rail.bottom()), (title.bottom(), view.height));
+        assert_eq!(
+            (sidebar.left(), sidebar.size.width),
+            (rail.right(), px(200.))
+        );
+        assert_eq!(
+            (content.left(), content.right()),
+            (sidebar.right(), view.width)
+        );
+        assert_eq!(
+            (status.top(), status.bottom()),
+            (content.bottom(), view.height)
+        );
+
+        win.update(|host, _, cx| host.0.update(cx, |shell, cx| shell.play_entrance(cx)));
+        win.draw();
+        assert_ne!(regions(&win), settled);
+        app.advance_clock(Duration::from_secs(2));
+        win.update(|host, _, cx| host.0.update(cx, |_, cx| cx.notify()));
+        win.draw();
+        assert_eq!(regions(&win), settled);
     }
 
     #[test]

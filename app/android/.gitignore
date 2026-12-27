@@ -1,0 +1,37 @@
+# Android 外壳（Gradle + Kotlin）
+# 入库：*.gradle.kts、gradle/libs.versions.toml、gradle/gradle-daemon-jvm.properties、
+#       gradle/wrapper/*（含 gradle-wrapper.jar）、gradlew(.bat)、gradle.properties、各模块 src/**
+# .idea/、*.iml、.DS_Store 已由仓库根 .gitignore 统一忽略。
+
+# 本机路径（sdk.dir / ndk.dir）
+local.properties
+
+# Gradle / Kotlin 缓存与构建产物（所有模块）
+.gradle/
+.kotlin/
+build/
+captures/
+.cxx/
+
+# Studio「Generate Signed Bundle/APK」默认输出目录与产物
+/app/debug/
+/app/release/
+*.apk
+*.aab
+*.apks
+*.ap_
+*.dex
+output-metadata.json
+
+# 内存/性能抓取
+*.hprof
+*.trace
+
+# 构建期产出、不入库：Rust 引擎 .so 与 UniFFI 绑定（:bridge/build）、NSH 界面包与文案资源（:app/build）、
+# NSH SDK（app/.sdk，由 app/scripts/fetch-sdk.ts 下载并校验）
+
+# 签名材料（严禁入库）
+*.jks
+*.keystore
+keystore.properties
+key.properties

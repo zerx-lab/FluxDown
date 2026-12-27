@@ -13,6 +13,7 @@
 // - 升级前失败（浏览器拿不到 HTTP 状态）：探测 `/api/v1/info` 区分密钥无效 / 需初始化 / 网络问题。
 
 import { applyAgentEvents, installQueue, installTasks, serviceEventReloadsTables, tablesLoading } from './apply'
+import type { CallOptions } from './call'
 import { judgeFrame, type EventCursor } from './cursor'
 import { RpcError, errorMessage, transportError } from './error'
 import { INTERNAL_ERROR_CODE } from './protocol/error'
@@ -53,11 +54,6 @@ const FRAME_BATCH_MS = 16
 const GAP_BACKOFF_BASE_MS = 250
 const GAP_BACKOFF_MAX_MS = 3_000
 const GAP_STREAK_WINDOW_MS = 30_000
-
-export interface CallOptions {
-  /** 请求超时（ms），默认 30s。安装类长任务请调大。 */
-  timeoutMs?: number
-}
 
 interface Pending {
   method: string

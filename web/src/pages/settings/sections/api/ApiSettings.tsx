@@ -10,21 +10,20 @@ import { useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { clearToken, updateStoredToken } from '../../../../lib/access'
 import { rpc, useAgent } from '../../../../lib/rpc'
-import type { GatewayPatchParams, GatewayStatusDto } from '../../../../lib/rpc'
 import { ACCESS_KEY_MAX_LEN, ACCESS_KEY_MIN_LEN, validateAccessKey } from '../../../../lib/token-policy'
 import type { AccessKeyIssue } from '../../../../lib/token-policy'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
-import { Button, Icon, Input, Switch, confirmDialog, toast } from '../../../../ui'
-import { SettingsCustomRow, SettingsPage, SettingsRow, SettingsSection, useSettingsReadOnly } from '../../kit'
+import { cn } from '../../../../lib/cn'
+import { Button, Icon, Input, confirmDialog, toast } from '../../../../ui'
+import { SettingsPage, SettingsRow, SettingsSection, WIDTH_CONTROL, settingText, useSettingsReadOnly } from '../../kit'
+import { GatewayFlagRow } from './GatewayFlagRow'
+import type { GatewayFlag } from './GatewayFlagRow'
 
-type FlagKey = 'takeoverEnabled' | 'jsonrpcEnabled' | 'apiEnabled' | 'mcpEnabled' | 'corsEnabled'
-
-const FEATURES: readonly { flag: FlagKey; titleKey: string; descKey: string }[] = [
-  { flag: 'takeoverEnabled', titleKey: 'apiServiceTakeover', descKey: 'apiServiceTakeoverDesc' },
-  { flag: 'jsonrpcEnabled', titleKey: 'apiServiceJsonrpc', descKey: 'apiServiceJsonrpcDesc' },
-  { flag: 'apiEnabled', titleKey: 'apiServiceApi', descKey: 'apiServiceApiDesc' },
-  { flag: 'mcpEnabled', titleKey: 'apiServiceMcp', descKey: 'apiServiceMcpDesc' },
-  { flag: 'corsEnabled', titleKey: 'apiServiceCorsAllowAll', descKey: 'apiServiceCorsAllowAllDesc' },
+const FEATURES: readonly { flag: GatewayFlag; name: string }[] = [
+  { flag: 'jsonrpcEnabled', name: 'ApiServiceJsonrpc' },
+  { flag: 'apiEnabled', name: 'ApiServiceApi' },
+  { flag: 'mcpEnabled', name: 'ApiServiceMcp' },
+  { flag: 'corsEnabled', name: 'ApiServiceCorsAllowAll' },
 ]
 
 const ISSUE_KEYS: Record<AccessKeyIssue, string> = {
@@ -34,8 +33,8 @@ const ISSUE_KEYS: Record<AccessKeyIssue, string> = {
   needsMix: 'webKeyNeedsMix',
 }
 
-/** 复制按钮：点击后 2 秒内图标换成对勾。 */
-function CopyButton({ value, label, disabled }: { value: string; label: string; disabled?: boolean }) {
+/** 复制按钮：点击后 2 秒内提示「已复制」；`text` 为文字按钮，缺省为图标按钮（图标换成对勾）。 */
+function CopyButton({ value, text = false }: { value: string; text?: boolean }) {
   const t = useT()
   const [copied, setCopied] = useState(false)
   useEffect(() => {
@@ -43,56 +42,36 @@ function CopyButton({ value, label, disabled }: { value: string; label: string; 
     const timer = window.setTimeout(() => setCopied(false), 2000)
     return () => window.clearTimeout(timer)
   }, [copied])
+  const label = t(copied ? 'apiServiceCopied' : 'apiServiceCopy')
+  const copy = () => {
+    copyText(value)
+    setCopied(true)
+  }
+  if (text) {
+    return (
+      <Button className="shrink-0" disabled={value === ''} onClick={copy}>
+        {label}
+      </Button>
+    )
+  }
   return (
-    <Button
-      iconOnly
-      aria-label={copied ? t('apiServiceCopied') : label}
-      title={copied ? t('apiServiceCopied') : label}
-      disabled={disabled || value === ''}
-      onClick={() => {
-        copyText(value)
-        setCopied(true)
-      }}
-    >
+    <Button iconOnly aria-label={label} title={label} disabled={value === ''} onClick={copy}>
       <Icon icon={copied ? Check : Copy} />
     </Button>
   )
 }
 
-function AddressRow({ titleKey, path, descKey }: { titleKey: string; path: string; descKey?: string }) {
+function AddressRow({ titleKey, path }: { titleKey: string; path: string }) {
   const t = useT()
   const url = `${window.location.origin}${path}`
   return (
-    <SettingsRow title={t(titleKey)} description={descKey ? t(descKey) : undefined}>
-      <div className="flex min-w-0 items-center gap-2">
-        <code className="min-w-0 flex-1 break-all text-sm tabular text-foreground">{url}</code>
-        <CopyButton value={url} label={t('apiServiceCopy')} />
+    <SettingsRow title={t(titleKey)}>
+      <div className={cn('flex min-w-0 items-center gap-2', WIDTH_CONTROL)}>
+        <code className="min-w-0 flex-1 truncate text-sm tabular text-foreground desktop:text-right" title={url}>
+          {url}
+        </code>
+        <CopyButton value={url} text />
       </div>
-    </SettingsRow>
-  )
-}
-
-function FeatureRow({ gateway, flag, titleKey, descKey }: { gateway: GatewayStatusDto; flag: FlagKey; titleKey: string; descKey: string }) {
-  const t = useT()
-  const disabled = useSettingsReadOnly()
-  const [pending, setPending] = useState<boolean | null>(null)
-  const actual = gateway[flag]
-  const checked = pending ?? actual
-  useEffect(() => setPending(null), [actual])
-  return (
-    <SettingsRow title={t(titleKey)} description={t(descKey)} compact>
-      <Switch
-        checked={checked}
-        disabled={disabled}
-        aria-label={t(titleKey)}
-        onCheckedChange={(next) => {
-          setPending(next)
-          rpc.agent.gateway.patch({ [flag]: next } as GatewayPatchParams).catch((error: unknown) => {
-            setPending(null)
-            toast.error(rpcErrorText(error, t))
-          })
-        }}
-      />
     </SettingsRow>
   )
 }
@@ -169,8 +148,8 @@ function AccessKeyRow({ configured }: { configured: boolean }) {
   }
 
   return (
-    <SettingsRow title={t('apiServiceToken')} description={t('apiServiceTokenDesc')} vertical>
-      <div className="flex flex-col gap-1.5">
+    <SettingsRow {...settingText(t, 'ApiServiceToken')}>
+      <div className={cn('flex min-w-0 flex-col gap-1.5', WIDTH_CONTROL)}>
         <div className="flex items-center gap-2">
           <Input
             className="min-w-0 flex-1 font-mono"
@@ -178,7 +157,7 @@ function AccessKeyRow({ configured }: { configured: boolean }) {
             value={draft}
             invalid={issue !== null}
             placeholder={t('proxyNotConfigured')}
-            aria-label={t('apiServiceToken')}
+            aria-label={t('setApiServiceToken')}
             autoComplete="off"
             spellCheck={false}
             disabled={disabled || busy !== null || token === null}
@@ -193,7 +172,7 @@ function AccessKeyRow({ configured }: { configured: boolean }) {
           <Button iconOnly aria-label={reveal ? t('webHideKey') : t('webShowKey')} title={reveal ? t('webHideKey') : t('webShowKey')} onClick={() => setReveal((value) => !value)}>
             <Icon icon={reveal ? EyeOff : Eye} />
           </Button>
-          <CopyButton value={token ?? ''} label={t('apiServiceCopy')} />
+          <CopyButton value={token ?? ''} />
           <Button iconOnly aria-label={t('apiServiceTokenGenerate')} title={t('apiServiceTokenGenerate')} loading={busy === 'regenerate'} disabled={disabled || busy !== null || token === null} onClick={() => void regenerate()}>
             <Icon icon={RefreshCw} />
           </Button>
@@ -227,16 +206,16 @@ export function ApiSettings() {
   const port = window.location.port || (window.location.protocol === 'https:' ? '443' : '80')
 
   return (
-    <SettingsPage title={t('settingsCatApiService')} description={t('settingsCatApiServiceDesc')}>
-      <SettingsSection title={t('settingsCatApiService')}>
-        <SettingsRow title={t('apiServicePort')} description={t('webApiBindFixed')}>
+    <SettingsPage title={t('setPageApi')}>
+      <SettingsSection title={t('setSecAccess')} wide>
+        <AddressRow titleKey="setApiServiceAddress" path="" />
+        <SettingsRow title={t('setApiServicePort')} description={t('webApiBindFixed')}>
           <span className="text-sm tabular text-foreground">{port}</span>
         </SettingsRow>
-        <AddressRow titleKey="apiServiceAddress" path="" />
-        <AddressRow titleKey="apiServiceJsonrpc" path="/jsonrpc" />
-        <AddressRow titleKey="apiServiceMcp" path="/mcp" />
-        <AddressRow titleKey="apiServiceApi" path="/api/v1" />
-        {gateway ? <AccessKeyRow configured={gateway.userTokenConfigured} /> : <SettingsCustomRow>{null}</SettingsCustomRow>}
+        {gateway ? <AccessKeyRow configured={gateway.userTokenConfigured} /> : null}
+        <AddressRow titleKey="setApiServiceJsonrpc" path="/jsonrpc" />
+        <AddressRow titleKey="setApiServiceApi" path="/api/v1" />
+        <AddressRow titleKey="setApiServiceMcp" path="/mcp" />
         <SettingsRow title={t('webLogoutTitle')} description={t('webLogoutDesc')}>
           <Button variant="outline" onClick={signOut}>
             {t('accountLogout')}
@@ -244,9 +223,9 @@ export function ApiSettings() {
         </SettingsRow>
       </SettingsSection>
       {gateway ? (
-        <SettingsSection title={t('apiServiceFeaturesTitle')} subtitle={t('apiServiceFeaturesDesc')}>
+        <SettingsSection title={t('setSecInterfaces')}>
           {FEATURES.map((feature) => (
-            <FeatureRow key={feature.flag} gateway={gateway} {...feature} />
+            <GatewayFlagRow key={feature.flag} gateway={gateway} {...feature} />
           ))}
         </SettingsSection>
       ) : null}

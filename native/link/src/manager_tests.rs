@@ -1886,14 +1886,14 @@ async fn self_heal_browsing_stops_when_cancelled() {
 
 // ── 设备控制（requestControl / 凭据）────────────────────────────────────────
 
-/// 经 wire 形态走完一次完整配对（hello → reveal → 批准 → confirm），返回发起方视角的名册记录。
+/// 经 wire 形态走到响应方等待用户批准（hello → reveal），返回发起方状态与会话 id。
 /// `request_control` 同时核对响应方事件里的 `requests_control`。
-async fn wire_pair(
+async fn wire_session(
     host: &Arc<LinkManager>,
     events: &mut mpsc::Receiver<LinkEngineEvent>,
     controller: &LinkIdentity,
     request_control: bool,
-) -> PeerRecord {
+) -> (PairingInitiator, String) {
     let code = host.generate_code();
     let mut initiator = PairingInitiator::new(controller.clone()).request_control(request_control);
     let hello = initiator.build_hello(
@@ -1947,9 +1947,124 @@ async fn wire_pair(
             break session_id;
         }
     };
+    (initiator, session_id)
+}
+
+/// 走完一次完整配对（握手 → 批准 → confirm），返回发起方视角的名册记录。
+async fn wire_pair(
+    host: &Arc<LinkManager>,
+    events: &mut mpsc::Receiver<LinkEngineEvent>,
+    controller: &LinkIdentity,
+    request_control: bool,
+) -> PeerRecord {
+    let (initiator, session_id) = wire_session(host, events, controller, request_control).await;
     host.approve_incoming(&session_id, true).unwrap();
     assert!(host.pair_confirm(&session_id, true).await.unwrap().paired());
     initiator.finalize().unwrap()
+}
+
+#[tokio::test]
+async fn a_repeated_confirmation_gets_the_same_answer_without_registering_again() -> LinkResult<()>
+{
+    let (host, mut events) = responder_mgr().await;
+    let controller = LinkIdentity::generate();
+    let (_initiator, session_id) = wire_session(&host, &mut events, &controller, true).await;
+
+    // 旧连接还没断开时发起方已经重新问了一次：两次都在等，得到同一结论。
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let (host, session_id) = (host.clone(), session_id.clone());
+            tokio::spawn(async move { host.pair_confirm(&session_id, true).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    host.approve_incoming(&session_id, true)?;
+    for asked in waiting {
+        assert!(matches!(asked.await, Ok(Ok(PairConfirmOutcome::Paired))));
+    }
+    let registered = host.get_device(controller.fingerprint()).await?;
+    assert!(registered.is_some());
+
+    // 答复丢了之后再问：结论不变，链路密钥不变，只广播过一次。
+    assert_eq!(
+        host.pair_confirm(&session_id, true).await?,
+        PairConfirmOutcome::Paired
+    );
+    assert_eq!(
+        host.get_device(controller.fingerprint())
+            .await?
+            .map(|record| record.link_secret),
+        registered.map(|record| record.link_secret)
+    );
+    let mut paired = 0;
+    while let Ok(event) = events.try_recv() {
+        paired += usize::from(matches!(event, LinkEngineEvent::Paired(_)));
+    }
+    assert_eq!(paired, 1);
+
+    let (_initiator, session_id) =
+        wire_session(&host, &mut events, &LinkIdentity::generate(), false).await;
+    host.approve_incoming(&session_id, false)?;
+    for _ in 0..2 {
+        assert_eq!(
+            host.pair_confirm(&session_id, true).await?,
+            PairConfirmOutcome::Rejected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unanswered_confirmation_can_be_asked_again() -> LinkResult<()> {
+    let peer = FakePeer::start(
+        peer_fp(),
+        Some(2),
+        Arc::new(|_| {
+            status_reply(
+                200,
+                r#"{"success":true,"paired":false,"reason":"rejected"}"#,
+            )
+        }),
+    )
+    .await;
+    let (mgr, _rx) = responder_mgr().await;
+    if let Ok(mut pending) = mgr.pending.lock() {
+        pending.insert(
+            "token".to_owned(),
+            PendingInit {
+                initiator: PairingInitiator::new(LinkIdentity::generate()),
+                session_id: "session-1".to_owned(),
+                // 没有服务在听：请求发不到，得不到答复。
+                peer: PeerAddress::parse("127.0.0.1:1")?,
+                created: std::time::Instant::now(),
+                confirming: false,
+                unanswered: None,
+                cancel: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+    }
+    assert!(matches!(
+        mgr.confirm_pairing("token", true).await,
+        Err(LinkError::Io(_))
+    ));
+
+    // 网络恢复：待确认项还在，用同一会话问到对端的结论。
+    if let Ok(mut pending) = mgr.pending.lock()
+        && let Some(entry) = pending.get_mut("token")
+    {
+        entry.peer = PeerAddress::parse(&peer.addr.to_string())?;
+    }
+    assert!(matches!(
+        mgr.confirm_pairing("token", true).await,
+        Err(LinkError::RejectedByPeer)
+    ));
+    assert_eq!(peer.posts().len(), 1);
+    // 有了结论就不再保留。
+    assert!(matches!(
+        mgr.confirm_pairing("token", true).await,
+        Err(LinkError::SessionExpired)
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -2122,6 +2237,7 @@ async fn declining_while_the_peer_decides_aborts_the_in_flight_confirm() {
             peer: PeerAddress::parse(&peer.addr.to_string()).unwrap(),
             created: std::time::Instant::now(),
             confirming: false,
+            unanswered: None,
             cancel: Arc::new(tokio::sync::Notify::new()),
         },
     );

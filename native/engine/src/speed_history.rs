@@ -9,15 +9,14 @@
 //! daemon 查询共享），每 [`SAVE_INTERVAL`] 及离开下载态时落库到
 //! `task_speed_history`；只在任务下载期间写库，不破坏空闲静默。
 
-use std::collections::HashMap;
+use crate::model::LiveEntry;
+use crate::model::SpeedHistory;
 use std::time::{Duration, Instant};
 
 use sqlx::Row as _;
 
-use crate::db::{Db, DbError};
-
-/// 曲线点数上限（偶数：满额时两两合并）。
-pub const SPEED_HISTORY_MAX_POINTS: usize = 240;
+use crate::db::Db;
+use crate::error::DbError;
 
 /// 下载期间的落库间隔；离开下载态时另行立即落库。
 const SAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -25,121 +24,6 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// 相邻两帧间隔超过该秒数时只补这么多秒：进度帧在下载态至少每秒数次，
 /// 更长的空窗来自进程挂起 / 系统休眠，不是下载时间。
 const MAX_GAP_SECS: u64 = 10;
-
-/// 一个任务的速度曲线与统计。
-///
-/// ```
-/// use fluxdown_engine::speed_history::SpeedHistory;
-/// let mut history = SpeedHistory::default();
-/// history.push_second(100);
-/// history.push_second(300);
-/// assert_eq!(history.points(), vec![100, 300]);
-/// assert_eq!(history.peak_bps, 300);
-/// assert_eq!(history.transferred_bytes, 400);
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpeedHistory {
-    /// 每个已完成点覆盖的下载秒数。
-    pub bucket_secs: u32,
-    /// 已完成的点（每点为桶内平均速率，字节/秒），最旧在前；长度恒小于上限。
-    pub samples: Vec<i64>,
-    /// 当前未满桶的速率累计。
-    pub pending_sum: i64,
-    /// 当前未满桶已累计的秒数（恒小于 `bucket_secs`）。
-    pub pending_secs: u32,
-    /// 累计下载秒数。
-    pub active_secs: i64,
-    /// 按逐秒速率累计的传输字节。
-    pub transferred_bytes: i64,
-    /// 逐秒速率峰值。
-    pub peak_bps: i64,
-}
-
-impl Default for SpeedHistory {
-    fn default() -> Self {
-        Self {
-            bucket_secs: 1,
-            samples: Vec::new(),
-            pending_sum: 0,
-            pending_secs: 0,
-            active_secs: 0,
-            transferred_bytes: 0,
-            peak_bps: 0,
-        }
-    }
-}
-
-impl SpeedHistory {
-    /// 记录一秒下载态的速率（负值按 0 计）。
-    pub fn push_second(&mut self, bps: i64) {
-        let bps = bps.max(0);
-        self.active_secs = self.active_secs.saturating_add(1);
-        self.transferred_bytes = self.transferred_bytes.saturating_add(bps);
-        self.peak_bps = self.peak_bps.max(bps);
-        self.pending_sum = self.pending_sum.saturating_add(bps);
-        self.pending_secs += 1;
-        if self.pending_secs >= self.bucket_secs {
-            self.samples
-                .push(self.pending_sum / i64::from(self.pending_secs));
-            self.pending_sum = 0;
-            self.pending_secs = 0;
-            self.compact();
-        }
-    }
-
-    /// 展示用点序列：已完成的点，外加未满桶的当前均值（若有）。
-    #[must_use]
-    pub fn points(&self) -> Vec<i64> {
-        let mut points = Vec::with_capacity(self.samples.len() + 1);
-        points.extend_from_slice(&self.samples);
-        if self.pending_secs > 0 {
-            points.push(self.pending_sum / i64::from(self.pending_secs));
-        }
-        points
-    }
-
-    /// 满额时相邻两点取均值合并、桶宽翻倍，直到低于上限（落库数据异常时可能多轮）。
-    fn compact(&mut self) {
-        while self.samples.len() >= SPEED_HISTORY_MAX_POINTS {
-            self.samples = self
-                .samples
-                .chunks(2)
-                .map(|pair| {
-                    pair.iter().fold(0_i64, |sum, v| sum.saturating_add(*v)) / pair.len() as i64
-                })
-                .collect();
-            self.bucket_secs = self.bucket_secs.saturating_mul(2);
-        }
-    }
-
-    /// 修正落库值里不满足不变式的字段（桶宽 ≥ 1、未满桶小于桶宽、点数低于上限）。
-    fn normalized(mut self) -> Self {
-        self.bucket_secs = self.bucket_secs.max(1);
-        self.compact();
-        if self.pending_secs >= self.bucket_secs {
-            self.samples
-                .push(self.pending_sum / i64::from(self.pending_secs));
-            self.pending_sum = 0;
-            self.pending_secs = 0;
-            self.compact();
-        }
-        self
-    }
-}
-
-/// 下载中任务的内存历史；进度报告器写、daemon 查询读，落库与「重新下载」清空
-/// 都在同一把锁内完成，过期的落库不会让已清空的历史复活。
-#[derive(Default)]
-pub struct SpeedHistoryLive {
-    entries: tokio::sync::Mutex<HashMap<String, LiveEntry>>,
-}
-
-struct LiveEntry {
-    history: SpeedHistory,
-    /// 已计入历史的最后一秒边界。
-    last_tick: Instant,
-    last_saved: Instant,
-}
 
 impl Db {
     /// 任务的速度历史：下载中取内存最新值，否则读库；从未记录过为 `None`。
@@ -287,8 +171,9 @@ async fn save(db: &Db, task_id: &str, history: &SpeedHistory) -> Result<(), DbEr
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{MAX_GAP_SECS, SPEED_HISTORY_MAX_POINTS, SpeedHistory, observe};
+    use super::{MAX_GAP_SECS, observe};
     use crate::db::Db;
+    use crate::model::{SPEED_HISTORY_MAX_POINTS, SpeedHistory};
 
     #[test]
     fn full_curve_merges_pairs_and_keeps_exact_totals() {

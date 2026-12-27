@@ -41,7 +41,7 @@ const CONTRAST_PIVOT: f32 = 0.179_13;
 const CONTRAST_STEP: f32 = 0.01;
 
 /// WCAG 对比度（参数为相对亮度，顺序无关）。
-fn contrast_ratio(a: f32, b: f32) -> f32 {
+pub(crate) fn contrast_ratio(a: f32, b: f32) -> f32 {
     let (light, dark) = if a > b { (a, b) } else { (b, a) };
     (light + 0.05) / (dark + 0.05)
 }

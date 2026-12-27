@@ -12,7 +12,7 @@ import { cn } from '../../../lib/cn'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { Badge, Button, CheckRow, Dialog, DialogFooter, FieldHint, Icon } from '../../../ui'
 import { buildPluginOutcome, candidateTitle, defaultPluginIdentity } from './pluginChoice'
-import { useNow } from './utils'
+import { useNow } from './useNow'
 
 export function PluginChoiceDialog({
   request,

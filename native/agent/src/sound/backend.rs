@@ -15,6 +15,11 @@ pub(crate) enum PlaybackError {
     #[error("sound playback is unsupported on this platform")]
     Unsupported,
     #[error("sound playback failed: {0}")]
+    // 移动端没有播放后端，不会构造；网关仍跨平台匹配它。
+    #[cfg_attr(
+        not(any(windows, target_os = "macos", target_os = "linux")),
+        allow(dead_code)
+    )]
     Failed(String),
 }
 

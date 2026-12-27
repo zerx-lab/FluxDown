@@ -204,6 +204,8 @@ async fn exercise_storage(url: &str, work: &Path) {
         .await
         .unwrap();
         active.resume_task("import").await;
+        let failed = active.receipts.try_next().expect("start rejection");
+        active.on_task_done(failed).await;
         assert!(!active.bt_port_status().running);
         assert!(active.retry_bt_rule_import("import", 2).await.is_err());
         let values: (String, String) =
@@ -235,7 +237,7 @@ async fn exercise_storage(url: &str, work: &Path) {
             .unwrap()
             .unwrap()
             .seeding_status,
-        crate::bt_seeding::SEEDING_STATUS_QUEUED
+        crate::model::SEEDING_STATUS_QUEUED
     );
     assert!(!active.bt_port_status().running);
     active.shutdown().await;

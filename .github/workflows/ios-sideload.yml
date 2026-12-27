@@ -1,6 +1,7 @@
-# 原生 iOS App（mobile/FluxDown）侧载版：full flavor（本机引擎含 BitTorrent / eD2K）**未签名** IPA，
+# iOS App 侧载版：full flavor（本机引擎含 BitTorrent / eD2K）**未签名** IPA，
 # 供 AltStore / SideStore / Sideloadly 等用户自签安装。商店构建（store flavor）见 ios-testflight.yml，两者互相独立。
-# 流程与本机一致，全部在 mobile/FluxDown/scripts/sideload.sh：
+# project 选工程：mobile = 现役 mobile/FluxDown（缺省，发布用它），app = NSH 重写版 app/ios。
+# 流程与本机一致，全部在所选工程的 scripts/sideload.sh：
 #   build-core.sh --release --flavor full → xcodebuild archive（CODE_SIGNING_ALLOWED=NO、FLUX_FLAVOR_CONDITIONS=FULL_FLAVOR）
 #   → 打包 Payload/FluxDown.app 为 .ipa。不需要任何签名密钥。
 # 触发：
@@ -27,6 +28,10 @@ on:
         description: "发布版本（X.Y.Z 或 X.Y.Z-rc.N，不带 v）"
         required: true
         type: string
+      project:
+        required: false
+        default: mobile
+        type: string
     secrets:
       FLUXCLOUD_BASE_URL:
         required: false
@@ -36,6 +41,12 @@ on:
         description: "版本（X.Y.Z 或 X.Y.Z-rc.N，不带 v）"
         required: true
         type: string
+      project:
+        description: "工程：mobile = 现役原生版，app = NSH 重写版"
+        required: false
+        default: mobile
+        type: choice
+        options: [mobile, app]
 
 permissions:
   contents: read
@@ -49,6 +60,7 @@ jobs:
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
+      PROJECT_DIR: ${{ inputs.project == 'app' && 'app/ios' || 'mobile/FluxDown' }}
 
     steps:
       - name: Checkout repository
@@ -108,6 +120,12 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref_type != 'tag' }}
 
+      # NSH 重写版在 Xcode 构建阶段打界面包。
+      - if: inputs.project == 'app'
+        uses: oven-sh/setup-bun@v2
+      - if: inputs.project == 'app'
+        uses: ./.github/actions/setup-nsh
+
       - name: Build unsigned IPA
         env:
           FLUXCLOUD_BASE_URL_SECRET: ${{ secrets.FLUXCLOUD_BASE_URL }}
@@ -116,9 +134,9 @@ jobs:
           BUILD: ${{ steps.meta.outputs.build }}
         run: |
           if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
-          FLUXDOWN_APP_VERSION="$VERSION" mobile/FluxDown/scripts/sideload.sh --version "$MARKETING" --build "$BUILD"
+          FLUXDOWN_APP_VERSION="$VERSION" "$PROJECT_DIR/scripts/sideload.sh" --version "$MARKETING" --build "$BUILD"
           mkdir -p build/ios
-          cp "mobile/FluxDown/build/sideload/FluxDown-${MARKETING}-${BUILD}-unsigned.ipa" \
+          cp "$PROJECT_DIR/build/sideload/FluxDown-${MARKETING}-${BUILD}-unsigned.ipa" \
             "build/ios/FluxDown-${VERSION}-ios-sideload-unsigned.ipa"
           echo "### iOS sideload ${VERSION} (${BUILD}) — 未签名 IPA（full flavor）" >> "$GITHUB_STEP_SUMMARY"
 

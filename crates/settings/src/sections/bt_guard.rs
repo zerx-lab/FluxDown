@@ -1,58 +1,113 @@
-//! BT 防吸血：设置页签（总开关 / 规则 / 阈值 / 处置 / 豁免 / 云名单 / 过滤文件 / 证据上报 / 今日统计），
-//! 以及封禁名单与事件日志两个页签的入口行（列表面板见 `bt_guard_bans` / `bt_guard_events`）。
+//! BT 防吸血：主页面的三个入口，以及子页「检测与限制」（总开关与今日统计 / 检测规则 / 客户端规则 /
+//! 限制方式 / 检测范围）、「封禁名单」（名单 / 名单来源 / 证据上报）和「检测记录」。
+//! 列表面板见 `bt_guard_bans` / `bt_guard_events`。
 //!
 //! 总览（`daemon.bt.guard.state`）存放在 [`SettingsStore`]：行在渲染期按需加载，`BtGuardChanged`
 //! 事件后重新放行。所有键名、范围与枚举以 `fluxdown_protocol` 目录为准。
 
 use fluxdown_protocol::{BtGuardCloudStatusDto, BtGuardFilterSourceDto};
-use fluxdown_ui_components::{ButtonVariant, DialogIntent, dialog_title};
+use fluxdown_ui_components::{
+    ButtonVariant, DialogIntent, Reveal, color_transition, dialog_title, level_transition,
+};
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, Div, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    AnyElement, App, Div, Empty, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{Disableable as _, WindowExt as _, h_flex, switch::Switch, v_flex};
 
+use super::bt::options;
 use super::{
-    SectionContext, bt_guard_bans, bt_guard_client_rules, bt_guard_events,
+    SectionContext, bt_guard_add_dialog, bt_guard_bans, bt_guard_client_rules, bt_guard_events,
     subscription::{self, ListFormat, format_unix},
 };
 use crate::model::bt_guard::{attribution_url, format_bytes};
 use crate::store::{BT_GUARD_STATE_LOAD, SettingsStore};
 use crate::ui::{
-    Control, SettingsRow, SettingsSection, SettingsTab, body_text, meta_text, row_loading_button,
-    tone_chip,
+    Control, SettingsRow, SettingsSection, SettingsTab, body_text, meta_text, row_button,
+    row_loading_button, tone_chip,
 };
 
 const REPORT_KEY: &str = "bt_guard_report_enabled";
 
-/// 防吸血的三个页签：设置、封禁名单、事件日志。
-pub(crate) fn tabs(ctx: &SectionContext, cx: &mut App) -> Vec<SettingsTab> {
-    let enabled = ctx.store.read(cx).daemon_bool("bt_guard_enabled");
-    let cloud_enabled = ctx.store.read(cx).daemon_bool("bt_guard_cloud_enabled");
-    let fingerprint_on = ctx
-        .store
-        .read(cx)
-        .daemon_str("bt_guard_rule_fingerprint")
-        .trim()
-        != "off";
-    vec![
-        SettingsTab::new("guard", ctx.t("btGuardTab")).sections([
-            general_section(ctx),
-            stats_section(ctx),
-            rules_section(ctx, enabled),
-            bt_guard_client_rules::section(ctx, enabled && fingerprint_on),
-            thresholds_section(ctx, enabled),
-            actions_section(ctx, enabled),
-            exemptions_section(ctx, enabled),
-            cloud_section(ctx, enabled, cloud_enabled),
-            filter_section(ctx, enabled),
-            report_section(ctx),
-        ]),
-        SettingsTab::new("guardBans", ctx.t("btGuardTabBans"))
-            .section(bt_guard_bans::section(ctx))
-            .wide(),
-        SettingsTab::new("guardEvents", ctx.t("btGuardTabEvents"))
+const GUARD_TAB: &str = "guard";
+const BANS_TAB: &str = "bans";
+const EVENTS_TAB: &str = "events";
+
+/// BT 主页面「防吸血」分组：三个子页入口。
+pub(crate) fn entry_section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    let state = store.bt_guard_state();
+    let bans = state.map_or_else(SharedString::default, |state| {
+        let counts = &state.counts;
+        let total = [counts.manual, counts.auto, counts.cloud, counts.file]
+            .into_iter()
+            .map(|n| n as usize)
+            .sum();
+        ctx.t_count("setValueItems", total)
+    });
+    let events = state.map_or_else(SharedString::default, |state| {
+        let today = state.stats.today_observed + state.stats.today_enforced;
+        ctx.t_with("setValueTodayItems", &[("n", &today.to_string())])
+    });
+    let load = ctx.store();
+    ctx.section("Guard").rows([
+        ctx.subpage(
+            "bt",
+            GUARD_TAB,
+            "BtGuard",
+            ctx.on_off(store.daemon_bool("bt_guard_enabled")),
+        ),
+        // 入口行可见时才加载总览，封禁数与今日记录数来自它。
+        ctx.subpage("bt", BANS_TAB, "BtBans", bans)
+            .footer(move |_, _, _, cx: &mut App| {
+                ensure_state(&load, cx);
+                Empty
+            }),
+        ctx.subpage("bt", EVENTS_TAB, "BtEvents", events),
+    ])
+}
+
+/// 防吸血的三个子页：检测与限制、封禁名单、检测记录。
+pub(crate) fn tabs(ctx: &SectionContext, store: &SettingsStore) -> [SettingsTab; 3] {
+    let enabled = store.daemon_bool("bt_guard_enabled");
+    let add_store = ctx.store();
+    let translator = ctx.translator.clone();
+    let add_label = ctx.t("btGuardAddEntry");
+    [
+        ctx.subtab(GUARD_TAB, "BtGuard")
+            .sections([
+                general_section(ctx),
+                rules_section(ctx, store),
+                bt_guard_client_rules::section(ctx, store),
+                actions_section(ctx),
+                scope_section(ctx),
+            ])
+            .gated(enabled),
+        ctx.subtab(BANS_TAB, "BtBans")
+            .sections([
+                bt_guard_bans::section(ctx),
+                sources_section(ctx, store),
+                report_section(ctx),
+            ])
+            .wide()
+            .action(move |cx: &mut App| {
+                let connected = add_store.read(cx).daemon_connected();
+                let store = add_store.clone();
+                let translator = translator.clone();
+                row_button(
+                    "bt-guard-add",
+                    add_label.clone(),
+                    ButtonVariant::Primary,
+                    cx,
+                )
+                .disabled(!connected)
+                .on_click(move |_, window, cx| {
+                    bt_guard_add_dialog::open(store.clone(), translator.clone(), window, cx);
+                })
+                .into_any_element()
+            }),
+        ctx.subtab(EVENTS_TAB, "BtEvents")
             .section(bt_guard_events::section(ctx))
             .wide(),
     ]
@@ -65,18 +120,55 @@ pub(crate) fn ensure_state(store: &Entity<SettingsStore>, cx: &mut App) {
     }
 }
 
-fn general_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionGeneral"))
-        .row(ctx.item(
-            "btGuardEnabled",
-            Some("btGuardEnabledDesc"),
-            ctx.daemon_switch("bt_guard_enabled"),
-        ))
-        .row(status_row(ctx))
+/// 随条件展开 / 收起的一行警示；条件不成立时也须渲染，收起才有过渡。
+pub(crate) fn reveal_warning(
+    key: &str,
+    visible: bool,
+    text: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let level = level_transition(
+        SharedString::from(format!("{key}-level")),
+        if visible { 1. } else { 0. },
+        window,
+        cx,
+    );
+    let theme = active_theme(cx);
+    let color = theme.extended().colors.warning;
+    let gap = theme.tokens().spacing.xxs;
+    Reveal::new(
+        SharedString::from(format!("{key}-reveal")),
+        level,
+        meta_text(cx)
+            .pt(gap)
+            .opacity(level)
+            .text_color(color)
+            .child(text),
+    )
+    .into_any_element()
 }
 
-fn status_row(ctx: &SectionContext) -> SettingsRow {
+/// 总开关关闭时停用 `row`，并在说明位置写原因。
+fn require_guard(ctx: &SectionContext, enabled: bool, row: SettingsRow) -> SettingsRow {
+    if enabled {
+        row
+    } else {
+        row.disabled(true)
+            .description(ctx.needs_on("BtGuardEnabled"))
+    }
+}
+
+// ───────────────────────── 总开关与统计 ─────────────────────────
+
+fn general_section(ctx: &SectionContext) -> SettingsSection {
+    SettingsSection::new()
+        .row(ctx.setting("BtGuardEnabled", ctx.daemon_switch("bt_guard_enabled")))
+        .row(stats_row(ctx))
+}
+
+/// 运行状态（含各层条目数与重载）和今日四项统计。
+fn stats_row(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
     let on = ctx.t("btGuardSessionOn");
@@ -85,30 +177,36 @@ fn status_row(ctx: &SectionContext) -> SettingsRow {
     let loading = ctx.t("btGuardLoading");
     let failed = ctx.t("btGuardLoadFailed");
     let reload = ctx.t("btGuardReload");
-    SettingsRow::custom(move |_, _, _, cx: &mut App| {
+    let labels = [
+        ctx.t("setStatObserved"),
+        ctx.t("setStatEnforced"),
+        ctx.t("btGuardStatBlocked"),
+        ctx.t("setStatRefused"),
+    ];
+    let mut row = SettingsRow::custom(move |_, key, window: &mut Window, cx: &mut App| {
         ensure_state(&store, cx);
         let theme = active_theme(cx);
-        let tokens = theme.tokens();
-        let extended = theme.extended();
+        let extended = theme.extended().colors;
         let snapshot = store.read(cx);
         let busy = snapshot.is_busy("btGuardState");
-        let (dot, headline, detail) = match snapshot.bt_guard_state() {
+        let (dot, headline, detail, stats) = match snapshot.bt_guard_state() {
             None => (
-                extended.colors.text_tertiary,
+                extended.text_tertiary,
                 if busy {
                     loading.clone()
                 } else {
                     failed.clone()
                 },
                 None,
+                Default::default(),
             ),
             Some(state) => {
                 let (dot, headline) = if !state.enabled {
-                    (extended.colors.text_tertiary, disabled_text.clone())
+                    (extended.text_tertiary, disabled_text.clone())
                 } else if state.session_active {
-                    (extended.colors.success, on.clone())
+                    (extended.success, on.clone())
                 } else {
-                    (extended.colors.warning, off.clone())
+                    (extended.warning, off.clone())
                 };
                 let counts = &state.counts;
                 let summary = translator.text_with(
@@ -121,11 +219,24 @@ fn status_row(ctx: &SectionContext) -> SettingsRow {
                         ("file", &counts.file.to_string()),
                     ],
                 );
-                (dot, headline, Some(SharedString::from(summary)))
+                (
+                    dot,
+                    headline,
+                    Some(SharedString::from(summary)),
+                    state.stats,
+                )
             }
         };
+        let values = [
+            stats.today_observed.to_string(),
+            stats.today_enforced.to_string(),
+            stats.today_blocked_connections.to_string(),
+            format_bytes(stats.today_refused_bytes),
+        ];
+        let dot = color_transition(SharedString::from(format!("{key}-dot")), dot, window, cx);
+        let tokens = active_theme(cx).tokens().clone();
         let click_store = store.clone();
-        h_flex()
+        let status = h_flex()
             .w_full()
             .items_center()
             .justify_between()
@@ -160,36 +271,8 @@ fn status_row(ctx: &SectionContext) -> SettingsRow {
                 .on_click(move |_, _, cx| {
                     click_store.update(cx, |store, cx| store.reload_bt_guard(cx));
                 }),
-            )
-            .into_any_element()
-    })
-    .keywords([ctx.t("btGuardTab"), ctx.t("btGuardKeywords")])
-}
-
-fn stats_section(ctx: &SectionContext) -> SettingsSection {
-    let store = ctx.store();
-    let labels = [
-        ctx.t("btGuardStatObserved"),
-        ctx.t("btGuardStatEnforced"),
-        ctx.t("btGuardStatBlocked"),
-        ctx.t("btGuardStatRefusedBytes"),
-    ];
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionStats"))
-        .row(SettingsRow::custom(move |_, _, _, cx: &mut App| {
-            ensure_state(&store, cx);
-            let tokens = active_theme(cx).tokens();
-            let stats = store
-                .read(cx)
-                .bt_guard_state()
-                .map(|state| state.stats)
-                .unwrap_or_default();
-            let values = [
-                stats.today_observed.to_string(),
-                stats.today_enforced.to_string(),
-                stats.today_blocked_connections.to_string(),
-                format_bytes(stats.today_refused_bytes),
-            ];
+            );
+        let cells =
             h_flex()
                 .w_full()
                 .gap(tokens.spacing.md)
@@ -206,176 +289,154 @@ fn stats_section(ctx: &SectionContext) -> SettingsSection {
                                 .child(SharedString::from(value)),
                         )
                         .child(meta_text(cx).truncate().child(label.clone()))
-                }))
-                .into_any_element()
-        }))
+                }));
+        v_flex()
+            .w_full()
+            .gap(tokens.spacing.md)
+            .child(status)
+            .child(cells)
+    })
+    .keywords([ctx.t("btGuardTab"), ctx.t("btGuardKeywords")]);
+    row.title = ctx.t("btGuardSectionStats");
+    row
 }
 
-fn rules_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
-    let rule = |title: &str, desc: &str, key: &'static str| {
-        ctx.item(
-            title,
-            Some(desc),
-            ctx.daemon_enum_dropdown(key, "btGuardMode"),
-        )
-        .disabled(!enabled)
+// ───────────────────────── 检测规则 / 限制方式 / 检测范围 ─────────────────────────
+
+/// 规则处置下拉的三个值（云名单处置同一套枚举）。
+fn rule_options(ctx: &SectionContext) -> Vec<(SharedString, SharedString)> {
+    options(
+        ctx,
+        &[
+            ("off", "btGuardModeOff"),
+            ("observe", "setOptRuleObserve"),
+            ("enforce", "setOptRuleEnforce"),
+        ],
+    )
+}
+
+/// 阈值是对应规则的从属行：规则不为「关闭」时展开。
+fn rules_section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    let on = |key: &str| store.daemon_str(key).trim() != "off";
+    let rule = |name: &str, key: &'static str| {
+        ctx.setting(name, ctx.daemon_dropdown(key, rule_options(ctx)))
     };
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionRules"))
-        .subtitle(ctx.t("btGuardSectionRulesDesc"))
-        .row(rule(
-            "btGuardRuleExcessive",
-            "btGuardRuleExcessiveDesc",
-            "bt_guard_rule_excessive",
-        ))
-        .row(rule(
-            "btGuardRuleRerequest",
-            "btGuardRuleRerequestDesc",
-            "bt_guard_rule_rerequest",
-        ))
-        .row(rule(
-            "btGuardRuleRewind",
-            "btGuardRuleRewindDesc",
-            "bt_guard_rule_rewind",
-        ))
-        .row(rule(
-            "btGuardRuleLag",
-            "btGuardRuleLagDesc",
-            "bt_guard_rule_lag",
-        ))
-        .row(rule(
-            "btGuardRuleFingerprint",
-            "btGuardRuleFingerprintDesc",
-            "bt_guard_rule_fingerprint",
-        ))
-}
-
-fn thresholds_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionThresholds"))
-        .row(
-            ctx.item(
-                "btGuardExcessRatio",
-                Some("btGuardExcessRatioDesc"),
-                ctx.daemon_number("bt_guard_excess_ratio_pct")
-                    .unit(ctx.t("btGuardUnitPercent")),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardMinTorrent",
-                Some("btGuardMinTorrentDesc"),
-                ctx.daemon_number("bt_guard_min_torrent_mib")
-                    .unit(fluxdown_ui_components::size_units::labels()[2]),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardRewindTolerance",
-                Some("btGuardRewindToleranceDesc"),
+    let needs = |name: &str| ctx.t_with("setNeedsNot", &[("name", &ctx.t(&format!("set{name}")))]);
+    ctx.section("GuardRules").rows([
+        rule("BtGuardRuleFingerprint", "bt_guard_rule_fingerprint"),
+        rule("BtGuardRuleExcessive", "bt_guard_rule_excessive").kids(
+            on("bt_guard_rule_excessive"),
+            needs("BtGuardRuleExcessive"),
+            [
+                ctx.setting(
+                    "BtGuardExcessRatio",
+                    ctx.daemon_number("bt_guard_excess_ratio_pct")
+                        .unit(ctx.t("btGuardUnitPercent")),
+                ),
+                ctx.setting(
+                    "BtGuardMinTorrent",
+                    ctx.daemon_number("bt_guard_min_torrent_mib")
+                        .unit(fluxdown_ui_components::size_units::labels()[2]),
+                ),
+            ],
+        ),
+        rule("BtGuardRuleRerequest", "bt_guard_rule_rerequest"),
+        rule("BtGuardRuleRewind", "bt_guard_rule_rewind").kids(
+            on("bt_guard_rule_rewind"),
+            needs("BtGuardRuleRewind"),
+            [ctx.setting(
+                "BtGuardRewindTolerance",
                 ctx.daemon_number("bt_guard_rewind_tolerance_pct")
                     .unit(ctx.t("btGuardUnitPercent")),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardIpv6Prefix",
-                Some("btGuardIpv6PrefixDesc"),
-                ctx.daemon_number("bt_guard_ipv6_prefix"),
-            )
-            .disabled(!enabled),
-        )
+            )],
+        ),
+        rule("BtGuardRuleLag", "bt_guard_rule_lag"),
+    ])
 }
 
-fn actions_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionActions"))
-        .row(
-            ctx.item(
-                "btGuardThrottleKib",
-                Some("btGuardThrottleKibDesc"),
-                ctx.daemon_number("bt_guard_throttle_kib")
-                    .unit(fluxdown_ui_components::size_units::rate_labels()[1]),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardBanBaseHours",
-                Some("btGuardBanBaseHoursDesc"),
-                ctx.daemon_number("bt_guard_ban_base_hours")
-                    .unit(ctx.t("timeUnitHours")),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardBanMaxDays",
-                None,
-                ctx.daemon_number("bt_guard_ban_max_days")
-                    .unit(ctx.t("timeUnitDays")),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardDownloadingMaxAction",
-                Some("btGuardDownloadingMaxActionDesc"),
-                ctx.daemon_enum_dropdown(
-                    "bt_guard_downloading_max_action",
-                    "btGuardDownloadingAction",
-                ),
-            )
-            .disabled(!enabled),
-        )
+fn actions_section(ctx: &SectionContext) -> SettingsSection {
+    let downloading = options(
+        ctx,
+        &[
+            ("observe", "setOptRuleObserve"),
+            ("throttle", "btGuardDownloadingActionThrottle"),
+            ("choke", "btGuardActionChoke"),
+            ("ban", "btGuardDownloadingActionBan"),
+        ],
+    );
+    ctx.section("GuardActions").rows([
+        ctx.setting(
+            "BtGuardThrottleKib",
+            ctx.daemon_number("bt_guard_throttle_kib")
+                .unit(fluxdown_ui_components::size_units::rate_labels()[1]),
+        ),
+        ctx.setting(
+            "BtGuardBanBaseHours",
+            ctx.daemon_number("bt_guard_ban_base_hours")
+                .unit(ctx.t("timeUnitHours")),
+        ),
+        ctx.setting(
+            "BtGuardBanMaxDays",
+            ctx.daemon_number("bt_guard_ban_max_days")
+                .unit(ctx.t("timeUnitDays")),
+        ),
+        ctx.setting(
+            "BtGuardDownloadingMaxAction",
+            ctx.daemon_dropdown("bt_guard_downloading_max_action", downloading),
+        ),
+    ])
 }
 
-fn exemptions_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionExemptions"))
-        .row(
-            ctx.item(
-                "btGuardSkipPrivate",
-                Some("btGuardSkipPrivateDesc"),
-                ctx.daemon_switch("bt_guard_skip_private"),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardSkipLan",
-                Some("btGuardSkipLanDesc"),
-                ctx.daemon_switch("bt_guard_skip_lan"),
-            )
-            .disabled(!enabled),
-        )
+fn scope_section(ctx: &SectionContext) -> SettingsSection {
+    ctx.section("GuardScope").rows([
+        ctx.setting(
+            "BtGuardSkipPrivate",
+            ctx.daemon_switch("bt_guard_skip_private"),
+        ),
+        ctx.setting("BtGuardSkipLan", ctx.daemon_switch("bt_guard_skip_lan")),
+        ctx.setting(
+            "BtGuardIpv6Prefix",
+            ctx.daemon_number("bt_guard_ipv6_prefix"),
+        ),
+    ])
 }
 
-// ───────────────────────── 云名单 ─────────────────────────
+// ───────────────────────── 名单来源 ─────────────────────────
 
-fn cloud_section(ctx: &SectionContext, enabled: bool, cloud_enabled: bool) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionCloud"))
-        .row(
-            ctx.item(
-                "btGuardCloudEnabled",
-                Some("btGuardCloudEnabledDesc"),
-                ctx.daemon_switch("bt_guard_cloud_enabled"),
-            )
-            .disabled(!enabled),
-        )
-        .row(
-            ctx.item(
-                "btGuardCloudMode",
-                None,
-                ctx.daemon_enum_dropdown("bt_guard_cloud_mode", "btGuardMode"),
-            )
-            .disabled(!enabled || !cloud_enabled),
-        )
-        .row(cloud_status_row(ctx, cloud_enabled))
+fn sources_section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    let enabled = store.daemon_bool("bt_guard_enabled");
+    let cloud = require_guard(
+        ctx,
+        enabled,
+        ctx.setting(
+            "BtGuardCloudEnabled",
+            ctx.daemon_switch("bt_guard_cloud_enabled"),
+        ),
+    )
+    .kids(
+        store.daemon_bool("bt_guard_cloud_enabled"),
+        ctx.needs_on("BtGuardCloudEnabled"),
+        [
+            ctx.setting(
+                "BtGuardCloudMode",
+                ctx.daemon_dropdown("bt_guard_cloud_mode", rule_options(ctx)),
+            ),
+            cloud_status_row(ctx),
+        ],
+    );
+    let filters = require_guard(
+        ctx,
+        enabled,
+        subscription::list_item(
+            ctx,
+            "BtGuardFilterUrls",
+            "btGuardFilterUrlsPlaceholder",
+            "bt_guard_filter_urls",
+            ListFormat::Lines,
+        ),
+    )
+    .footer(filter_status(ctx));
+    ctx.section("GuardSources").rows([cloud, filters])
 }
 
 /// 云名单状态行的各行文案（纯数据，渲染与测试分离）。
@@ -450,10 +511,9 @@ pub(crate) fn cloud_lines(
     lines
 }
 
-fn cloud_status_row(ctx: &SectionContext, cloud_enabled: bool) -> SettingsRow {
+fn cloud_status_row(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let disabled_text = ctx.t("btGuardCloudDisabled");
     let attribution_title = ctx.t("btGuardCloudAttribution");
     let loading = ctx.t("btGuardLoading");
     SettingsRow::custom(move |_, _, _, cx: &mut App| {
@@ -461,14 +521,9 @@ fn cloud_status_row(ctx: &SectionContext, cloud_enabled: bool) -> SettingsRow {
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let extended = theme.extended();
-        let Some(state) = store.read(cx).bt_guard_state().cloned() else {
+        let Some(state) = store.read(cx).bt_guard_state() else {
             return meta_text(cx).child(loading.clone()).into_any_element();
         };
-        if !cloud_enabled {
-            return meta_text(cx)
-                .child(disabled_text.clone())
-                .into_any_element();
-        }
         let mut column = v_flex().w_full().gap(tokens.spacing.xxs);
         for line in cloud_lines(&state.cloud, &translator, format_unix) {
             column = column.child(match line {
@@ -504,13 +559,13 @@ fn cloud_status_row(ctx: &SectionContext, cloud_enabled: bool) -> SettingsRow {
         column.into_any_element()
     })
     .keywords([
-        ctx.t("btGuardSectionCloud"),
+        ctx.t("setSecGuardSources"),
         ctx.t("btGuardCloudAttribution"),
     ])
 }
 
 /// 署名行：含 http(s) 链接时整行可点击打开（署名文本来自已验签的文档）。
-fn attribution_line(index: usize, line: &str, cx: &App) -> gpui::AnyElement {
+fn attribution_line(index: usize, line: &str, cx: &App) -> AnyElement {
     let accent = active_theme(cx).tokens().colors.primary;
     let text = SharedString::from(line.to_owned());
     match attribution_url(line).map(str::to_owned) {
@@ -524,25 +579,6 @@ fn attribution_line(index: usize, line: &str, cx: &App) -> gpui::AnyElement {
             .into_any_element(),
         None => meta_text(cx).child(text).into_any_element(),
     }
-}
-
-// ───────────────────────── 过滤文件订阅 ─────────────────────────
-
-fn filter_section(ctx: &SectionContext, enabled: bool) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionFilter"))
-        .row(
-            subscription::list_item(
-                ctx,
-                "btGuardFilterUrls",
-                "btGuardFilterUrlsDesc",
-                "btGuardFilterUrlsPlaceholder",
-                "bt_guard_filter_urls",
-                ListFormat::Lines,
-            )
-            .disabled(!enabled),
-        )
-        .row(filter_status_row(ctx))
 }
 
 /// 订阅状态一行的文案：`条目数 · 更新时间 / 尚未更新`，失败时追加错误。
@@ -581,20 +617,23 @@ pub(crate) fn filter_source_status(
     }
 }
 
-fn filter_status_row(ctx: &SectionContext) -> SettingsRow {
+/// 订阅地址下方的逐源状态与「立即更新」。
+fn filter_status(
+    ctx: &SectionContext,
+) -> impl Fn(bool, &SharedString, &mut Window, &mut App) -> Div + 'static {
     let store = ctx.store();
     let translator = ctx.translator.clone();
     let empty = ctx.t("btGuardFilterEmpty");
     let refresh = ctx.t("btGuardFilterRefresh");
     let refreshing = ctx.t("btGuardFilterRefreshing");
-    SettingsRow::custom(move |disabled, _, _, cx: &mut App| {
+    move |disabled, _, _, cx: &mut App| {
         ensure_state(&store, cx);
         let theme = active_theme(cx);
         let tokens = theme.tokens();
         let sources = store
             .read(cx)
             .bt_guard_state()
-            .map(|state| state.filter_sources.clone())
+            .map(|state| state.filter_sources.as_slice())
             .unwrap_or_default();
         let busy = store.read(cx).is_busy("btGuardFilterRefresh");
         let click_store = store.clone();
@@ -602,7 +641,7 @@ fn filter_status_row(ctx: &SectionContext) -> SettingsRow {
         if sources.is_empty() {
             list = list.child(meta_text(cx).child(empty.clone()));
         }
-        for source in &sources {
+        for source in sources {
             let (status, failed) = filter_source_status(source, &translator, format_unix);
             list = list.child(
                 v_flex()
@@ -645,22 +684,21 @@ fn filter_status_row(ctx: &SectionContext) -> SettingsRow {
                     click_store.update(cx, |store, cx| store.refresh_bt_guard_filter_sources(cx));
                 }),
             )
-            .into_any_element()
-    })
-    .keywords([ctx.t("btGuardFilterUrls")])
+    }
 }
 
 // ───────────────────────── 证据上报 ─────────────────────────
 
 fn report_section(ctx: &SectionContext) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardSectionReport"))
-        .row(ctx.item(
-            "btGuardReportEnabled",
-            Some("btGuardReportEnabledDesc"),
-            report_switch(ctx),
-        ))
-        .row(report_notes_row(ctx))
+    let store = ctx.store();
+    let login = ctx.t("btGuardReportLoginRequired");
+    SettingsSection::new().row(
+        ctx.setting("BtGuardReportEnabled", report_switch(ctx))
+            .footer(move |_, key, window, cx: &mut App| {
+                let signed_out = store.read(cx).session().is_none();
+                reveal_warning(key, signed_out, login.clone(), window, cx)
+            }),
+    )
 }
 
 /// 上报开关：开启需要已登录并先经显式同意；关闭随时可用。
@@ -715,54 +753,6 @@ fn confirm_report(
                 true
             })
     });
-}
-
-/// 登录提示（未登录时）与上报内容说明。
-fn report_notes_row(ctx: &SectionContext) -> SettingsRow {
-    let store = ctx.store();
-    let login = ctx.t("btGuardReportLoginRequired");
-    let title = ctx.t("btGuardReportContentsTitle");
-    let contents = ctx.t("btGuardReportContents");
-    SettingsRow::custom(move |_, _, _, cx: &mut App| {
-        let theme = active_theme(cx);
-        let tokens = theme.tokens();
-        let signed_in = store.read(cx).session().is_some();
-        notes(
-            v_flex().w_full().gap(tokens.spacing.sm),
-            signed_in,
-            &login,
-            &title,
-            &contents,
-            cx,
-        )
-        .into_any_element()
-    })
-    .keywords([ctx.t("btGuardReportContentsTitle")])
-}
-
-fn notes(
-    column: Div,
-    signed_in: bool,
-    login: &SharedString,
-    title: &SharedString,
-    contents: &SharedString,
-    cx: &App,
-) -> Div {
-    let warning = active_theme(cx).extended().colors.warning;
-    column
-        .when(!signed_in, |column| {
-            column.child(meta_text(cx).text_color(warning).child(login.clone()))
-        })
-        .child(
-            v_flex()
-                .gap(active_theme(cx).tokens().spacing.xxs)
-                .child(
-                    meta_text(cx)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title.clone()),
-                )
-                .child(meta_text(cx).child(contents.clone())),
-        )
 }
 
 /// `{prefix}{CamelValue}` 的翻译；目录里没有该值（旧客户端遇到新枚举）时显示原始值。

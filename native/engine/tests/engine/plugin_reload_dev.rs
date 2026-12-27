@@ -71,7 +71,7 @@ async fn reload_dev_applies_manifest_edits_and_keeps_registration_on_failure() {
     pm.install_dev(&src).await.expect("install dev plugin");
     pm.set_enabled(IDENTITY, false).await.expect("disable");
 
-    let version = |plugins: &[fluxdown_engine::plugin::PluginInfo]| {
+    let version = |plugins: &[fluxdown_engine::model::PluginInfo]| {
         plugins
             .iter()
             .find(|p| p.identity == IDENTITY)

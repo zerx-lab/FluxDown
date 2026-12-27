@@ -1,7 +1,7 @@
 //! 站点代理规则（daemon 配置键 `proxy_rules`）的客户端侧 wire 模型。
 //!
 //! 值是 JSON 数组，数组顺序即优先级。解析宽松：空串 / 非法 JSON / 非数组 → 空列表，
-//! 非对象元素跳过，字段缺失或类型错误回退默认值。与引擎 `fluxdown_engine::proxy_rules`、
+//! 非对象元素跳过，字段缺失或类型错误回退默认值。与引擎 `fluxdown_engine::proxy_config::rules`、
 //! Web `web/src/lib/proxyRules.ts`、Android `ProxyRules.kt`、iOS `ProxyRules.swift`
 //! 的宽松解析逐条一致。匹配只在引擎实现，客户端经 `daemon.config.proxyRoute` 询问。
 

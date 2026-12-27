@@ -28,6 +28,7 @@ use fluxdown_protocol::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use super::SyncItem;
 use crate::daemon_client::DaemonClient;
 use crate::state::{
     AgentState, HistoryRecord, MemberView, PendingRecord, SYNC_HISTORY_LIMIT, SyncMemberRecord,
@@ -425,14 +426,28 @@ pub(super) fn withhold(wire: &mut Map<String, Value>, names: &[&str]) -> bool {
 }
 
 /// 关闭「同时同步凭据」:从该集合的云端条目里移除凭据并标脏推送。返回是否有条目被改动。
+///
+/// 仅本机的成员不接收云端更新,手里的值可能已经过时,推回去会盖掉别的设备的改动:只记下这个集合,
+/// 等下一轮整拉取得现值再去凭据(见 [`withhold_purging`])。调用方须与同步轮次串行。
 pub(super) fn purge_credentials(state: &mut AgentState, scope: &str, edited_at: i64) -> bool {
     let Some(col) = collection(scope) else {
         return false;
     };
+    if state.sync_is_local(scope)
+        || state
+            .sync_choices
+            .iter()
+            .any(|(key, synced)| !synced && collection_scope_of(key) == Some(scope))
+    {
+        state.sync_collections.purging.insert(scope.to_owned());
+        state.reset_sync_watermark();
+    }
     let keys: Vec<String> = state
         .sync_entries
         .iter()
-        .filter(|(key, entry)| collection_scope_of(key) == Some(scope) && !entry.deleted)
+        .filter(|(key, entry)| {
+            collection_scope_of(key) == Some(scope) && !entry.deleted && !state.sync_is_local(key)
+        })
         .map(|(key, _)| key.clone())
         .collect();
     let mut purged = false;
@@ -451,6 +466,20 @@ pub(super) fn purge_credentials(state: &mut AgentState, scope: &str, edited_at: 
         }
     }
     purged
+}
+
+/// 集合正在清凭据时,去掉拉取到的成员现值里的凭据。返回是否去掉了内容:去掉了就要推回云端。
+pub(super) fn withhold_purging(state: &AgentState, item: &mut SyncItem) -> bool {
+    let Some(scope) = collection_scope_of(&item.key) else {
+        return false;
+    };
+    if item.deleted || !state.sync_collections.purging.contains(scope) {
+        return false;
+    }
+    let url_safe = state.sync_url_safe.contains(&item.key);
+    collection(scope)
+        .zip(item.value.as_object_mut())
+        .is_some_and(|(col, wire)| col.remove_credentials(wire, url_safe))
 }
 
 /// 引擎的出站 + 入站规划(同步,只改状态,不做 I/O)。

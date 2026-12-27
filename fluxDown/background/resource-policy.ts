@@ -2,14 +2,14 @@
  * 资源入库策略：跨页清单合并、分类型大小阈值、置信度与「是否值得展示」。
  * 噪音 / API 判断由规则引擎（`builtin.noise.*`）负责，blob/data 过滤在入库前完成。
  */
-import { hasHlsExtension, isHlsMime } from "@/utils/hls-playlist";
+import { hasHlsExtension, isHlsMime } from "../utils/hls-playlist";
 import type {
   ConfidenceLevel,
   DetectedResource,
   DetectionMethod,
   ResourceMessagePayload,
   ResourceType,
-} from "@/utils/resource-types";
+} from "../utils/resource-types";
 
 /** 同一去重键可能跨页复用。只允许实际响应确认或取代预取清单，实时入库和会话恢复共用。 */
 export function carriedHlsAction(

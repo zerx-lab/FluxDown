@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Files, Pen, SlidersHorizontal } from 'lucide-react'
 import { useMemo, useRef, useState } from 'react'

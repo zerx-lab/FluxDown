@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use fluxdown_engine::bt_local_seed::torrent_share;
 use fluxdown_engine::download_manager::NewTaskSpec;
-use fluxdown_engine::rss::model::{RssItemInfo, RssSourceInfo};
+use fluxdown_engine::model::{RssItemInfo, RssSourceInfo};
 
 use super::swarm::{Downloader, PIECE_LEN, Seeder, Tracker, patterned, remove_dir};
 
@@ -355,56 +355,42 @@ async fn rss_magnet_still_downloads_all_files_with_rules_enabled() {
     swarm.shutdown(leech).await;
 }
 
-async fn pending_magnet_decision() -> (
-    Swarm,
-    Downloader,
-    fluxdown_engine::download_manager::TaskDone,
-) {
-    use fluxdown_engine::download_manager::TaskDonePhase;
-
+async fn pending_magnet_decision() -> (Swarm, Downloader, String, fluxdown_engine::Wake) {
     let (swarm, mut leech) = Swarm::start().await;
     set_rule(&leech, "mp4").await;
     let id = swarm.import(&mut leech, true, false).await;
-    let decision = tokio::time::timeout(std::time::Duration::from_secs(60), leech.done_rx.recv())
+    let decision = tokio::time::timeout(std::time::Duration::from_secs(60), leech.engine.next())
         .await
-        .expect("magnet metadata did not resolve")
-        .expect("done channel open");
-    assert_eq!(decision.task_id, id);
-    assert!(matches!(&decision.phase, TaskDonePhase::BtRuleDecision(_)));
+        .expect("magnet metadata did not resolve");
+    assert!(
+        leech
+            .engine
+            .db
+            .load_torrent_file_bytes(&id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(selection(&leech, &id).await, None);
     swarm.assert_payload(false);
-    (swarm, leech, decision)
+    (swarm, leech, id, decision)
 }
 
 async fn replay_cancelled_decision(
     leech: &mut Downloader,
-    decision: &fluxdown_engine::download_manager::TaskDone,
+    id: &str,
+    decision: fluxdown_engine::Wake,
 ) {
-    use fluxdown_engine::download_manager::TaskDonePhase;
-
-    // Both operations join the worker. Finished must already be queued before
-    // the actor handles the stale decision, not just after its sender is dropped.
-    let finished = leech.done_rx.try_recv().expect("worker exited normally");
-    assert_eq!(finished.task_id, decision.task_id);
-    assert_eq!(finished.generation, decision.generation);
-    assert!(matches!(&finished.phase, TaskDonePhase::Finished));
-    leech.engine.manager.on_task_done(decision).await;
-    leech.engine.manager.on_task_done(&finished).await;
-    assert_eq!(
-        leech
-            .engine
-            .manager
-            .redownload_worker_generation(&decision.task_id),
-        None
-    );
+    assert!(leech.engine.handle(decision).await.finished.is_none());
+    assert_eq!(leech.engine.manager.redownload_worker_generation(id), None);
     assert!(leech.engine.manager.retry_pending_task_ids().is_empty());
-    assert_eq!(selection(leech, &decision.task_id).await, None);
+    assert_eq!(selection(leech, id).await, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_cancels_unacknowledged_magnet_decision_without_resurrection() {
-    let (swarm, mut leech, decision) = pending_magnet_decision().await;
-    let id = &decision.task_id;
+    let (swarm, mut leech, task_id, decision) = pending_magnet_decision().await;
+    let id = &task_id;
     tokio::time::timeout(
         std::time::Duration::from_secs(4),
         leech.engine.manager.delete_task(id, true),
@@ -412,7 +398,7 @@ async fn delete_cancels_unacknowledged_magnet_decision_without_resurrection() {
     .await
     .expect("delete blocked on its own actor acknowledgement")
     .expect("delete pending magnet");
-    replay_cancelled_decision(&mut leech, &decision).await;
+    replay_cancelled_decision(&mut leech, id, decision).await;
     assert!(leech.engine.db.load_task_by_id(id).await.unwrap().is_none());
     let leech = leech.restart(&swarm.tracker).await;
     assert!(leech.engine.db.load_task_by_id(id).await.unwrap().is_none());
@@ -422,15 +408,17 @@ async fn delete_cancels_unacknowledged_magnet_decision_without_resurrection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_cancels_unacknowledged_magnet_decision_without_payload() {
-    let (swarm, mut leech, decision) = pending_magnet_decision().await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        leech.engine.manager.shutdown(),
-    )
-    .await
-    .expect("shutdown blocked on its own actor acknowledgement");
-    replay_cancelled_decision(&mut leech, &decision).await;
-    let task = leech.task(&decision.task_id).await;
+    let (swarm, mut leech, task_id, decision) = pending_magnet_decision().await;
+    let id = &task_id;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(4), leech.engine.stop(),)
+            .await
+            .expect("shutdown blocked on its own actor acknowledgement")
+            .errors
+            .is_empty()
+    );
+    replay_cancelled_decision(&mut leech, id, decision).await;
+    let task = leech.task(id).await;
     assert_eq!(task.downloaded_bytes, 0);
     for rel in [VIDEO, OTHER] {
         assert_eq!(leech.landed(&task, rel).await, None);

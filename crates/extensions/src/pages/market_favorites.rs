@@ -1,22 +1,24 @@
-//! 插件市场收藏：收藏状态、排序 / 「我的收藏」工具栏、行内星标按钮。
+//! 插件市场收藏：收藏状态、排序 / 「我的收藏」工具栏、卡片星标按钮。
 
 use std::collections::{BTreeMap, HashSet};
 
 use fluxdown_protocol::{
     ApplicationErrorCode, PluginFavoriteResultDto, PluginFavoritesDto, RpcErrorData,
 };
-use fluxdown_ui_components::{BusyExt as _, ControlExt as _, FluxIcon, IconControlExt as _};
+use fluxdown_ui_components::{
+    ButtonVariant, ControlExt as _, FluxIcon, choice_chip, dropdown_trigger, loading_icon_button,
+    tooltip_view,
+};
 use gpui::{
-    Anchor, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
-    prelude::FluentBuilder as _, px,
+    Anchor, Context, Entity, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    Disableable as _, Icon,
-    button::{Button, ButtonVariants as _},
+    Icon, Sizable as _,
+    button::Button,
     h_flex,
     input::{Input, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    switch::Switch,
 };
 
 use super::{Frame, plugins::MARKET_PAGE_SIZE};
@@ -175,7 +177,7 @@ impl ExtensionsView {
         cx.notify();
     }
 
-    /// 搜索框 + 排序下拉 + 「我的收藏」开关。
+    /// 搜索框 + 排序下拉 + 「我的收藏」选项 + 刷新。
     pub(crate) fn render_market_toolbar(
         &self,
         search: &Entity<InputState>,
@@ -194,33 +196,36 @@ impl ExtensionsView {
                 SharedString::from(translator.text(option.label_key()).to_owned()),
             )
         });
-        let picker = Button::new("market-sort")
-            .outline()
-            .label(format!(
+        let picker = dropdown_trigger(
+            Button::new("market-sort").outline().control(cx),
+            format!(
                 "{}: {}",
                 translator.text("marketSortLabel"),
                 translator.text(sort.label_key())
-            ))
-            .dropdown_caret(true)
-            .control(cx)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                labels.iter().fold(menu, |menu, (option, label)| {
-                    let view = view.clone();
-                    let option = *option;
-                    menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(option == sort)
-                            .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.plugins.market.sort = option;
-                                    this.plugins.market.limit = MARKET_PAGE_SIZE;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                })
-            });
+            ),
+            cx,
+        )
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            labels.iter().fold(menu, |menu, (option, label)| {
+                let view = view.clone();
+                let option = *option;
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(option == sort)
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.plugins.market.sort = option;
+                                this.plugins.market.limit = MARKET_PAGE_SIZE;
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+        });
         let can_filter = market.favorites.usable();
+        let refreshing = market.loading || self.plugins.market_hold.is_held();
+        let refresh_label = SharedString::from(translator.text("marketRefreshTooltip").to_owned());
+        let tooltip = refresh_label.clone();
         h_flex()
             .w_full()
             .gap(tokens.spacing.sm)
@@ -237,26 +242,45 @@ impl ExtensionsView {
                     .cleanable(true),
             )
             .child(picker)
-            .child(ui::meta_text(
-                translator.text("marketFavoritesOnly").to_owned(),
-                frame,
-            ))
             .child(
-                Switch::new("market-favorites-only")
-                    .checked(market.favorites_only && can_filter)
-                    .disabled(!can_filter)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.plugins.market.favorites_only = *checked;
-                        this.plugins.market.limit = MARKET_PAGE_SIZE;
-                        cx.notify();
-                    })),
+                choice_chip(
+                    "market-favorites-only",
+                    translator.text("marketFavoritesOnly").to_owned(),
+                    market.favorites_only && can_filter,
+                    cx,
+                )
+                .disabled(!can_filter)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.plugins.market.favorites_only = !this.plugins.market.favorites_only;
+                    this.plugins.market.limit = MARKET_PAGE_SIZE;
+                    cx.notify();
+                })),
+            )
+            .child(
+                loading_icon_button(
+                    "market-refresh",
+                    refresh_label,
+                    Icon::new(FluxIcon::RotateCw)
+                        .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                        .text_color(tokens.colors.muted_foreground),
+                    ButtonVariant::Ghost,
+                    refreshing,
+                    cx,
+                )
+                .tooltip(move |window, cx| tooltip_view(tooltip.clone(), window, cx))
+                .disabled(refreshing || frame.stale)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.plugins.market_hold.start(cx);
+                    this.load_market(window, cx);
+                    // 「刷新」= 公开市场 + 专属目录一起重拉（云端刚授权的插件立刻出现）。
+                    this.load_private(window, cx);
+                })),
             )
     }
 
-    /// 行内星标按钮 + 收藏数（> 0 才显示）。
+    /// 卡片里的星标按钮 + 收藏数（> 0 才显示）。
     pub(crate) fn render_favorite_button(
         &self,
-        index: usize,
         plugin_id: &str,
         frame: Frame<'_>,
         cx: &Context<Self>,
@@ -286,6 +310,8 @@ impl ExtensionsView {
             tokens.colors.muted_foreground
         };
         let target = plugin_id.to_owned();
+        let tooltip = SharedString::from(translator.text(tooltip).to_owned());
+        let hint = tooltip.clone();
         h_flex()
             .gap(tokens.spacing.xxs)
             .items_center()
@@ -293,16 +319,21 @@ impl ExtensionsView {
                 this.child(ui::meta_text(count.to_string(), frame).min_w(px(16.)))
             })
             .child(
-                Button::new(("market-favorite", index))
-                    .ghost()
-                    .control_icon(cx)
-                    .icon(Icon::new(FluxIcon::Star).text_color(icon_color))
-                    .tooltip(translator.text(tooltip).to_owned())
-                    .busy(pending)
-                    .disabled(stale || pending || !favorites.usable())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_favorite(target.clone(), window, cx);
-                    })),
+                loading_icon_button(
+                    "favorite",
+                    tooltip,
+                    Icon::new(FluxIcon::Star)
+                        .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                        .text_color(icon_color),
+                    ButtonVariant::Ghost,
+                    pending,
+                    cx,
+                )
+                .tooltip(move |window, cx| tooltip_view(hint.clone(), window, cx))
+                .disabled(stale || pending || !favorites.usable())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_favorite(target.clone(), window, cx);
+                })),
             )
     }
 

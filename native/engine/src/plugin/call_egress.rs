@@ -17,9 +17,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::auto_proxy::{self, CandidateSource, PathCandidate, RoutePath, route};
+use crate::auto_proxy::{self, PathCandidate};
+use crate::proxy_config::rules::ProxyRuleSet;
 use crate::proxy_config::{ProxyConfig, ProxyMode};
-use crate::proxy_rules::ProxyRuleSet;
+use crate::route;
+use crate::route::{CandidateSource, RoutePath};
 
 use super::runtime::PluginError;
 
@@ -234,8 +236,7 @@ pub fn plan_call(global: &ProxyConfig, subject_url: &str, task: PlanTask<'_>) ->
     }
     let candidates = auto_proxy::resolve_candidates(global);
     // 无候选代理时计划只有直连一步，不记 route_health（换不了路，记了也无从受益）。
-    let host =
-        crate::segment_coordinator::extract_host(subject_url).filter(|_| !candidates.is_empty());
+    let host = crate::conn_policy::extract_host(subject_url).filter(|_| !candidates.is_empty());
     let steps = plan_auto_steps(&candidates, host.as_deref(), task.forced, task.tried);
     EgressPlan { host, steps, rules }
 }
@@ -311,7 +312,7 @@ fn plan_auto_steps_weighted(
         },
         None => {
             let index =
-                crate::download_manager::pick_auto_takeoff_weighted(&paths, blocked, prior_weights);
+                crate::auto_proxy::pick_auto_takeoff_weighted(&paths, blocked, prior_weights);
             let label = match paths.get(index).map(|p| p.route) {
                 Some(RoutePath::Proxy(source)) => route::with_source(route::PROXY_CACHED, source),
                 _ => route::DIRECT,

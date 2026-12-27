@@ -1,4 +1,4 @@
-//! 设置项搜索索引：把设置窗口的分类 / 子 Tab / 行拍平成可定位条目，供全局命令面板检索。
+//! 设置项搜索索引：把设置窗口的分类 / 子页 / 行拍平成可定位条目，供全局命令面板检索。
 //!
 //! 索引与设置窗口共用同一份页面构建，新增设置行自动可搜；非英文界面额外按英文再构建一遍，
 //! 给每个条目附上英文标题作为别名，并用英文标题生成跨语言稳定的 id（使用记录不随语言切换丢失）。
@@ -8,7 +8,7 @@ use gpui::{App, Entity, SharedString};
 
 use crate::sections::SectionContext;
 use crate::store::SettingsStore;
-use crate::ui::SettingsPage;
+use crate::ui::{SettingsPage, SettingsTab};
 use crate::view::{ActivityBarToggle, ReferralPage, build_pages};
 
 /// 面包屑分隔符。
@@ -19,10 +19,31 @@ const CRUMB_SEPARATOR: &str = " › ";
 pub struct SettingsTarget {
     /// 分类 key。
     pub page: &'static str,
-    /// 子 Tab id；空串表示分类默认 Tab。
+    /// 子页 id；空串表示分类主页面。
     pub tab: &'static str,
-    /// 行标题：定位时填入设置窗口搜索框筛出该行；`None` 只切分类 / Tab。
+    /// 行所在分组的标题；同一页内不同分组可能有同名行。
+    pub group: Option<SharedString>,
+    /// 行标题：定位时滚动到该行并短暂高亮；`None` 只切页面。
     pub row: Option<SharedString>,
+}
+
+impl SettingsTarget {
+    /// 分类主页面。
+    #[must_use]
+    pub const fn page(page: &'static str) -> Self {
+        Self::tab(page, "")
+    }
+
+    /// 分类的子页。
+    #[must_use]
+    pub const fn tab(page: &'static str, tab: &'static str) -> Self {
+        Self {
+            page,
+            tab,
+            group: None,
+            row: None,
+        }
+    }
 }
 
 /// 一个可搜索的设置条目。
@@ -31,7 +52,7 @@ pub struct SettingsSearchEntry {
     /// 跨语言稳定的使用记录键。
     pub id: SharedString,
     pub title: SharedString,
-    /// 所在位置（分类 › Tab › 分组），不含「设置」前缀。
+    /// 所在位置（分类 › 子页 › 分组），不含「设置」前缀。
     pub breadcrumb: SharedString,
     /// 另一语言（英文）的标题；当前即英文界面时为空。
     pub aliases: Vec<SharedString>,
@@ -40,7 +61,7 @@ pub struct SettingsSearchEntry {
     pub target: SettingsTarget,
 }
 
-/// 构建全部设置条目：分类、多 Tab 分类的子 Tab、带标题的设置行。
+/// 构建全部设置条目：分类、子页、带标题的设置行（含从属行）。
 pub fn search_index(
     translator: &Entity<Translator>,
     store: &Entity<SettingsStore>,
@@ -96,6 +117,7 @@ fn pages_for(
         translator,
         open_update_prompt: None,
         open_account: None,
+        navigate: None,
     };
     let referral = if referral_visible {
         ReferralPage::Shown(None)
@@ -103,6 +125,15 @@ fn pages_for(
         ReferralPage::Hidden
     };
     build_pages(&ctx, activity_bar, None, None, referral, cx)
+}
+
+/// 页面位置：`分类` 或 `分类 › 子页`。
+pub(crate) fn page_path(page: &SettingsPage, tab: &SettingsTab) -> SharedString {
+    if tab.id.is_empty() {
+        page.title.clone()
+    } else {
+        SharedString::from([page.title.as_ref(), tab.label.as_ref()].join(CRUMB_SEPARATOR))
+    }
 }
 
 fn flatten(pages: &[SettingsPage]) -> Vec<SettingsSearchEntry> {
@@ -113,41 +144,30 @@ fn flatten(pages: &[SettingsPage]) -> Vec<SettingsSearchEntry> {
             title: page.title.clone(),
             breadcrumb: SharedString::default(),
             aliases: Vec::new(),
-            keywords: vec![page.description.clone()],
-            target: SettingsTarget {
-                page: page.key,
-                tab: "",
-                row: None,
-            },
+            keywords: vec![page.keywords.clone()],
+            target: SettingsTarget::page(page.key),
         });
-        let tabbed = page.visible_tabs().len() > 1;
         for tab in page.tabs() {
-            if tabbed {
+            if !tab.id.is_empty() {
                 entries.push(SettingsSearchEntry {
                     id: SharedString::from(format!("setting:{}/{}", page.key, tab.id)),
                     title: tab.label.clone(),
                     breadcrumb: page.title.clone(),
                     aliases: Vec::new(),
                     keywords: Vec::new(),
-                    target: SettingsTarget {
-                        page: page.key,
-                        tab: tab.id,
-                        row: None,
-                    },
+                    target: SettingsTarget::tab(page.key, tab.id),
                 });
             }
+            let path = page_path(page, tab);
             for section in tab.section_list() {
-                let mut crumbs = vec![page.title.as_ref()];
-                if tabbed {
-                    crumbs.push(tab.label.as_ref());
-                }
-                if let Some(heading) = section.heading()
-                    && (!tabbed || heading != &tab.label)
-                {
-                    crumbs.push(heading.as_ref());
-                }
-                let breadcrumb = SharedString::from(crumbs.join(CRUMB_SEPARATOR));
-                for row in section.searchable_rows() {
+                let breadcrumb = match section.heading() {
+                    Some(heading) if heading != &tab.label => {
+                        SharedString::from([path.as_ref(), heading.as_ref()].join(CRUMB_SEPARATOR))
+                    }
+                    _ => path.clone(),
+                };
+                // 子页入口行已由子页条目覆盖。
+                for row in section.searchable_rows().filter(|row| !row.is_subpage()) {
                     if row.title.is_empty() {
                         continue;
                     }
@@ -165,6 +185,7 @@ fn flatten(pages: &[SettingsPage]) -> Vec<SettingsSearchEntry> {
                         target: SettingsTarget {
                             page: page.key,
                             tab: tab.id,
+                            group: section.heading().cloned(),
                             row: Some(row.title.clone()),
                         },
                     });

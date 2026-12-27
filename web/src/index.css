@@ -414,6 +414,39 @@
 @utility animate-fx-halo-spin {
   animation: fx-halo-spin 0.9s linear infinite;
 }
+/* 设置页换页（GPUI `slide_in`）：进入子页从右、返回从左、切换分类从下方轻移。 */
+@keyframes fx-page {
+  from {
+    opacity: 0.2;
+    transform: var(--fx-page-from);
+  }
+}
+@utility animate-fx-page-right {
+  --fx-page-from: translateX(28px);
+  animation: fx-page 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@utility animate-fx-page-left {
+  --fx-page-from: translateX(-28px);
+  animation: fx-page 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@utility animate-fx-page-below {
+  --fx-page-from: translateY(11px);
+  animation: fx-page 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* 从属行分叉线（GPUI `Branch`）：260ms 画出，再用 320ms 从强调色褪为描边色，逐行错开 60ms。 */
+@keyframes fx-branch-line {
+  from {
+    clip-path: inset(0 100% 0 0);
+    border-color: var(--fx-colors-primary);
+  }
+  45% {
+    clip-path: inset(0);
+    border-color: var(--fx-colors-primary);
+  }
+}
+@utility animate-fx-branch-line {
+  animation: fx-branch-line 580ms ease-out calc(var(--fx-branch-index, 0) * 60ms) backwards;
+}
 /*
  * 减弱动效：按类名子串统一关掉，含 `data-[state=closed]:` 这类变体生成的类名
  * （单一类选择器压不过变体的属性选择器，故用 !important）。退场 animation-name 为

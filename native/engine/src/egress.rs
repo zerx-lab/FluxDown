@@ -17,14 +17,13 @@
 //! 不作用于宿主自身下载。
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::db::{Db, DbError};
-use crate::downloader::DownloadError;
-#[cfg(feature = "plugins")]
-use crate::logger::{log_info, log_warn};
-#[cfg(feature = "plugins")]
-use crate::plugin::{PluginManager, ResolveRequest, ResolveResult};
+use crate::db::Db;
+use crate::error::DbError;
+use crate::error::DownloadError;
 use crate::proxy_config::{ProxyConfig, proxy_bypass_list};
 
 /// 出口方案无法得出。
@@ -177,7 +176,7 @@ impl RoutedClients {
         configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
     ) -> Result<Self, DownloadError> {
         let configure: Configure = Arc::new(configure);
-        let base = configure(crate::downloader::build_client_builder(
+        let base = configure(crate::http_client::build_client_builder(
             global, user_agent, false,
         )?)
         .build()
@@ -210,9 +209,11 @@ impl RoutedClients {
         let ua = self.user_agent.clone();
         let client = tokio::task::spawn_blocking(move || {
             let proxy = egress.resolve();
-            configure(crate::downloader::build_client_builder(&proxy, &ua, false)?)
-                .build()
-                .map_err(|e| DownloadError::Other(format!("failed to build http client: {e}")))
+            configure(crate::http_client::build_client_builder(
+                &proxy, &ua, false,
+            )?)
+            .build()
+            .map_err(|e| DownloadError::Other(format!("failed to build http client: {e}")))
         })
         .await
         .map_err(|e| DownloadError::Other(format!("proxy rule client task failed: {e}")))??;
@@ -238,32 +239,33 @@ pub fn client_builder(
     proxy: &ProxyConfig,
     user_agent: &str,
 ) -> Result<reqwest::ClientBuilder, DownloadError> {
-    crate::downloader::build_client_builder(proxy, user_agent, false)
+    crate::http_client::build_client_builder(proxy, user_agent, false)
 }
+
+/// 把宿主自身下载的地址改写为单一 https 直链；不改写返回 `None`。由插件层实现。
+pub trait PayloadRewriter: Send + Sync {
+    fn rewrite(self: Arc<Self>, url: String) -> RewriteFuture;
+}
+
+pub type RewriteFuture = Pin<Box<dyn Future<Output = Option<EgressRewrite>> + Send>>;
 
 /// 读取当前配置的出口入口；廉价可克隆。
 #[derive(Clone)]
 pub struct Egress {
     db: Db,
-    #[cfg(feature = "plugins")]
-    plugins: Option<Arc<PluginManager>>,
+    rewriter: Option<Arc<dyn PayloadRewriter>>,
 }
 
 impl Egress {
     #[must_use]
     pub fn new(db: Db) -> Self {
-        Self {
-            db,
-            #[cfg(feature = "plugins")]
-            plugins: None,
-        }
+        Self { db, rewriter: None }
     }
 
     /// 启用插件改写（[`Self::route_verified`]）。
-    #[cfg(feature = "plugins")]
     #[must_use]
-    pub fn with_plugins(mut self, plugins: Arc<PluginManager>) -> Self {
-        self.plugins = Some(plugins);
+    pub fn with_rewriter(mut self, rewriter: Arc<dyn PayloadRewriter>) -> Self {
+        self.rewriter = Some(rewriter);
         self
     }
 
@@ -305,154 +307,21 @@ impl Egress {
 
     /// 内容经独立来源校验的载荷地址：按下载任务的 resolver 规则交给插件改写。调用方必须在
     /// 改写地址失败或内容不符时回退原地址（[`EgressRoute::attempts`]）。
-    #[cfg(feature = "plugins")]
     pub async fn route_verified(&self, url: &str) -> EgressRoute {
-        match &self.plugins {
-            Some(plugins) => route_with_plugins(plugins, url).await,
-            None => EgressRoute::direct(url),
-        }
-    }
-
-    /// 插件功能未编译：恒为原地址。
-    #[cfg(not(feature = "plugins"))]
-    pub async fn route_verified(&self, url: &str) -> EgressRoute {
-        EgressRoute::direct(url)
-    }
-}
-
-#[cfg(feature = "plugins")]
-async fn route_with_plugins(plugins: &Arc<PluginManager>, url: &str) -> EgressRoute {
-    let manager = Arc::clone(plugins);
-    let source = url.to_owned();
-    // resolver 只在插件专用 runtime 上执行（同下载任务的 resolve worker）；panic 由 JoinError 隔离。
-    let joined = plugins
-        .runtime_handle()
-        .spawn(async move {
-            let identity = manager.unattended_resolver(&source).await?;
-            let request = ResolveRequest {
-                task_id: String::new(),
-                url: source,
-                auth_ref: String::new(),
-                cookies: String::new(),
-                referrer: String::new(),
-                user_agent: String::new(),
-                extra_headers: HashMap::new(),
-                resolver_item: String::new(),
-            };
-            let outcome = manager.resolve(&identity, request).await;
-            Some((identity, outcome))
-        })
-        .await;
-    let host = host_of(url);
-    let (identity, outcome) = match joined {
-        Ok(Some(found)) => found,
-        Ok(None) => return EgressRoute::direct(url),
-        Err(error) => {
-            log_warn!("[egress] resolver task for {host} failed: {error}");
-            return EgressRoute::direct(url);
-        }
-    };
-    match outcome {
-        Ok(Some(result)) => match single_direct_link(result) {
-            Some((rewritten, headers)) if rewritten != url => {
-                log_info!(
-                    "[egress] plugin {identity} rewrote host download {host} -> {}",
-                    host_of(&rewritten)
-                );
-                EgressRoute {
-                    source_url: url.to_owned(),
-                    rewrite: Some(EgressRewrite {
-                        plugin: identity,
-                        url: rewritten,
-                        headers,
-                    }),
-                }
-            }
-            Some(_) => EgressRoute::direct(url),
-            None => {
-                log_info!(
-                    "[egress] plugin {identity} result for {host} is not a single https link; using original"
-                );
-                EgressRoute::direct(url)
-            }
-        },
-        Ok(None) => EgressRoute::direct(url),
-        Err(error) => {
-            log_warn!(
-                "[egress] plugin {identity} resolve for {host} failed: {error:#}; using original"
-            );
-            EgressRoute::direct(url)
+        let rewrite = match &self.rewriter {
+            Some(rewriter) => Arc::clone(rewriter).rewrite(url.to_owned()).await,
+            None => None,
+        };
+        EgressRoute {
+            source_url: url.to_owned(),
+            rewrite,
         }
     }
 }
 
-/// 只接受单一 https 直链（可带请求头）；其余形态对宿主自身下载没有意义。
-#[cfg(feature = "plugins")]
-fn single_direct_link(result: ResolveResult) -> Option<(String, Vec<(String, String)>)> {
-    if result.manifest.is_some()
-        || !result.variants.is_empty()
-        || result
-            .audio_url
-            .as_deref()
-            .is_some_and(|audio| !audio.is_empty())
-        || result.request.is_some()
-    {
-        return None;
-    }
-    let url = result.url.trim();
-    let https = url::Url::parse(url)
-        .is_ok_and(|parsed| parsed.scheme() == "https" && parsed.host_str().is_some());
-    if !https {
-        return None;
-    }
-    let mut headers: Vec<(String, String)> = result
-        .extra_headers
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    headers.sort();
-    Some((url.to_owned(), headers))
-}
-
-/// 日志只记主机名：完整地址可能带签名参数。
-#[cfg(feature = "plugins")]
-fn host_of(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "<invalid url>".to_owned())
-}
-
-#[cfg(all(test, feature = "plugins"))]
+#[cfg(test)]
 mod tests {
-    use super::{EgressAttempt, EgressRewrite, EgressRoute, single_direct_link};
-    use crate::plugin::ResolveResult;
-
-    fn link(url: &str) -> ResolveResult {
-        ResolveResult {
-            url: url.to_owned(),
-            ..ResolveResult::default()
-        }
-    }
-
-    #[test]
-    fn only_a_single_https_link_counts_as_a_rewrite() {
-        assert_eq!(
-            single_direct_link(link(" https://mirror.example/a.zip ")),
-            Some(("https://mirror.example/a.zip".to_owned(), Vec::new()))
-        );
-        assert_eq!(
-            single_direct_link(link("http://mirror.example/a.zip")),
-            None
-        );
-        assert_eq!(single_direct_link(link("")), None);
-        let mut with_audio = link("https://mirror.example/a.zip");
-        with_audio.audio_url = Some("https://mirror.example/a.m4a".to_owned());
-        assert_eq!(single_direct_link(with_audio), None);
-        let mut with_manifest = link("https://mirror.example/a.zip");
-        with_manifest.manifest = Some(crate::plugin::runtime::ResolveManifest::default());
-        assert_eq!(single_direct_link(with_manifest), None);
-    }
+    use super::{EgressAttempt, EgressRewrite, EgressRoute};
 
     #[test]
     fn rewritten_route_falls_back_to_the_original_address() {
@@ -487,8 +356,8 @@ mod rule_tests {
     use std::sync::Arc;
 
     use super::proxy_endpoint_for;
+    use crate::proxy_config::rules::ProxyRuleSet;
     use crate::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
-    use crate::proxy_rules::ProxyRuleSet;
 
     const RULES: &str = r#"[
         {"id":"a","match":"domain","pattern":"github.com","action":"custom","proxy":"http://127.0.0.1:9"},

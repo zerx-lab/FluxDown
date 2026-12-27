@@ -3,7 +3,7 @@
 
 import { categoriesFromPreference } from '../pages/downloads/model/categories'
 import { compileEngineRegex } from '../pages/rss/filter'
-import type { CategoryRouteDto, CustomCategoryDto } from './rpc'
+import type { CategoryRouteDto, CustomCategoryDto } from './rpc/protocol'
 
 /** 由分类列表构建已授权路由；没有分类目录时也返回空规则路由，供插件归档分类使用。 */
 export function routeFromCategories(categories: readonly CustomCategoryDto[]): CategoryRouteDto {

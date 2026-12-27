@@ -35,19 +35,19 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::download_manager::task_target_path;
-use crate::intercept::FileScope;
+use crate::intercept_port::FileScope;
 use crate::logger::{log_error, log_info, log_warn};
 use crate::multi_nic::is_fake_ip;
+use crate::path_guard::task_target_path;
 use crate::proxy_config::ProxyConfig;
 
 use super::call_egress::{CallEgress, NetObserver};
-use super::manager::ToolWriteLease;
 use super::runtime::{
     BridgeHttpRequest, BridgeHttpResponse, FfmpegAvailability, FfmpegOutcome, FfmpegSpec,
     PluginBridge, PluginError, PluginLogLevel, YtdlpAvailability, YtdlpOutcome, YtdlpSpec,
 };
 use super::tool_path::apply_full_path_env;
+use crate::write_leases::ToolWriteLease;
 
 /// 响应体上限（超限截断 + `truncated:true`）。
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -340,7 +340,7 @@ impl BridgeNet {
     fn rules<'a>(
         &'a self,
         egress: Option<&'a CallEgress>,
-    ) -> Option<&'a Arc<crate::proxy_rules::ProxyRuleSet>> {
+    ) -> Option<&'a Arc<crate::proxy_config::rules::ProxyRuleSet>> {
         match egress {
             Some(egress) => egress.rules(),
             None => self.global.rules.as_ref(),
@@ -446,7 +446,7 @@ pub struct EngineBridge {
     /// 守卫 client 缓存：键 =（出口指纹, 认证同源跳转, 开发模式）。
     clients: std::sync::Mutex<HashMap<GuardedClientKey, reqwest::Client>>,
     db: Db,
-    plugin_retry_tx: mpsc::UnboundedSender<crate::download_manager::PluginRetryEvent>,
+    plugin_retry_tx: mpsc::UnboundedSender<crate::events::PluginRetryEvent>,
     fetch_sema: Arc<Semaphore>,
     /// 数据目录：供 `flux.ffmpeg` 解析生效 ffmpeg 路径（manual→managed→system）。
     data_dir: PathBuf,
@@ -461,7 +461,7 @@ impl EngineBridge {
     pub fn new(
         db: Db,
         proxy: &ProxyConfig,
-        plugin_retry_tx: mpsc::UnboundedSender<crate::download_manager::PluginRetryEvent>,
+        plugin_retry_tx: mpsc::UnboundedSender<crate::events::PluginRetryEvent>,
         data_dir: PathBuf,
     ) -> Result<Self, PluginError> {
         let bridge = Self {
@@ -743,7 +743,7 @@ fn build_client(
         (true, false) => "开发模式",
         (true, true) => "开发模式认证",
     };
-    let mut builder = crate::downloader::client_builder(crate::tls::HttpVersion::Any, false)
+    let mut builder = crate::http_client::client_builder(crate::tls::HttpVersion::Any, false)
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
@@ -1143,7 +1143,7 @@ impl PluginBridge for EngineBridge {
         &self,
         plugin_id: &str,
         auth_ref: &str,
-    ) -> Result<Option<crate::auth::AuthProfile>, PluginError> {
+    ) -> Result<Option<crate::model::AuthProfile>, PluginError> {
         let Some(profile) = crate::auth::load(&self.db, auth_ref)
             .await
             .map_err(|e| PluginError::Runtime(format!("读取认证凭据失败: {e:#}")))?
@@ -1159,7 +1159,7 @@ impl PluginBridge for EngineBridge {
     async fn auth_save(
         &self,
         plugin_id: &str,
-        mut profile: crate::auth::AuthProfile,
+        mut profile: crate::model::AuthProfile,
     ) -> Result<String, PluginError> {
         if profile.site.trim().is_empty() {
             return Err(PluginError::InvalidOutput(
@@ -1379,7 +1379,7 @@ impl PluginBridge for EngineBridge {
         // fire-and-forget；限流在 actor 侧（max_auto_retries）。
         if self
             .plugin_retry_tx
-            .send(crate::download_manager::PluginRetryEvent::Retry {
+            .send(crate::events::PluginRetryEvent::Retry {
                 task_id: task_id.to_string(),
                 delay_ms,
             })
@@ -2557,7 +2557,7 @@ mod tests {
         let wait_for_shared = hooks.wait_for(&alias);
         tokio::pin!(wait_for_shared);
         assert!(futures_util::poll!(&mut wait_for_shared).is_pending());
-        let publication = hooks.lock_for_move(db).await?;
+        let publication = hooks.lock_for_move(&db.reuse_publication).await?;
         assert!(!hooks.overlaps(&unrelated).await);
         assert!(hooks.overlaps(&original).await);
         assert!(hooks.overlaps(&outside).await);
@@ -2725,7 +2725,7 @@ mod tests {
         let audio = root.join("audio.m4a");
         tokio::fs::write(&video, b"video").await?;
         tokio::fs::write(&audio, b"audio").await?;
-        let workspace = crate::media_output::RemuxWorkspace::new(
+        let workspace = crate::media_plan::RemuxWorkspace::new(
             &bridge.db,
             "remux",
             &root,
@@ -2735,10 +2735,7 @@ mod tests {
         )
         .await?;
         let work_path = workspace.root().to_owned();
-        let product = format!(
-            "{}/out.mp4",
-            crate::media_output::RemuxWorkspace::OUTPUT_DIR
-        );
+        let product = format!("{}/out.mp4", crate::media_plan::RemuxWorkspace::OUTPUT_DIR);
         let spec = FfmpegSpec {
             args: vec![
                 workspace.video().to_owned(),
@@ -3298,8 +3295,8 @@ mod rule_tests {
 
     use super::{BridgeNet, ytdlp_first_positional_url};
     use crate::plugin::call_egress::CallEgress;
+    use crate::proxy_config::rules::ProxyRuleSet;
     use crate::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
-    use crate::proxy_rules::ProxyRuleSet;
 
     const RULES: &str = r#"[
         {"id":"a","match":"domain","pattern":"example.com","action":"custom","proxy":"http://127.0.0.1:9"},

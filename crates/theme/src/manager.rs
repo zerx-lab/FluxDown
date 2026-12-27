@@ -78,6 +78,8 @@ pub struct FluxThemeState {
     appearance: AppearancePreferences,
     /// 主窗口背景（设备本地偏好；不影响主题解析，只决定各层底色的不透明度与 kit 投影）。
     pub(crate) backdrop: BackdropPreferences,
+    /// 玻璃材质下各层底色的厚度下限（按修正前的主题求得）。
+    pub(crate) pane_floors: crate::backdrop::PaneFloors,
     /// 安装时系统是否为深色外观（半透明时据此估计窗口背后的内容亮度）。
     dark_backdrop: bool,
     mode: ThemeMode,
@@ -484,7 +486,8 @@ fn install(
     let font_scale = appearance.font_scale(theme_body_size) * system_text_scale(cx);
     crate::fonts::fit_text(&mut theme, font_scale, line_ratio);
     let dark_backdrop = ThemePreference::System.resolve(cx) == ThemeMode::Dark;
-    crate::backdrop::adapt_for_backdrop(&mut theme, &backdrop, dark_backdrop);
+    let pane_floors = crate::backdrop::PaneFloors::resolve(&theme, &backdrop);
+    crate::backdrop::adapt_for_backdrop(&mut theme, &backdrop, pane_floors, dark_backdrop);
     ComponentTheme::change(mode, None, cx);
     project_onto_kit(ComponentTheme::global_mut(cx), &theme, &backdrop);
     ComponentTheme::sync_base(cx);
@@ -493,6 +496,7 @@ fn install(
         documents,
         appearance,
         backdrop,
+        pane_floors,
         dark_backdrop,
         mode,
         theme,
@@ -620,13 +624,22 @@ fn project_onto_kit(
     );
     if translucent {
         // 输入框 / 下拉框 / 默认按钮 / 复选框经 `input_background()` 读 legacy `background`，
-        // 取窗口不透明度；对话框 / 抽屉读 `tokens.background`，保持上面写入的不透明内容面色。
-        kit.background = colors.surface.opacity(f32::from(backdrop.opacity) / 100.);
+        // 与卡片同为抬起元素；对话框 / 抽屉读 `tokens.background`，保持上面写入的不透明内容面色。
+        kit.background = crate::backdrop::raised_fill(colors.surface);
     }
 }
 
 /// 向对比方向偏移亮度：亮色变暗、暗色变亮（hover / active 派生）。
-fn shift_toward_contrast(color: gpui::Hsla, amount: f32) -> gpui::Hsla {
+///
+/// 半透明窗口里的叠加色（近黑 / 近白、低不透明度）改为加深自身：再改亮度几乎看不出来。
+#[must_use]
+pub fn shift_toward_contrast(color: gpui::Hsla, amount: f32) -> gpui::Hsla {
+    if color.a < 0.5 {
+        return gpui::Hsla {
+            a: color.a + amount,
+            ..color
+        };
+    }
     let delta = if color.l >= 0.5 { -amount } else { amount };
     gpui::Hsla {
         l: (color.l + delta).clamp(0., 1.),
@@ -731,12 +744,12 @@ mod tests {
                     .map(|color| color.a),
                 Some(1.)
             );
-            // 输入框等读 legacy `background`，随窗口不透明度。
-            assert!(
-                (kit.background.a - 0.6).abs() < 0.01,
-                "{}",
-                kit.background.a
+            // 输入框等读 legacy `background`，与卡片同为抬起元素的半透明底。
+            assert_eq!(
+                kit.background,
+                active_theme(cx).raised(active_theme(cx).tokens().colors.surface)
             );
+            assert!(kit.background.a < 1.);
         });
     }
 

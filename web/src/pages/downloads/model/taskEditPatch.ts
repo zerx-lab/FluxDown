@@ -1,4 +1,4 @@
-import type { EditTaskParams, TaskEditSnapshot } from '../../../lib/rpc'
+import type { EditTaskParams, TaskEditSnapshot } from '../../../lib/rpc/protocol'
 
 export interface TaskEditValues {
   saveDir: string; fileName: string; proxyUrl: string; segments: number; downloadLimitKib: number

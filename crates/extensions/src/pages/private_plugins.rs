@@ -1,6 +1,7 @@
 //! 专属插件（FluxCloud 私有商店）：目录状态、分区渲染与加载。
 //!
-//! 行组件、安装 / 更新链路都复用公开市场（`plugins.rs`）；这里只负责「拉哪份目录、何时显示」。
+//! 条目行与安装 / 更新链路都复用公开市场（`market_page.rs` / `plugins.rs`）；这里只负责
+//! 「拉哪份目录、何时显示」。
 //! 目录仅存内存，不持久化；打开插件页时懒加载一次，登录态变化后重拉，不轮询；
 //! 「插件市场」的刷新按钮同时强制重拉本目录（见 [`PrivateUi::begin_load`]）。
 
@@ -9,23 +10,18 @@ use std::{collections::HashMap, fmt::Display};
 use fluxdown_protocol::{
     ApplicationErrorCode, MarketEntryDto, PluginDto, PrivatePluginListDto, RpcErrorData,
 };
-use fluxdown_ui_components::{ControlExt as _, FluxIcon, card};
+use fluxdown_ui_components::{ButtonVariant, ControlExt as _, FluxIcon, button, card};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement, Styled, Window, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _, Icon,
-    button::{Button, ButtonVariants as _},
-    h_flex,
+    Icon, h_flex,
     input::{Input, InputEvent, InputState},
     v_flex,
 };
 
-use super::{
-    Frame,
-    plugins::{MARKET_PAGE_SIZE, list_card},
-};
+use super::{Frame, plugins::MARKET_PAGE_SIZE};
 use crate::{
     ExtensionsEvent, ExtensionsView,
     market::{filter_private, latest_per_plugin, market_action, page_of, private_search_visible},
@@ -347,20 +343,13 @@ impl ExtensionsView {
             stale,
             ..
         } = frame;
-        let header = v_flex()
-            .w_full()
-            .pt(tokens.spacing.lg)
-            .gap(tokens.spacing.xxs)
-            .child(ui::title_text(
-                translator.text("privatePluginsTitle").to_owned(),
-                frame,
-            ))
-            .when(view == PrivateView::List, |this| {
-                this.child(ui::meta_text(
-                    translator.text("privatePluginsDesc").to_owned(),
-                    frame,
-                ))
-            });
+        let header = ui::section_header(
+            translator.text("privatePluginsTitle").to_owned(),
+            None,
+            (view == PrivateView::List)
+                .then(|| translator.text("privatePluginsDesc").to_owned().into()),
+            frame,
+        );
         let body = match view {
             PrivateView::Hidden => return None,
             PrivateView::Loading => {
@@ -378,15 +367,17 @@ impl ExtensionsView {
                     frame,
                 ))
                 .child(
-                    Button::new("private-plugins-retry")
-                        .ghost()
-                        .control(cx)
-                        .label(translator.text("privatePluginsRetry").to_owned())
-                        .disabled(stale)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.load_private(window, cx);
-                            cx.notify();
-                        })),
+                    button(
+                        "private-plugins-retry",
+                        translator.text("privatePluginsRetry").to_owned(),
+                        ButtonVariant::Secondary,
+                        cx,
+                    )
+                    .disabled(stale)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.load_private(window, cx);
+                        cx.notify();
+                    })),
                 )
                 .into_any_element(),
             PrivateView::SignIn => card(cx)
@@ -403,13 +394,15 @@ impl ExtensionsView {
                             frame,
                         ))
                         .child(
-                            Button::new("private-plugins-sign-in")
-                                .primary()
-                                .control(cx)
-                                .label(translator.text("accountLogin").to_owned())
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(ExtensionsEvent::OpenAccount);
-                                })),
+                            button(
+                                "private-plugins-sign-in",
+                                translator.text("accountLogin").to_owned(),
+                                ButtonVariant::Primary,
+                                cx,
+                            )
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(ExtensionsEvent::OpenAccount);
+                            })),
                         ),
                 )
                 .into_any_element(),
@@ -445,13 +438,11 @@ impl ExtensionsView {
             .filter(|_| private_search_visible(catalog.len()));
         let rows = visible
             .iter()
-            .enumerate()
-            .map(|(index, entry)| {
+            .map(|entry| {
                 let installed = installed_by_id.get(entry.plugin_id.as_str()).copied();
                 let action = market_action(entry, installed);
                 let pending = self.plugins.market.pending.contains(&entry.plugin_id);
-                self.render_market_row(index, entry, action, pending, frame, cx)
-                    .into_any_element()
+                self.render_catalog_row(entry, action, pending, frame, cx)
             })
             .collect::<Vec<_>>();
         let list = if visible.is_empty() {
@@ -463,8 +454,7 @@ impl ExtensionsView {
             )
             .into_any_element()
         } else {
-            // 行内按钮 id 与公开市场行同名（按下标）：包一层带 id 的容器让两处各自成域。
-            list_card(rows, frame, cx)
+            ui::list_card(rows, frame, cx)
                 .id("private-plugin-rows")
                 .into_any_element()
         };
@@ -490,19 +480,17 @@ impl ExtensionsView {
             .when(remaining > 0, |this| {
                 this.child(
                     h_flex().justify_center().child(
-                        Button::new("private-show-more")
-                            .ghost()
-                            .control(cx)
-                            .label(
-                                translator.text_with(
-                                    "marketShowMore",
-                                    &[("count", &remaining.to_string())],
-                                ),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plugins.private.limit += MARKET_PAGE_SIZE;
-                                cx.notify();
-                            })),
+                        button(
+                            "private-show-more",
+                            translator
+                                .text_with("marketShowMore", &[("count", &remaining.to_string())]),
+                            ButtonVariant::Secondary,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.plugins.private.limit += MARKET_PAGE_SIZE;
+                            cx.notify();
+                        })),
                     ),
                 )
             })

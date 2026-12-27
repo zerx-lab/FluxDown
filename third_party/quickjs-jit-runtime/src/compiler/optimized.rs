@@ -8797,6 +8797,8 @@ fn emit_opt_specialized_call(
     use cranelift_codegen::ir::{types, InstBuilder, MemFlags};
     use rquickjs_core::qjs;
 
+    #[cfg(not(feature = "test-support"))]
+    let _ = diagnostic_key;
     let pop = argc + 1 + usize::from(has_this);
     let Some(base) = depth.checked_sub(pop) else {
         #[cfg(feature = "test-support")]

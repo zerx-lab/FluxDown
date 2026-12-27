@@ -291,6 +291,9 @@ fn forward_to_downloads<A: Action>(cx: &mut App) {
 /// 否则快捷键会抢走输入框焦点。刚切换路由时下载页尚未进入派发树，等它渲染一帧后再派发：
 /// 首个 next-frame 回调在该帧绘制前执行，第二个才能看到包含下载页的已渲染帧。
 fn dispatch_in_downloads(action: Box<dyn Action>, cx: &mut App) {
+    if crate::onboarding::is_active(cx) {
+        return;
+    }
     let Some(downloads) = Desktop::global(cx)
         .main_downloads
         .as_ref()
@@ -374,14 +377,7 @@ pub fn request_quit(cx: &mut App) {
 
 /// 打开设置「关于」页（菜单与状态栏版本条目共用）。
 pub(crate) fn open_about(cx: &mut App) {
-    crate::windows::settings::reveal(
-        cx,
-        fluxdown_ui_settings::SettingsTarget {
-            page: "about",
-            tab: "",
-            row: None,
-        },
-    );
+    crate::windows::settings::reveal(cx, fluxdown_ui_settings::SettingsTarget::page("about"));
 }
 
 pub(crate) fn open_logs_folder(cx: &mut App) {

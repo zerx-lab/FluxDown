@@ -5,10 +5,10 @@
 （典型：只改 Rust 侧共享夹具，TS 镜像测试不跑，§5 镜像契约漂移进 main）。
 本脚本从源码推导每个门禁的真实输入，逐一比对过滤器：
 
-- Rust 门禁（rust / android / ios / docker）：入口 crate 经 path 依赖的闭包（`cargo metadata
+- Rust 门禁（rust / android / app_android / ios / docker）：入口 crate 经 path 依赖的闭包（`cargo metadata
   --no-deps`，不联网）的目录、这些 crate 里 `include_str!` / `include_bytes!` 引到 crate 外的
   文件、根 `Cargo.toml` 的 `[patch]` 路径、`Cargo.toml` / `Cargo.lock`。
-- TS 门禁（web / extension / sdk / website）：项目内源码以相对路径（`from` / `import()` /
+- TS 门禁（web / app / extension / sdk / website）：项目内源码以相对路径（`from` / `import()` /
   `new URL(…, import.meta.url)` / `require`）引用到项目目录之外的文件或目录。
 
     python3 .github/scripts/check_ci_paths.py           # 校验，漏项退出 1
@@ -31,18 +31,22 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 RUST_GATES: dict[str, list[str] | None] = {
     "rust": None,
     "android": ["fluxdown_mobile"],
+    "app_android": ["fluxdown_mobile"],
     "ios": ["fluxdown_mobile"],
     "docker": ["fluxdown_agent", "fluxdown_daemon"],
 }
 # 过滤器名 → 项目目录。
 TS_GATES = {
     "web": "web",
+    "app": "app",
     "extension": "fluxDown",
     "sdk": "packages/plugin-sdk",
     "website": "website-v2",
 }
 TS_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"}
-SKIP_DIRS = {"node_modules", "dist", ".output", ".wxt", ".astro", "build", "target", "coverage"}
+SKIP_DIRS = {
+    "node_modules", "dist", ".output", ".wxt", ".astro", ".nsh", ".sdk", "build", "target", "coverage",
+}
 TS_REF = re.compile(
     r"""(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bnew\s+URL\s*\(\s*)(['"])(\.{1,2}/[^'"\n]*)\1"""
 )

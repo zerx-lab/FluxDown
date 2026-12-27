@@ -1,28 +1,29 @@
-//! BT 防吸血「客户端规则」分组：本机名字规则列表（编辑 / 删除 / 调序 / 添加）与云端规则只读列表。
+//! BT 防吸血「客户端规则」分组：本机名字规则列表（编辑 / 删除 / 调序 / 添加）与云端规则只读列表
+//! （默认收起，展开后分页）。
 //!
 //! 本机规则存 `bt_guard_client_rules`，写入经 [`SettingsStore::mutate_daemon`] 基于最新值重算；
 //! 云端规则来自 `daemon.bt.guard.state` 的 `cloudRules`。
 
 use fluxdown_protocol::BtGuardClientRuleDto;
 use fluxdown_ui_components::{
-    ButtonVariant, DialogIntent, FluxIcon, button, dialog_title, icon_button, tooltip_view,
+    ButtonVariant, DialogIntent, FluxIcon, Reveal, dialog_title, icon_button, level_transition,
+    tooltip_view,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, Context, Div, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    App, Context, Div, Entity, InteractiveElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{Icon, WindowExt as _, h_flex, v_flex};
 
 use super::SectionContext;
-use super::bt_guard::{action_chip, ensure_state, label_or_raw};
+use super::bt_guard::{action_chip, ensure_state, label_or_raw, reveal_warning};
 use super::bt_guard_client_rule_dialog;
 use crate::model::client_rules::{self, CLIENT_RULES_KEY, ClientRule};
 use crate::store::SettingsStore;
 use crate::ui::{
-    SettingsRow, SettingsSection, empty_state, meta_text, row_button, row_danger_button,
+    SettingsRow, SettingsSection, body_text, empty_state, meta_text, row_button, row_danger_button,
 };
 
 pub(crate) fn read_rules(store: &SettingsStore) -> Vec<ClientRule> {
@@ -157,22 +158,50 @@ fn rule_summary(rule: &RuleView<'_>, translator: &Translator, muted: bool, cx: &
         )
 }
 
-/// 「客户端规则」分组；`active` 为假（总开关关或名字规则 off）时整组置灰。
-pub(crate) fn section(ctx: &SectionContext, active: bool) -> SettingsSection {
-    SettingsSection::new()
-        .title(ctx.t("btGuardClientRules"))
-        .subtitle(ctx.t("btGuardClientRulesDesc"))
-        .row(local_list_row(ctx).disabled(!active))
-        .row(cloud_list_row(ctx).disabled(!active))
+/// 「客户端规则」分组；「客户端特征」检测为关闭时两行停用（总开关的停用由子页处理）。
+pub(crate) fn section(ctx: &SectionContext, store: &SettingsStore) -> SettingsSection {
+    let fingerprint_on = store.daemon_str("bt_guard_rule_fingerprint").trim() != "off";
+    ctx.section("GuardClients").rows([
+        local_list_row(ctx, fingerprint_on).disabled(!fingerprint_on),
+        cloud_list_row(ctx).disabled(!fingerprint_on),
+    ])
 }
 
-fn local_list_row(ctx: &SectionContext) -> SettingsRow {
+/// 行内标题、说明与右侧操作（自渲染行不会自动画标题）。
+fn list_header(title: SharedString, description: SharedString, actions: Div, cx: &App) -> Div {
+    let tokens = active_theme(cx).tokens();
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(tokens.spacing.xl)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(tokens.spacing.xxs)
+                .child(body_text(cx).child(title))
+                .child(meta_text(cx).child(description)),
+        )
+        .child(actions.flex_none().items_center().gap(tokens.spacing.sm))
+}
+
+fn local_list_row(ctx: &SectionContext, fingerprint_on: bool) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
     let empty = ctx.t("btGuardClientRulesEmpty");
-    let desc = ctx.t("btGuardClientRulesDesc");
+    let title = ctx.t("setBtGuardClientRules");
+    // 停用时在说明位置写原因。
+    let description = if fingerprint_on {
+        ctx.t("setBtGuardClientRulesDesc")
+    } else {
+        ctx.t_with(
+            "setNeedsNot",
+            &[("name", &ctx.t("setBtGuardRuleFingerprint"))],
+        )
+    };
     let add = ctx.t("btGuardClientRuleAdd");
-    SettingsRow::custom(
+    let row = SettingsRow::custom(
         move |disabled: bool, _: &SharedString, _: &mut Window, cx: &mut App| {
             let tokens = active_theme(cx).tokens().clone();
             let (list, connected) = {
@@ -180,12 +209,35 @@ fn local_list_row(ctx: &SectionContext) -> SettingsRow {
                 (read_rules(state), state.daemon_connected())
             };
             let disabled = disabled || !connected;
-            let mut column = v_flex().w_full().gap(tokens.spacing.xxs);
+            let add_store = store.clone();
+            let add_translator = translator.clone();
+            let add_button = row_button(
+                "bt-guard-client-rule-add",
+                add.clone(),
+                ButtonVariant::Secondary,
+                cx,
+            )
+            .disabled(disabled || list.len() >= client_rules::MAX_RULES)
+            .on_click(move |_, window, cx| {
+                bt_guard_client_rule_dialog::open(
+                    add_store.clone(),
+                    add_translator.clone(),
+                    None,
+                    window,
+                    cx,
+                );
+            });
+            let mut column = v_flex().w_full().gap(tokens.spacing.xxs).child(list_header(
+                title.clone(),
+                description.clone(),
+                h_flex().child(add_button),
+                cx,
+            ));
             if list.is_empty() {
                 column = column.child(empty_state(
                     FluxIcon::Shield,
                     empty.clone(),
-                    desc.clone(),
+                    SharedString::default(),
                     cx,
                 ));
             }
@@ -201,39 +253,15 @@ fn local_list_row(ctx: &SectionContext) -> SettingsRow {
                     cx,
                 ));
             }
-            let full = list.len() >= client_rules::MAX_RULES;
-            let add_store = store.clone();
-            let add_translator = translator.clone();
             column
-                .child(
-                    h_flex().w_full().pt(tokens.spacing.sm).justify_end().child(
-                        button(
-                            "bt-guard-client-rule-add",
-                            add.clone(),
-                            ButtonVariant::Primary,
-                            cx,
-                        )
-                        .disabled(disabled || full)
-                        .on_click(move |_, window, cx| {
-                            bt_guard_client_rule_dialog::open(
-                                add_store.clone(),
-                                add_translator.clone(),
-                                None,
-                                window,
-                                cx,
-                            );
-                        }),
-                    ),
-                )
-                .into_any_element()
         },
     )
     .keywords([
-        ctx.t("btGuardClientRules"),
         ctx.t("btGuardClientRuleFieldClientName"),
         ctx.t("btGuardClientRuleFieldPeerId"),
         ctx.t("btGuardClientRuleActionBan"),
-    ])
+    ]);
+    ctx.describe("BtGuardClientRules", row)
 }
 
 fn local_rule_row(
@@ -382,58 +410,97 @@ pub(crate) fn confirm_delete(
 /// 云端规则列表每次展开的条数。
 const CLOUD_RULES_PAGE: usize = 10;
 
+/// 云端规则列表的展开状态；收起时保留已加载条数，收起动画期间内容不变。
+#[derive(Clone, Copy)]
+struct CloudList {
+    open: bool,
+    shown: usize,
+}
+
 fn cloud_list_row(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let title = ctx.t("btGuardCloudRules");
-    let desc = ctx.t("btGuardCloudRulesDesc");
+    let title = ctx.t("setBtGuardCloudRules");
+    let description = ctx.t("setBtGuardCloudRulesDesc");
     let inactive = ctx.t("btGuardCloudRulesInactive");
-    let empty = ctx.t("btGuardClientRulesEmpty");
     let loading = ctx.t("btGuardLoading");
-    SettingsRow::custom(
+    let view = ctx.t("setView");
+    let collapse = ctx.t("setCollapse");
+    let row = SettingsRow::custom(
         move |disabled: bool, key: &SharedString, window: &mut Window, cx: &mut App| {
             ensure_state(&store, cx);
-            // 云端规则只读且可达上百条：先显示一页，其余按需展开。
-            let shown = window.use_keyed_state(
-                SharedString::from(format!("{key}-cloud-rules-shown")),
+            // 云端规则只读且可达上百条：默认只显示条数，展开后先显示一页。
+            let list = window.use_keyed_state(
+                SharedString::from(format!("{key}-cloud-rules")),
                 cx,
-                |_, _| CLOUD_RULES_PAGE,
+                |_, _| CloudList {
+                    open: false,
+                    shown: CLOUD_RULES_PAGE,
+                },
             );
-            let theme = active_theme(cx);
-            let tokens = theme.tokens().clone();
-            let warning = theme.extended().colors.warning;
-            let (state, cloud_enabled) = {
+            let CloudList { open, shown } = *list.read(cx);
+            let level = level_transition(
+                SharedString::from(format!("{key}-cloud-rules-level")),
+                if open { 1. } else { 0. },
+                window,
+                cx,
+            );
+            let (total, stale, cloud_enabled) = {
                 let store = store.read(cx);
+                let state = store.bt_guard_state();
                 (
-                    store.bt_guard_state().cloned(),
+                    state.map(|state| state.cloud_rules.len()),
+                    state.is_some_and(|state| state.cloud.stale),
                     store.daemon_bool("bt_guard_cloud_enabled"),
                 )
             };
-            let mut column = v_flex()
-                .w_full()
-                .gap(tokens.spacing.xxs)
-                .child(
-                    meta_text(cx)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(title.clone()),
-                )
-                .child(meta_text(cx).child(desc.clone()));
-            let Some(state) = state else {
-                return column
-                    .child(meta_text(cx).child(loading.clone()))
-                    .into_any_element();
+            let inactive_line = reveal_warning(
+                &format!("{key}-inactive"),
+                total.is_some() && (!cloud_enabled || stale),
+                inactive.clone(),
+                window,
+                cx,
+            );
+            let tokens = active_theme(cx).tokens().clone();
+            let count = match total {
+                None => loading.clone(),
+                Some(total) => SharedString::from(
+                    translator.text_with("setValueItems", &[("n", &total.to_string())]),
+                ),
             };
-            if !cloud_enabled || state.cloud.stale {
-                column = column.child(meta_text(cx).text_color(warning).child(inactive.clone()));
+            let mut actions = h_flex().child(meta_text(cx).child(count));
+            if total.is_some_and(|total| total > 0) {
+                let list = list.clone();
+                actions = actions.child(
+                    row_button(
+                        "bt-guard-cloud-rules-toggle",
+                        if open { collapse.clone() } else { view.clone() },
+                        ButtonVariant::Secondary,
+                        cx,
+                    )
+                    .on_click(move |_, _, cx| {
+                        list.update(cx, |list, cx| {
+                            list.open = !list.open;
+                            cx.notify();
+                        });
+                    }),
+                );
             }
-            if state.cloud_rules.is_empty() {
-                column = column.child(meta_text(cx).child(empty.clone()));
+            let header = list_header(title.clone(), description.clone(), actions, cx);
+            let column = v_flex().w_full().child(header).child(inactive_line);
+            if !open && level == 0. {
+                return column;
             }
-            let muted = disabled || !cloud_enabled || state.cloud.stale;
+            let store = store.read(cx);
+            let Some(state) = store.bt_guard_state() else {
+                return column;
+            };
+            let muted = disabled || !cloud_enabled || stale;
             let total = state.cloud_rules.len();
-            let visible = (*shown.read(cx)).min(total);
+            let visible = shown.min(total);
+            let mut rules = v_flex().w_full().pt(tokens.spacing.xs).opacity(level);
             for rule in state.cloud_rules.iter().take(visible) {
-                column = column.child(
+                rules = rules.child(
                     h_flex()
                         .w_full()
                         .px(tokens.spacing.sm)
@@ -449,7 +516,8 @@ fn cloud_list_row(ctx: &SectionContext) -> SettingsRow {
                         ("total", &total.to_string()),
                     ],
                 ));
-                column = column.child(
+                let list = list.clone();
+                rules = rules.child(
                     h_flex().w_full().justify_end().child(
                         row_button(
                             "bt-guard-cloud-rules-more",
@@ -458,16 +526,20 @@ fn cloud_list_row(ctx: &SectionContext) -> SettingsRow {
                             cx,
                         )
                         .on_click(move |_, _, cx| {
-                            shown.update(cx, |count, cx| {
-                                *count = count.saturating_add(CLOUD_RULES_PAGE);
+                            list.update(cx, |list, cx| {
+                                list.shown = list.shown.saturating_add(CLOUD_RULES_PAGE);
                                 cx.notify();
                             });
                         }),
                     ),
                 );
             }
-            column.into_any_element()
+            column.child(Reveal::new(
+                SharedString::from(format!("{key}-cloud-rules-body")),
+                level,
+                rules,
+            ))
         },
-    )
-    .keywords([ctx.t("btGuardCloudRules")])
+    );
+    ctx.describe("BtGuardCloudRules", row)
 }

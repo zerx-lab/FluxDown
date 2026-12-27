@@ -7,6 +7,7 @@
 mod assets;
 mod chrome;
 mod chrome_layout;
+mod entrance;
 mod view;
 mod window_controls;
 

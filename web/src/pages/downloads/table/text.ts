@@ -1,13 +1,22 @@
 // 任务表 / 卡片共用的文案与映射（状态文案、并发详情、类别名）。
 
 import type { FileSizeUnits } from '../../../lib/fileSizeUnits'
-import type { FileKind } from '../../../lib/icon-pack'
+import type { FileKind } from '../../../lib/icon-pack/pack'
 import { activeTransfers, formatBytes, isSeeding, MAX_ETA_SECS, sourceSite } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import type { DownloadTaskView, TaskState } from '../model/task'
-import { stateLabel } from '../state'
 
 export type Translate = (key: string, params?: Record<string, string | number>) => string
+
+const STATE_LABEL_KEY = {
+  pending: 'statusPending',
+  downloading: 'statusDownloading',
+  paused: 'statusPaused',
+  completed: 'statusCompleted',
+  failed: 'statusError',
+} as const
+
+export const stateLabel = (t: Translate, state: keyof typeof STATE_LABEL_KEY): string => t(STATE_LABEL_KEY[state])
 
 const KIND_LABEL_KEY: Record<FileKind, string> = {
   directory: 'viewGroupDirectory',
@@ -56,9 +65,14 @@ export function taskStateLabel(
   t: Translate,
   view: Pick<DownloadTaskView, 'state' | 'preparing' | 'source' | 'seedingStatus' | 'duplicateDownload'>,
 ): string {
-  if (view.state === 'pending' && view.preparing) return t('statusPreparing')
   // 做种中 / 排队做种覆盖「已完成」；停止做种的完成态保持普通已完成文案。
   if (isSeeding(view)) return t(view.seedingStatus === 8 ? 'seedingStatusQueued' : 'statusSeeding')
+  return downloadStateLabel(t, view)
+}
+
+/** 不看做种的状态名。移动端的商店版不含做种，公共页面用这一个，做种由登记的句子补充。 */
+export function downloadStateLabel(t: Translate, view: Pick<DownloadTaskView, 'state' | 'preparing' | 'duplicateDownload'>): string {
+  if (view.state === 'pending' && view.preparing) return t('statusPreparing')
   if (view.state === 'completed' && view.duplicateDownload) return t('statusDuplicateDownload')
   return stateLabel(t, view.state)
 }

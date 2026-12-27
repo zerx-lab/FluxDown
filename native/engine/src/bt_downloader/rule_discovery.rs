@@ -1,10 +1,7 @@
 //! Resolve a magnet without allocating live torrent storage or requesting pieces.
-use super::{
-    BtDownloadParams, DUPLICATE_TORRENT_MSG_PREFIX, DownloadError, STATUS_PREPARING, TorrentSource,
-    normalize_magnet,
-};
-use crate::bt_rule_metadata::{Metadata, inspect, restore_magnet};
-use crate::downloader::ProgressUpdate;
+use super::{BtDownloadParams, DownloadError, STATUS_PREPARING, TorrentSource, normalize_magnet};
+use crate::bt_downloader::rule_metadata::{Metadata, inspect, restore_magnet};
+use crate::job::ProgressUpdate;
 use librqbit::{AddTorrentOptions, AddTorrentResponse, Magnet, api::TorrentIdOrHash};
 use std::{net::SocketAddr, time::Duration};
 
@@ -37,10 +34,9 @@ async fn reject_duplicate(p: &BtDownloadParams, hash: &str) -> Result<(), Downlo
         let owner = p.shared_bt.task_for_torrent(handle.id()).await;
         if owner.as_deref() != Some(&p.task_id) {
             // Only the manager can tell whether this probe still owns the task.
-            return Err(DownloadError::Other(format!(
-                "{DUPLICATE_TORRENT_MSG_PREFIX}{}",
-                owner.as_deref().unwrap_or("unknown")
-            )));
+            return Err(DownloadError::DuplicateTorrent {
+                owner_id: owner.unwrap_or_else(|| "unknown".to_owned()),
+            });
         }
         return Err(DownloadError::Other(
             "unexpected live torrent before rule selection".into(),
@@ -61,7 +57,7 @@ fn expired_probe() -> DownloadError {
 
 #[test]
 fn expired_rule_probe_requires_manual_retry() {
-    assert!(!crate::download_manager::is_retriable_error(
+    assert!(!crate::net_failure::is_retriable_error(
         &expired_probe().to_string()
     ));
 }
@@ -128,7 +124,8 @@ pub(crate) async fn discover(
                     Err(e) => Err(DownloadError::Other(format!("BT metadata: {e:#}"))),
                 },
                 _ = heartbeat.tick() => {
-                    if let Err(error) = progress.try_send(ProgressUpdate {task_id:task_id.clone(),status:STATUS_PREPARING,..Default::default()}) {
+                    use futures_util::FutureExt;
+                    if let Some(Err(error)) = progress.send(ProgressUpdate {task_id:task_id.clone(),status:STATUS_PREPARING,..Default::default()}).now_or_never() {
                         tracing::debug!("BT metadata heartbeat not delivered: {error}");
                     }
                 }

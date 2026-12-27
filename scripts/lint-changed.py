@@ -44,6 +44,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONF_DIR = Path("scripts/lint-changed")
+# macOS 上 gpui-component 依赖的 AppKit feature 由平台层开启，平台层只有组合根链接；
+# 单独编译别的 UI crate 会失败，所以选中 UI crate 时一并编译组合根。
+UI_ROOT_PACKAGE = "fluxdown_ui_app"
 
 BLOCKING = ["string_slice", "panic", "dbg_macro", "mem_forget"]
 ADVISORY = [
@@ -262,6 +265,10 @@ def main() -> None:
         if not packages:
             print("lint-changed: 改动文件不属于任何 workspace package，跳过")
             sys.exit(0)
+
+    ui_dir = ROOT / "crates"
+    if any(n in packages and d.is_relative_to(ui_dir) for n, d in pkgs_meta):
+        packages = sorted({*packages, UI_ROOT_PACKAGE})
 
     cmd = ["cargo", "clippy"]
     for p in packages:

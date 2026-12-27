@@ -25,10 +25,13 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::model::{RssItemStatus, RssSourceInfo};
 use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::rss::model::{RssItemStatus, RssSourceInfo};
-use fluxdown_engine::rss::{RssEvent, RssRefreshOutcome, unix_now};
+use fluxdown_engine::rss::{RssRefreshOutcome, unix_now};
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+
+#[cfg(feature = "plugins")]
+use crate::driver::next_finished;
 
 /// 首轮 feed：两个历史条目。
 const FEED_ROUND1: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -214,30 +217,19 @@ async fn make_engine_with_sink(work: &std::path::Path, sink: Arc<dyn EventSink>)
         .expect("engine")
 }
 
-/// 排空一次 RSS 回流：等 off-actor 抓取把结果送回来，再交给 actor 侧消化。
-/// 宿主 actor 里这一段就是 `Some(ev) = rss_rx.recv() => on_rss_event(ev).await`。
-async fn drain_one_rss_event(
-    engine: &mut Engine,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<RssEvent>,
-) {
-    let ev = tokio::time::timeout(Duration::from_secs(15), async {
+/// 消化一次 RSS 回流：等 off-actor 抓取把结果送回来，再交给引擎处理。
+/// 站点冷却到期的派发节拍照常处理，但不算一次回流。
+async fn drain_one_rss_event(engine: &mut Engine) {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let dispatch = engine.manager.rss.next_dispatch();
-            tokio::select! {
-                ev = rx.recv() => return ev,
-                () = async {
-                    if let Some(deadline) = dispatch {
-                        tokio::time::sleep_until(deadline).await;
-                    }
-                }, if dispatch.is_some() => engine.manager.tick_rss_sources(),
+            let wake = engine.next().await;
+            if engine.handle(wake).await.active {
+                return;
             }
         }
     })
-    .await;
-    let Ok(Some(ev)) = ev else {
-        panic!("RSS fetch timed out or channel closed");
-    };
-    engine.manager.on_rss_event(ev).await;
+    .await
+    .expect("RSS fetch timed out");
 }
 
 #[tokio::test]
@@ -272,34 +264,43 @@ async fn rss_restart_smooths_same_site_backlog_and_keeps_other_sites_parallel() 
     drop(engine);
 
     let mut engine = make_engine(&work).await;
-    let mut rx = engine.manager.rss.take_event_rx().expect("rss receiver");
     engine.manager.tick_rss_sources();
 
     // Hold completions in the actor. Only the oldest same-site feed and an independent
     // site may complete while the first site's slot is still held.
     let mut first_wave = Vec::new();
     for _ in 0..2 {
-        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
-        let Ok(Some(RssEvent::Fetched(fetch))) = event else {
-            panic!("expected two sites to fetch independently");
-        };
-        assert!(fetch.error.is_empty(), "{}", fetch.error);
-        first_wave.push(fetch);
+        let wake = tokio::time::timeout(Duration::from_secs(5), engine.next())
+            .await
+            .expect("expected two sites to fetch independently");
+        first_wave.push(wake);
     }
-    first_wave.sort_unstable_by(|a, b| a.source_id.cmp(&b.source_id));
-    assert_eq!(first_wave[0].source_id, "other-site");
-    assert_eq!(first_wave[1].source_id, "same-first");
     engine.manager.tick_rss_sources();
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        tokio::time::timeout(Duration::from_millis(100), engine.next())
             .await
             .is_err(),
         "a tick must not start a second fetch for the same site",
     );
 
     let finished = tokio::time::Instant::now();
-    for fetch in first_wave {
-        engine.manager.on_rss_event(RssEvent::Fetched(fetch)).await;
+    for wake in first_wave {
+        assert!(
+            engine.handle(wake).await.active,
+            "the first wave must be fetch results, not dispatch ticks"
+        );
+    }
+    for (id, fetched) in [
+        ("other-site", true),
+        ("same-first", true),
+        ("same-later", false),
+        ("same-disabled", false),
+        ("not-due", false),
+        ("disabled", false),
+    ] {
+        let source = engine.manager.rss.source(id).expect("subscription");
+        assert!(source.last_error.is_empty(), "{id}: {}", source.last_error);
+        assert_eq!(source.seeded, fetched, "{id}");
     }
     let disable = engine
         .manager
@@ -325,7 +326,7 @@ async fn rss_restart_smooths_same_site_backlog_and_keeps_other_sites_parallel() 
         panic!("the same site must retry after cooldown without waiting for a minute tick");
     };
     assert!(deadline >= finished + Duration::from_secs(1));
-    drain_one_rss_event(&mut engine, &mut rx).await;
+    drain_one_rss_event(&mut engine).await;
     assert!(
         engine
             .manager
@@ -358,7 +359,6 @@ async fn rss_manual_refresh_queues_once_behind_a_failing_same_site_feed() {
     let (port, _) = spawn_feed_server(|_| vec!["not a feed".to_owned()]);
     let (other_port, hits) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
     let mut engine = make_engine(&work).await;
-    let mut rx = engine.manager.rss.take_event_rx().expect("rss receiver");
     for (id, port, enabled) in [("failing", port, true), ("manual", other_port, false)] {
         engine
             .manager
@@ -385,7 +385,7 @@ async fn rss_manual_refresh_queues_once_behind_a_failing_same_site_feed() {
         engine.manager.refresh_rss_source("manual"),
         RssRefreshOutcome::AlreadyRunning
     );
-    drain_one_rss_event(&mut engine, &mut rx).await;
+    drain_one_rss_event(&mut engine).await;
     assert!(
         engine
             .manager
@@ -395,7 +395,7 @@ async fn rss_manual_refresh_queues_once_behind_a_failing_same_site_feed() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    drain_one_rss_event(&mut engine, &mut rx).await;
+    drain_one_rss_event(&mut engine).await;
     assert!(
         engine
             .manager
@@ -426,11 +426,6 @@ async fn rss_pipeline_seeds_then_downloads_only_matching_new_items() {
     let feed_url = format!("http://{host}/feed.xml");
 
     let mut engine = make_engine(&work).await;
-    let mut rss_rx = engine
-        .manager
-        .rss
-        .take_event_rx()
-        .expect("rss receiver available exactly once");
 
     // 排除 720P、每轮上限 10；新任务 paused 落库（测试不真的下载）。
     let source_id = engine
@@ -452,7 +447,7 @@ async fn rss_pipeline_seeds_then_downloads_only_matching_new_items() {
 
     // ── 第一轮：新订阅立刻到期 → 历史条目只标记不下载 ──────────────────
     engine.manager.tick_rss_sources();
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
 
     assert_eq!(feed_hits.load(Ordering::SeqCst), 1, "fetched exactly once");
     let items = engine
@@ -490,7 +485,7 @@ async fn rss_pipeline_seeds_then_downloads_only_matching_new_items() {
         engine.manager.refresh_rss_source(&source_id),
         RssRefreshOutcome::Started
     );
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
 
     assert_eq!(feed_hits.load(Ordering::SeqCst), 2);
     let items = engine
@@ -535,7 +530,7 @@ async fn rss_pipeline_seeds_then_downloads_only_matching_new_items() {
         engine.manager.refresh_rss_source(&source_id),
         RssRefreshOutcome::Started
     );
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
     assert_eq!(
         engine.db.load_all_tasks().await.expect("tasks").len(),
         1,
@@ -590,7 +585,6 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
     }
     let counts = Arc::new(AddedCounts::default());
     let mut engine = make_engine_with_sink(&work, counts.clone()).await;
-    let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
 
     let source_id = engine
         .manager
@@ -608,7 +602,7 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
         .expect("subscribe");
 
     // 注意：全程**没有** tick_rss_sources()。
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
 
     assert_eq!(
         feed_hits.load(Ordering::SeqCst),
@@ -642,7 +636,7 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
         )
         .await
         .expect("resubscribe");
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
     assert_eq!(*counts.0.lock().unwrap(), [(source_id, 2), (readded, 2)]);
 
     if let Err(error) = tokio::fs::remove_dir_all(&work).await
@@ -657,7 +651,6 @@ async fn rss_fetch_failure_is_recorded_and_backs_off_without_disabling() {
     let work = std::env::temp_dir().join(format!("fluxdown-rss-err-{}", uniq()));
     tokio::fs::create_dir_all(&work).await.expect("mkdir");
     let mut engine = make_engine(&work).await;
-    let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
 
     // 指向一个没人监听的端口：连接被拒 → 走失败分支。
     let dead = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -679,7 +672,7 @@ async fn rss_fetch_failure_is_recorded_and_backs_off_without_disabling() {
         .expect("subscribe");
 
     engine.manager.tick_rss_sources();
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
 
     let source = engine
         .manager
@@ -695,7 +688,7 @@ async fn rss_fetch_failure_is_recorded_and_backs_off_without_disabling() {
     assert_eq!(fluxdown_engine::rss::effective_interval_secs(&source), 3600);
     engine.manager.tick_rss_sources();
     assert!(
-        tokio::time::timeout(Duration::from_millis(300), rss_rx.recv())
+        tokio::time::timeout(Duration::from_millis(300), engine.next())
             .await
             .is_err(),
         "a backed-off source must not be re-fetched on the next tick"
@@ -734,7 +727,6 @@ async fn torrent_enclosures_become_real_bt_tasks_without_a_bogus_size_hint() {
     let feed_url = format!("http://127.0.0.1:{port}/feed.xml");
 
     let mut engine = make_engine(&work).await;
-    let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
     let source_id = engine
         .manager
         .rss
@@ -752,7 +744,7 @@ async fn torrent_enclosures_become_real_bt_tasks_without_a_bogus_size_hint() {
 
     // 第一轮播种（feed 里的条目全被注释掉，等价于空 feed）。
     engine.manager.tick_rss_sources();
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
     assert!(engine.db.load_all_tasks().await.expect("tasks").is_empty());
 
     // 第二轮：BT 条目出现 → 先抓 feed（回流一次），再抓 .torrent（再回流一次）。
@@ -760,12 +752,12 @@ async fn torrent_enclosures_become_real_bt_tasks_without_a_bogus_size_hint() {
         engine.manager.refresh_rss_source(&source_id),
         RssRefreshOutcome::Started
     );
-    drain_one_rss_event(&mut engine, &mut rss_rx).await; // Fetched
+    drain_one_rss_event(&mut engine).await; // Fetched
     assert!(
         engine.db.load_all_tasks().await.expect("tasks").is_empty(),
         "任务必须等种子字节到手才建，不能先建个 HTTP 任务占位"
     );
-    drain_one_rss_event(&mut engine, &mut rss_rx).await; // TorrentReady
+    drain_one_rss_event(&mut engine).await; // TorrentReady
 
     let tasks = engine.db.load_all_tasks().await.expect("tasks");
     assert_eq!(tasks.len(), 1);
@@ -840,7 +832,6 @@ async fn refresh_while_fetching_is_idempotent_and_unknown_source_is_not_found() 
     tokio::fs::create_dir_all(&work).await.expect("mkdir");
     let (port, _feed_hits) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
     let mut engine = make_engine(&work).await;
-    let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
     let source_id = engine
         .manager
         .rss
@@ -867,7 +858,7 @@ async fn refresh_while_fetching_is_idempotent_and_unknown_source_is_not_found() 
         engine.manager.refresh_rss_source("no-such-source"),
         RssRefreshOutcome::NotFound
     );
-    drain_one_rss_event(&mut engine, &mut rss_rx).await;
+    drain_one_rss_event(&mut engine).await;
     // 抓取回流后在途标记解除，可再次派发。
     assert_eq!(
         engine.manager.refresh_rss_source(&source_id),
@@ -897,8 +888,6 @@ async fn rss_tasks_following_the_default_dir_reach_archive_plugins() {
         r#"globalThis.archive = () => ({directories:["Anime","Youjo Senki"]});"#,
     )
     .await;
-    let mut rss_rx = engine.manager.rss.take_event_rx().expect("rss receiver");
-    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
 
     for (label, source_dir, expected) in [
         (
@@ -936,28 +925,13 @@ async fn rss_tasks_following_the_default_dir_reach_archive_plugins() {
             .expect("subscribe");
         // 首轮播种只标记历史条目；第二轮为新增的 ep03 建任务并直接开跑。
         engine.manager.tick_rss_sources();
-        drain_one_rss_event(&mut engine, &mut rss_rx).await;
+        drain_one_rss_event(&mut engine).await;
         assert_eq!(
             engine.manager.refresh_rss_source(&source_id),
             RssRefreshOutcome::Started,
             "{label}"
         );
-        drain_one_rss_event(&mut engine, &mut rss_rx).await;
-
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let done = done_rx.recv().await.expect("done channel open");
-                engine.manager.on_task_done(&done).await;
-                if matches!(
-                    done.phase,
-                    fluxdown_engine::download_manager::TaskDonePhase::Finished
-                ) {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("task finishes");
+        next_finished(&mut engine, Duration::from_secs(60)).await;
         let tasks = engine.db.load_all_tasks().await.expect("tasks");
         let task = tasks
             .iter()

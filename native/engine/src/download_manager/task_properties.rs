@@ -1,5 +1,6 @@
 //! Unified task edit coordinator. Writer shutdown and file copies never block actor dispatch.
-use super::{DownloadManager, is_safe_file_name};
+use super::DownloadManager;
+use crate::path_guard::is_safe_file_name;
 use crate::{
     task_edit::{self, EditTask, PreparedEdit, storage::MovePlan},
     task_jobs::TaskJobGuard,
@@ -10,13 +11,20 @@ use std::{path::PathBuf, pin::Pin};
 pub struct TaskEditSession {
     edit: PreparedEdit,
     guard: TaskJobGuard,
-    resume_after: bool,
     #[cfg(feature = "bt")]
     reseed: bool,
 }
 
 /// Work which the host must await outside the download actor.
 pub type TaskEditJob = Pin<Box<dyn Future<Output = TaskEditOutcome> + Send>>;
+
+/// 这次保存把未完成的任务改到将来才开始。只是沿用已有定时的不算。
+fn postpones_start(edit: &PreparedEdit) -> bool {
+    let scheduled_at = edit.updated.properties.scheduled_at;
+    edit.original.status != 3
+        && scheduled_at != edit.original.properties.scheduled_at
+        && scheduled_at > crate::auth::now_unix()
+}
 
 /// Next step in one task save.
 #[allow(
@@ -46,11 +54,26 @@ pub struct SettledTaskEdit {
     recovery_pending: bool,
 }
 
+/// 只改了文件名大小写。不区分大小写的卷上新旧名是同一个目录项，搬移日志表达不了，
+/// 改按重命名处理。
+fn changes_only_case(edit: &PreparedEdit) -> bool {
+    let (old, new) = (&edit.original, &edit.updated);
+    old.save_dir == new.save_dir
+        && old.file_name != new.file_name
+        && old.file_name.to_lowercase() == new.file_name.to_lowercase()
+}
+
 impl DownloadManager {
     /// Validate a complete save before cancelling a writer or touching files.
     pub async fn begin_task_edit(&mut self, patch: EditTask) -> Result<TaskEditStep, String> {
         let id = patch.task_id.clone();
-        if self.edit_jobs.is_running(&id) || self.bt_move_running(&id) {
+        // 归档会写入开始时确定的目录与文件名，其间的修改会被覆盖或指向不存在的文件。
+        // 完成状态等待补写时成品已发布、库里仍是旧状态，同样不能改。
+        if self.edit_jobs.is_running(&id)
+            || self.bt_move_running(&id)
+            || self.archive_running(&id)
+            || self.uncommitted.contains_key(&id)
+        {
             return Err("edit-busy".into());
         }
         let edit = task_edit::prepare(&self.db, patch).await?;
@@ -62,6 +85,10 @@ impl DownloadManager {
         if edit.original.file_name != edit.updated.file_name
             || edit.original.save_dir != edit.updated.save_dir
         {
+            // 浏览器代管的下载由浏览器定名，归档目录在接管时就已确定。
+            if self.browser_hosted_tasks.contains_key(&id) {
+                return Err("edit-busy".into());
+            }
             self.check_file_clear_path_edit(&edit.original)?;
             super::recover_offline_audio(&self.db, &id)
                 .await
@@ -72,6 +99,11 @@ impl DownloadManager {
             && super::is_bt_url(&edit.original.url)
             && (self.integrity_checks.is_running(&id)
                 || self.file_hash_jobs.is_running(&id)
+                // 会话可能已随完成释放，暂存目录却还在后台清理。
+                || self
+                    .after_commits
+                    .get(&id)
+                    .is_some_and(|done| !done.is_cancelled())
                 || self
                     .bt_session
                     .as_ref()
@@ -98,25 +130,38 @@ impl DownloadManager {
                     .await
                     .map_err(|error| format!("move: {error}"))?
                     .is_some();
-            if !discard_pending {
+            if !discard_pending && !changes_only_case(&edit) {
                 self.edit_move_plan(&edit, false).await?;
             }
         }
-        let active = self.active_tasks.contains_key(&id) || matches!(edit.original.status, 1 | 5);
-        let future = edit.updated.properties.scheduled_at > crate::auth::now_unix();
-        let stop = active && (edit.reconnect || edit.relocate || future);
-        let resume_after = stop || (edit.original.status == 4 && edit.reconnect);
+        // 等会话重建的 BT 任务会被重建收尾直接启动，搬移期间不能留在队列里。
+        let queued_bt = edit.relocate
+            && super::is_bt_url(&edit.original.url)
+            && self.queue.pending.iter().any(|queued| queued.task_id == id);
+        let active = self.runs.is_active(&id) || matches!(edit.original.status, 1 | 5) || queued_bt;
+        let interrupts = edit.reconnect || edit.relocate || postpones_start(&edit);
+        let stop = active && interrupts;
         if stop {
             self.pause_task_for_reconnect(&id).await;
-            if let Some(pending) = self.pending_pauses.get_mut(&id) {
-                pending.resume_requested = false;
+        }
+        // 编辑期间的恢复会被忽略：撤下挂着的恢复请求（含此前重建连接留下的），改完再恢复。
+        let withdrawn = self.runs.withdraw_resume(&id);
+        let waits_for_schedule = edit.updated.properties.scheduled_at > crate::auth::now_unix();
+        let resume_after = stop
+            || withdrawn
+            || (edit.original.status == 4 && edit.reconnect && !waits_for_schedule);
+        let guard = self.edit_jobs.begin(&id).ok_or("edit-busy")?;
+        // 登记在 manager 上，编辑期间的全部暂停、停止队列与停机才看得到。
+        if resume_after {
+            if edit.original.status == 3 {
+                self.edit_resumes.insert(id, None);
+            } else {
+                self.hold_resume(&id, edit.original.queue_id.clone()).await;
             }
         }
-        let guard = self.edit_jobs.begin(&id).ok_or("edit-busy")?;
         let session = TaskEditSession {
             edit,
             guard,
-            resume_after,
             #[cfg(feature = "bt")]
             reseed: false,
         };
@@ -126,16 +171,23 @@ impl DownloadManager {
     /// Continue only after the previous writer has stopped flushing its files.
     pub async fn continue_task_edit(
         &mut self,
-        session: TaskEditSession,
+        mut session: TaskEditSession,
     ) -> Result<TaskEditStep, String> {
-        #[cfg(feature = "bt")]
-        let mut session = session;
         let id = session.edit.original.task_id.clone();
         if session.guard.token().is_cancelled() {
             self.abandon_task_edit(session).await;
             return Err("edit-cancelled".into());
         }
-        if self.pending_pauses.contains_key(&id) {
+        if self.runs.is_stopping(&id) || self.uncommitted.contains_key(&id) {
+            return Ok(TaskEditStep::Waiting(session));
+        }
+        // 会话重建期间旧会话仍占着文件，此时又没有会话可供摘除：等它关停；启动清理正在删它的
+        // 暂存目录时也要等（同 BT 搬移）。
+        #[cfg(feature = "bt")]
+        if session.edit.relocate
+            && super::is_bt_url(&session.edit.original.url)
+            && (self.bt_rebuild.is_some() || !self.stage_gate.reserve(&id))
+        {
             return Ok(TaskEditStep::Waiting(session));
         }
         let current = match self.db.load_task_by_id(&id).await {
@@ -184,6 +236,16 @@ impl DownloadManager {
                     }
                 }
             }
+            if changes_only_case(&session.edit) {
+                let new_name = session.edit.updated.file_name.clone();
+                if let Err(error) = self.rename_stopped_task(current, &new_name).await {
+                    self.abandon_task_edit(session).await;
+                    return Err(error);
+                }
+                // 名字已经生效，余下只提交其他属性。
+                session.edit.original.file_name = new_name;
+                return self.commit_plain_edit(session).await;
+            }
             match self.edit_move_plan(&session.edit, true).await {
                 Ok(mut plan) => {
                     let db = self.db.clone();
@@ -215,19 +277,27 @@ impl DownloadManager {
                 }
             }
         } else {
-            let result = self
-                .db
-                .commit_task_edit(&session.edit, None)
-                .await
-                .map_err(|error| format!("db: {error:#}"));
-            self.complete_task_edit(SettledTaskEdit {
-                session,
-                result,
-                recovery_pending: false,
-            })
-            .await?;
-            Ok(TaskEditStep::Applied)
+            self.commit_plain_edit(session).await
         }
+    }
+
+    /// 提交不需要搬移文件的修改。
+    async fn commit_plain_edit(
+        &mut self,
+        session: TaskEditSession,
+    ) -> Result<TaskEditStep, String> {
+        let result = self
+            .db
+            .commit_task_edit(&session.edit, None)
+            .await
+            .map_err(|error| format!("db: {error:#}"));
+        self.complete_task_edit(SettledTaskEdit {
+            session,
+            result,
+            recovery_pending: false,
+        })
+        .await?;
+        Ok(TaskEditStep::Applied)
     }
 
     /// Roll back published targets on failure; old files remain intact throughout.
@@ -256,6 +326,17 @@ impl DownloadManager {
                 .await
         {
             if matches!(&error, task_edit::TaskEditCommitError::Unconfirmed(_)) {
+                let id = session.edit.original.task_id.clone();
+                self.edit_resumes.remove(&id);
+                self.forget_startup_resume(&id).await;
+                // 提交可能已生效：排队项启动时从库里读目录，不用编辑前的。
+                if let Some(queued) = self.queue.pending.get_mut(&id) {
+                    queued.is_resume = true;
+                }
+                drop(session);
+                self.reconcile_priority().await;
+                self.drain_queue().await;
+                self.sync_queue_occupancy();
                 // Recovery needs both copies until it can read the committed location.
                 return Err(format!("db: {error:#}; task edit commit unconfirmed"));
             }
@@ -296,26 +377,68 @@ impl DownloadManager {
     /// Cancel an unfinished save, restoring only the state interrupted by this save.
     pub async fn abandon_task_edit(&mut self, session: TaskEditSession) {
         let id = session.edit.original.task_id.clone();
-        let cancelled = session.guard.token().is_cancelled();
-        let resume = session.resume_after && !session.guard.token().is_cancelled();
+        self.restore_abandoned_edit(session).await;
+        // 旧 writer 还在退出时，恢复请求转挂到它的结束回执上，仍要留在名单里。
+        if !self.runs.is_resuming(&id) {
+            self.forget_startup_resume(&id).await;
+        }
+        self.reconcile_priority().await;
+        self.sync_queue_occupancy();
+    }
+
+    async fn restore_abandoned_edit(&mut self, session: TaskEditSession) {
+        let id = session.edit.original.task_id.clone();
+        let resume = self.edit_resumes.remove(&id).is_some();
+        // 暂停会撤下恢复请求：请求还在，说明用户暂停之后又点了继续。
+        let cancelled = session.guard.token().is_cancelled() && !resume;
         #[cfg(feature = "bt")]
-        let reseed = session.reseed && !session.guard.token().is_cancelled();
+        let was_completed = session.edit.original.status == 3;
+        #[cfg(feature = "bt")]
+        let reseed = session.reseed;
         drop(session);
         if cancelled {
             self.pause_task(&id).await;
+            // 编辑时的暂停没有让出槽位；插件解析中的任务也没有结束回执来补。
+            self.drain_queue().await;
             return;
         }
         #[cfg(feature = "bt")]
         if reseed {
-            self.restore_after_move(&id, true, false).await;
+            self.restore_edited_seeder(&id).await;
+        } else if !was_completed
+            && matches!(
+                self.db.load_task_by_id(&id).await,
+                Ok(Some(task)) if task.status == 3 && super::is_bt_url(&task.url)
+            )
+        {
+            // 编辑前的暂停撞上了完成：按完成后做种的设置接回，不当作用户手动恢复做种；
+            // 其间用户暂停过则停止做种。
+            if resume {
+                self.seed_after_reconnect(&id).await;
+                // 完成后用户又点了继续做种：不受「完成后自动做种」开关约束。
+                self.remount_orphan_seeder(&id).await;
+            } else {
+                self.settle_seeding(&id, Some(false)).await;
+            }
+            return;
+        } else {
+            self.remount_orphan_seeder(&id).await;
         }
         if resume {
             self.resume_task(&id).await;
         }
+        self.drain_queue().await;
     }
 
     /// Release the edit guard and apply the result once storage work has finished.
     pub async fn complete_task_edit(&mut self, settled: SettledTaskEdit) -> Result<(), String> {
+        let id = settled.session.edit.original.task_id.clone();
+        let result = self.settle_task_edit(settled).await;
+        self.forget_startup_resume(&id).await;
+        result
+    }
+
+    async fn settle_task_edit(&mut self, settled: SettledTaskEdit) -> Result<(), String> {
         let SettledTaskEdit {
             session,
             result,
@@ -323,7 +446,19 @@ impl DownloadManager {
         } = settled;
         if let Err(error) = result {
             if recovery_pending {
+                // 其间的恢复请求留到收拾完再补。
+                let id = session.edit.original.task_id.clone();
+                // 编辑途中的暂停只取消了令牌：没有新的恢复请求就落实它，否则收拾完会接回做种。
+                let paused =
+                    session.guard.token().is_cancelled() && !self.edit_resumes.contains_key(&id);
                 drop(session);
+                if paused {
+                    self.pause_task_silent(&id).await;
+                }
+                self.spawn_relocation_recovery(id, super::snapshot::RELOCATION_RETRY_WAIT);
+                self.reconcile_priority().await;
+                self.drain_queue().await;
+                self.sync_queue_occupancy();
                 self.send_tasks_snapshot().await;
             } else {
                 self.abandon_task_edit(session).await;
@@ -333,51 +468,84 @@ impl DownloadManager {
         let TaskEditSession {
             edit,
             guard,
-            resume_after,
             #[cfg(feature = "bt")]
             reseed,
         } = session;
         let id = edit.updated.task_id.clone();
-        let cancelled = guard.token().is_cancelled();
-        if let Some(limiter) = self.task_limiters.get(&id) {
-            limiter.set_task_override(edit.updated.properties.download_limit_bps as u64);
-        }
+        let resume_after = self.edit_resumes.remove(&id).is_some();
+        // 同 [`Self::restore_abandoned_edit`]：以最后一次请求为准。
+        let cancelled = guard.token().is_cancelled() && !resume_after;
+        self.limits
+            .set_task(&id, edit.updated.properties.download_limit_bps as u64);
         #[cfg(feature = "bt")]
         if super::is_bt_url(&edit.updated.url) {
             self.apply_task_bt_limits(&edit.updated).await;
         }
-        if let Some(queued) = self
-            .pending_queue
-            .items
-            .iter_mut()
-            .find(|q| q.task_id == id)
-        {
+        if let Some(queued) = self.queue.pending.get_mut(&id) {
             queued.file_name.clone_from(&edit.updated.file_name);
             queued.save_dir.clone_from(&edit.updated.save_dir);
             queued.proxy_url.clone_from(&edit.updated.proxy_url);
             queued.segments = edit.updated.segments;
             queued.is_resume = true;
         }
-        let scheduled = edit.updated.properties.scheduled_at;
+        // 已完成的任务没有可定时的下载：提前启动过的任务会留着旧定时，不能据此停掉做种。
+        let scheduled = if edit.original.status == 3 {
+            0
+        } else {
+            edit.updated.properties.scheduled_at
+        };
         if scheduled > 0 {
             self.scheduled_tasks.insert(id.clone(), scheduled);
         } else {
             self.scheduled_tasks.remove(&id);
         }
-        self.auto_failover_pending.remove(&id);
-        self.auto_failover_attempts.remove(&id);
+        self.retry.forget_failover(&id);
         drop(guard);
-        if cancelled || scheduled > crate::auth::now_unix() {
+        // 沿用旧定时的任务，其间点了继续就提前开始。
+        if cancelled || postpones_start(&edit) {
             self.pause_task_silent(&id).await;
         } else if resume_after && !recovery_pending {
             self.resume_task(&id).await;
+        } else if resume_after {
+            self.hold_resume(&id, edit.updated.queue_id.clone()).await;
+        }
+        if recovery_pending {
+            self.spawn_relocation_recovery(id.clone(), super::snapshot::RELOCATION_RETRY_WAIT);
         }
         #[cfg(feature = "bt")]
-        if reseed && !cancelled && !recovery_pending {
-            self.restore_after_move(&id, true, false).await;
+        if !cancelled && !recovery_pending {
+            if reseed {
+                self.restore_edited_seeder(&id).await;
+            } else {
+                self.remount_orphan_seeder(&id).await;
+            }
         }
+        self.reconcile_priority().await;
+        // 编辑期间轮到过它时被跳过了。
+        self.drain_queue().await;
+        self.sync_queue_occupancy();
         self.send_tasks_snapshot().await;
         Ok(())
+    }
+
+    /// Whether an unfinished pair download has already published its video at `path`.
+    pub(super) async fn published_before_completion(
+        &self,
+        task: &crate::db::DeletionTask,
+        path: &std::path::Path,
+    ) -> Result<bool, crate::error::DownloadError> {
+        // A registered audio track starts after the primary video was published.
+        // Its segment progress never establishes ownership of a video partial.
+        if !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty() {
+            return Ok(true);
+        }
+        if !task.has_checkpoint || task.file_name.is_empty() {
+            return Ok(false);
+        }
+        // A direct pair may pause after recording its raw video but before
+        // registering an audio partial. The file version proves ownership.
+        let video = self.db.dash_pair_video_checkpoint(&task.task_id).await?;
+        Ok(video.validated(path).await?.is_some())
     }
 
     async fn edit_move_plan(
@@ -409,26 +577,14 @@ impl DownloadManager {
                     .ok_or("not-found")?,
             )
         };
-        // A registered audio track starts after the primary video was published.
-        // Its segment progress never establishes ownership of a video partial.
         let require_primary = old.status == 3
-            || owned.as_ref().is_some_and(|task| {
-                !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty()
-            });
-        // A direct pair may pause after recording its raw video but before
-        // registering an audio partial. The file version proves ownership.
-        let require_primary = require_primary
-            || (owned.as_ref().is_some_and(|task| task.has_checkpoint)
-                && !old.file_name.is_empty()
-                && self
-                    .db
-                    .dash_pair_video_checkpoint(&old.task_id)
+            || match &owned {
+                Some(task) => self
+                    .published_before_completion(task, &old_path)
                     .await
-                    .map_err(|error| format!("move: {error}"))?
-                    .validated(&old_path)
-                    .await
-                    .map_err(|error| format!("move: {error}"))?
-                    .is_some());
+                    .map_err(|error| format!("move: {error:#}"))?,
+                None => false,
+            };
         let mut candidates = Vec::new();
         if require_primary {
             if old.file_name.is_empty() {
@@ -527,12 +683,10 @@ impl DownloadManager {
                     return Err("unsupported-task-file-type".into());
                 }
                 Ok(meta) => {
-                    let name =
-                        crate::output::file_name(&source).map_err(|_| "invalid-original-name")?;
+                    let name = crate::path_guard::file_name(&source)
+                        .map_err(|_| "invalid-original-name")?;
                     let excluded = std::slice::from_ref(&old.task_id);
-                    if super::file_name_claimed_by_others(&self.db, &old.save_dir, name, excluded)
-                        .await
-                    {
+                    if super::file_owned_by_others(&self.db, &old.save_dir, name, excluded).await {
                         return Err("shared-source-file".into());
                     }
                     if meta.is_dir() {
@@ -547,7 +701,7 @@ impl DownloadManager {
                         && super::file_name_claimed_by_others(
                             &self.db,
                             &new.save_dir,
-                            crate::output::file_name(&target).map_err(|_| "invalid-name")?,
+                            crate::path_guard::file_name(&target).map_err(|_| "invalid-name")?,
                             excluded,
                         )
                         .await
@@ -599,7 +753,8 @@ impl DownloadManager {
                 }
             };
             if self
-                .queues
+                .queue
+                .settings
                 .get(&task.queue_id)
                 .is_some_and(|q| !q.is_running)
             {
@@ -628,7 +783,7 @@ impl DownloadManager {
     pub(super) async fn clear_task_schedule(
         &mut self,
         task_id: &str,
-    ) -> Result<(), crate::db::DbError> {
+    ) -> Result<(), crate::error::DbError> {
         if self.scheduled_tasks.contains_key(task_id) {
             let mut task = self
                 .db
@@ -637,7 +792,7 @@ impl DownloadManager {
                 .ok_or(sqlx::Error::RowNotFound)?;
             task.properties.scheduled_at = 0;
             let raw = serde_json::to_string(&task.properties).map_err(|_| {
-                crate::db::DbError::InvalidConfig("schedule encoding failed".into())
+                crate::error::DbError::InvalidConfig("schedule encoding failed".into())
             })?;
             sqlx::query("UPDATE tasks SET edit_properties = $1 WHERE id = $2")
                 .bind(raw)
@@ -655,17 +810,26 @@ impl DownloadManager {
         queue_id: &str,
         limit: i64,
     ) -> crate::speed_limiter::SpeedLimiter {
-        let limiter = self
-            .queue_limiter_for(queue_id)
-            .with_task_override(limit.max(0) as u64);
-        self.task_limiters
-            .insert(task_id.to_owned(), limiter.clone());
-        limiter
+        self.limits.for_task(
+            task_id,
+            queue_id,
+            self.queue.speed_limit_kbps(queue_id),
+            limit.max(0) as u64,
+        )
     }
 }
 
 #[cfg(feature = "bt")]
 impl DownloadManager {
+    /// 接回为改目录摘下的做种；其间用户已停止的不接。
+    async fn restore_edited_seeder(&mut self, task_id: &str) {
+        if self.live_seeders(&[task_id.to_owned()]).await.is_empty() {
+            self.settle_stopped_seeder(task_id).await;
+        } else {
+            self.restore_after_move(task_id, true, false).await;
+        }
+    }
+
     async fn detach_bt_for_task_edit(
         &mut self,
         session: &mut TaskEditSession,
@@ -682,7 +846,7 @@ impl DownloadManager {
                 );
             if let Some(seed) = bt.unregister_seeder(&task.task_id).await {
                 self.db
-                    .set_task_seeding_time(&task.task_id, seed.seed_time_secs)
+                    .settle_seeding(&task.task_id, seed.seed_time_secs, seed.unpersisted_upload)
                     .await
                     .map_err(|e| format!("db: {e:#}"))?;
             }
@@ -749,7 +913,6 @@ mod tests {
             session: TaskEditSession {
                 edit,
                 guard,
-                resume_after: false,
                 reseed: false,
             },
             plan,
@@ -855,8 +1018,16 @@ mod tests {
                     .unwrap();
                 if committed {
                     drop(outcome);
-                    assert!(task_edit::storage::recover(&db).await.is_err());
-                    assert!(db.get_config(&key).await.unwrap().is_some());
+                    // 看得出改动就留下旧文件并解锁；长度与时间都没变的由清理前的摘要拦下。
+                    // Windows 上刚写完的副本时间戳会晚一步更新，同长度的改动也可能看得出来。
+                    let recovered = task_edit::storage::recover(&db).await;
+                    if bytes.len() != b"torrent".len() {
+                        assert_eq!(recovered, Ok(()));
+                    }
+                    assert_eq!(
+                        db.get_config(&key).await.unwrap().is_none(),
+                        recovered.is_ok()
+                    );
                 } else {
                     assert!(manager.finish_task_edit(outcome).await.is_err());
                     assert_eq!(
@@ -1056,7 +1227,7 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
         let BtMoveStart::Started(job) = manager
-            .begin_bt_move(id, moved.to_str().unwrap(), false)
+            .begin_bt_move(id, moved.to_str().unwrap())
             .await
             .unwrap()
         else {
@@ -1446,7 +1617,7 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"torrent");
 
         let BtMoveStart::Started(job) = manager
-            .begin_bt_move(TASK_ID, moved.to_str().unwrap(), false)
+            .begin_bt_move(TASK_ID, moved.to_str().unwrap())
             .await
             .unwrap()
         else {

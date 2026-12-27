@@ -5,7 +5,7 @@ use fluxdown_ui_components::{
     Button, FluxIcon, category_icon, nav_icon_color, sidebar_navigation_button, tabular_numbers,
     tooltip_view,
 };
-use fluxdown_ui_theme::{Pane, active_theme};
+use fluxdown_ui_theme::active_theme;
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement, Pixels, SharedString, StatefulInteractiveElement as _, Styled,
@@ -1017,22 +1017,19 @@ impl DownloadView {
             .any(|section| self.section_visible(section))
     }
 
-    /// 侧栏根：与活动栏同为 `chrome` 底色；与内容区之间的分隔线由页面布局负责。
+    /// 侧栏根：`chrome` 底色与内容区之间的分隔线由 `SidebarPanel` 负责。
     pub(crate) fn render_sidebar(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = active_theme(cx);
-        let chrome = theme.pane(Pane::Chrome);
-        let spacing = theme.tokens().spacing;
+        let spacing = active_theme(cx).tokens().spacing;
         let mut root = v_flex()
             .size_full()
             .min_w_0()
             .px(spacing.sm)
             .pt(spacing.sm)
-            .overflow_y_scrollbar()
-            .bg(chrome);
+            .overflow_y_scrollbar();
         let mut first = true;
         for section in SidebarSection::ALL {
             if !self.section_visible(section) {

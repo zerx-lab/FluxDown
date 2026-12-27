@@ -1,5 +1,6 @@
 //! Stateless unified-task-editor conversions.
-use fluxdown_engine::task_edit::{EditSnapshot, EditTask, TaskProperties};
+use fluxdown_engine::model::TaskProperties;
+use fluxdown_engine::task_edit::{EditSnapshot, EditTask};
 use fluxdown_protocol::{
     EditTaskParams, TaskEditCapabilities, TaskEditSnapshot, TaskPropertiesDto,
 };

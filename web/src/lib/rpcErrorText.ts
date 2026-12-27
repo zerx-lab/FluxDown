@@ -1,8 +1,8 @@
 // RpcError → 可展示文案：按稳定应用错误码取 `localService*` 键，
 // 不把传输层英文诊断串（如 `request timed out: daemon.task.pause`）直接上屏。
 
-import type { TFunction } from '../i18n'
-import { RpcError, UploadError } from './rpc'
+import type { TFunction } from '../i18n/types'
+import { RpcError, UploadError } from './rpc/error'
 
 export type RpcErrorKind = 'disconnected' | 'conflict' | 'invalidArgument' | 'failed'
 

@@ -18,45 +18,20 @@
 //!   把该 3xx 原样交给调用方。
 
 use std::borrow::Cow;
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use reqwest::cookie::Jar;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
-use reqwest::{Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use tokio::time::Instant;
 
 use crate::credential_scope;
-use crate::downloader::{
-    DEFAULT_BROWSER_UA, DEFAULT_UA, DownloadError, RequestBodyDecoded, RequestSpec,
-};
+use crate::error::DownloadError;
+use crate::http_client::{DEFAULT_BROWSER_UA, DEFAULT_UA};
 use crate::logger::log_info;
+use crate::request_spec::{RequestBodyDecoded, RequestSpec};
 
 /// 单个请求最多跟随的重定向跳数（与此前 reqwest `Policy::limited(30)` 一致）。
 pub(crate) const MAX_REDIRECTS: usize = 30;
-
-/// 下载 client 的 cookie jar：严格校验证书的 client 共用一份（探测、分段、钉定节点与
-/// 备选路径看到同一份服务器下发的 Cookie）；忽略证书错误的 client 另用一份，可被中间人
-/// 篡改的连接与已校验连接之间不互通 Cookie。jar 只由 reqwest 在请求未带手动 Cookie 头时
-/// 自动附加，[`HttpRequest`] 自己从不读它：jar 跨任务、跨进程生命周期，读出的旧值会盖掉
-/// 用户新捕获或插件刷新后的 Cookie。
-static VERIFIED_COOKIE_JAR: LazyLock<Arc<Jar>> = LazyLock::new(|| Arc::new(Jar::default()));
-static INSECURE_COOKIE_JAR: LazyLock<Arc<Jar>> = LazyLock::new(|| Arc::new(Jar::default()));
-
-/// 给下载 client 装上逐跳重定向所需的配置：关闭 reqwest 自动跟随、按证书策略挂 jar。
-pub(crate) fn configure_download_client(
-    builder: ClientBuilder,
-    ignore_tls_errors: bool,
-) -> ClientBuilder {
-    let jar = if ignore_tls_errors {
-        &INSECURE_COOKIE_JAR
-    } else {
-        &VERIFIED_COOKIE_JAR
-    };
-    builder
-        .redirect(reqwest::redirect::Policy::none())
-        .cookie_provider(Arc::clone(jar))
-}
 
 /// Observations for one request chain, including redirects back to the same URL.
 #[derive(Default)]
@@ -68,7 +43,7 @@ pub(crate) struct RequestTrace {
     pub(crate) last_origin_user_agent: bool,
 }
 
-/// 一个待发送的下载请求。构造见 [`crate::downloader::build_request`]；`header` /
+/// 一个待发送的下载请求。构造见 [`crate::http_exchange::build_request`]；`header` /
 /// `timeout` 与 `reqwest::RequestBuilder` 同义，作用于每一跳。
 pub(crate) struct HttpRequest<'s> {
     client: Client,
@@ -349,7 +324,7 @@ impl<'s> HttpRequest<'s> {
         }
 
         let referer = header_value(spec, "referer").unwrap_or(&spec.referrer);
-        if crate::downloader::is_valid_referrer(referer) {
+        if crate::request_spec::is_valid_referrer(referer) {
             if credential_scope::referer_applies(referer, url) {
                 req = req.header(REFERER, referer.trim());
             }
@@ -386,7 +361,7 @@ impl<'s> HttpRequest<'s> {
                 spec.body,
                 Some(RequestBodyDecoded::Form(_) | RequestBodyDecoded::Urlencoded(_))
             );
-        req = crate::downloader::apply_extra_headers_where(req, &spec.extra_headers, |name| {
+        req = crate::request_spec::apply_extra_headers_where(req, &spec.extra_headers, |name| {
             is_not_user_agent(name)
                 && !name.eq_ignore_ascii_case("cookie")
                 && !name.eq_ignore_ascii_case("referer")
@@ -395,12 +370,12 @@ impl<'s> HttpRequest<'s> {
                 && (!form_encoded_body || !name.eq_ignore_ascii_case("content-type"))
         });
         for origin in headers.origin_headers() {
-            req = crate::downloader::apply_extra_headers_where(req, origin, is_not_user_agent);
+            req = crate::request_spec::apply_extra_headers_where(req, origin, is_not_user_agent);
         }
         if let Some((headers, issued)) = delivery
             && credential_scope::same_origin(issued, url)
         {
-            req = crate::downloader::apply_extra_headers_where(req, headers, is_not_user_agent);
+            req = crate::request_spec::apply_extra_headers_where(req, headers, is_not_user_agent);
         }
 
         if keeps_body
@@ -473,7 +448,7 @@ impl<'a> HopHeaders<'a> {
             origin: if spec.origin_headers.is_empty() {
                 None
             } else {
-                crate::auth::site_key_for_url(url)
+                crate::credential_scope::site_key_for_url(url)
             },
             defaults: spec
                 .site_request_headers
@@ -664,9 +639,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{MAX_REDIRECTS, Url, configure_download_client};
-    use crate::downloader::{
-        OfflineDeliverySource, RequestBodyDecoded, RequestSpec, build_request,
+    use super::{MAX_REDIRECTS, Url};
+    use crate::http_client::configure_download_client;
+    use crate::http_exchange::build_request;
+    use crate::{
+        model::OfflineDeliverySource,
+        request_spec::{RequestBodyDecoded, RequestSpec},
     };
 
     /// 服务端看到的一次请求（头名小写）。
@@ -968,7 +946,7 @@ mod tests {
     #[test]
     fn plugin_snapshot_matches_http_user_agent_precedence() {
         let client = reqwest::Client::new();
-        let meta = crate::intercept::RunMeta {
+        let meta = crate::intercept_port::RunMeta {
             user_agent: "Client-UA".into(),
             ..Default::default()
         };
@@ -977,7 +955,7 @@ mod tests {
                 r#"[{"domain":"example.test","includeSubdomains":false,"userAgent":"Site-UA"}]"#,
             )
             .unwrap(),
-            origin_headers: vec![crate::downloader::OriginHeaders {
+            origin_headers: vec![crate::site_request_headers::OriginHeaders {
                 origin: "https://example.test".into(),
                 headers: HashMap::from([("uSeR-aGeNt".into(), "Plugin-UA".into())]),
             }],
@@ -1011,17 +989,18 @@ mod tests {
         let snapshot = crate::intercept::patch::request_snapshot(
             "http://example.test/file",
             &spec,
-            &crate::intercept::RunMeta::default(),
+            &crate::intercept_port::RunMeta::default(),
         );
         assert_eq!(
             snapshot.user_agent,
-            crate::downloader::client_user_agent("")
+            crate::http_client::client_user_agent("")
         );
     }
 
     #[tokio::test]
     async fn active_user_agent_overlay_does_not_replace_request_credentials() {
-        use crate::downloader::{ActiveRequestIdentity, DownloadSpec, OriginHeaders};
+        use crate::http_exchange::{ActiveRequestIdentity, DownloadSpec};
+        use crate::site_request_headers::OriginHeaders;
 
         fn route(seen: &Seen, _: u16) -> String {
             if seen.path == "/entry" {
@@ -1244,7 +1223,7 @@ mod tests {
             .unwrap();
         let (_, _, original_headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         let adapted = adapted.expect("held probe used the neutral UA");
-        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        crate::http_exchange::persist_adapted_spec(&db, "t", &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert_eq!(headers, original_headers);
 
@@ -1253,11 +1232,11 @@ mod tests {
                 .await
                 .unwrap();
         let adapted = adapted.expect("ranged probe used the neutral UA");
-        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        crate::http_exchange::persist_adapted_spec(&db, "t", &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert_eq!(headers, original_headers);
 
-        let run = crate::downloader::DownloadSpec::new(spec.clone());
+        let run = crate::http_exchange::DownloadSpec::new(spec.clone());
         let mut trace = super::RequestTrace::default();
         let rejected = build_request(&client, &url, reqwest::Method::GET, &spec)
             .send_tracked(&mut trace)
@@ -1287,7 +1266,7 @@ mod tests {
             .await
             .unwrap();
         let adapted = adapted.expect("captured UA also retried with a neutral UA");
-        crate::downloader::persist_adapted_spec(&db, "t", &adapted).await;
+        crate::http_exchange::persist_adapted_spec(&db, "t", &adapted).await;
         let (_, _, headers) = db.load_task_request_context("t").await.unwrap().unwrap();
         assert!(headers.contains(r#""User-Agent":"FluxDown/"#));
 
@@ -1297,14 +1276,14 @@ mod tests {
             .insert("User-Agent".into(), "Captured-UA".into());
         captured
             .origin_headers
-            .push(crate::downloader::OriginHeaders {
+            .push(crate::site_request_headers::OriginHeaders {
                 origin: format!("http://challenge.ua.test:{port}"),
                 headers: [("User-Agent".into(), "Site-UA".into())].into(),
             });
         db.set_task_request_context("t", "", "", r#"{"User-Agent":"Captured-UA"}"#)
             .await
             .unwrap();
-        let run = crate::downloader::DownloadSpec::new(captured.clone());
+        let run = crate::http_exchange::DownloadSpec::new(captured.clone());
         let mut trace = super::RequestTrace::default();
         let rejected = build_request(&client, &url, reqwest::Method::GET, &captured)
             .send_tracked(&mut trace)
@@ -1323,7 +1302,8 @@ mod tests {
 
     #[tokio::test]
     async fn plain_probe_rejections_fall_back_to_client_ua_with_referrer() {
-        use crate::downloader::{DEFAULT_BROWSER_UA, resolve_file_info_held};
+        use crate::downloader::resolve_file_info_held;
+        use crate::http_client::DEFAULT_BROWSER_UA;
 
         fn route(seen: &Seen, port: u16) -> String {
             if seen.host == "entry.ua.test" {
@@ -1439,9 +1419,10 @@ mod tests {
 
     #[tokio::test]
     async fn probe_utilizing_site_ua_before_redirect_does_not_persist_browser_fallback() {
-        use crate::downloader::{
-            DEFAULT_BROWSER_UA, ProbeKind, adapt_probe_request, persist_adapted_spec,
-        };
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        use crate::http_exchange::adapt_probe_request;
+        use crate::http_exchange::persist_adapted_spec;
+        use crate::job::ProbeKind;
 
         fn route(seen: &Seen, port: u16) -> String {
             if seen.host == "start.ua.test" {
@@ -1509,11 +1490,11 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::Duration;
 
-        use crate::downloader::{
-            ActiveRequestIdentity, DownloadSpec, client_user_agent,
-            test_support::{RefreshScript, params_with_interceptor},
-        };
-        use crate::intercept::{ProtocolKind, Refresher};
+        use crate::downloader::test_support::{RefreshScript, params_with_interceptor};
+        use crate::http_client::client_user_agent;
+        use crate::http_exchange::{ActiveRequestIdentity, DownloadSpec};
+        use crate::intercept::Refresher;
+        use crate::url_kind::ProtocolKind;
 
         let (port, _) =
             serve(|_, _| response("403 Forbidden", "cf-mitigated: challenge\r\n", "")).await;
@@ -1569,7 +1550,7 @@ mod tests {
                 },
             );
             let fresh = fresh.unwrap().unwrap();
-            assert_eq!(worker.route_url(&url).as_deref(), rewritten_url);
+            assert_eq!(worker.request_for(&url).0, rewritten_url.unwrap_or(&url));
             let (published, _) = match rewritten_url {
                 Some(rewritten_url) => {
                     assert!(identity.current_for(&source).is_none());
@@ -1590,9 +1571,9 @@ mod tests {
     async fn plain_data_403_uses_site_ua_at_redirect_target_and_retries_temporarily()
     -> anyhow::Result<()> {
         use crate::downloader::{
-            PreprobedInfo, resolve_file_info_with_ua_fallback, run_download,
-            test_support::params_with_interceptor,
+            resolve_file_info_with_ua_fallback, run_download, test_support::params_with_interceptor,
         };
+        use crate::job::PreprobedInfo;
 
         fn route(seen: &Seen, port: u16) -> String {
             if seen.host == "source.ua.test" {
@@ -1703,7 +1684,8 @@ mod tests {
     #[tokio::test]
     async fn hinted_single_data_retry_uses_site_ua_from_redirect_source_only() -> anyhow::Result<()>
     {
-        use crate::downloader::{DEFAULT_UA, run_download, test_support::params_with_interceptor};
+        use crate::downloader::{run_download, test_support::params_with_interceptor};
+        use crate::http_client::DEFAULT_UA;
 
         fn route(seen: &Seen, port: u16) -> String {
             if seen.host == "entry.hint-ua.test" {
@@ -1792,9 +1774,10 @@ mod tests {
     async fn single_stream_can_escape_site_ua_challenge_after_credential_refresh()
     -> anyhow::Result<()> {
         use crate::downloader::{
-            DEFAULT_UA, run_download,
+            run_download,
             test_support::{RefreshScript, params_with_interceptor},
         };
+        use crate::http_client::DEFAULT_UA;
 
         fn route(seen: &Seen, _: u16) -> String {
             if seen.header("cookie") != Some("sid=fresh") {
@@ -1877,7 +1860,7 @@ mod tests {
             if (seen.path == "/probe-fallback.bin"
                 && matches!(
                     ua,
-                    Some("Fallback-UA" | crate::downloader::DEFAULT_BROWSER_UA)
+                    Some("Fallback-UA" | crate::http_client::DEFAULT_BROWSER_UA)
                 ))
                 || (seen.path == "/data-fallback.bin" && ua == Some("Fallback-UA"))
             {
@@ -1979,7 +1962,7 @@ mod tests {
             log.lock().map_err(|error| error.to_string())?.clear();
             let report = engine
                 .manager
-                .measure_routes_future(crate::net_probe::MeasureRequest {
+                .measure_routes_future(crate::download_manager::net_probe::MeasureRequest {
                     task_id: Some(id.to_owned()),
                     connections: Some(1),
                     max_bytes: 4,
@@ -2005,10 +1988,10 @@ mod tests {
                 loop {
                     let event = done.recv().await.expect("worker reports completion");
                     assert_eq!(event.task_id, id);
-                    if matches!(event.phase, TaskDonePhase::Finished) {
+                    if matches!(event.phase, TaskDonePhase::Finished(_)) {
                         return event;
                     }
-                    engine.manager.on_task_done(&event).await;
+                    engine.manager.on_task_done(event).await;
                 }
             })
             .await
@@ -2017,7 +2000,7 @@ mod tests {
 
         set(&mut engine, "After-UA");
         engine.manager.resume_task(&id).await;
-        let event = wait_for_worker_exit(&mut engine, &mut done, &id).await;
+        let mut event = Some(wait_for_worker_exit(&mut engine, &mut done, &id).await);
         // A worker's generation is still active until the actor processes its completion.
         set(&mut engine, "New-Default-UA");
         let download_hops = hops(&log);
@@ -2048,8 +2031,10 @@ mod tests {
                 ("127.0.0.1", Some("Global-UA")),
             ];
             assert_eq!(uas, route.repeat(2));
-            if rewritten_url.is_some() {
-                engine.manager.on_task_done(&event).await;
+            if rewritten_url.is_some()
+                && let Some(event) = event.take()
+            {
+                engine.manager.on_task_done(event).await;
             }
         }
         let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
@@ -2086,16 +2071,6 @@ mod tests {
                 .await
                 .unwrap();
             let event = wait_for_worker_exit(&mut engine, &mut done, &id).await;
-            assert_eq!(
-                engine
-                    .db
-                    .load_task_by_id(&id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .status,
-                3
-            );
             engine
                 .manager
                 .set_user_agent("Changed-Global-UA".into())
@@ -2120,7 +2095,17 @@ mod tests {
                 .unwrap();
             assert!(!headers.to_ascii_lowercase().contains("user-agent"));
 
-            engine.manager.on_task_done(&event).await;
+            engine.manager.on_task_done(event).await;
+            assert_eq!(
+                engine
+                    .db
+                    .load_task_by_id(&id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                3
+            );
             let measured = measure_ua(&engine, &id, &log).await.unwrap();
             assert_eq!(measured.len(), 2);
             assert!(

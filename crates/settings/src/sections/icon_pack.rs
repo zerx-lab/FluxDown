@@ -9,13 +9,13 @@ use fluxdown_ui_icon_pack::{
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    AnyElement, App, IntoElement as _, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{Icon, h_flex, v_flex};
+use gpui_component::{Icon, h_flex};
 
 use super::SectionContext;
-use crate::ui::{Control, SettingsRow};
+use crate::ui::{Control, SettingsRow, choice_card, choice_mark};
 
 const CARD_WIDTH: f32 = 120.;
 const PREVIEW_ICON: f32 = 20.;
@@ -23,9 +23,17 @@ const PREVIEW_ICON: f32 = 20.;
 const PREVIEW_FILES: [&str; 4] = ["video.mp4", "archive.zip", "report.pdf", "setup.exe"];
 
 pub(crate) fn item(ctx: &SectionContext) -> SettingsRow {
-    ctx.item("fileIconPack", Some("fileIconPackDesc"), field(ctx))
+    ctx.setting("FileIconPack", field(ctx))
         .vertical()
         .keywords([ctx.t("searchKeywordsFileIconPack")])
+}
+
+/// 当前生效的图标包名称。
+pub(super) fn current_label(ctx: &SectionContext, cx: &App) -> SharedString {
+    let packs = active_icon_packs(cx);
+    let id = packs.selection().trim_start_matches("builtin:");
+    let known = BUILTIN_PACK_IDS.contains(&id);
+    ctx.t(label_key(if known { id } else { SYSTEM_PACK_ID }))
 }
 
 fn label_key(id: &str) -> &'static str {
@@ -66,16 +74,19 @@ fn field(ctx: &SectionContext) -> Control {
                 let store = store.clone();
                 let value = selection.clone();
                 row = row.child(card(
-                    selection,
-                    label.clone(),
-                    preview,
-                    selected,
+                    CardView {
+                        id: SharedString::from(format!("icon-pack-card-{selection}")),
+                        label: label.clone(),
+                        preview,
+                        selected,
+                    },
                     disabled,
                     move |cx| {
                         store.update(cx, |store, cx| {
                             store.set_pref_str(FILE_ICON_PACK_KEY, value.to_string(), cx);
                         });
                     },
+                    window,
                     cx,
                 ));
             }
@@ -113,39 +124,38 @@ fn preview_icons(
         .collect()
 }
 
-fn card(
-    selection: &SharedString,
+struct CardView {
+    id: SharedString,
     label: SharedString,
     preview: Vec<AnyElement>,
     selected: bool,
+}
+
+fn card(
+    view: CardView,
     disabled: bool,
     on_select: impl Fn(&mut App) + 'static,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
+    let CardView {
+        id,
+        label,
+        preview,
+        selected,
+    } = view;
+    let width = active_theme(cx).text_extent(CARD_WIDTH);
+    let mark = choice_mark(&id, selected, window, cx);
+    let frame = choice_card(id, selected, disabled, width, window, cx);
     let theme = active_theme(cx);
     let tokens = theme.tokens();
-    let extended = theme.extended();
     let colors = tokens.colors;
-    let row_hover = extended.colors.row_hover;
-    v_flex()
-        .id(SharedString::from(format!("icon-pack-card-{selection}")))
-        .w(theme.text_extent(CARD_WIDTH))
-        .p(tokens.spacing.sm)
+    frame
+        .flex()
+        .flex_col()
         .gap(tokens.spacing.xs)
-        .rounded(tokens.radius.lg)
-        .border_1()
-        .border_color(if selected {
-            colors.primary
-        } else {
-            colors.border
-        })
-        .bg(theme.nested_pane(fluxdown_ui_theme::Pane::Surface))
         .when(!disabled, |this| {
-            this.cursor_pointer()
-                .when(!selected, |this| {
-                    this.hover(move |style| style.bg(row_hover))
-                })
-                .on_click(move |_, _, cx| on_select(cx))
+            this.on_click(move |_, _, cx| on_select(cx))
         })
         .child(
             h_flex()
@@ -167,13 +177,7 @@ fn card(
                 .line_height(tokens.typography.xs.line_height)
                 .text_color(colors.foreground)
                 .child(div().min_w_0().truncate().child(label))
-                .when(selected, |this| {
-                    this.child(
-                        Icon::new(FluxIcon::Check)
-                            .size(extended.icon.sm)
-                            .text_color(colors.primary),
-                    )
-                }),
+                .child(mark),
         )
         .into_any_element()
 }

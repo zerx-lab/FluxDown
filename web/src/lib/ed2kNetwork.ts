@@ -12,7 +12,7 @@ import type {
   Ed2kKadNodeState,
   Ed2kNetworkDto,
   Ed2kUpnpStatus,
-} from './rpc'
+} from './rpc/protocol'
 
 type Translate = (key: string, params?: Record<string, string | number>) => string
 

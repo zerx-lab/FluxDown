@@ -585,7 +585,7 @@ pub struct HostContext {
     /// manifest `permissions` 是否含 `"ffmpeg"`——决定是否注入 `flux.ffmpeg` 门面。
     pub ffmpeg_permitted: bool,
     /// Host-supplied working directory or isolated remux workspace. `None` disallows tool execution.
-    pub ffmpeg_root: Option<crate::intercept::FileScope>,
+    pub ffmpeg_root: Option<crate::intercept_port::FileScope>,
     /// manifest `permissions` 是否含 `"ytdlp"`——决定是否注入 `flux.ytdlp` 门面。
     /// yt-dlp 的文件牢笼由 bridge 自持（每插件 scratch 目录），故此处只需授权门，
     /// 无需牢笼根：resolve 与全部 hook 上下文下授权即可用（区别于 ffmpeg）。
@@ -925,7 +925,7 @@ pub trait PluginBridge: Send + Sync {
         &self,
         _plugin_id: &str,
         _auth_ref: &str,
-    ) -> Result<Option<crate::auth::AuthProfile>, PluginError> {
+    ) -> Result<Option<crate::model::AuthProfile>, PluginError> {
         Ok(None)
     }
 
@@ -933,7 +933,7 @@ pub trait PluginBridge: Send + Sync {
     async fn auth_save(
         &self,
         _plugin_id: &str,
-        _profile: crate::auth::AuthProfile,
+        _profile: crate::model::AuthProfile,
     ) -> Result<String, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持认证存储".to_string()))
     }
@@ -1020,7 +1020,7 @@ pub trait PluginBridge: Send + Sync {
     async fn run_ffmpeg(
         &self,
         _plugin_id: &str,
-        _jail_root: crate::intercept::FileScope,
+        _jail_root: crate::intercept_port::FileScope,
         _spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持 ffmpeg".to_string()))
@@ -1032,7 +1032,7 @@ pub trait PluginBridge: Send + Sync {
     async fn run_ffprobe(
         &self,
         _plugin_id: &str,
-        _jail_root: crate::intercept::FileScope,
+        _jail_root: crate::intercept_port::FileScope,
         _spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持 ffprobe".to_string()))

@@ -1,6 +1,6 @@
 // 「多插件择一」对话框的纯逻辑：默认候选 / 回答构造 / 兜底文案。
 
-import type { PluginCandidateDto, SelectionOutcome, SelectionRequestDto } from '../../../lib/rpc'
+import type { PluginCandidateDto, SelectionOutcome, SelectionRequestDto } from '../../../lib/rpc/protocol'
 
 /** 服务端 `defaultChoice` 指向的候选 identity；不在候选里（或不是 plugin 种类）时回退到第一个候选。 */
 export function defaultPluginIdentity(request: Pick<SelectionRequestDto, 'defaultChoice'>, candidates: readonly PluginCandidateDto[]): string {

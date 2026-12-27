@@ -10,11 +10,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bt_downloader::{FlatCompletionPaths, move_path, move_path_with_file_replace};
+use tokio_util::sync::CancellationToken;
+
+use crate::bt_downloader::{
+    FlatCompletionPaths, discard_partial_copy, move_path_with_file_replace,
+};
 use crate::logger::log_warn;
 
 /// 搬移日志在 config 表里的键前缀，后接任务 ID。
-pub const JOURNAL_PREFIX: &str = "bt_move_";
+pub const JOURNAL_PREFIX: &str = crate::db::BT_MOVE_JOURNAL_PREFIX;
 
 /// 任务的搬移日志键。
 #[must_use]
@@ -85,19 +89,26 @@ struct EntryFailure {
     ours_at_dst: bool,
 }
 
-fn move_entry(src: &Path, dst: &Path, resume: bool) -> Result<(), EntryFailure> {
+fn move_entry(
+    src: &Path,
+    dst: &Path,
+    resume: bool,
+    cancel: &CancellationToken,
+) -> Result<(), EntryFailure> {
     if resume {
         // 目标处的同名文件是上次中断留下的半成品，源仍是完整的那份。
-        return move_path_with_file_replace(src, dst, true).map_err(|error| EntryFailure {
+        return move_path_with_file_replace(src, dst, true, cancel).map_err(|error| EntryFailure {
             error,
             ours_at_dst: true,
         });
     }
     if !src.is_dir() {
         // 以 create_new 原子占名：被别的写者抢先时失败，不覆盖对方；失败时不留半成品。
-        return move_path(src, dst).map_err(|error| EntryFailure {
-            error,
-            ours_at_dst: false,
+        return move_path_with_file_replace(src, dst, false, cancel).map_err(|error| {
+            EntryFailure {
+                error,
+                ours_at_dst: false,
+            }
         });
     }
     // 目录先由我们自己建出来：已存在即冲突；建成之后里面的东西就都是本任务的。
@@ -105,7 +116,7 @@ fn move_entry(src: &Path, dst: &Path, resume: bool) -> Result<(), EntryFailure> 
         error,
         ours_at_dst: false,
     })?;
-    move_path(src, dst).map_err(|error| EntryFailure {
+    move_path_with_file_replace(src, dst, false, cancel).map_err(|error| EntryFailure {
         error,
         ours_at_dst: true,
     })
@@ -126,7 +137,15 @@ pub fn move_entries(
     names: &[String],
     resume: bool,
 ) -> Result<usize, MoveError> {
-    move_entries_with_flat_journal(from, to, names, resume, None, None)
+    move_entries_with_flat_journal(
+        from,
+        to,
+        names,
+        resume,
+        None,
+        None,
+        &CancellationToken::new(),
+    )
 }
 
 pub(crate) struct FlatMove<'a> {
@@ -137,6 +156,7 @@ pub(crate) struct FlatMove<'a> {
     pub force_copy: bool,
 }
 
+/// `cancel` 触发后就地停下并返回 [`MoveError::Split`]：不回滚，由保留的日志在下次启动续搬。
 pub(crate) fn move_entries_with_flat_journal(
     from: &Path,
     to: &Path,
@@ -144,6 +164,7 @@ pub(crate) fn move_entries_with_flat_journal(
     resume: bool,
     legacy_stage: Option<&Path>,
     mut flat: Option<FlatMove<'_>>,
+    cancel: &CancellationToken,
 ) -> Result<usize, MoveError> {
     if let Some(flat) = &mut flat {
         flat.paths
@@ -151,10 +172,52 @@ pub(crate) fn move_entries_with_flat_journal(
             .map_err(|error| MoveError::Split(format!("recover flat file relocation: {error}")))?;
         flat.paths
             .prepare_move_batch(from, to, names, flat.stage, resume, flat.save)
-            .map_err(|error| MoveError::Split(format!("prepare flat move: {error}")))?;
+            .map_err(|error| {
+                let reason = format!("prepare flat move: {error}");
+                // 首次搬移到这里还没动过文件：按已回滚处理，不把任务锁在日志上。
+                if resume || cancel.is_cancelled() {
+                    MoveError::Split(reason)
+                } else {
+                    MoveError::RolledBack(reason)
+                }
+            })?;
+    }
+    if resume {
+        // 扁平文件由各自的归属记录核对。
+        let missing: Vec<&str> = names
+            .iter()
+            .filter(|name| {
+                let src = from.join(name);
+                flat.as_ref().is_none_or(|flat| src == flat.stage)
+                    && std::fs::symlink_metadata(&src).is_err()
+                    && std::fs::symlink_metadata(to.join(name)).is_err()
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            let reason = format!(
+                "{} found in neither '{}' nor '{}'",
+                missing.join(", "),
+                from.display(),
+                to.display()
+            );
+            // 开搬前条目都在。没挂上的盘只剩空挂载点：当成搬完会删掉日志，盘回来后没人认领
+            // 数据；还会把其余文件搬进挂载点。两边都有内容则是用户删了文件，搬完其余的。
+            if !has_entries(from) || !has_entries(to) {
+                return Err(MoveError::Split(format!(
+                    "{reason}; check that both drives are connected"
+                )));
+            }
+            log_warn!("[BT] resumed move skips deleted files: {}", reason);
+        }
     }
     let mut moved: Vec<&String> = Vec::new();
     for name in names {
+        if cancel.is_cancelled() {
+            return Err(MoveError::Split(
+                "the move was stopped before it finished".to_owned(),
+            ));
+        }
         let src = from.join(name);
         if let Some(flat) = &mut flat
             && src != flat.stage
@@ -185,23 +248,24 @@ pub(crate) fn move_entries_with_flat_journal(
                         src.display(),
                         to.join(name).display()
                     );
-                    if resume || flat.paths.relocation_pending() {
+                    if resume || cancel.is_cancelled() || flat.paths.relocation_pending() {
                         return Err(MoveError::Split(reason));
                     }
-                    return Err(roll_back(from, to, &moved, reason, Some(flat)));
+                    return Err(roll_back(from, to, &moved, reason, Some(flat), cancel));
                 }
             }
             continue;
         }
+        let dst = to.join(name);
         if std::fs::symlink_metadata(&src).is_err() {
+            discard_partial_copy(&src);
             continue;
         }
-        let dst = to.join(name);
         // Without the immutable policy, a legacy journal might have lost
         // its ownership records on completion. Only private staging may
         // use overwrite recovery in that case.
         let resume_entry = resume && legacy_stage.is_none_or(|stage| src == stage);
-        match move_entry(&src, &dst, resume_entry) {
+        match move_entry(&src, &dst, resume_entry, cancel) {
             Ok(()) => moved.push(name),
             Err(failure) => {
                 let reason = format!(
@@ -210,17 +274,21 @@ pub(crate) fn move_entries_with_flat_journal(
                     dst.display(),
                     failure.error
                 );
-                if resume {
+                if resume || cancel.is_cancelled() {
                     return Err(MoveError::Split(reason));
                 }
                 if failure.ours_at_dst {
                     moved.push(name);
                 }
-                return Err(roll_back(from, to, &moved, reason, flat.as_mut()));
+                return Err(roll_back(from, to, &moved, reason, flat.as_mut(), cancel));
             }
         }
     }
     Ok(moved.len())
+}
+
+fn has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// 把已挪到 `to` 的条目挪回 `from`（后挪的先回）。全部回去返回 `RolledBack`，否则 `Split`。
@@ -230,6 +298,7 @@ fn roll_back(
     moved: &[&String],
     reason: String,
     mut flat: Option<&mut FlatMove<'_>>,
+    cancel: &CancellationToken,
 ) -> MoveError {
     let mut stuck = Vec::new();
     for name in moved.iter().rev() {
@@ -254,12 +323,19 @@ fn roll_back(
             }
             continue;
         }
-        if std::fs::symlink_metadata(&at_new).is_err() {
+        // 确实挪过去的条目现在读不到（目标盘断开）：数据还在那边，不能当作已回滚。
+        if let Err(error) = std::fs::symlink_metadata(&at_new) {
+            log_warn!(
+                "[BT] move rollback cannot read '{}': {}",
+                at_new.display(),
+                error
+            );
+            stuck.push((*name).clone());
             continue;
         }
         // 目录可能只挪过去一部分：并回原目录，已回到原处的同名文件以挪过去的那份为准
         // （两份内容相同，或原处那份是复制后没删掉的残留）。
-        if let Err(error) = move_path_with_file_replace(&at_new, &from.join(name), true) {
+        if let Err(error) = move_path_with_file_replace(&at_new, &from.join(name), true, cancel) {
             log_warn!(
                 "[BT] move rollback failed for '{}': {}",
                 at_new.display(),
@@ -342,6 +418,39 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    /// 目标盘中途断开：已挪过去的条目读不到，不能报告「已回滚」，否则日志被删、数据失联。
+    #[test]
+    fn a_rollback_from_a_lost_volume_keeps_the_move_unfinished() {
+        let d = dirs("lost");
+        let name = "a.bin".to_owned();
+        let error = roll_back(
+            &d.from,
+            &d.to,
+            &[&name],
+            "volume lost".into(),
+            None,
+            &CancellationToken::new(),
+        );
+        assert!(matches!(error, MoveError::Split(_)), "{error:?}");
+    }
+
+    /// 停机打断搬移：不回滚也不删任何文件，下次按日志续完。
+    #[test]
+    fn a_stopped_move_stays_put_until_it_is_resumed() {
+        let d = dirs("stopped");
+        put(&d.from, "a.bin", b"1");
+        let list = names(&["a.bin"]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            move_entries_with_flat_journal(&d.from, &d.to, &list, false, None, None, &cancel),
+            Err(MoveError::Split(_))
+        ));
+        assert!(d.from.join("a.bin").exists());
+        assert_eq!(move_entries(&d.from, &d.to, &list, true), Ok(1));
+        assert!(d.to.join("a.bin").exists());
     }
 
     #[test]
@@ -460,6 +569,7 @@ mod tests {
                 &[&"a.bin".to_owned()],
                 "boom".to_owned(),
                 None,
+                &CancellationToken::new(),
             );
             match error {
                 MoveError::Split(message) => {
@@ -507,5 +617,24 @@ mod tests {
         );
         // 再跑一遍（日志没来得及删就又重启）什么都不动。
         assert_eq!(move_entries(&d.from, &d.to, &list, true), Ok(0));
+    }
+
+    /// 重启时旧盘没挂上，只剩空挂载点：不能当作搬完。
+    #[test]
+    fn resuming_with_the_data_missing_from_both_folders_keeps_the_move_unfinished() {
+        let d = dirs("unmounted");
+        let result = move_entries(&d.from, &d.to, &names(&["movie.mkv"]), true);
+        assert!(matches!(result, Err(MoveError::Split(_))), "{result:?}");
+    }
+
+    /// 两块盘都在、只是用户删了其中一个文件：其余照常搬完，任务不能锁死。
+    #[test]
+    fn a_file_deleted_during_an_interrupted_move_does_not_block_the_rest() {
+        let d = dirs("deleted");
+        put(&d.to, "done.bin", b"done");
+        put(&d.from, "late.bin", b"late");
+        let list = names(&["done.bin", "deleted.bin", "late.bin"]);
+        assert_eq!(move_entries(&d.from, &d.to, &list, true), Ok(1));
+        assert_eq!(tree(&d.to), ["done.bin=done", "late.bin=late"]);
     }
 }

@@ -1,7 +1,8 @@
 //! A rule is captured once at admission. Only the actor may turn a pending
 //! snapshot into a durable choice; the worker cannot start a live torrent first.
 use crate::bt_file_rule::{KEY, Policy};
-use crate::db::{Db, DbError};
+use crate::db::Db;
+use crate::error::DbError;
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -101,17 +102,15 @@ pub(super) use runtime::{Admission, Decision, admission, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
-    use super::super::{
-        DownloadManager, PendingPause, PendingStop, TaskDone, TaskDonePhase, publish_task_failure,
-    };
+    use super::super::{DownloadManager, TaskDone, TaskDonePhase};
     use super::{
         Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, Source, current_policy,
         select_policy, snapshot_version,
     };
     use crate::bt_downloader::rule_discovery::{self, Discovery, Resolved};
+    use crate::bt_downloader::rule_metadata::{Metadata, inspect, validate_magnet};
     use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
-    use crate::bt_rule_metadata::{Metadata, inspect, validate_magnet};
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
     use crate::selection::{BtFileChoice, SelectionOutcome};
     use std::sync::Mutex;
     use tokio::sync::{mpsc, oneshot};
@@ -139,7 +138,7 @@ mod runtime {
         pub(in crate::download_manager) all: bool,
         pending: Option<(String, Snapshot)>,
         verified_magnet: Option<Vec<u8>>,
-        cached_metadata: Option<crate::bt_rule_metadata::Metadata>,
+        cached_metadata: Option<crate::bt_downloader::rule_metadata::Metadata>,
     }
 
     impl Admission {
@@ -274,24 +273,6 @@ mod runtime {
             }
         }
 
-        pub(in crate::download_manager) async fn bt_admission(
-            &self,
-            id: &str,
-        ) -> Option<Admission> {
-            match admission(&self.db, id).await {
-                Ok(a) => Some(a),
-                Err(error) => {
-                    let message = match &error {
-                        DbError::InvalidConfig(reason) => reason.clone(),
-                        _ => format!("read BT selection: {error:#}"),
-                    };
-                    super::super::persist_task_failure(id, message, &self.db, &self.progress_tx)
-                        .await;
-                    None
-                }
-            }
-        }
-
         /// Return the decision revision and stable rejection code for a folder import.
         pub async fn bt_rule_rejection(
             &self,
@@ -330,10 +311,10 @@ mod runtime {
                     .get_config(&crate::task_edit::storage::MovePlan::journal_key(id))
                     .await?
                     .is_some()
-                || self.pending_pauses.contains_key(id)
+                || self.runs.stopping(id).is_some()
                 || self
-                    .active_tasks
-                    .get(id)
+                    .runs
+                    .active(id)
                     .is_some_and(|entry| !entry.is_bt || entry.token.is_cancelled())
             {
                 return Ok(false);
@@ -370,22 +351,9 @@ mod runtime {
         }
 
         async fn park_bt_decision(&mut self, id: &str) {
-            let Some((key, entry)) = self.active_tasks.remove_entry(id) else {
+            if self.runs.stop(id, false, false).is_none() {
                 return;
-            };
-            self.pending_pauses.insert(
-                key,
-                PendingPause {
-                    stop: PendingStop::Paused,
-                    generation: entry.generation,
-                    handle: entry.handle,
-                    hls_discard: entry.hls_discard,
-                    notify: false,
-                    resume_requested: false,
-                    queue_id: entry.queue_id,
-                    is_bt: entry.is_bt,
-                },
-            );
+            }
             if self.priority_task_id.as_deref() == Some(id) {
                 self.clear_priority().await;
             }
@@ -407,8 +375,8 @@ mod runtime {
                 return;
             };
             let live = self
-                .active_tasks
-                .get(id)
+                .runs
+                .active(id)
                 .is_some_and(|entry| entry.generation == generation && !entry.token.is_cancelled());
             let result = if live {
                 let stored = self
@@ -480,8 +448,8 @@ mod runtime {
             };
             let encoded = serde_json::to_string(&state).map_err(invalid)?;
             let changed = if let Some(code) = state.result.rejection() {
-                sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=4,error_message=$2 WHERE id=$3 AND bt_rule_state=$4 AND bt_selected_files='' AND status IN (0,1,5)")
-                    .bind(encoded).bind(code).bind(id).bind(before).execute(&mut *tx).await?
+                self.settle_bt_rejection(&mut tx, id, before, &encoded, code)
+                    .await?
             } else {
                 let indices = choice
                     .indices
@@ -497,8 +465,8 @@ mod runtime {
                 return Err(invalid("BT task changed before selection commit"));
             }
             tx.commit().await?;
-            if let Some(reason) = state.result.rejection() {
-                publish_task_failure(id, reason.to_owned(), &self.progress_tx).await;
+            if state.result.rejection().is_some() {
+                self.emit_progress_from_db(id, 4, 0, "", 0).await;
                 return Ok(false);
             }
             if choice.save_dir.is_some() {
@@ -552,7 +520,7 @@ mod runtime {
         before: &mut String,
         snapshot: &mut Snapshot,
     ) -> Result<Resolved, DownloadError> {
-        p.db.update_task_status(&p.task_id, 5, "").await?;
+        crate::downloader::enter_run_phase(&p.db, &p.task_id, 5).await?;
         let (metadata, discovery) = match &mut p.torrent_source {
             TorrentSource::TorrentFileBytes(bytes) => {
                 // BEP 9 may supply only info, already validated against the magnet.
@@ -599,7 +567,7 @@ mod runtime {
         done: &mpsc::Sender<TaskDone>,
         generation: u64,
         ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<crate::downloader::outcome::Completion, DownloadError> {
         let Some((mut before, mut snapshot)) = admission.pending else {
             return bt_downloader::run_with_discovery(p, Default::default(), Some(ready)).await;
         };

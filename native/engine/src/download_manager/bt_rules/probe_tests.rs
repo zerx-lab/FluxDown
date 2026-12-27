@@ -1,8 +1,8 @@
 use super::runtime::{persist_probe, transition_probe};
 use super::{Db, DbError, Outcome, Policy, Snapshot, admission, new_state};
 use crate::bt_downloader::TorrentSource;
-use crate::bt_rule_metadata::{inspect, restore_magnet};
-use crate::downloader::DownloadError;
+use crate::bt_downloader::rule_metadata::{inspect, restore_magnet};
+use crate::error::DownloadError;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]

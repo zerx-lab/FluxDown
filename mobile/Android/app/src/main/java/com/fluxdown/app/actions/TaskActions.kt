@@ -228,6 +228,7 @@ class TaskActions(
         "browserRequestRequired" -> s(R.string.taskErrorPostOnlyResume)
         "taskRestartTimeout" -> s(R.string.errReasonTaskRestartTimeout)
         "saveDirUnavailable" -> s(R.string.errReasonSaveDirUnavailable)
+        "taskStateConflict" -> s(R.string.errReasonTaskStateConflict)
         else -> when (e.code) {
             HostErrorCode.Conflict -> s(R.string.localServiceConflict)
             HostErrorCode.InvalidArgument -> s(R.string.localServiceInvalidArgument)
@@ -259,7 +260,19 @@ class TaskActions(
 
     fun moveToQueueNow(ids: List<String>, queueId: String, queueName: String) = run({
         overlays.toast(s(R.string.mobileMovedToQueueNamed, "name" to queueName), FluxToastKind.Success)
-    }) { ids.forEach { moveToQueue(it, queueId) } }
+    }) {
+        // 某个任务正在改目录等冲突不影响其余任务；全部处理完再报首个冲突。
+        var conflict: HostException? = null
+        ids.forEach {
+            try {
+                moveToQueue(it, queueId)
+            } catch (e: HostException) {
+                if (e.code != HostErrorCode.Conflict) throw e
+                if (conflict == null) conflict = e
+            }
+        }
+        conflict?.let { throw it }
+    }
 
     /** 删除确认（保留文件 / 连同文件），PC 同两档。 */
     fun confirmDelete(tasks: List<Task>, onDone: () -> Unit = {}) {

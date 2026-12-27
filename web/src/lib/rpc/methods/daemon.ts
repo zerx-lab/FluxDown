@@ -1,7 +1,7 @@
 // daemon.* 方法：每个包装器接收与 wire 完全一致的 params 对象，返回 wire 结果。
 // 连到 agent 的 /rpc 时，agent 会把 `daemon.*` 原样转发给 daemon。
 
-import { call } from '../client';
+import type { RpcCall } from '../call';
 import { normalizeTask } from '../normalize';
 import { METHOD } from '../protocol';
 import type {
@@ -162,7 +162,7 @@ const SLOW_DISK_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 
 // `daemon.task.list` 在任务数超过 5000 时服务端报错（需分页），Web 不再封装：任务表一律来自
 // store 的快照 + `system.taskPage` 载入。
-const task = {
+const task = (call: RpcCall) => ({
   get: async (params: TaskIdParams) =>
     normalizeTask(await call<TaskDtoWire>(METHOD.DAEMON_TASK_GET, params)),
   editInfo: (params: TaskIdParams) => call<TaskEditSnapshot>(METHOD.DAEMON_TASK_EDIT_INFO, params),
@@ -188,9 +188,15 @@ const task = {
     call<DaemonCreateTasksResult>(METHOD.DAEMON_TASK_CREATE_MANY, params),
   pause: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_PAUSE, params),
   resume: (params: TaskIdParams) => call<OkResult>(METHOD.DAEMON_TASK_RESUME, params),
-  /** `true` authorizes recreation; legacy hosts return `{ ok: true }` after restarting in place. */
-  restartFile: (params: TaskIdParams & { recreateIfPresent: true }) =>
-    call<boolean | OkResult>(METHOD.DAEMON_TASK_RESTART_FILE, params, { timeoutMs: SLOW_DISK_TIMEOUT_MS }),
+  /**
+   * The host restarts in place (`false`), or deletes the task and creates `recreate` in one
+   * operation (`{ taskId }`). Older hosts ignore `recreate`: `true` means they only deleted the
+   * original and the caller must create it; `{ ok: true }` means they restarted in place.
+   */
+  restartFile: (params: TaskIdParams & { recreateIfPresent: true; recreate: DaemonCreateTaskParams }) =>
+    call<boolean | OkResult | CreatedTask>(METHOD.DAEMON_TASK_RESTART_FILE, params, {
+      timeoutMs: SLOW_DISK_TIMEOUT_MS,
+    }),
   rename: (params: TaskRenameParams) => call<OkResult>(METHOD.DAEMON_TASK_RENAME, params),
   changeUrl: (params: TaskChangeUrlParams) =>
     call<OkResult>(METHOD.DAEMON_TASK_CHANGE_URL, params),
@@ -251,9 +257,9 @@ const task = {
     const params: TaskDeleteManyParams = { taskIds, deleteFiles };
     return call<OkResult>(METHOD.DAEMON_TASK_DELETE_MANY, params);
   },
-};
+});
 
-const queue = {
+const queue = (call: RpcCall) => ({
   list: () => call<QueueDto[]>(METHOD.DAEMON_QUEUE_LIST),
   create: (params: QueueInput) => call<OkResult>(METHOD.DAEMON_QUEUE_CREATE, params),
   update: (params: QueueUpdateParams) => call<OkResult>(METHOD.DAEMON_QUEUE_UPDATE, params),
@@ -265,9 +271,9 @@ const queue = {
   moveTask: (params: QueueMoveTaskParams) => call<OkResult>(METHOD.DAEMON_QUEUE_MOVE_TASK, params),
   /** 设为优先任务（Boost；wire 参数是 `{ id: 任务 ID }`，同 id 再次调用即取消）。 */
   boost: (params: { id: string }) => call<OkResult>(METHOD.DAEMON_QUEUE_BOOST, params),
-};
+});
 
-const group = {
+const group = (call: RpcCall) => ({
   list: () => call<GroupDto[]>(METHOD.DAEMON_GROUP_LIST),
   resolvePreview: (params: ResolvePreviewRequest) =>
     call<ResolvePreviewResponse>(METHOD.DAEMON_GROUP_RESOLVE_PREVIEW, params),
@@ -276,9 +282,9 @@ const group = {
   pause: (params: GroupIdParams) => call<OkResult>(METHOD.DAEMON_GROUP_PAUSE, params),
   resume: (params: GroupIdParams) => call<OkResult>(METHOD.DAEMON_GROUP_RESUME, params),
   delete: (params: GroupDeleteParams) => call<OkResult>(METHOD.DAEMON_GROUP_DELETE, params),
-};
+});
 
-const config = {
+const config = (call: RpcCall) => ({
   get: () => call<DaemonConfigSnapshot>(METHOD.DAEMON_CONFIG_GET),
   /** 乐观并发：`expectedRevision` 落后时 conflict，`error.data.revision` 为当前版本。 */
   patch: (params: DaemonConfigPatch) =>
@@ -292,9 +298,9 @@ const config = {
   connPolicy: () => call<ConnPolicySummaryDto>(METHOD.DAEMON_CONFIG_CONN_POLICY),
   clearConnPolicy: () => call<ConnPolicySummaryDto>(METHOD.DAEMON_CONFIG_CLEAR_CONN_POLICY),
   systemProxy: () => call<SystemProxyDto>(METHOD.DAEMON_CONFIG_SYSTEM_PROXY),
-};
+});
 
-const siteAuth = {
+const siteAuth = (call: RpcCall) => ({
   list: () => call<SiteAuthEntryDto[]>(METHOD.DAEMON_SITE_AUTH_LIST),
   /** 返回删除后的脱敏列表。 */
   delete: (params: SiteAuthDeleteParams) =>
@@ -310,24 +316,24 @@ const siteAuth = {
   /** 含明文密码，仅供表单回填；无匹配返回 null。 */
   match: (params: SiteAuthMatchParams) =>
     call<SiteAuthCredentialDto | null>(METHOD.DAEMON_SITE_AUTH_MATCH, params),
-};
+});
 
-const link = {
+const link = (call: RpcCall) => ({
   /** 剪贴板识别用的只读 HEAD 探测（慢方法，上限 1.5s）。 */
   probe: (params: LinkProbeParams) => call<LinkProbeResult>(METHOD.DAEMON_LINK_PROBE, params),
-};
+});
 
-const runtime = {
+const runtime = (call: RpcCall) => ({
   stats: () => call<DaemonRuntimeStatsDto>(METHOD.DAEMON_RUNTIME_STATS),
-};
+});
 
-const fs = {
+const fs = (call: RpcCall) => ({
   /** 列举服务端目录（仅子目录）；`params` 省略 = 默认保存目录。 */
   list: (params?: FsListParams) => call<FsListResponse>(METHOD.DAEMON_FS_LIST, params),
   defaultFileExists: (params: FsDefaultFileExistsParams) => call<boolean>(METHOD.DAEMON_FS_DEFAULT_FILE_EXISTS, params),
-};
+});
 
-const rss = {
+const rss = (call: RpcCall) => ({
   listSources: () => call<RssSourceDto[]>(METHOD.DAEMON_RSS_LIST_SOURCES),
   getItems: (params: RssSourceIdParams) =>
     call<RssItemDto[]>(METHOD.DAEMON_RSS_GET_ITEMS, params),
@@ -344,9 +350,9 @@ const rss = {
     call<OkResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params),
   validate: (params: RssValidateRequest) =>
     call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params),
-};
+});
 
-const plugin = {
+const plugin = (call: RpcCall) => ({
   list: () => call<PluginDto[]>(METHOD.DAEMON_PLUGIN_LIST),
   sniffRules: () => call<PluginSniffRulesDto>(METHOD.DAEMON_PLUGIN_SNIFF_RULES),
   auth: (params: PluginAuthRequest) =>
@@ -406,9 +412,9 @@ const plugin = {
     call<OkResult>(METHOD.DAEMON_PLUGIN_COMMAND, params, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
   invoke: (params: PluginInvokeParams) =>
     call<unknown>(METHOD.DAEMON_PLUGIN_INVOKE, params, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
-};
+});
 
-const component = {
+const component = (call: RpcCall) => ({
   get: (params: ComponentParams) =>
     call<ComponentStatusDto>(METHOD.DAEMON_COMPONENT_GET, params),
   listVersions: (params: ComponentParams) =>
@@ -417,24 +423,24 @@ const component = {
   install: (params: ComponentInstallParams) =>
     call<OkResult>(METHOD.DAEMON_COMPONENT_INSTALL, params),
   uninstall: (params: ComponentParams) => call<OkResult>(METHOD.DAEMON_COMPONENT_UNINSTALL, params),
-};
+});
 
-const selection = {
+const selection = (call: RpcCall) => ({
   subscribe: () => call<OkResult>(METHOD.DAEMON_SELECTION_SUBSCRIBE),
   unsubscribe: () => call<OkResult>(METHOD.DAEMON_SELECTION_UNSUBSCRIBE),
   resolve: (params: SelectionResolutionDto) =>
     call<OkResult>(METHOD.DAEMON_SELECTION_RESOLVE, params),
-};
+});
 
-const webhook = {
+const webhook = (call: RpcCall) => ({
   get: () => call<WebhookDeliveriesResponse>(METHOD.DAEMON_WEBHOOK_GET),
   clearDeliveries: () => call<OkResult>(METHOD.DAEMON_WEBHOOK_CLEAR_DELIVERIES),
   simulate: () => call<WebhookSimulateResponse>(METHOD.DAEMON_WEBHOOK_SIMULATE),
   test: (params: WebhookEndpointDraft) =>
     call<WebhookTestResponse>(METHOD.DAEMON_WEBHOOK_TEST, params),
-};
+});
 
-const bt = {
+const bt = (call: RpcCall) => ({
   trackerSubscription: {
     refresh: () =>
       call<TrackerSubRefreshResponse>(METHOD.DAEMON_BT_TRACKER_SUBSCRIPTION_REFRESH, undefined, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
@@ -459,12 +465,12 @@ const bt = {
     /** 请求立即检查云名单更新；结果经 `BtGuardChanged` 通知。 */
     cloudRefresh: () => call<Record<string, never>>(METHOD.DAEMON_BT_GUARD_CLOUD_REFRESH),
   },
-};
+});
 
 /** HighID / LowID 检测与 Kad 引导：最坏约 30 s。 */
 const ED2K_PROBE_TIMEOUT_MS = 60_000;
 
-const ed2k = {
+const ed2k = (call: RpcCall) => ({
   serverSubscription: {
     refresh: () =>
       call<Ed2kServerSubRefreshResponse>(METHOD.DAEMON_ED2K_SERVER_SUBSCRIPTION_REFRESH, undefined, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
@@ -477,28 +483,28 @@ const ed2k = {
   idCheck: (params?: Ed2kIdCheckParams) => call<Ed2kNetworkDto>(METHOD.DAEMON_ED2K_ID_CHECK, params ?? {}, { timeoutMs: ED2K_PROBE_TIMEOUT_MS }),
   kadBootstrap: (params: Ed2kKadBootstrapParams) =>
     call<Ed2kKadBootstrapDto>(METHOD.DAEMON_ED2K_KAD_BOOTSTRAP, params, { timeoutMs: ED2K_PROBE_TIMEOUT_MS }),
-};
+});
 
-const diagnostics = {
+const diagnostics = (call: RpcCall) => ({
   describe: () => call<DaemonDiagnosticsDescribe>(METHOD.DAEMON_DIAGNOSTICS_DESCRIBE),
   prepareLogExport: () => call<PrepareLogExportResult>(METHOD.DAEMON_DIAGNOSTICS_PREPARE_LOG_EXPORT),
-};
+});
 
-export const daemon = {
-  link,
-  task,
-  queue,
-  group,
-  config,
-  siteAuth,
-  runtime,
-  fs,
-  rss,
-  plugin,
-  component,
-  selection,
-  webhook,
-  bt,
-  ed2k,
-  diagnostics,
-};
+export const createDaemonMethods = (call: RpcCall) => ({
+  link: link(call),
+  task: task(call),
+  queue: queue(call),
+  group: group(call),
+  config: config(call),
+  siteAuth: siteAuth(call),
+  runtime: runtime(call),
+  fs: fs(call),
+  rss: rss(call),
+  plugin: plugin(call),
+  component: component(call),
+  selection: selection(call),
+  webhook: webhook(call),
+  bt: bt(call),
+  ed2k: ed2k(call),
+  diagnostics: diagnostics(call),
+});

@@ -37,9 +37,10 @@ start() {
 stop() {
 	if [ -f "$PIDFILE" ]; then
 		kill "$(cat "$PIDFILE")" 2>/dev/null
-		# SIGTERM → agent 优雅退出并关停 fluxdownd；最多等 10s
+		# SIGTERM → agent 优雅退出并关停 fluxdownd；最多等 100s。
+		# agent 自身的退出上限约 90 秒；提前强杀会丢进度并留下孤儿 daemon。
 		i=0
-		while is_running && [ $i -lt 10 ]; do
+		while is_running && [ $i -lt 100 ]; do
 			sleep 1
 			i=$((i + 1))
 		done

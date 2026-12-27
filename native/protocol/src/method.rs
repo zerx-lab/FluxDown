@@ -401,6 +401,8 @@ pub const AGENT_LINK_PROBE: &str = "agent.link.probe";
 /// `LinkPairBeginParams` → `LinkPairBeginResponse`。
 pub const AGENT_LINK_PAIR_BEGIN: &str = "agent.link.pairBegin";
 /// `LinkPairFinishParams` → `LinkPairFinishResponse`。
+/// `accept=true` 以 `pairingPeerUnreachable` 失败表示没收到对端答复，不等于没有配对：10 分钟内可用
+/// 同一 token 再次调用，得到对端的同一结论。
 pub const AGENT_LINK_PAIR_FINISH: &str = "agent.link.pairFinish";
 /// `LinkApproveParams`：响应端确认 / 拒绝入站配对请求。
 pub const AGENT_LINK_APPROVE: &str = "agent.link.approve";
@@ -410,8 +412,8 @@ pub const AGENT_LINK_REMOVE: &str = "agent.link.remove";
 pub const AGENT_LINK_RENAME: &str = "agent.link.rename";
 /// 探测全部已配对设备在线状态 → `Vec<LinkDeviceInfo>`（同时推送 `LinkedDevicesChanged`）。
 pub const AGENT_LINK_REFRESH: &str = "agent.link.refresh";
-/// `LinkDeviceParams` → `LinkControlCredentialDto`：为「本机可控制」的已配对主机签发 `/rpc`
-/// 设备控制凭据（仅 `controllable && !revoked` 的记录）。
+/// `LinkControlCredentialParams` → `LinkControlCredentialDto`：为「本机可控制」的已配对主机签发
+/// `/rpc` 设备控制凭据（仅 `controllable && !revoked` 的记录）。
 pub const AGENT_LINK_CONTROL_CREDENTIAL: &str = "agent.link.controlCredential";
 /// `LinkDispatchParams` → `LinkDispatchResult`：下发下载到已配对设备。
 pub const AGENT_LINK_DISPATCH: &str = "agent.link.dispatch";
@@ -648,6 +650,10 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_CHANGE_URL,
     DAEMON_TASK_RENEW_OFFLINE,
     DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
+    DAEMON_TASK_BROWSER_START,
+    DAEMON_TASK_BROWSER_PROGRESS,
+    DAEMON_TASK_BROWSER_COMPLETE,
+    DAEMON_TASK_BROWSER_FAIL,
     DAEMON_TASK_SET_SEGMENTS,
     DAEMON_TASK_SET_PROXY,
     DAEMON_TASK_EDIT_INFO,
@@ -997,6 +1003,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_CLEAR_FILE,
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_EDIT,
+    DAEMON_TASK_BROWSER_COMPLETE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,

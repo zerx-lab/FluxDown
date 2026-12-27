@@ -127,6 +127,8 @@ pub(crate) struct Desktop {
     pub shell: ShellStatusDto,
     /// 已进入退出流程：窗口关闭回调不再重复触发退出。
     pub quitting: bool,
+    /// 主窗口的内容（主界面与首次安装引导），见 [`crate::onboarding::is_active`]。
+    pub main_view: Option<WeakEntity<crate::onboarding::MainView>>,
 }
 
 impl Global for Desktop {}
@@ -329,6 +331,7 @@ pub(crate) fn run() -> Result<RunOutcome, AppError> {
             runtime_stats: DaemonRuntimeStatsDto::default(),
             shell: ShellStatusDto::default(),
             quitting: false,
+            main_view: None,
         });
 
         // 会话 → 运行时统计 / 外壳状态折叠进 Desktop。偏好不在此处理：`SettingsStore` 已订阅同一

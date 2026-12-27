@@ -6,8 +6,8 @@
 //! **不使用 [`url::Url::parse`]**：`|` 是 WHATWG opaque-host 禁止字符，
 //! ed2k 链接会解析失败或产生垃圾 host。按 `|` 手工分段是唯一正确做法。
 
-use crate::downloader::DownloadError;
 use crate::ed2k::hash::MAX_FILE_SIZE;
+use crate::error::DownloadError;
 use crate::naming::{NameHints, decode_legacy_bytes, sanitize_filename};
 
 /// 一条已解析的 `ed2k://|file|...` 链接的核心字段。
@@ -23,7 +23,7 @@ pub struct Ed2kLink {
 
 /// URL 是否为 `ed2k://` 链接（前缀大小写不敏感）。
 ///
-/// 镜像 `download_manager::is_ftp_url` 的写法，仅判前缀，不做完整解析。
+/// 镜像 `crate::url_kind::is_ftp_url` 的写法，仅判前缀，不做完整解析。
 ///
 /// # Examples
 ///

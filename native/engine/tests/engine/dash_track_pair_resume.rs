@@ -17,9 +17,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
 
 use fluxdown_engine::db::Db;
-use fluxdown_engine::downloader::{DownloadParams, ProgressUpdate, RequestSpec, build_client};
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::{DownloadParams, ProgressUpdate};
 use fluxdown_engine::proxy_config::ProxyConfig;
+use fluxdown_engine::request_spec::RequestSpec;
 use fluxdown_engine::speed_limiter::SpeedLimiter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -203,7 +205,7 @@ fn make_params(
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         task_id: "tpr".to_string(),
@@ -215,7 +217,7 @@ fn make_params(
         range_verified: true,
         db: db.clone(),
         client: build_client(&ProxyConfig::default(), "FluxDownRealTest/1.0").expect("client"),
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: cancel,
         sink: Arc::new(NoopTestSink),
         cookies: String::new(),
@@ -310,7 +312,7 @@ async fn track_pair_multi_segment_pause_resume_and_pair_coordinates() {
         !rows_after_pause.is_empty(),
         "pause must keep segment rows for resume"
     );
-    let temp_path = work_dir.join(format!("pair.mp4{}", fluxdown_engine::downloader::TEMP_EXT));
+    let temp_path = work_dir.join(format!("pair.mp4{}", fluxdown_engine::path_guard::TEMP_EXT));
     assert!(
         tokio::fs::try_exists(&temp_path).await.unwrap_or(false),
         "pause must keep the pre-allocated temp file"

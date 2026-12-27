@@ -11,15 +11,36 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use fluxdown_engine::db::Db;
-use fluxdown_engine::download_manager::{DownloadManager, DownloadManagerConfig, NewTaskSpec};
-use fluxdown_engine::downloader::{DownloadParams, ProgressUpdate, RequestSpec, build_client};
+use fluxdown_engine::download_manager::NewTaskSpec;
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::{DownloadParams, ProgressUpdate};
 use fluxdown_engine::proxy_config::ProxyConfig;
+use fluxdown_engine::request_spec::RequestSpec;
 use fluxdown_engine::speed_limiter::SpeedLimiter;
+use fluxdown_engine::{Engine, EngineConfig, NoopSelection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::driver::drive;
+
+/// Forwards the byte count of every "downloading" progress event.
+struct DownloadedSink(mpsc::UnboundedSender<i64>);
+impl EventSink for DownloadedSink {
+    fn emit(&self, event: EngineEvent) {
+        if let EngineEvent::TaskProgress {
+            status: 1,
+            downloaded_bytes,
+            ..
+        } = event
+        {
+            // The test stops listening once both segments are recorded.
+            let _ignored = self.0.send(downloaded_bytes);
+        }
+    }
+}
 
 struct NoopTestSink;
 impl EventSink for NoopTestSink {
@@ -125,7 +146,7 @@ fn make_params(
         preprobed: None,
         interceptor: fluxdown_engine::intercept::noop(),
         connection_cap: 0,
-        run_meta: fluxdown_engine::intercept::RunMeta::default(),
+        run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
         task_id: "tlive".to_string(),
@@ -137,7 +158,7 @@ fn make_params(
         range_verified: true,
         db: db.clone(),
         client: build_client(&ProxyConfig::default(), "FluxDownRealTest/1.0").expect("client"),
-        progress_tx: tx,
+        progress_tx: tx.into(),
         cancel_token: cancel,
         sink: Arc::new(NoopTestSink),
         cookies: String::new(),
@@ -310,31 +331,33 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
     let db_url = format!(
         "sqlite:{}?mode=rwc",
         work_dir
-            .join("tasks.db")
+            .join("flux_down.db")
             .to_string_lossy()
             .replace('\\', "/")
     );
-    let db = Db::connect(&db_url).await.expect("database");
-    let config = DownloadManagerConfig {
+    let config = EngineConfig {
         max_concurrent: 1,
         speed_limit_bps: 0,
         upload_limit_bps: 0,
         default_save_dir: work_dir.to_string_lossy().into_owned(),
         app_data_dir: work_dir.to_string_lossy().into_owned(),
-        data_dir: work_dir.clone(),
+        data_dir_override: Some(work_dir.clone()),
+        database_url: None,
         bt_config: Default::default(),
         proxy_config: ProxyConfig::default(),
         user_agent: String::new(),
     };
-    let mut manager = DownloadManager::new(
-        db.clone(),
+    let (sender, mut downloaded) = mpsc::unbounded_channel();
+    let mut engine = Engine::new(
         config,
-        Arc::new(NoopTestSink),
-        Arc::new(fluxdown_engine::NoopSelection),
+        Arc::new(DownloadedSink(sender)),
+        Arc::new(NoopSelection),
     )
-    .expect("download manager");
-    let mut progress = manager.take_progress_rx().expect("progress receiver");
-    let id = manager
+    .await
+    .expect("engine");
+    let db = engine.db.clone();
+    let id = engine
+        .manager
         .create_task(NewTaskSpec {
             url,
             file_name: "live.ts".into(),
@@ -344,14 +367,18 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
         .await
         .expect("start recording");
     let recorded = concat_segments(&[0, 1]);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(update) = progress.recv().await {
-            if update.status == 1 && update.downloaded_bytes == recorded.len() as i64 {
+    let recorded_both = async {
+        while let Some(bytes) = downloaded.recv().await {
+            if bytes == recorded.len() as i64 {
                 return;
             }
         }
-        panic!("progress channel closed before recording any content");
-    })
+        panic!("engine sink closed before recording any content");
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        drive(&mut engine, recorded_both),
+    )
     .await
     .expect("recorded both segments");
 
@@ -366,7 +393,8 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
             .await
             .expect("make deletion plan fail");
         assert!(
-            manager
+            engine
+                .manager
                 .delete_tasks_batch(std::slice::from_ref(&id), true)
                 .await
                 .is_err()
@@ -383,7 +411,8 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
             .expect("kept task");
         assert_eq!(task.status, 2, "the stopped recording must remain paused");
     } else {
-        let outcome = manager
+        let outcome = engine
+            .manager
             .delete_tasks_batch(std::slice::from_ref(&id), delete_files)
             .await
             .expect("delete recording");
@@ -416,8 +445,8 @@ async fn assert_live_delete(delete_files: bool, fail_plan: bool) {
             .is_some(),
         fail_plan,
     );
-    manager.shutdown().await;
-    drop(manager);
+    engine.manager.shutdown().await;
+    drop(engine);
     db.close().await;
     drop(db);
     tokio::fs::remove_dir_all(&work_dir)

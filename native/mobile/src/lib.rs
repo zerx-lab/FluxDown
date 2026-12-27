@@ -13,6 +13,7 @@ mod driver;
 mod dto;
 mod error;
 mod flux_core;
+mod host_update;
 mod import;
 mod link;
 mod local;
@@ -21,11 +22,14 @@ mod remote;
 pub mod sections;
 mod session;
 mod update;
+mod wire;
 
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod wire_tests;
 
 pub use dto::{
     BtFileDto, CategoryDto, CloudDeviceDto, CreateTaskRequestDto, FileExistsActionDto, GroupDto,
@@ -34,8 +38,9 @@ pub use dto::{
     SelectionKindDto, SelectionOutcomeDto, SelectionRequestDto, TaskDto, TaskRuntimeDto,
     VariantOptionDto,
 };
-pub use error::{ErrorCodeDto, FluxError, HostErrorDto, PluginDiagnosticDto};
+pub use error::{ErrorCodeDto, FluxError, HostErrorDto, InvokeError, PluginDiagnosticDto};
 pub use flux_core::FluxCore;
+pub use host_update::HostUpdateLink;
 pub use import::{
     CREATE_CHUNK_SIZE, ImportBatchDto, ImportHandle, ImportItemDto, ImportProgressDto,
     ImportRetryDto, ImportSummaryDto, ImportUpdateDto, import_chunk_size,
@@ -46,5 +51,6 @@ pub use update::{
     AppReleaseNoteDto, AppUpdateConfig, AppUpdateSignalDto, AppUpdateStatusDto, AppUpdater,
     UpdateFailureDto, UpdateManualReasonDto, UpdatePhaseDto,
 };
+pub use wire::WireStream;
 
 uniffi::setup_scaffolding!();

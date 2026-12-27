@@ -35,6 +35,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::lifecycle::DAEMON_EXIT_BUDGET;
 use crate::supervisor::DaemonSupervisor;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -522,7 +523,22 @@ impl DaemonClient {
         let response = self
             .enqueue_call(method, params, None, before_enqueue)
             .await?;
-        decode_call_response(response.await)
+        decode_call_response(self.reply(response).await)
+    }
+
+    /// 等应答。重连任务在「取得队列许可」与「放入命令」之间被取消时，命令会留在没人读的队列里，
+    /// 应答端随之永远不关闭，所以还要看接收端是否已经不在。
+    async fn reply(
+        &self,
+        mut response: oneshot::Receiver<Result<Value, DaemonCallFailure>>,
+    ) -> Result<Result<Value, DaemonCallFailure>, oneshot::error::RecvError> {
+        tokio::select! {
+            biased;
+            reply = &mut response => reply,
+            () = self.commands.closed() => Ok(response
+                .try_recv()
+                .unwrap_or_else(|_| Err(DaemonCallFailure::Uncertain(unavailable_object())))),
+        }
     }
 
     /// Bound capture enqueue and acknowledgement by the same deadline.
@@ -548,7 +564,7 @@ impl DaemonClient {
         .map_err(|_| CaptureCallError::NotSent)?
         .map_err(|_| CaptureCallError::NotSent)?;
         let uncertain = || CaptureCallError::Daemon(RpcErrorData::dispatch_delivery_uncertain());
-        let reply = tokio::time::timeout_at(deadline, response)
+        let reply = tokio::time::timeout_at(deadline, self.reply(response))
             .await
             .map_err(|_| uncertain())?;
         decode_call_response(reply).map_err(|error| match error {
@@ -928,7 +944,7 @@ async fn run_client(
                 );
                 if let Some(target) = target.as_ref() {
                     match shutdown_target(&config, target).await {
-                        Ok(()) => wait_until_stopped(target, Duration::from_secs(30)).await,
+                        Ok(()) => wait_until_stopped(target, DAEMON_EXIT_BUDGET).await,
                         Err(error) => tracing::warn!(
                             %error,
                             "outdated fluxdownd refused shutdown; keeping it"
@@ -945,7 +961,7 @@ async fn run_client(
                     match shutdown_target(&config, target).await {
                         Ok(()) => {
                             tracing::info!("asked protocol-incompatible fluxdownd to exit");
-                            wait_until_stopped(target, Duration::from_secs(30)).await;
+                            wait_until_stopped(target, DAEMON_EXIT_BUDGET).await;
                             attempt = 0;
                             continue;
                         }
@@ -2093,6 +2109,31 @@ mod tests {
             error.reason,
             Some(fluxdown_protocol::ErrorReason::RpcRequestNotSubmitted)
         );
+    }
+
+    /// 重连任务恰在命令放入队列之前被取消：调用要失败，不能一直握着连接等应答。
+    #[tokio::test]
+    async fn a_command_enqueued_after_the_client_stopped_fails() {
+        let (client, commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let call = client.call_classified_before_enqueue::<(), Value, _>(
+            method::DAEMON_SELECTION_UNSUBSCRIBE,
+            None,
+            async move {
+                drop(commands);
+                Some(())
+            },
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("the call must not wait for a reply that cannot come");
+        assert!(matches!(
+            result,
+            Err(super::DaemonCallFailure::Uncertain(_))
+        ));
     }
 
     #[tokio::test]

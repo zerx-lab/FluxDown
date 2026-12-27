@@ -1,7 +1,7 @@
 //! 插件系统集成测试：off-actor 惰性 resolve 端到端。
 //!
 //! 覆盖 plugin-system-plan 的 G2 主检点：
-//! - 惰性 resolve：create → 下载 → 完成，resolve 恰被调用（经 resolve_rx 计数）。
+//! - 惰性 resolve：create → 下载 → 完成，resolve 恰被调用（经引擎事件计数）。
 //! - 协议路由修复（D2-b1）：resolver 把原始 URL 改写为真实直链后走正常下载。
 //! - actor 非阻塞（D2-b1）：resolver worker sleep 期间另发 create 可被立即处理。
 //! - disabled 插件 → 原始 URL 直下（不经 resolve）。
@@ -19,6 +19,8 @@ use std::time::Duration;
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+
+use crate::driver::next_finished;
 
 const FILE_BODY: &[u8] = b"fluxdown plugin lazy resolve integration payload body!!\n";
 const CAPTURED_BODY: &[u8] = b"a different download for the browser filename case\n";
@@ -136,6 +138,25 @@ fn engine_config(work: &std::path::Path) -> EngineConfig {
     }
 }
 
+/// 驱动引擎直到一轮下载收尾，返回收尾回执之前处理的事件数。
+///
+/// 这些测试的下载不询问、不重试、不复用内容，收尾前唯一可能的事件就是 resolve 回流。
+async fn resolves_before_finish(engine: &mut Engine, limit: Duration) -> u32 {
+    let finished = async {
+        let mut resolves = 0;
+        loop {
+            let wake = engine.next().await;
+            if engine.handle(wake).await.finished.is_some() {
+                return resolves;
+            }
+            resolves += 1;
+        }
+    };
+    tokio::time::timeout(limit, finished)
+        .await
+        .expect("no download run finished in time")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create(engine: &mut Engine, url: &str, save_dir: &str, name: &str) -> String {
     engine
@@ -177,9 +198,6 @@ async fn lazy_resolve_rewrites_and_downloads() {
         .await
         .expect("set target");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
-
     let save = work.to_string_lossy().into_owned();
     let _tid = create(
         &mut engine,
@@ -189,19 +207,8 @@ async fn lazy_resolve_rewrites_and_downloads() {
     )
     .await;
 
-    // 驱动：先收 resolve 回流 → on_resolve_ready 再入分派 → 再收 done。
-    let mut resolve_count = 0u32;
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => {
-                resolve_count += 1;
-                engine.manager.on_resolve_ready(out).await;
-            }
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout waiting for download"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    // 驱动：先处理 resolve 回流（再入分派），再处理下载收尾。
+    let resolve_count = resolves_before_finish(&mut engine, Duration::from_secs(15)).await;
 
     let dest = work.join("out.bin");
     let bytes = tokio::fs::read(&dest).await.expect("read result");
@@ -241,14 +248,7 @@ async fn lazy_resolve_rewrites_and_downloads() {
         })
         .await
         .expect("create captured download");
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("captured download did not complete"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(15)).await;
     assert_eq!(
         tokio::fs::read(work.join("plugin.bin"))
             .await
@@ -292,14 +292,7 @@ async fn lazy_resolve_rewrites_and_downloads() {
         .await
         .unwrap();
     engine.manager.resume_task(&tid).await;
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("renamed download did not complete"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(15)).await;
     assert_eq!(
         tokio::fs::read(renamed.join("chosen.bin")).await.unwrap(),
         RENAMED_BODY
@@ -337,22 +330,11 @@ async fn disabled_plugin_passes_through() {
         .await
         .expect("disable");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
-
     let save = work.to_string_lossy().into_owned();
     // 直接用真实 URL（禁用后不改写；即使匹配也被跳过）。
     let _tid = create(&mut engine, &real_url, &save, "out.bin").await;
 
-    let mut resolve_count = 0u32;
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => { resolve_count += 1; engine.manager.on_resolve_ready(out).await; }
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    let resolve_count = resolves_before_finish(&mut engine, Duration::from_secs(15)).await;
 
     let bytes = tokio::fs::read(work.join("out.bin")).await.expect("read");
     assert_eq!(bytes, FILE_BODY);
@@ -407,8 +389,6 @@ async fn explicit_empty_audio_url_downloads_single_file() {
     let pm = engine.manager.plugin_manager().expect("pm installed");
     pm.install_from_dir(&plugin_src).await.expect("install");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let save = work.to_string_lossy().into_owned();
     let tid = create(
         &mut engine,
@@ -418,14 +398,7 @@ async fn explicit_empty_audio_url_downloads_single_file() {
     )
     .await;
 
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout waiting for download"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(15)).await;
 
     let task = engine
         .db
@@ -449,7 +422,7 @@ async fn explicit_empty_audio_url_downloads_single_file() {
 }
 
 /// 回归（reviewer blocker）：resume 一个带 resolver 且处于 error(4) 的任务，必须**重新
-/// resolve 并完成**——不得因 DB status==4 被 on_resolve_ready 误判为「窗口内已取消」而放弃。
+/// resolve 并完成**——回流处理不得因 DB status==4 误判为「窗口内已取消」而放弃。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_of_errored_resolver_task_reresolves() {
     let work = std::env::temp_dir().join(format!("fluxdown-plugin-resume-{}", uuid_like()));
@@ -473,8 +446,6 @@ async fn resume_of_errored_resolver_task_reresolves() {
         .await
         .expect("set target");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let save = work.to_string_lossy().into_owned();
     let tid = create(
         &mut engine,
@@ -485,14 +456,7 @@ async fn resume_of_errored_resolver_task_reresolves() {
     .await;
 
     // 一轮：create → resolve(1) → 完成。
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout round 1"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(15)).await;
 
     // 人为把任务置为 error(4)（模拟直链过期导致的失败），删掉已下文件以便重下。
     engine
@@ -511,15 +475,7 @@ async fn resume_of_errored_resolver_task_reresolves() {
 
     // resume：带 resolver 的 error 任务 → 必须重新 resolve（惰性防过期）并再次完成。
     engine.manager.resume_task(&tid).await;
-    let done2 = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(15)) =>
-                panic!("timeout round 2: resume 未能重新 resolve+完成（blocker 回归）"),
-        }
-    };
-    engine.manager.on_task_done(&done2).await;
+    next_finished(&mut engine, Duration::from_secs(15)).await;
 
     let bytes = tokio::fs::read(work.join("项目公告.bin"))
         .await
@@ -593,8 +549,6 @@ async fn pause_resume_during_resolve_window_dispatches_resume() {
         .await
         .expect("set target");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let save = work.to_string_lossy().into_owned();
     let tid = create(
         &mut engine,
@@ -609,19 +563,8 @@ async fn pause_resume_during_resolve_window_dispatches_resume() {
     engine.manager.pause_task(&tid).await;
     engine.manager.resume_task(&tid).await;
 
-    let mut resolve_count = 0u32;
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => {
-                resolve_count += 1;
-                engine.manager.on_resolve_ready(out).await;
-            }
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(20)) =>
-                panic!("timeout: resume 在 resolve 窗口竞态下被吞（世代守卫回归）"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    // 超时即 resume 在 resolve 窗口竞态下被吞（世代守卫回归）。
+    let resolve_count = resolves_before_finish(&mut engine, Duration::from_secs(20)).await;
 
     let bytes = tokio::fs::read(work.join("out.bin"))
         .await
@@ -771,8 +714,6 @@ async fn resume_applies_fresh_resolver_extra_headers() {
     .await
     .expect("set target");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let save = work.to_string_lossy().into_owned();
     let tid = create(
         &mut engine,
@@ -783,14 +724,7 @@ async fn resume_applies_fresh_resolver_extra_headers() {
     .await;
 
     // 一轮：start 路径注入头 → 200 → 完成。
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("timeout round 1"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(20)).await;
     assert_eq!(
         tokio::fs::read(work.join("out.bin"))
             .await
@@ -814,15 +748,7 @@ async fn resume_applies_fresh_resolver_extra_headers() {
     }
     engine.manager.resume_task(&tid).await;
 
-    let done2 = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(30)) =>
-                panic!("timeout round 2: resume 丢弃 resolver extra_headers（回归）"),
-        }
-    };
-    engine.manager.on_task_done(&done2).await;
+    next_finished(&mut engine, Duration::from_secs(30)).await;
 
     let bytes = tokio::fs::read(work.join("out.bin"))
         .await
@@ -869,8 +795,6 @@ async fn uninstall_clears_task_resolver_binding() {
         .await
         .expect("set target");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let save = work.to_string_lossy().into_owned();
     let tid = create(&mut engine, &real_url, &save, "out.bin").await;
     assert_eq!(
@@ -891,14 +815,7 @@ async fn uninstall_clears_task_resolver_binding() {
 
     // resume：无绑定 → 原始链接直下完成（不再经 resolve）。
     engine.manager.resume_task(&tid).await;
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("timeout after uninstall"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(20)).await;
 
     let bytes = tokio::fs::read(work.join("out.bin")).await.expect("read");
     assert_eq!(bytes, FILE_BODY);
@@ -936,8 +853,6 @@ async fn resume_with_disabled_plugin_fails_closed() {
         .await
         .expect("set target");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let save = work.to_string_lossy().into_owned();
     let tid = create(
         &mut engine,
@@ -948,14 +863,7 @@ async fn resume_with_disabled_plugin_fails_closed() {
     .await;
 
     // 一轮正常完成（建立绑定）。
-    let done = loop {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => engine.manager.on_resolve_ready(out).await,
-            Some(done) = done_rx.recv() => break done,
-            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("timeout round 1"),
-        }
-    };
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, Duration::from_secs(20)).await;
 
     // 置 error + 禁用插件 → resume 必须 fail-closed。
     engine
@@ -968,11 +876,10 @@ async fn resume_with_disabled_plugin_fails_closed() {
         .expect("disable");
     engine.manager.resume_task(&tid).await;
 
-    let out = tokio::time::timeout(Duration::from_secs(10), resolve_rx.recv())
+    let resolved = tokio::time::timeout(Duration::from_secs(10), engine.next())
         .await
-        .expect("resolve outcome within deadline")
-        .expect("channel open");
-    engine.manager.on_resolve_ready(out).await;
+        .expect("resolve outcome within deadline");
+    engine.handle(resolved).await;
 
     let t = engine
         .db

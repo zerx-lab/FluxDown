@@ -469,6 +469,7 @@ mod tests {
             file_name: String::new(),
             mime: String::new(),
             total_bytes: 0,
+            http_status: None,
         };
         assert!(probe_accepts(
             &result(LinkProbeVerdict::Resource, "https://a.com/x"),

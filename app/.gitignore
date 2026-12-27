@@ -1,0 +1,6 @@
+.nsh
+.sdk
+dist
+assets/i18n/
+src/i18n/tables.gen.ts
+target/

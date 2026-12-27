@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 // 停靠面板「组概览」（规格 §5）：聚焦任务组且选区恰好等于其通过成员时显示。聚合取全组成员（不受侧栏筛选 / 搜索影响）。
 
 import { AppWindow, FolderOpen, Layers, Pause, Play, RotateCw } from 'lucide-react'
@@ -9,10 +9,10 @@ import { canOpenGroupFolder, openGroupFolder, pauseGroup, resumeGroup, retryFail
 import { anyActive, anyResumable, displayName } from '../model/groupTree'
 import { formatBytes, formatDateTime, MAX_ETA_SECS, percentLabel } from '../model/task'
 import { openGroupDetail } from '../dialogs'
-import { useDownloads, stateLabel } from '../state'
+import { useDownloads } from '../state'
+import { stateLabel, formatEta, STATUS_TEXT } from '../table/text'
 import { groupCountSegments } from '../table/groupFacts'
 import { CountsLine } from '../table/groupText'
-import { formatEta, STATUS_TEXT } from '../table/text'
 import { DetailRow, Note } from './DetailRow'
 
 export function GroupOverview({ groupId }: { groupId: string }) {

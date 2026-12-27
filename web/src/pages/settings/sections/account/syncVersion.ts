@@ -1,7 +1,7 @@
 // 多设备版本不一致提示：同账号其他设备版本高于 / 低于本机时只做告知（GPUI 同名逻辑见 `crates/account`）。
 
-import type { TFunction } from '../../../../i18n'
-import type { SyncOutdatedDevice } from '../../../../lib/rpc'
+import type { TFunction } from '../../../../i18n/types'
+import type { SyncOutdatedDevice } from '../../../../lib/rpc/protocol'
 
 export interface SyncVersionNotice {
   title: string

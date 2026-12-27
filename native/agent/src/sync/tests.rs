@@ -2758,6 +2758,101 @@ mod collection_sync {
         harness.finish().await;
     }
 
+    /// 仅本机的订阅也要清掉云端那份凭据:去凭据的是整拉得到的现值,不带上本机过时的内容,被别的设备
+    /// 抢先改过就按新值再来一次;成员始终仅本机。
+    #[tokio::test]
+    async fn turning_credentials_off_clears_members_kept_on_this_device() {
+        let daemon = Arc::new(FakeDaemon::default());
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        let wire = |url: &str| {
+            let mut wire = rss_wire("s1", Some(url), &[]);
+            wire["cookies"] = json!("sid=secret");
+            wire
+        };
+        let item = |url: &str, version: u64| {
+            json!({
+                "key": member_key(RSS_SOURCES_SCOPE, "s1"), "value": wire(url), "deleted": false,
+                "version": version, "deviceId": "device-2", "editedAt": 40 + version,
+            })
+        };
+        let entry_key = key.clone();
+        let stale = wire("https://example.com/old.xml");
+        let harness = harness("purge_local", &daemon, true, move |state| {
+            state.sync.revision = 12;
+            state.sync_pulled = true;
+            state.collection_policies.insert(
+                RSS_SOURCES_SCOPE.to_owned(),
+                SyncCollectionPolicyDto {
+                    sync_credentials: true,
+                    ..SyncCollectionPolicyDto::default()
+                },
+            );
+            state
+                .sync_entries
+                .insert(entry_key.clone(), cloud_entry(stale, 3));
+            state.sync_choices.insert(entry_key, false);
+        })
+        .await;
+        *harness.mock.pull_items.lock().await = vec![item("https://example.com/new.xml", 5)];
+        *harness.mock.push_conflicts.lock().await = vec![item("https://example.com/newer.xml", 6)];
+        harness
+            .service
+            .set_collection_policy(RSS_SOURCES_SCOPE, SyncCollectionPolicyDto::default())
+            .await
+            .expect("stop sharing credentials");
+        for (round, waiting) in [(1, true), (2, false), (3, false)] {
+            assert_eq!(
+                harness.service.status().await.dirty_keys.is_empty(),
+                round == 3,
+                "round {round}"
+            );
+            harness.service.sync_once().await.expect("sync once");
+            harness.mock.push_conflicts.lock().await.clear();
+            *harness.mock.pull_items.lock().await = vec![item("https://example.com/newer.xml", 6)];
+            assert_eq!(
+                !harness.service.status().await.dirty_keys.is_empty(),
+                waiting,
+                "round {round}"
+            );
+        }
+
+        let pushes = harness.mock.pushes.lock().await.clone();
+        let sent: Vec<&Value> = pushes
+            .iter()
+            .filter_map(|body| body["items"].as_array())
+            .flatten()
+            .filter(|item| item["key"] == json!(key))
+            .collect();
+        let summary: Vec<_> = sent
+            .iter()
+            .map(|item| {
+                (
+                    &item["value"]["url"],
+                    &item["baseVersion"],
+                    &item["editedAt"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (&json!("https://example.com/new.xml"), &json!(5), &json!(45)),
+                (
+                    &json!("https://example.com/newer.xml"),
+                    &json!(6),
+                    &json!(46)
+                ),
+            ]
+        );
+        for item in sent {
+            assert_eq!(item["value"]["needs"], json!(["cookies"]));
+            assert!(!item.to_string().contains("sid=secret"));
+        }
+        assert!(harness.state.lock().await.sync_is_local(&key));
+        assert!(daemon.called(method::DAEMON_RSS_CREATE_SOURCE).is_empty());
+        harness.finish().await;
+    }
+
     #[tokio::test]
     async fn status_counts_pending_items_and_dismiss_makes_the_member_local() {
         let daemon = Arc::new(FakeDaemon::default());

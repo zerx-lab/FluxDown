@@ -8,12 +8,16 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::queue_state::PendingQueue;
 use super::{
-    ActiveTaskEntry, BtConfig, Db, DownloadManager, DownloadManagerConfig, EngineEvent, EventSink,
-    MAIN_QUEUE_ID, NewTaskSpec, PendingQueue, ProxyConfig, QueuedTask, dedup_filename_sync,
-    reserve_deduped_name,
+    BtConfig, Db, DownloadManager, DownloadManagerConfig, EngineEvent, EventSink, NewTaskSpec,
+    ProxyConfig, QueuedTask,
 };
+use crate::download_manager::create::dedup_filename_sync;
+use crate::download_manager::create::reserve_deduped_name;
+use crate::download_manager::run_registry::ActiveRun;
 use crate::file_exists::OverwritePolicy;
+use crate::model::MAIN_QUEUE_ID;
 
 struct NullSink;
 
@@ -148,9 +152,10 @@ async fn fixture(max_concurrent: usize) -> (DownloadManager, PathBuf) {
 }
 
 fn occupy(manager: &mut DownloadManager, id: &str, queue_id: &str) {
-    manager.active_tasks.insert(
+    manager.runs.insert_active(
         id.to_string(),
-        ActiveTaskEntry {
+        ActiveRun {
+            awaiting_decision: false,
             hls_discard: None,
             token: CancellationToken::new(),
             generation: 0,
@@ -188,7 +193,8 @@ async fn slow_queue(manager: &mut DownloadManager) -> String {
         .create_queue("slow".into(), 0, 0, 1, String::new(), 0, String::new())
         .await;
     manager
-        .queues
+        .queue
+        .settings
         .iter()
         .find(|(_, queue)| queue.name == "slow")
         .map(|(id, _)| id.clone())
@@ -211,61 +217,65 @@ async fn pending_counts_stay_consistent_through_pause_delete_move_start_and_fini
     let m1 = create(&mut manager, &dir, "m1.bin", MAIN_QUEUE_ID).await;
     let s2 = create(&mut manager, &dir, "s2.bin", &slow).await;
     let m2 = create(&mut manager, &dir, "m2.bin", MAIN_QUEUE_ID).await;
-    assert_eq!(manager.pending_queue.len(), 6);
-    assert!(manager.pending_queue.counts_match_recount());
-    assert_eq!(manager.pending_queue.queued_in(&slow), 3);
-    assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 3);
+    assert_eq!(manager.queue.pending.len(), 6);
+    assert!(manager.queue.pending.counts_match_recount());
+    assert_eq!(manager.queue.pending.queued_in(&slow), 3);
+    assert_eq!(manager.queue.pending.queued_in(MAIN_QUEUE_ID), 3);
 
     manager.pause_task(&s1).await;
-    assert_eq!(manager.pending_queue.len(), 5);
-    assert!(manager.pending_queue.counts_match_recount());
-    assert_eq!(manager.pending_queue.queued_in(&slow), 2);
+    assert_eq!(manager.queue.pending.len(), 5);
+    assert!(manager.queue.pending.counts_match_recount());
+    assert_eq!(manager.queue.pending.queued_in(&slow), 2);
 
     manager.delete_task(&m2, false).await.expect("delete task");
-    assert_eq!(manager.pending_queue.len(), 4);
-    assert!(manager.pending_queue.counts_match_recount());
-    assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 2);
+    assert_eq!(manager.queue.pending.len(), 4);
+    assert!(manager.queue.pending.counts_match_recount());
+    assert_eq!(manager.queue.pending.queued_in(MAIN_QUEUE_ID), 2);
 
-    manager.move_task_to_queue(m0.clone(), slow.clone()).await;
-    assert!(manager.pending_queue.counts_match_recount());
-    assert_eq!(manager.pending_queue.queued_in(&slow), 3);
-    assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 1);
+    manager
+        .move_task_to_queue(m0.clone(), slow.clone())
+        .await
+        .expect("move task");
+    assert!(manager.queue.pending.counts_match_recount());
+    assert_eq!(manager.queue.pending.queued_in(&slow), 3);
+    assert_eq!(manager.queue.pending.queued_in(MAIN_QUEUE_ID), 1);
 
     // 全局槽位腾空后 drain：slow 队列并发上限 1，只起 s0；其余 slow 项原位保留。
-    manager.active_tasks.clear();
+    manager.runs.clear_active();
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&s0));
-    assert!(manager.active_tasks.contains_key(&m1));
-    assert!(manager.pending_queue.counts_match_recount());
+    assert!(manager.runs.is_active(&s0));
+    assert!(manager.runs.is_active(&m1));
+    assert!(manager.queue.pending.counts_match_recount());
     assert_eq!(
-        ids(&manager.pending_queue),
+        ids(&manager.queue.pending),
         [m0.as_str(), s2.as_str()],
         "skipped items keep their FIFO order"
     );
-    assert_eq!(manager.pending_queue.queued_in(&slow), 2);
-    assert_eq!(manager.pending_queue.queued_in(MAIN_QUEUE_ID), 0);
+    assert_eq!(manager.queue.pending.queued_in(&slow), 2);
+    assert_eq!(manager.queue.pending.queued_in(MAIN_QUEUE_ID), 0);
 
     // s0 完成（离开活跃集）：slow 队列腾出名额，m0 起跑，s2 继续等待。
-    manager.active_tasks.remove(&s0);
+    manager.runs.release(&s0);
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&m0));
-    assert_eq!(ids(&manager.pending_queue), [s2.as_str()]);
-    assert!(manager.pending_queue.counts_match_recount());
+    assert!(manager.runs.is_active(&m0));
+    assert_eq!(ids(&manager.queue.pending), [s2.as_str()]);
+    assert!(manager.queue.pending.counts_match_recount());
 
     // 占用集与真实占用（活跃 ∪ 排队）一致。
     manager.sync_queue_occupancy();
     let mut expected: HashSet<String> = manager
-        .active_tasks
-        .values()
+        .runs
+        .active_runs()
         .map(|entry| entry.queue_id.clone())
         .collect();
     expected.extend(
         manager
-            .pending_queue
+            .queue
+            .pending
             .iter()
             .map(|item| item.queue_id.clone()),
     );
-    assert_eq!(manager.occupied_queues, expected);
+    assert_eq!(*manager.queue.occupied(), expected);
 
     manager.shutdown().await;
     std::fs::remove_dir_all(dir).expect("remove isolated download directory");
@@ -289,32 +299,30 @@ async fn saturated_queue_drain_leaves_the_waiting_buffer_untouched() {
     let m0 = create(&mut manager, &dir, "m0.bin", MAIN_QUEUE_ID).await;
     let s1 = create(&mut manager, &dir, "s1.bin", &slow).await;
     let m1 = create(&mut manager, &dir, "m1.bin", MAIN_QUEUE_ID).await;
-    assert_eq!(manager.pending_queue.len(), 4);
+    assert_eq!(manager.queue.pending.len(), 4);
 
     // 主队列占用者离场：m0 / m1 起跑，被 slow 上限拦住的 s0 / s1 原位保留。
     for slot in 0..4 {
-        manager
-            .active_tasks
-            .remove(&format!("occupied-main-{slot}"));
+        manager.runs.release(&format!("occupied-main-{slot}"));
     }
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&m0));
-    assert!(manager.active_tasks.contains_key(&m1));
-    assert_eq!(ids(&manager.pending_queue), [s0.as_str(), s1.as_str()]);
-    assert!(manager.pending_queue.counts_match_recount());
+    assert!(manager.runs.is_active(&m0));
+    assert!(manager.runs.is_active(&m1));
+    assert_eq!(ids(&manager.queue.pending), [s0.as_str(), s1.as_str()]);
+    assert!(manager.queue.pending.counts_match_recount());
 
     // 只剩被拦住的 slow 项：再次 drain 不触碰缓冲区。
-    let storage = manager.pending_queue.as_slices().0.as_ptr();
+    let storage = manager.queue.pending.as_slices().0.as_ptr();
     manager.drain_queue().await;
-    assert_eq!(manager.pending_queue.as_slices().0.as_ptr(), storage);
-    assert_eq!(ids(&manager.pending_queue), [s0.as_str(), s1.as_str()]);
+    assert_eq!(manager.queue.pending.as_slices().0.as_ptr(), storage);
+    assert_eq!(ids(&manager.queue.pending), [s0.as_str(), s1.as_str()]);
 
     // slow 名额释放：只起队首 s0，s1 继续等待。
-    manager.active_tasks.remove("occupied-slow");
+    manager.runs.release("occupied-slow");
     manager.drain_queue().await;
-    assert!(manager.active_tasks.contains_key(&s0));
-    assert_eq!(ids(&manager.pending_queue), [s1.as_str()]);
-    assert!(manager.pending_queue.counts_match_recount());
+    assert!(manager.runs.is_active(&s0));
+    assert_eq!(ids(&manager.queue.pending), [s1.as_str()]);
+    assert!(manager.queue.pending.counts_match_recount());
 
     manager.shutdown().await;
     std::fs::remove_dir_all(dir).expect("remove isolated download directory");

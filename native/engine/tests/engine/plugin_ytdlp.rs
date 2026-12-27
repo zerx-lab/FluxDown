@@ -18,10 +18,8 @@ use fluxdown_engine::plugin::runtime::YtdlpSpec;
 use fluxdown_engine::proxy_config::ProxyConfig;
 
 fn unique_dir(tag: &str) -> PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let mut d = std::env::temp_dir();
-    d.push(format!("fluxdown_yt_{}_{}_{}", tag, std::process::id(), n));
+    // 进程号会被系统复用，旧目录里的库会带来上次写入的配置。
+    let d = std::env::temp_dir().join(format!("fluxdown_yt_{tag}_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&d).expect("mkdir temp");
     d
 }
