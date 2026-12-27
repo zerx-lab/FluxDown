@@ -290,6 +290,66 @@ async fn token_refresh_keeps_rotations_and_deletions_but_ignores_late_writes() -
 }
 
 #[tokio::test]
+async fn origin_cookie_refresh_preserves_other_sites_rotations_and_deletions() -> TestResult {
+    let playlist = Origin::bind("hls-list.test").await?;
+    let cdn = Origin::bind("hls-cdn.test").await?;
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::Db::connect("sqlite::memory:").await?;
+    let patch = format!(
+        r#"{{"originHeaders":[{{"origin":"{}","headers":{{"CoOkIe":"sid=new"}}}}]}}"#,
+        cdn.manifest
+    );
+    let (mut params, _) = super::token_params(
+        "scoped",
+        playlist.manifest.as_str(),
+        dir.path(),
+        &db,
+        Some(&patch),
+    )?;
+    params.spec.cookies = "sid=captured; gone=expired".into();
+    let spec = DownloadSpec::for_hls(params.spec.clone()).with_refresher(
+        crate::intercept::Refresher::for_params(&params, crate::url_kind::ProtocolKind::Hls),
+    );
+    for origin in [&playlist, &cdn] {
+        origin.get(&spec, &[Hop {
+            path: "/master.m3u8",
+            cookies: &["gone=expired", "sid=captured"],
+            response_headers: "Set-Cookie: sid=live; Path=/\r\nSet-Cookie: gone=; Max-Age=0; Path=/\r\n",
+        }]).await?;
+    }
+    let old = spec.current();
+    spec.refresh_after_rejection(&old, reqwest::StatusCode::FORBIDDEN, Some(&cdn.manifest))
+        .await?
+        .ok_or("missing scoped cookie refresh")?;
+    let ctx = HlsRequestCtx {
+        spec: &spec,
+        header_origin_url: cdn.manifest.as_str(),
+    };
+    cdn.exchange(
+        ctx.get(&cdn.client, cdn.manifest.as_str(), &old),
+        &[Hop {
+            path: "/master.m3u8",
+            cookies: &["sid=live"],
+            response_headers: "Set-Cookie: sid=late; Path=/\r\n",
+        }],
+    )
+    .await?;
+    for (origin, expected) in [(&playlist, "sid=live"), (&cdn, "sid=new")] {
+        origin
+            .get(
+                &spec,
+                &[Hop {
+                    path: "/key",
+                    cookies: &[expected],
+                    response_headers: "",
+                }],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_cookie_header_changes_replace_learned_session() -> TestResult {
     let origin = Origin::bind("hls-reset.test").await?;
     let dir = tempfile::tempdir()?;

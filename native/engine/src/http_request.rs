@@ -207,7 +207,7 @@ impl<'s> HttpRequest<'s> {
                 let response = crate::http_client::LOCAL_COOKIES
                     .scope((), async move { client.execute(request).await })
                     .await?;
-                cookies.record(anchor.as_ref(), &response);
+                cookies.record(&response);
                 response
             } else {
                 client.execute(request).await?
@@ -355,7 +355,7 @@ impl<'s> HttpRequest<'s> {
                     })
                 })
                 .unwrap_or(if applicable { captured } else { "" });
-            let value = cookies.header(anchor, url, base);
+            let value = cookies.header(url, base);
             if !value.is_empty() {
                 req = req.header(COOKIE, value.as_ref());
             }

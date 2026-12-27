@@ -94,7 +94,7 @@ impl PatchOutcome {
     }
 }
 
-fn changes_cookie(patch: &RequestPatch) -> bool {
+fn changes_global_cookie(patch: &RequestPatch) -> bool {
     let has_cookie = |headers: &HashMap<String, String>| {
         headers
             .keys()
@@ -108,11 +108,6 @@ fn changes_cookie(patch: &RequestPatch) -> bool {
             .iter()
             .flatten()
             .any(|name| name.eq_ignore_ascii_case("cookie"))
-        || patch
-            .origin_headers
-            .iter()
-            .flatten()
-            .any(|rule| has_cookie(&rule.headers))
 }
 
 fn remove_header_ci(headers: &mut HashMap<String, String>, name: &str) {
@@ -349,6 +344,14 @@ pub fn apply_request_patch(
             }) {
                 continue;
             }
+            if let Some(session) = &mut spec.session_cookies
+                && rule
+                    .headers
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case("cookie"))
+            {
+                session.reset_origin(&origin);
+            }
             let idx = match spec.origin_headers.iter().position(|r| r.origin == origin) {
                 Some(i) => i,
                 None => {
@@ -461,7 +464,7 @@ pub fn apply_request_patch(
     }
 
     // 仅显式重设 Cookie 才清除响应会话。刷新其它站点的令牌不撤销轮换和删除记录。
-    if spec.session_cookies.is_some() && changes_cookie(patch) {
+    if spec.session_cookies.is_some() && changes_global_cookie(patch) {
         spec.session_cookies = Some(Default::default());
     }
 

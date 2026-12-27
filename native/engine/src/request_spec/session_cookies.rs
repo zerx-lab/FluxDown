@@ -1,6 +1,7 @@
 //! HLS 会话只在本次运行内共享。非 Cookie 刷新保留会话，旧代迟到响应不得写入。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use reqwest::cookie::{CookieStore, Jar};
@@ -18,13 +19,15 @@ struct Jars {
 #[derive(Default)]
 struct Storage {
     generation: u64,
-    normal: Option<Box<Jars>>,
-    downgraded: Option<Box<Jars>>,
+    https: Option<Box<Jars>>,
+    http: Option<Box<Jars>>,
 }
 
 #[derive(Clone, Default)]
 pub struct SessionCookies {
     storage: Arc<Mutex<Storage>>,
+    // 精确站点凭据独立于共享 Domain 会话。补丁只修改候选快照，旧请求仍读旧 jar。
+    scoped: Option<Arc<HashMap<String, Arc<Jars>>>>,
     generation: u64,
 }
 
@@ -36,11 +39,11 @@ impl std::fmt::Debug for SessionCookies {
 
 impl Storage {
     // HTTP 分片可以维护自己的会话，但不能轮换或删除 HTTPS 清单的凭据。
-    fn partition(&mut self, anchor: Option<&Url>, url: &Url) -> &mut Option<Box<Jars>> {
-        if url.scheme() == "http" && anchor.is_some_and(|a| a.scheme() == "https") {
-            &mut self.downgraded
+    fn partition(&mut self, url: &Url) -> &mut Option<Box<Jars>> {
+        if url.scheme() == "https" {
+            &mut self.https
         } else {
-            &mut self.normal
+            &mut self.http
         }
     }
 }
@@ -60,11 +63,23 @@ impl SessionCookies {
         self.generation = generation;
     }
 
-    pub(crate) fn record(&self, anchor: Option<&Url>, response: &Response) {
-        self.store(anchor, response.url(), response.headers());
+    pub(crate) fn reset_origin(&mut self, origin: &str) {
+        Arc::make_mut(self.scoped.get_or_insert_default())
+            .insert(origin.to_owned(), Arc::default());
     }
 
-    fn store(&self, anchor: Option<&Url>, url: &Url, headers: &HeaderMap) {
+    fn scoped_jars(&self, url: &Url) -> Option<&Jars> {
+        self.scoped
+            .as_ref()?
+            .get(&crate::credential_scope::site_key_for_url(url)?)
+            .map(Arc::as_ref)
+    }
+
+    pub(crate) fn record(&self, response: &Response) {
+        self.store(response.url(), response.headers());
+    }
+
+    fn store(&self, url: &Url, headers: &HeaderMap) {
         if !headers.contains_key(SET_COOKIE) {
             return;
         }
@@ -72,7 +87,9 @@ impl SessionCookies {
         if self.generation != storage.generation {
             return;
         }
-        let jars = storage.partition(anchor, url).get_or_insert_default();
+        let jars = self
+            .scoped_jars(url)
+            .unwrap_or_else(|| storage.partition(url).get_or_insert_default());
         for header in headers.get_all(SET_COOKIE) {
             let Ok(raw) = header.to_str() else { continue };
             let mut parts = raw.split(';');
@@ -115,14 +132,12 @@ impl SessionCookies {
         }
     }
 
-    pub(crate) fn header<'a>(
-        &self,
-        anchor: Option<&Url>,
-        url: &Url,
-        captured: &'a str,
-    ) -> Cow<'a, str> {
+    pub(crate) fn header<'a>(&self, url: &Url, captured: &'a str) -> Cow<'a, str> {
         let mut storage = self.lock();
-        let Some(jars) = storage.partition(anchor, url).as_deref() else {
+        let Some(jars) = self
+            .scoped_jars(url)
+            .or_else(|| storage.partition(url).as_deref())
+        else {
             return Cow::Borrowed(captured);
         };
         let live = jars.live.cookies(url);
@@ -176,24 +191,24 @@ mod tests {
         let session = SessionCookies::default();
         let root = Url::parse("https://media.example.test/list.m3u8").unwrap();
         let segment = Url::parse("http://media.example.test/part").unwrap();
-        let anchor = Some(&root);
         let mut headers = HeaderMap::new();
-        headers.insert(SET_COOKIE, "sid=verified; Path=/".parse().unwrap());
-        session.store(anchor, &root, &headers);
-        assert_eq!(session.header(anchor, &segment, ""), "");
-        headers.insert(SET_COOKIE, "sid=untrusted; Path=/".parse().unwrap());
-        session.store(anchor, &segment, &headers);
-        assert_eq!(session.header(anchor, &segment, ""), "sid=untrusted");
-        assert_eq!(
-            session.header(anchor, &root, "sid=captured"),
-            "sid=verified"
-        );
-        headers.insert(SET_COOKIE, "sid=; Max-Age=0; Path=/".parse().unwrap());
-        session.store(anchor, &segment, &headers);
-        assert_eq!(session.header(anchor, &segment, ""), "");
-        assert_eq!(
-            session.header(anchor, &root, "sid=captured"),
-            "sid=verified"
-        );
+        for verified in [false, true] {
+            let expected = if verified {
+                headers.insert(SET_COOKIE, "sid=verified; Path=/".parse().unwrap());
+                session.store(&root, &headers);
+                "sid=verified"
+            } else {
+                "sid=captured"
+            };
+            assert_eq!(session.header(&segment, ""), "");
+            headers.insert(SET_COOKIE, "sid=untrusted; Path=/".parse().unwrap());
+            session.store(&segment, &headers);
+            assert_eq!(session.header(&segment, ""), "sid=untrusted");
+            assert_eq!(session.header(&root, "sid=captured"), expected);
+            headers.insert(SET_COOKIE, "sid=; Max-Age=0; Path=/".parse().unwrap());
+            session.store(&segment, &headers);
+            assert_eq!(session.header(&segment, ""), "");
+            assert_eq!(session.header(&root, "sid=captured"), expected);
+        }
     }
 }
