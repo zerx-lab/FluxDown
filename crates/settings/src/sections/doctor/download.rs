@@ -605,7 +605,7 @@ fn actions(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: 
 pub(super) fn panel(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let tr = ctx.translator.clone();
-    SettingsRow::custom(move |_, _, window, cx| {
+    let mut row = SettingsRow::custom(move |_, _, window, cx| {
         let picker = store
             .read(cx)
             .download_diag
@@ -723,7 +723,9 @@ pub(super) fn panel(ctx: &SectionContext) -> SettingsRow {
         ctx.t("downloadDiagQuick"),
         ctx.t("downloadDiagDeep"),
         ctx.t("doctorCopyReport"),
-    ])
+    ]);
+    row.title = ctx.t("downloadDiagTitle");
+    row
 }
 
 #[cfg(test)]

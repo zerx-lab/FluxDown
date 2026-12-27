@@ -26,6 +26,7 @@ mod lifecycle;
 mod logging;
 mod menus;
 mod offline_visibility;
+mod onboarding;
 mod plugin_contributions;
 mod plugin_notices;
 #[cfg(windows)]

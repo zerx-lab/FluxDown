@@ -1,5 +1,6 @@
-# 原生 Android App（mobile/Android，applicationId com.fluxdown.app）→ release 签名 APK（universal + 各 ABI）。
-# 流程与本机一致，全部在 mobile/Android/scripts/package.sh：
+# Android App（applicationId com.fluxdown.app）→ release 签名 APK（universal + 各 ABI）。
+# project 选工程：mobile = 现役 mobile/Android（缺省），app = NSH 重写版 app/android；两者同一签名，可互相覆盖安装。
+# 流程与本机一致，全部在所选工程的 scripts/package.sh：
 #   cargo-ndk 交叉编译 fluxdown_mobile（release）→ :app:assembleRelease（ABI 拆包 + universal）→ apksigner 校验。
 # 只出 artifact，不发 Release、不随 v* tag 触发；release.yml 共用 package.sh 与同一套原生签名发布正式 APK。
 # 触发：
@@ -13,6 +14,12 @@ run-name: Android Native Package ${{ inputs.version }}
 on:
   workflow_dispatch:
     inputs:
+      project:
+        description: "工程：mobile = 现役原生版，app = NSH 重写版"
+        required: false
+        default: mobile
+        type: choice
+        options: [mobile, app]
       version:
         description: "versionName（X.Y.Z 或 X.Y.Z-后缀；versionCode 由 X.Y.Z 派生）"
         required: true
@@ -28,6 +35,10 @@ on:
         description: "构建的 git ref（留空 = 调用方的提交）"
         required: false
         default: ""
+        type: string
+      project:
+        required: false
+        default: mobile
         type: string
       version:
         required: true
@@ -49,6 +60,7 @@ jobs:
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
+      PROJECT_DIR: ${{ inputs.project == 'app' && 'app/android' || 'mobile/Android' }}
 
     steps:
       - name: Checkout repository
@@ -104,6 +116,12 @@ jobs:
         with:
           tool: cargo-ndk
 
+      # NSH 重写版先构建界面包。
+      - if: inputs.project == 'app'
+        uses: oven-sh/setup-bun@v2
+      - if: inputs.project == 'app'
+        uses: ./.github/actions/setup-nsh
+
       - name: Decode signing keystore
         env:
           ANDROID_NATIVE_KEYSTORE_BASE64: ${{ secrets.ANDROID_NATIVE_KEYSTORE_BASE64 }}
@@ -126,9 +144,9 @@ jobs:
           ABIS: ${{ steps.meta.outputs.abis }}
         run: |
           FLUXDOWN_ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks" \
-            mobile/Android/scripts/package.sh --version "$VERSION" --abis "$ABIS" --out "$RUNNER_TEMP/apk"
+            "$PROJECT_DIR/scripts/package.sh" --version "$VERSION" --abis "$ABIS" --out "$RUNNER_TEMP/apk"
           {
-            echo "### Android native ${VERSION}"
+            echo "### Android ${VERSION}（${PROJECT_DIR}）"
             echo '```'
             cat "$RUNNER_TEMP/apk/SHA256SUMS.txt"
             echo '```'
@@ -141,7 +159,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: android-native-${{ steps.meta.outputs.version }}
+          name: android-${{ inputs.project == 'app' && 'nsh' || 'native' }}-${{ steps.meta.outputs.version }}
           path: |
             ${{ runner.temp }}/apk/*.apk
             ${{ runner.temp }}/apk/SHA256SUMS.txt

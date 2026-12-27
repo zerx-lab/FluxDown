@@ -7,6 +7,7 @@ import { focusSelection, getDialogsState } from '../pages/downloads/dialogs/stor
 import { statusCodeLabel } from '../pages/downloads/table/text'
 import { SettingsPage } from '../pages/settings/kit'
 import { EnvironmentDiagnostics } from '../pages/settings/sections/doctor'
+import { LogsSection } from '../pages/settings/sections/doctor/LogsSection'
 import { ProxySettings } from '../pages/settings/sections/proxy'
 import { Button, Dialog, DialogFooter } from '../ui'
 
@@ -31,9 +32,11 @@ function Editor({ editor, onClose }: { editor: DiagnosticEditor; onClose: () => 
 export function DiagnosticSurface({ initialTaskId }: { initialTaskId?: string }) {
   const t = useT()
   return (
-    <SettingsPage title={t('downloadDiagTitle')} description={t('webDiagDescription')}>
+    <SettingsPage title={t(initialTaskId ? 'downloadDiagTitle' : 'setPageDoctor')}>
+      <p className="text-sm text-muted-foreground">{t('webDiagDescription')}</p>
       <DownloadDiagnostics initialTaskId={initialTaskId} statusCodeLabel={statusCodeLabel} openSelection={openSelection} Editor={Editor} />
       <EnvironmentDiagnostics />
+      {!initialTaskId ? <LogsSection /> : null}
     </SettingsPage>
   )
 }

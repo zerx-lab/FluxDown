@@ -1,0 +1,498 @@
+---
+/**
+ * 首页的粒子猫与引导画面:猫跟着鼠标走,点它展开左右两处去处(工作看板 / 开发者的房间)。
+ * 猫就是 /room 里养的那只,由同一个模型烘焙成粒子;行为与绘制见 companion/。
+ */
+import { ArrowRight, PawPrint, X } from "lucide-react";
+import { companion } from "@/i18n/messages/companion";
+import { room } from "@/i18n/messages/room";
+import { href } from "@/i18n/routing";
+import type { Lang } from "@/i18n/config";
+
+interface Props {
+  lang: Lang;
+}
+const { lang } = Astro.props;
+const t = companion[lang];
+const sides = [
+  { copy: t.activity, path: "/activity", live: { "data-template": t.activity.live("{n}", "{d}") } },
+  { copy: t.room, path: "/room", live: { "data-moods": JSON.stringify(room[lang].mood) } },
+];
+---
+
+<div class="cat" data-cat>
+  <canvas class="cat-canvas" data-cat-canvas aria-hidden="true"></canvas>
+  <span class="cat-hint" data-cat-hint aria-hidden="true" hidden>{t.hint}</span>
+  <button type="button" class="cat-dock" data-cat-dock aria-haspopup="dialog" aria-label={t.open} hidden>
+    <PawPrint size={20} strokeWidth={1.8} aria-hidden />
+  </button>
+
+  <dialog class="guide" data-guide data-theme="dark" aria-labelledby="guide-title">
+    <div class="guide-veil" aria-hidden="true"></div>
+    <div class="guide-stage" data-guide-stage aria-hidden="true"></div>
+    <span class="guide-ring" aria-hidden="true"></span>
+    <h2 id="guide-title" class="guide-title" tabindex="-1" autofocus>{t.title}</h2>
+    <div class="guide-sides">
+      {
+        sides.map(({ copy, path, live }, i) => (
+          <a href={href(path, lang)} class="guide-side" data-guide-link={i} data-astro-prefetch="hover">
+            <span class="guide-figure" data-guide-figure={i} />
+            <span class="guide-copy">
+              <span class="guide-label mono">{copy.label}</span>
+              <span class="guide-name">{copy.title}</span>
+              <span class="guide-desc">{copy.desc}</span>
+              <span class="guide-live" data-guide-live={i} {...live} />
+              <span class="guide-cta">
+                {copy.cta}
+                <ArrowRight size={16} strokeWidth={1.9} aria-hidden />
+              </span>
+            </span>
+          </a>
+        ))
+      }
+    </div>
+    <span class="guide-perch" data-guide-perch aria-hidden="true"></span>
+    <span class="guide-wash" aria-hidden="true"></span>
+    <p class="guide-keys" aria-hidden="true"><span class="kbd">←</span><span class="kbd">→</span>{t.keys}</p>
+    <button type="button" class="guide-toggle" data-guide-toggle data-stay={t.stay} data-follow={t.follow}>{t.stay}</button>
+    <button type="button" class="guide-close" data-guide-close aria-label={t.close}>
+      <X size={18} strokeWidth={1.9} aria-hidden />
+    </button>
+  </dialog>
+</div>
+
+<script>
+  import { whenIdle } from "@/scripts/idle";
+
+  const root = document.querySelector<HTMLElement>("[data-cat]");
+  if (root) {
+    whenIdle(async () => {
+      const { mountCompanion } = await import("./companion/companion");
+      await mountCompanion(root);
+    });
+  }
+</script>
+
+<style>
+  /* 在头部(50)之上、AI 助手按钮(60)之下 */
+  .cat-canvas {
+    position: fixed;
+    inset: 0 auto auto 0;
+    z-index: 55;
+    pointer-events: none;
+    will-change: transform;
+  }
+  .cat-hint {
+    position: fixed;
+    inset: 0 auto auto 0;
+    z-index: 56;
+    padding: 7px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px 12px 12px 3px;
+    background: var(--bg-elev);
+    color: var(--fg);
+    box-shadow: var(--shadow-float);
+    font-size: 13px;
+    font-weight: 520;
+    line-height: 1.35;
+    white-space: nowrap;
+    pointer-events: none;
+    transition: opacity 240ms;
+
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
+  /* 猫不跟随时就待在这颗按钮上;跟随时按钮只对键盘可见 */
+  .cat-dock {
+    position: fixed;
+    left: calc(14px + env(safe-area-inset-left));
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    z-index: 56;
+    display: grid;
+    place-items: center;
+    inline-size: 84px;
+    block-size: 100px;
+    border-radius: 20px;
+    color: var(--fg);
+    cursor: pointer;
+  }
+  .cat-dock :global(svg) {
+    opacity: 0;
+  }
+  .cat:not([data-docked], [data-plain]) .cat-dock:not(:focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .cat[data-plain] .cat-dock,
+  .cat:not([data-docked]) .cat-dock:focus-visible {
+    inline-size: 48px;
+    block-size: 48px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--bg-elev);
+    box-shadow: var(--shadow-float);
+  }
+  .cat[data-plain] .cat-dock :global(svg),
+  .cat:not([data-docked]) .cat-dock:focus-visible :global(svg) {
+    opacity: 1;
+  }
+
+  /* 引导:固定暗色,粒子在夜里才发光 */
+  .guide {
+    --cool: oklch(0.72 0.14 245);
+    --warm: oklch(0.82 0.13 75);
+    position: fixed;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100dvh;
+    max-inline-size: none;
+    max-block-size: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    background: transparent;
+    color: var(--fg);
+  }
+  .guide::backdrop {
+    background: transparent;
+  }
+  :global(html:has(.guide[open])) {
+    overflow: hidden;
+    scrollbar-gutter: stable;
+  }
+  .guide-veil,
+  .guide-stage {
+    position: absolute;
+    inset: 0;
+  }
+  .guide-stage {
+    pointer-events: none;
+  }
+  .guide-stage .cat-canvas {
+    z-index: auto;
+  }
+  .guide-veil {
+    background:
+      radial-gradient(ellipse 60% 26% at 50% 100%, oklch(0.3 0.07 262 / 0.42), transparent 72%),
+      linear-gradient(to right, oklch(0.135 0.028 255), oklch(0.115 0.02 275) 50%, oklch(0.13 0.026 300));
+  }
+  /* 两侧的光:指向哪边,哪边亮起来 */
+  .guide-side::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: radial-gradient(ellipse 62% 46% at 50% 44%, color-mix(in oklch, var(--tint) 26%, transparent), transparent 72%);
+    opacity: 0.34;
+    transition: opacity 420ms var(--ease-out);
+  }
+  .guide[data-side="0"] .guide-side:first-child::before,
+  .guide[data-side="1"] .guide-side:last-child::before {
+    opacity: 1;
+  }
+
+  .guide-title {
+    position: absolute;
+    inset: clamp(28px, 7dvh, 72px) 64px auto;
+    z-index: 2;
+    outline: none;
+    text-align: center;
+    font-size: clamp(24px, 3.2vw, 42px);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    pointer-events: none;
+  }
+  .guide-sides {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .guide-side {
+    --tint: var(--cool);
+    position: relative;
+    isolation: isolate;
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+    justify-items: center;
+    gap: clamp(12px, 3dvh, 32px);
+    padding: clamp(84px, 15dvh, 150px) clamp(12px, 3vw, 48px) clamp(64px, 13dvh, 130px);
+    outline: none;
+    text-align: center;
+  }
+  .guide-side:last-child {
+    --tint: var(--warm);
+  }
+  .guide-side:last-child::after {
+    content: "";
+    position: absolute;
+    inset: 16% auto 40% 0;
+    inline-size: 1px;
+    background: linear-gradient(to bottom, transparent, oklch(1 0 0 / 0.16), transparent);
+  }
+  .guide-figure {
+    inline-size: min(100%, 560px);
+    block-size: 100%;
+  }
+  .guide-copy {
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    max-inline-size: min(100%, 38ch);
+    transition: opacity 320ms;
+  }
+  .guide[data-side="0"] .guide-side:last-child .guide-copy,
+  .guide[data-side="1"] .guide-side:first-child .guide-copy {
+    opacity: 0.45;
+  }
+  .guide-label {
+    font-size: 12px;
+    color: color-mix(in oklch, var(--tint) 82%, white);
+  }
+  .guide-name {
+    font-size: clamp(20px, 2.3vw, 32px);
+    font-weight: 600;
+    letter-spacing: -0.028em;
+    line-height: 1.12;
+    text-wrap: balance;
+  }
+  .guide-desc {
+    font-size: 14.5px;
+    line-height: 1.55;
+    color: var(--fg-muted);
+    text-wrap: pretty;
+  }
+  /* 数据晚到:先占好高度,到了不推动上方的图形 */
+  .guide-live {
+    min-block-size: 1.5lh;
+    font-size: 13.5px;
+    font-weight: 520;
+    color: color-mix(in oklch, var(--tint) 70%, white);
+    font-variant-numeric: tabular-nums;
+  }
+  .guide-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-block-start: 8px;
+    padding: 10px 17px;
+    border-radius: 11px;
+    background: oklch(1 0 0 / 0.08);
+    box-shadow: 0 0 0 1px oklch(1 0 0 / 0.14) inset;
+    font-size: 14.5px;
+    font-weight: 560;
+    transition:
+      background-color 200ms,
+      color 200ms;
+  }
+  .guide-cta :global(svg) {
+    transition: translate 260ms var(--ease-out);
+  }
+  .guide-side:is(:hover, :focus-visible) .guide-cta {
+    background: var(--tint);
+    color: oklch(0.17 0.03 265);
+  }
+  .guide-side:is(:hover, :focus-visible) .guide-cta :global(svg) {
+    translate: 4px 0;
+  }
+  .guide-side:focus-visible .guide-cta {
+    outline: 2px solid white;
+    outline-offset: 3px;
+  }
+
+  .guide-perch {
+    position: absolute;
+    left: 50%;
+    bottom: clamp(28px, 7dvh, 76px);
+    inline-size: 1px;
+    block-size: clamp(120px, 25dvh, 230px);
+    pointer-events: none;
+  }
+  .guide-keys,
+  .guide-toggle,
+  .guide-close {
+    position: absolute;
+    z-index: 3;
+  }
+  .guide-keys {
+    left: 24px;
+    bottom: 22px;
+    display: none;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--fg-muted);
+    pointer-events: none;
+  }
+  @media (hover: hover) and (pointer: fine) and (min-width: 900px) {
+    .guide-keys {
+      display: flex;
+    }
+  }
+  .guide-toggle {
+    right: 16px;
+    bottom: 14px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    font-size: 13px;
+    color: var(--fg-muted);
+    cursor: pointer;
+    transition:
+      color 160ms,
+      background-color 160ms;
+  }
+  .guide-close {
+    top: calc(14px + env(safe-area-inset-top));
+    right: 14px;
+    display: grid;
+    place-items: center;
+    inline-size: 44px;
+    block-size: 44px;
+    border-radius: 999px;
+    color: var(--fg-muted);
+    cursor: pointer;
+    transition:
+      color 160ms,
+      background-color 160ms;
+  }
+  .guide-toggle:hover,
+  .guide-close:hover {
+    color: var(--fg);
+    background: oklch(1 0 0 / 0.08);
+  }
+
+  /* 点击处荡开的一圈光,与离场时从目的地漫出来的光 */
+  .guide-ring,
+  .guide-wash {
+    position: absolute;
+    left: var(--x, 50%);
+    top: var(--y, 50%);
+    inline-size: 220px;
+    block-size: 220px;
+    margin: -110px 0 0 -110px;
+    border-radius: 999px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .guide-ring {
+    border: 1.5px solid color-mix(in oklch, var(--cool) 60%, white);
+  }
+  .guide-wash {
+    z-index: 4;
+    background: radial-gradient(circle, color-mix(in oklch, var(--cool) 45%, white), var(--cool) 30%, transparent 70%);
+  }
+  .guide[data-leaving="1"] .guide-wash {
+    background: radial-gradient(circle, color-mix(in oklch, var(--warm) 45%, white), var(--warm) 30%, transparent 70%);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .guide[open] .guide-veil {
+      animation: guide-reveal 860ms cubic-bezier(0.3, 0.7, 0.1, 1) both;
+    }
+    .guide[open] .guide-ring {
+      animation: guide-ring 900ms var(--ease-out) both;
+    }
+    .guide[open] :is(.guide-title, .guide-copy, .guide-keys, .guide-toggle, .guide-close) {
+      animation: guide-rise 640ms var(--ease-out) 620ms backwards;
+    }
+    .guide[open] .guide-side .guide-copy {
+      animation-delay: 760ms;
+    }
+    .guide[open] .guide-side:last-child .guide-copy {
+      animation-delay: 840ms;
+    }
+    .guide[open][data-closing] .guide-veil {
+      animation: guide-hide 560ms cubic-bezier(0.6, 0, 0.7, 0.4) 60ms both;
+    }
+    .guide[data-leaving] .guide-wash {
+      opacity: 0.8;
+      scale: 16;
+      transition:
+        scale 520ms cubic-bezier(0.6, 0, 0.9, 0.5) 160ms,
+        opacity 420ms ease-in 160ms;
+    }
+  }
+  .guide:is([data-closing], [data-leaving]) :is(.guide-title, .guide-sides, .guide-keys, .guide-toggle, .guide-close) {
+    opacity: 0;
+    transition: opacity 180ms;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .guide {
+      transition: opacity 160ms;
+    }
+    .guide[data-closing] {
+      opacity: 0;
+    }
+  }
+  @keyframes guide-reveal {
+    from {
+      clip-path: circle(0 at var(--x) var(--y));
+    }
+    to {
+      clip-path: circle(150vmax at var(--x) var(--y));
+    }
+  }
+  @keyframes guide-hide {
+    from {
+      clip-path: circle(150vmax at var(--x) var(--y));
+    }
+    to {
+      clip-path: circle(0 at var(--x) var(--y));
+    }
+  }
+  @keyframes guide-ring {
+    from {
+      scale: 0.2;
+      opacity: 0.9;
+    }
+    to {
+      scale: 5;
+      opacity: 0;
+    }
+  }
+  @keyframes guide-rise {
+    from {
+      opacity: 0;
+      translate: 0 14px;
+    }
+  }
+
+  /* 窄屏仍是左右两半:说明收起,猫坐在下方正中 */
+  @media (max-width: 720px) {
+    .guide-side {
+      padding: clamp(84px, 14dvh, 130px) 12px calc(clamp(120px, 24dvh, 210px) + 44px);
+    }
+    .guide-desc {
+      display: none;
+    }
+    .guide-live {
+      min-block-size: 2lh;
+      font-size: 12.5px;
+      text-wrap: balance;
+    }
+    .guide-cta {
+      padding: 9px 12px;
+      font-size: 13.5px;
+    }
+    .guide-perch {
+      bottom: 40px;
+      block-size: clamp(100px, 20dvh, 180px);
+    }
+  }
+  /* 矮屏(横放的手机):给图形让出高度 */
+  @media (max-height: 520px) {
+    .guide-title,
+    .guide-desc,
+    .guide-label {
+      display: none;
+    }
+    .guide-side {
+      padding-block: 20px 16px;
+    }
+  }
+</style>

@@ -1,6 +1,6 @@
 // 套餐徽标的文字与颜色（GPUI profile.rs `plan_badge_text` / `parse_hex_color`）：资料卡徽标与活动栏头像共用。
 
-import type { CloudPlan } from '../../../../lib/rpc'
+import type { CloudPlan } from '../../../../lib/rpc/protocol'
 
 /** 接受可选 `#` 前缀的 6 位 `RRGGBB` 或 8 位 `AARRGGBB`，返回 CSS 颜色；非法返回 null。 */
 export function parseBadgeColor(value: string): string | null {

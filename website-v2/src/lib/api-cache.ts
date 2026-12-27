@@ -36,6 +36,47 @@ export function setCached(key: string, data: unknown, since: number): void {
   store.set(key, { data, timestamp: Date.now() });
 }
 
+export interface SwrResult<T> {
+  data: T;
+  state: "HIT" | "STALE" | "MISS";
+}
+
+/**
+ * 单值 SWR 缓存：`freshMs` 内直接命中；到 `staleMs` 之前先返回旧值并在后台刷新；
+ * 并发回源只发一次；回源失败但有旧值时返回旧值。`force` 跳过缓存直接回源。
+ */
+export function createSwr<T>(load: () => Promise<T>, ttl: { freshMs: number; staleMs: number }) {
+  let cached: { data: T; savedAt: number } | null = null;
+  let inflight: Promise<T> | null = null;
+
+  function refresh(): Promise<T> {
+    inflight ??= load()
+      .then((data) => {
+        cached = { data, savedAt: Date.now() };
+        return data;
+      })
+      .finally(() => {
+        inflight = null;
+      });
+    return inflight;
+  }
+
+  return async (force = false): Promise<SwrResult<T>> => {
+    const age = cached ? Date.now() - cached.savedAt : Infinity;
+    if (cached && !force && age <= ttl.freshMs) return { data: cached.data, state: "HIT" };
+    if (cached && !force && age <= ttl.staleMs) {
+      refresh().catch((error: unknown) => console.error("[api-cache] background refresh failed", error));
+      return { data: cached.data, state: "STALE" };
+    }
+    try {
+      return { data: await refresh(), state: "MISS" };
+    } catch (error) {
+      if (cached) return { data: cached.data, state: "STALE" };
+      throw error;
+    }
+  };
+}
+
 /** 清空全部 API 缓存并使进行中的回源作废（GitHub release webhook 触发） */
 export function bustApiCaches(): void {
   generation++;

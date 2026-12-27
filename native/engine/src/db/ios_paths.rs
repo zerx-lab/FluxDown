@@ -5,7 +5,9 @@ use std::path::Path;
 use serde_json::Value;
 use sqlx::{Any, Transaction};
 
-use super::{CONFIG_UPSERT, Db, DbError};
+use super::Db;
+use super::config::CONFIG_UPSERT;
+use crate::error::DbError;
 #[path = "../../../ios_documents.rs"]
 mod ios_documents;
 use ios_documents::Documents;
@@ -76,6 +78,23 @@ pub(super) async fn migrate(db: &Db, dir: &Path) -> Result<(), DbError> {
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+impl Db {
+    /// Where a directory named by a client is now. Drafts kept outside the
+    /// database still name the container of the version that saved them.
+    pub async fn current_documents_dir(&self, dir: String) -> Result<String, DbError> {
+        let Some(root) = self.get_config(MARKER).await? else {
+            return Ok(dir);
+        };
+        let Some(home) = root.strip_suffix("/Documents") else {
+            return Ok(dir);
+        };
+        let data = format!("{home}/Library/Application Support/fluxdown");
+        Ok(Documents::from_data_dir(Path::new(&data))
+            .and_then(|documents| documents.rebase(&dir))
+            .unwrap_or(dir))
+    }
 }
 
 // Bound memory for large histories. Only the ordinary startup scan may reconcile
@@ -166,6 +185,23 @@ mod tests {
         ] {
             assert_eq!(docs.rebase(&path), None);
         }
+    }
+
+    #[tokio::test]
+    async fn a_directory_from_an_older_container_is_found_after_the_migration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let kept = format!("{OLD}/Movies");
+        assert_eq!(db.current_documents_dir(kept.clone()).await?, kept);
+
+        let data = format!("{HOME}/Library/Application Support/fluxdown");
+        migrate(&db, Path::new(&data)).await?;
+        let now = format!("{HOME}/Documents/Movies");
+        assert_eq!(db.current_documents_dir(kept).await?, now);
+        for path in [now, "/mnt/share/Documents/video".into(), String::new()] {
+            assert_eq!(db.current_documents_dir(path.clone()).await?, path);
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -109,27 +109,22 @@ impl ActivityEntry {
             Self::Rss => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_rss",
                 title_key: "showActivityRss",
-                desc_key: "showActivityRssDesc",
             }),
             Self::Offline => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_offline",
                 title_key: "showActivityOffline",
-                desc_key: "showActivityOfflineDesc",
             }),
             Self::Webhooks => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_webhooks",
                 title_key: "showActivityWebhooks",
-                desc_key: "showActivityWebhooksDesc",
             }),
             Self::Assistant => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_assistant",
                 title_key: "showActivityAssistant",
-                desc_key: "showActivityAssistantDesc",
             }),
             Self::Account => Some(ActivityBarToggle::Pref {
                 pref_key: "ui.show_activity_account",
                 title_key: "showActivityAccount",
-                desc_key: "showActivityAccountDesc",
             }),
         }
     }
@@ -260,19 +255,12 @@ pub(crate) fn apply_visibility(
 
 /// 活动栏账户按钮 / 命令面板：打开设置窗口并定位到账户页（登录、资料与套餐都在这里）。
 pub(crate) fn open_account(cx: &mut App) {
-    crate::windows::settings::reveal(
-        cx,
-        fluxdown_ui_settings::SettingsTarget {
-            page: "account",
-            tab: "",
-            row: None,
-        },
-    );
+    crate::windows::settings::reveal(cx, fluxdown_ui_settings::SettingsTarget::page("account"));
 }
 
 /// 状态栏 AI 助手按钮之外的入口（命令面板）：主窗口到前台并开关右侧 AI 助手面板。
 pub(crate) fn toggle_assistant(cx: &mut App) {
-    if !Desktop::global(cx).assistant_visible {
+    if !Desktop::global(cx).assistant_visible || crate::onboarding::is_active(cx) {
         return;
     }
     cx.defer(|cx| {

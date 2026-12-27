@@ -21,10 +21,12 @@ use super::{
 };
 use crate::events::EngineEvent;
 use crate::logger::log_info;
-use crate::plugin::audit::{AuditLog, PluginAuditRow};
+use crate::model::PluginAuditRow;
+use crate::model::ViewLocation;
+use crate::plugin::audit::AuditLog;
 use crate::plugin::manifest::{
     PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_PAGE_SCRIPTS, PERMISSION_TASKS,
-    PERMISSION_YTDLP, PluginManifest, ViewLocation,
+    PERMISSION_YTDLP, PluginManifest,
 };
 use crate::plugin::runtime::{
     HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginEntryKind, PluginError,

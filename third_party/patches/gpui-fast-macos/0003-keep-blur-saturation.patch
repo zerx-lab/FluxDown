@@ -1,0 +1,55 @@
+Subject: Keep the saturation of the blurred window background
+
+diff --git a/src/window.rs b/src/window.rs
+index 1b3254235e40e07300236e428708660d324d09d6..d76f0dc4e9c8769e4c5f413a627d3b2f415ab36a 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -4354,8 +4354,8 @@ extern "C" fn blurred_view_init_with_frame(
+     unsafe {
+         let view: *mut AnyObject =
+             msg_send![super(this, class!(NSVisualEffectView)), initWithFrame: frame];
+-        // A window-background material, whose tint and extra saturation
+-        // `blurred_view_update_layer` strips, leaving only the blur. `Selection`, used before,
++        // A window-background material, whose tint `blurred_view_update_layer` strips, leaving
++        // the blur and its extra saturation. `Selection`, used before,
+         // has no `CABackdropLayer` on macOS 27, so nothing behind the window was blurred. (Setting
+         // a material also avoids the deprecated default, `AppearanceBased`.)
+         let _: () = msg_send![view, setMaterial: NSVisualEffectMaterial::UnderWindowBackground];
+@@ -4387,35 +4387,8 @@ unsafe fn remove_layer_background(layer: *mut AnyObject) {
+             return;
+         }
+ 
+-        let filters: *mut AnyObject = msg_send![layer, filters];
+-        if !filters.is_null() {
+-            // Remove the increased saturation.
+-            // The effect of a `CAFilter` or `CIFilter` is determined by its name, and the
+-            // `description` reflects its name and some parameters. Currently `NSVisualEffectView`
+-            // uses a `CAFilter` named "colorSaturate". If one day they switch to `CIFilter`, the
+-            // `description` will still contain "Saturat" ("... inputSaturation = ...").
+-            let test_string: *mut AnyObject = ns_string("Saturat");
+-            let count: NSUInteger = msg_send![filters, count];
+-            for i in 0..count {
+-                let filter: *mut AnyObject = msg_send![filters, objectAtIndex: i];
+-                let description: *mut AnyObject = msg_send![filter, description];
+-                let hit: Bool = msg_send![description, containsString: test_string];
+-                if hit == Bool::NO {
+-                    continue;
+-                }
+-
+-                let all_indices = NSRange {
+-                    location: 0,
+-                    length: count,
+-                };
+-                let indices: *mut AnyObject = msg_send![class!(NSMutableIndexSet), indexSet];
+-                let _: () = msg_send![indices, addIndexesInRange: all_indices];
+-                let _: () = msg_send![indices, removeIndex:i];
+-                let filtered: *mut AnyObject = msg_send![filters, objectsAtIndexes: indices];
+-                let _: () = msg_send![layer, setFilters: filtered];
+-                break;
+-            }
+-        }
++        // Keep the layer's `colorSaturate` filter: averaging pixels in a blur drains their
++        // color, and the material's extra saturation is what keeps the glass from looking grey.
+ 
+         let sublayers: *mut AnyObject = msg_send![layer, sublayers];
+         if !sublayers.is_null() {

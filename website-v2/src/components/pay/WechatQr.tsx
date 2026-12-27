@@ -1,7 +1,7 @@
 import { QRCodeSVG } from "qrcode.react";
 
 /** WeChat Pay center logo: white glyph on the brand-green tile, inlined so it needs no asset. */
-const WECHAT_PAY_LOGO =
+export const WECHAT_PAY_LOGO =
   "data:image/svg+xml;utf8," +
   encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">' +

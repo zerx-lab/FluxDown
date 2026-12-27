@@ -1,4 +1,5 @@
-//! 插件授权对话框：列出请求的权限与网络主机、风险等级；`full` 风险需勾选「我已了解」。
+//! 详情面板的授权区：列出请求的权限与网络主机、风险等级；`full` 风险需勾选「我已了解」
+//! （勾选框与确认按钮在面板底栏）。
 //!
 //! 同一组件服务两处：
 //! - [`ConsentAction::Grant`]：已安装但待授权的插件，确定后调用 `daemon.plugin.consent`；
@@ -7,31 +8,23 @@
 use std::{rc::Rc, sync::Arc};
 
 use fluxdown_protocol::{PluginDto, PluginPageScriptDeclDto};
-use fluxdown_ui_components::{
-    BusyExt as _, ControlExt as _, FluxIcon, check_row, dialog_scroll_body,
-};
+use fluxdown_ui_components::FluxIcon;
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, SharedString,
     Styled, Subscription, Window, prelude::FluentBuilder as _,
 };
-use gpui_component::{
-    Disableable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    dialog::DialogFooter,
-    v_flex,
-};
+use gpui_component::{WindowExt as _, v_flex};
 
 use super::{
-    plugin_detail::{page_script_rows, permission_label},
+    plugin_detail::{host_chips, page_script_rows, permission_rows, section_title},
     plugin_live::LivePlugins,
 };
 use crate::{ExtensionsPort, controller::grant_plugin_consent, error_text, pages::Frame, ui};
 
-/// 对话框展示内容。
+/// 授权区展示内容。
 pub struct ConsentRequest {
-    pub title: SharedString,
     pub intro: SharedString,
     pub ok_label: SharedString,
     /// `standard|elevated|full`。
@@ -46,9 +39,6 @@ impl ConsentRequest {
     /// 已安装插件的授权请求：展示 pending 部分（插件当前请求集合与已授权集合的差）。
     pub fn for_plugin(plugin: &PluginDto, translator: &Translator) -> Self {
         Self {
-            title: translator
-                .text_with("pluginConsentTitle", &[("name", &plugin.name)])
-                .into(),
             intro: translator.text("pluginConsentIntro").to_owned().into(),
             ok_label: translator.text("pluginConsentGrant").to_owned().into(),
             risk: plugin.risk.clone(),
@@ -59,12 +49,12 @@ impl ConsentRequest {
     }
 }
 
-/// 确认回调：返回 `false` 表示未提交（对话框保持打开）。
+/// 确认回调：返回 `false` 表示未提交（面板保持打开）。
 pub type ConfirmCallback = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
 /// 点击确定后的动作。
 pub enum ConsentAction {
-    /// 调用 `daemon.plugin.consent`（参数为插件当前完整请求集合）；`live` 让对话框跟随最新列表。
+    /// 调用 `daemon.plugin.consent`（参数为插件当前完整请求集合）；`live` 让面板跟随最新列表。
     Grant {
         port: Arc<dyn ExtensionsPort>,
         plugin: Box<PluginDto>,
@@ -79,12 +69,12 @@ pub fn needs_acknowledge(risk: &str) -> bool {
     risk == "full"
 }
 
-struct ConsentDialog {
+pub(crate) struct ConsentSection {
     translator: Entity<Translator>,
-    request: ConsentRequest,
+    pub(crate) request: ConsentRequest,
     action: ConsentAction,
-    acknowledged: bool,
-    granting: bool,
+    pub(crate) acknowledged: bool,
+    pub(crate) granting: bool,
     /// 已被跟随逻辑关闭；异步结果不得再关一次（会误关下面的对话框）。
     closed: bool,
     error: Option<SharedString>,
@@ -106,8 +96,40 @@ fn has_pending(plugin: &PluginDto) -> bool {
     !plugin.consent_pending.is_empty() || !plugin.consent_pending_hosts.is_empty()
 }
 
-impl ConsentDialog {
-    fn can_confirm(&self) -> bool {
+impl ConsentSection {
+    /// `Grant` 动作跟随实时插件列表（见 [`Self::follow_live`]）。
+    pub(crate) fn create(
+        request: ConsentRequest,
+        action: ConsentAction,
+        translator: Entity<Translator>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let live = match &action {
+            ConsentAction::Grant { live, .. } => Some(live.clone()),
+            ConsentAction::Confirm(_) => None,
+        };
+        let state = cx.new(|_| Self {
+            translator,
+            request,
+            action,
+            acknowledged: false,
+            granting: false,
+            closed: false,
+            error: None,
+            _live: None,
+        });
+        if let Some(live) = live {
+            state.update(cx, |this, cx| {
+                this._live = Some(cx.observe_in(&live, window, |this, live, window, cx| {
+                    this.follow_live(&live, window, cx);
+                }));
+            });
+        }
+        state
+    }
+
+    pub(crate) fn can_confirm(&self) -> bool {
         !self.granting && (!needs_acknowledge(&self.request.risk) || self.acknowledged)
     }
 
@@ -146,7 +168,7 @@ impl ConsentDialog {
         cx.notify();
     }
 
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_confirm() || self.closed {
             return;
         }
@@ -198,7 +220,7 @@ impl ConsentDialog {
     }
 }
 
-impl Render for ConsentDialog {
+impl Render for ConsentSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = active_theme(cx);
         let translator = self.translator.read(cx);
@@ -212,46 +234,24 @@ impl Render for ConsentDialog {
         let tokens = frame.tokens;
         let request = &self.request;
         let full = needs_acknowledge(&request.risk);
-        let state = cx.entity();
-
-        let permission_rows = request
-            .permissions
-            .iter()
-            .map(|permission| {
-                let (name, description) = permission_label(translator, permission);
-                v_flex()
-                    .w_full()
-                    .gap(tokens.spacing.xxs)
-                    .child(ui::title_text(name, frame))
-                    .child(ui::meta_text(description, frame))
-            })
-            .collect::<Vec<_>>();
-        let hosts = if request.network_hosts.is_empty() {
-            vec![ui::meta_text(
-                translator.text("pluginConsentNoNetworkHosts").to_owned(),
-                frame,
-            )]
-        } else {
-            request
-                .network_hosts
-                .iter()
-                .map(|host| ui::body_text(host.clone(), frame))
-                .collect()
-        };
-
         v_flex()
             .w_full()
             .gap(tokens.spacing.sm)
+            .child(ui::notice(
+                frame.extended.colors.warning,
+                translator.text("pluginPanelConsentNotice").to_owned(),
+                None,
+                frame,
+            ))
             .child(ui::meta_text(request.intro.clone(), frame))
-            .children(ui::risk_pill("plugin-consent-risk", &request.risk, frame))
-            .children(permission_rows)
-            .child(ui::title_text(
+            .children(permission_rows(&request.permissions, frame))
+            .child(section_title(
                 translator.text("pluginConsentNetworkHosts").to_owned(),
                 frame,
             ))
-            .children(hosts)
+            .child(host_chips(&request.network_hosts, frame))
             .when(!request.page_scripts.is_empty(), |this| {
-                this.child(ui::title_text(
+                this.child(section_title(
                     translator.text("pluginConsentPageScripts").to_owned(),
                     frame,
                 ))
@@ -268,18 +268,6 @@ impl Render for ConsentDialog {
                     translator.text("pluginConsentNativeNotAudited").to_owned(),
                     frame,
                 ))
-                .child(check_row(
-                    "plugin-consent-ack",
-                    self.acknowledged,
-                    translator.text("pluginConsentAcknowledge").to_owned(),
-                    move |checked, _, cx| {
-                        state.update(cx, |this, cx| {
-                            this.acknowledged = checked;
-                            cx.notify();
-                        });
-                    },
-                    cx,
-                ))
             })
             .when_some(self.error.clone(), |this, error| {
                 this.child(ui::status_line(
@@ -290,86 +278,6 @@ impl Render for ConsentDialog {
                 ))
             })
     }
-}
-
-/// 打开授权对话框。`Grant` 动作的对话框跟随实时插件列表（见 `ConsentDialog::follow_live`）。
-pub fn open_consent_dialog(
-    request: ConsentRequest,
-    action: ConsentAction,
-    translator: Entity<Translator>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let cancel = SharedString::from(translator.read(cx).text("cancel").to_owned());
-    let ok_label = request.ok_label.clone();
-    let live = match &action {
-        ConsentAction::Grant { live, .. } => Some(live.clone()),
-        ConsentAction::Confirm(_) => None,
-    };
-    let state = cx.new(|_| ConsentDialog {
-        translator,
-        request,
-        action,
-        acknowledged: false,
-        granting: false,
-        closed: false,
-        error: None,
-        _live: None,
-    });
-    if let Some(live) = live {
-        state.update(cx, |this, cx| {
-            this._live = Some(cx.observe_in(&live, window, |this, live, window, cx| {
-                this.follow_live(&live, window, cx);
-            }));
-        });
-    }
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let (granting, can_confirm, title) = {
-            let state = state.read(cx);
-            (
-                state.granting,
-                state.can_confirm(),
-                state.request.title.clone(),
-            )
-        };
-        let content = state.clone();
-        let confirm = state.clone();
-        dialog
-            .title(fluxdown_ui_components::dialog_title(title, cx))
-            .w(active_theme(cx).text_extent(520.))
-            .overlay_closable(!granting)
-            .content(move |root, _, cx| {
-                root.min_h_0().child(dialog_scroll_body(
-                    "plugin-consent-body",
-                    None,
-                    content.clone(),
-                    cx,
-                ))
-            })
-            .footer(
-                DialogFooter::new()
-                    .gap(active_theme(cx).tokens().spacing.sm)
-                    .child(
-                        Button::new("plugin-consent-cancel")
-                            .outline()
-                            .control(cx)
-                            .label(cancel.clone())
-                            .disabled(granting)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("plugin-consent-ok")
-                            .primary()
-                            .control(cx)
-                            .label(ok_label.clone())
-                            .busy(granting)
-                            .disabled(!can_confirm)
-                            .on_click(move |_, window, cx| {
-                                confirm.update(cx, |this, cx| this.confirm(window, cx));
-                            }),
-                    ),
-            )
-    });
 }
 
 #[cfg(test)]

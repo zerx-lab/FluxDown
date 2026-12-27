@@ -6,7 +6,7 @@ argument-hint: "[crate / 子项目 / 路径，留空 = 自 origin/main 分叉以
 
 在主会话里**逐条串行**执行（不要派子代理并行跑 cargo / gradle / xcodebuild），遇到第一个失败先修再继续：
 
-1. 定范围：`git status --short` 与 `git diff --stat $(git merge-base HEAD origin/main)`，列出改动落在哪些 crate（`native/*`、`crates/*`）与子项目（`web/`、`fluxDown/`、`packages/plugin-sdk/`、`website-v2/`、`mobile/Android`、`mobile/FluxDown`、`.omp/`、`.github/`）。
+1. 定范围：`git status --short` 与 `git diff --stat $(git merge-base HEAD origin/main)`，列出改动落在哪些 crate（`native/*`、`crates/*`）与子项目（`web/`、`fluxDown/`、`packages/plugin-sdk/`、`website-v2/`、`app/`、`mobile/Android`、`mobile/FluxDown`、`.omp/`、`.github/`）。
 2. Rust 有改动：
    - `cargo fmt --check`（失败就 `cargo fmt` 后重跑）。
    - `python3 scripts/lint-changed.py`：改动行 0 条「阻断」；每条「提示」逐一读，能证明下标 / 偏移在范围内才保留，否则改成 `get` / `checked_*` / `split_at_checked`。
@@ -20,7 +20,10 @@ argument-hint: "[crate / 子项目 / 路径，留空 = 自 origin/main 分叉以
    - `fluxDown/`：`bun test && npm run typecheck && npm run build`
    - `packages/plugin-sdk/`：`bun run gen:check && bun run typecheck && bun run test`
    - `website-v2/`：`bun run test`
-5. 原生移动端有改动：Android `./gradlew :core:testDebugUnitTest :bridge:testDebugUnitTest :app:assembleDebug`；iOS 改了 Rust 先 `scripts/build-core.sh`，再按 AGENTS.md §2 跑 FluxKit `xcodebuild test` 与 App `xcodebuild build` + `python3 scripts/check-i18n.py`。本机缺工具链就明确写「未跑：原因」。
+5. 移动端有改动（本机缺工具链就明确写「未跑：原因」）：
+   - `app/` 的 TSX：`bun app/scripts/sync-i18n.ts && cd app && nsh check && nsh test <改动处的测试>`；再跑 `bun app/scripts/build-ui.ts --flavor store --out <临时目录>`，它会核对商店版没有混入完整版内容。
+   - `app/android`：`./gradlew :core:testDebugUnitTest :app:assembleDebug`。`app/ios`：改了 Rust 先 `scripts/build-core.sh`，再 `scripts/typecheck.sh` 与 `swift test --package-path ShellKit`。
+   - 旧工程 `mobile/Android`：`./gradlew :core:testDebugUnitTest :bridge:testDebugUnitTest :app:assembleDebug`；`mobile/FluxDown`：改了 Rust 先 `scripts/build-core.sh`，再按 AGENTS.md §2 跑 FluxKit `xcodebuild test` 与 App `xcodebuild build` + `python3 scripts/check-i18n.py`。
 6. 项目记忆与配置：
    - 按 `rule://agent-docs-maintenance` 核对保留、替换与撤销，运行 `task check:memory`。
    - `.github/workflows/ci.yml` 或新增跨目录引用 / crate / path 依赖：`python3 .github/scripts/check_ci_paths.py`。

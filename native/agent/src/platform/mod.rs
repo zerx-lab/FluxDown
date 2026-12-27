@@ -143,7 +143,7 @@ fn successor_handler(candidates: Vec<String>, mine: &str) -> Option<String> {
         .find(|id| !id.is_empty() && !id.eq_ignore_ascii_case(mine))
 }
 
-/// 引擎下载中临时文件后缀（`fluxdown_engine::downloader::TEMP_EXT`）；agent 不依赖引擎，
+/// 引擎下载中临时文件后缀（`fluxdown_engine::path_guard::TEMP_EXT`）；agent 不依赖引擎，
 /// 此处镜像同一字面量。
 pub(crate) const DOWNLOADING_SUFFIX: &str = ".fdownloading";
 

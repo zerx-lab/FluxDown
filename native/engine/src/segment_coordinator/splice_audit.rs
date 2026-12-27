@@ -30,7 +30,8 @@ use reqwest::Client;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::downloader::{DownloadSpec, build_request, parse_content_range_start};
+use crate::http_exchange::{DownloadSpec, build_request};
+use crate::http_resume::parse_content_range_start;
 
 /// 单个采样窗口的字节数。
 const SAMPLE_LEN: i64 = 4096;
@@ -82,16 +83,10 @@ async fn fetch_window(
 ) -> Option<Vec<u8>> {
     let want = usize::try_from(len).ok()?;
     let range = format!("bytes={}-{}", start, start + len - 1);
-    let routed = spec.route_url(url);
-    let used = spec.current();
-    let request = build_request(
-        client,
-        routed.as_deref().unwrap_or(url),
-        reqwest::Method::GET,
-        &used,
-    )
-    .header("Range", range)
-    .header("Accept-Encoding", "identity");
+    let (target, used) = spec.request_for(url);
+    let request = build_request(client, &target, reqwest::Method::GET, &used)
+        .header("Range", range)
+        .header("Accept-Encoding", "identity");
     let fetch = async {
         let resp = request.send().await.ok()?;
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT

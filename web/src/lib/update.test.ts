@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { UpdateStatusDto } from './rpc'
-import { bannerVisible, canCancel, canInstall, downloadPercent, manualLine, manualUrl, statusLine, versionBadge } from './update'
+import { bannerVisible, canCancel, canInstall, downloadPercent, manualLine, manualUrl, statusLine, versionBadge } from './updateView'
 
 function status(patch: Partial<UpdateStatusDto>): UpdateStatusDto {
   return {

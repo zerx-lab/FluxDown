@@ -1,0 +1,10 @@
+// RPC 调用函数的契约：方法工厂（`methods/*`）只依赖它，具体传输由宿主注入
+// （Web = client.ts 的 WebSocket 连接，NSH = 原生外壳）。
+
+export interface CallOptions {
+  /** 请求超时（ms），默认 30s。安装类长任务请调大。 */
+  timeoutMs?: number
+}
+
+/** 发出一次请求并返回 wire 结果；失败以 `RpcError` 拒绝。 */
+export type RpcCall = <R = unknown>(method: string, params?: object, options?: CallOptions) => Promise<R>

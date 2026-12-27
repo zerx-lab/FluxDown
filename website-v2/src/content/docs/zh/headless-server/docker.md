@@ -18,6 +18,7 @@ sourceHash: "198ea8071296"
 docker run -d \
   --name fluxdown-server \
   --restart unless-stopped \
+  --stop-timeout 100 \
   -p 17800:17800 \
   -v fluxdown-data:/data \
   -v /path/to/downloads:/root/Downloads \
@@ -26,6 +27,7 @@ docker run -d \
 
 - `/data` 存放数据库、日志和访问密钥——请放在持久化卷上。从旧镜像升级时沿用同一个卷即可：数据与访问密钥都会保留。
 - `/root/Downloads` 是容器内的默认下载目录（`HOME=/root`）；绑定到你希望写入文件的宿主机路径。
+- `--stop-timeout 100` 给停机留出保存下载进度和 BT 状态的时间。Docker 默认 10 秒后强制结束，慢盘上可能来不及；正常情况下几秒就会退出。
 
 首次访问 `http://<host>:17800/` 时，Web 界面会进入初始化向导。向导要求一次性初始化口令，以及你要长期使用的访问密钥（至少 8 位，须同时包含字母和数字）。口令在数据卷的 `/data/agent/setup-bootstrap`（权限 `0600`）；启动日志也会打印一次路径和口令。用 `docker exec fluxdown-server cat /data/agent/setup-bootstrap` 读取。没有这串口令，远端调用者不能设置密钥。用你设定的密钥登录 Web 界面，以及为 HTTP API、MCP 端点（`Authorization: Bearer <token>`）和 `/rpc` JSON-RPC 端点鉴权。
 
@@ -36,6 +38,7 @@ docker run -d \
 docker run -d \
   --name fluxdown-server \
   --restart unless-stopped \
+  --stop-timeout 100 \
   -p 17800:17800 \
   -e FLUXDOWN_TOKEN=replace-with-strong-key-2026 \
   -v fluxdown-data:/data \
@@ -51,6 +54,7 @@ services:
     image: ghcr.io/zerx-lab/fluxdown-server:latest
     container_name: fluxdown-server
     restart: unless-stopped
+    stop_grace_period: 100s
     ports:
       - "17800:17800"
     volumes:

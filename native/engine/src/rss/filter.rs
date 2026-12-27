@@ -18,9 +18,9 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::rss::model::RssItemStatus;
+use crate::model::RssItemStatus;
 
-/// 一条订阅的过滤规则（[`crate::rss::model::RssSourceInfo`] 的投影）。
+/// 一条订阅的过滤规则（[`crate::model::RssSourceInfo`] 的投影）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterRule {
     /// 包含关键词表达式（空 = 全部通过）。
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn rejection_maps_to_the_right_item_status() {
-        use crate::rss::model::RssItemStatus;
+        use crate::model::RssItemStatus;
         assert_eq!(
             RejectReason::Excluded.item_status(),
             RssItemStatus::Filtered

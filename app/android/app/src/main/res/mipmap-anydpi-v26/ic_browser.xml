@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 桌面上单独的浏览器图标：与应用图标同色，用地球区分。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/browser_icon" />
+    <foreground android:drawable="@drawable/browser_mark" />
+    <monochrome android:drawable="@drawable/browser_mark" />
+</adaptive-icon>

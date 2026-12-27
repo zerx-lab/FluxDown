@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fluxdown_protocol::onboarding::onboarding_pending;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +16,9 @@ const BAKED_APP_KEY: &str = match option_env!("FLUXDOWN_ANALYTICS_APP_KEY") {
 };
 const DEFAULT_ENDPOINT: &str =
     "https://ops.fluxdown.com/api/zerx.v1.AnalyticsIngestService/TrackEvents";
+/// 两次检查之间的间隔；等用户走完引导时查得勤一些（只读内存）。
+const REPORT_INTERVAL: Duration = Duration::from_secs(3600);
+const ONBOARDING_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct AnalyticsWorker {
     state: Arc<Mutex<AgentState>>,
@@ -56,10 +60,15 @@ impl AnalyticsWorker {
             _ = tokio::time::sleep(Duration::from_secs(10)) => {},
         }
         loop {
-            self.report_once().await;
+            let wait = if awaits_consent(&*self.state.lock().await) {
+                ONBOARDING_INTERVAL
+            } else {
+                self.report_once().await;
+                REPORT_INTERVAL
+            };
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_secs(3600)) => {},
+                _ = tokio::time::sleep(wait) => {},
             }
         }
     }
@@ -165,6 +174,12 @@ fn epoch_days() -> u64 {
         .unwrap_or(0)
 }
 
+/// 引导里能关掉统计：没上报过的用户走完引导之前什么都不发。早已在上报的升级用户继续按原来的开关，
+/// 否则只在后台运行、一直没打开界面的设备会从活跃统计里消失。
+fn awaits_consent(state: &AgentState) -> bool {
+    !state.analytics_install_reported && onboarding_pending(&state.preferences.values)
+}
+
 fn os_name() -> &'static str {
     match std::env::consts::OS {
         "linux" => "Linux",
@@ -176,7 +191,28 @@ fn os_name() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::epoch_days;
+    use fluxdown_protocol::onboarding::{ONBOARDING_DONE, ONBOARDING_PENDING, ONBOARDING_PREF_KEY};
+
+    use super::{AgentState, awaits_consent, epoch_days};
+
+    #[test]
+    fn only_devices_that_never_reported_wait_for_the_guide() {
+        let state = |guide: &str, reported| {
+            let mut state = AgentState {
+                analytics_install_reported: reported,
+                ..AgentState::default()
+            };
+            state
+                .preferences
+                .values
+                .insert(ONBOARDING_PREF_KEY.to_owned(), guide.into());
+            state
+        };
+        assert!(awaits_consent(&state(ONBOARDING_PENDING, false)));
+        assert!(!awaits_consent(&state(ONBOARDING_PENDING, true)));
+        assert!(!awaits_consent(&state(ONBOARDING_DONE, false)));
+        assert!(!awaits_consent(&AgentState::default()), "headless");
+    }
 
     #[test]
     fn epoch_day_is_stable_within_process() {

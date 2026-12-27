@@ -1,45 +1,47 @@
-// 关于（GPUI `crates/settings/src/sections/about.rs`）：版本、软件更新、日志导出、浏览器扩展与捐赠链接。
-// 桌面专属的「打开日志目录」不在 Web 出现；更新由 agent 驱动（后台检查 / 下载 / 校验），
+// 关于（GPUI `crates/settings/src/sections/about.rs`）：版本卡片、更新、官网 / 捐赠 / 开源许可 / 协议版本。
+// 更新由 agent 驱动（后台检查 / 下载 / 校验），
 // 这里按 `snapshot.update` 展示状态，并提供「更新并重启」、取消下载、手动升级入口（Docker / NAS 为页内说明）。
+// 「推荐软件」只推荐桌面应用，Web 不显示。
 
 import { useState } from 'react'
 import { useI18n, useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { diagnosticText } from '../../../../lib/diagnosticInfo'
-import { byteUnit, useFileSizeUnits } from '../../../../lib/fileSizeUnits'
-import { exportLogs, rpc, useRpcSelector } from '../../../../lib/rpc'
+import { rpc, useRpcSelector } from '../../../../lib/rpc'
 import type { ReleaseNoteDto } from '../../../../lib/rpc'
-import { Button, Dialog, toast } from '../../../../ui'
+import { Button, Dialog, SegmentedTabs, toast } from '../../../../ui'
 import { rpcErrorText } from '../../../../lib/rpcErrorText'
 import { localizedReleaseBody, releaseDate, releaseNoteBlocks, stripVersionHeading } from '../../../../lib/releaseNotes'
-import { canCancel, canInstall, manualLine, manualUrl, statusLine, updateLineText, useUpdateStatus } from '../../../../lib/update'
-import { DaemonNumberRow, PrefDropdownRow, PrefSwitchRow, SettingsPage, SettingsRow, SettingsSection, useSettingsReadOnly, usePrefBoolean, usePrefString } from '../../kit'
+import { prefSyncKey } from '../../../../lib/settingsCatalog'
+import { useUpdateStatus } from '../../../../lib/update'
+import { canCancel, canInstall, downloadPercent, manualLine, manualUrl, statusLine, updateLineText } from '../../../../lib/updateView'
+import {
+  PrefSwitchRow,
+  SettingsCustomRow,
+  SettingsKids,
+  SettingsLinkRow,
+  SettingsPage,
+  SettingsRow,
+  SettingsSection,
+  setPref,
+  settingText,
+  useSettingsReadOnly,
+  usePrefBoolean,
+  usePrefString,
+} from '../../kit'
 
-const CHROME_STORE = 'https://chromewebstore.google.com/detail/fluxdown/meleenglfggcmcajknpeeeiobnpfmahc'
-const FIREFOX_STORE = 'https://addons.mozilla.org/firefox/addon/fluxdown/'
-const EDGE_STORE = 'https://microsoftedge.microsoft.com/addons/detail/fluxdown/nglkkjbogjghekbhhcnccnpfedjbdhhd'
 const DONATE = 'https://fluxdown.com/sponsor'
 const WEBSITE = 'https://fluxdown.com'
 /** 服务端资产随统一的 `vX.Y.Z` release 发布（更早版本在 `server-v*` release）。 */
 const SERVER_RELEASES = 'https://github.com/zerx-lab/FluxDown/releases'
 /** 对端国家：DB-IP lite 地理库（CC BY 4.0 署名）与国旗图标（flag-icons，MIT）。 */
-const DB_IP = 'https://db-ip.com'
-const FLAG_ICONS = 'https://github.com/lipis/flag-icons'
+const OPEN_SOURCE = [
+  { name: 'IP Geolocation by DB-IP', label: 'db-ip.com', url: 'https://db-ip.com' },
+  { name: 'flag-icons (MIT)', label: 'GitHub', url: 'https://github.com/lipis/flag-icons' },
+] as const
 
 function openUrl(url: string) {
   window.open(url, '_blank', 'noopener,noreferrer')
-}
-
-function LinkButtons({ links }: { links: readonly { label: string; url: string }[] }) {
-  return (
-    <div className="flex flex-wrap gap-2">
-      {links.map((link) => (
-        <Button key={link.url} onClick={() => openUrl(link.url)}>
-          {link.label}
-        </Button>
-      ))}
-    </div>
-  )
 }
 
 /** 一个版本的更新说明：标题统一为「v版本 + 发布日期」，正文按界面语言取段并去掉重复的版本标题。 */
@@ -84,11 +86,14 @@ function ReleaseNote({ note, locale, divided }: { note: ReleaseNoteDto; locale: 
   )
 }
 
-function UpdateRow() {
+/** 版本卡片：图标、版本与更新状态，右侧操作按钮；下方是手动升级说明与下载进度。 */
+function VersionRow() {
   const t = useT()
   const { locale } = useI18n()
   const disabled = useSettingsReadOnly()
   const channel = usePrefString('general.update_channel', 'stable')
+  const hello = useRpcSelector((state) => state.hello)
+  const version = hello?.serviceVersion ?? ''
   const status = useUpdateStatus()
   const [busy, setBusy] = useState<'check' | 'install' | 'cancel' | null>(null)
   const [notesOpen, setNotesOpen] = useState(false)
@@ -107,21 +112,35 @@ function UpdateRow() {
   }
 
   const checking = busy === 'check' || status?.phase === 'checking'
-  // 「检查中」由检查按钮的 loading 承担，状态行不再重复显示。
-  const lines = status ? [checking ? null : statusLine(status), manualLine(status)].flatMap((line) => (line ? [updateLineText(t, line)] : [])) : []
+  // 「检查中」由检查按钮的 loading 承担，状态文字不再重复显示。
+  const line = status && !checking ? statusLine(status) : null
+  const manual = status ? manualLine(status) : null
+  const percent = status?.phase === 'downloading' ? downloadPercent(status) : null
   const url = status ? manualUrl(status) : null
   const notes = status?.notes ?? []
+  const current = version ? `v${version}` : '—'
 
   return (
     <>
-      <SettingsRow title={t('checkUpdate')} description={t('checkUpdateDesc')}>
-        <div className="flex flex-col gap-1.5 desktop:items-end">
-          {lines.map((line) => (
-            <span key={line} className="text-xs text-muted-foreground desktop:text-right">
-              {line}
-            </span>
-          ))}
-          <div className="flex flex-wrap items-center gap-2 desktop:justify-end">
+      <SettingsCustomRow>
+        <div className="flex w-full flex-wrap items-center gap-3">
+          <img src="/favicon.svg" alt="" className="size-10 shrink-0" draggable={false} />
+          <div className="flex min-w-[160px] flex-1 flex-col gap-0.5">
+            <div className="text-sm font-semibold text-foreground">FluxDown</div>
+            <div role="status" className="text-xs tabular text-muted-foreground">
+              {line ? `${current} · ${updateLineText(t, line)}` : current}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button
+              variant="ghost"
+              onClick={() => {
+                copyText(diagnosticText({ serviceVersion: version, protocolVersion: hello?.protocolVersion ?? null, status, locale, userAgent: navigator.userAgent }))
+                toast.success(t('diagnosticInfoCopied'))
+              }}
+            >
+              {t('copyDiagnosticInfo')}
+            </Button>
             {notes.length > 0 ? (
               <Button variant="ghost" onClick={() => setNotesOpen(true)}>
                 {t('viewReleaseNotes')}
@@ -151,7 +170,13 @@ function UpdateRow() {
             </Button>
           </div>
         </div>
-      </SettingsRow>
+        {manual ? <p className="pt-2 text-xs text-muted-foreground">{updateLineText(t, manual)}</p> : null}
+        {percent === null ? null : (
+          <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} className="mt-2 h-1 w-full overflow-hidden rounded-sm bg-nav-hover">
+            <div className="h-full rounded-sm bg-primary transition-[width]" style={{ width: `${percent}%` }} />
+          </div>
+        )}
+      </SettingsCustomRow>
       {/* 更新日志放进对话框滚动阅读（GPUI 为独立更新窗口），不在关于页里展开长列表。 */}
       <Dialog open={notesOpen && notes.length > 0} onOpenChange={setNotesOpen} title={t('viewReleaseNotes')} size="lg">
         <div className="flex flex-col gap-4 pb-2">
@@ -164,64 +189,51 @@ function UpdateRow() {
   )
 }
 
-const HOST_LOG_LEVEL_PREF = 'diagnostics.log_level'
-
-function HostLogLevelRow() {
+function UpdateChannelRow() {
   const t = useT()
-  const level = useRpcSelector((state) => state.snapshot?.preferences.values[HOST_LOG_LEVEL_PREF])
-  const options = [
-    { value: 'auto', label: t('diagnosticsLogLevelAuto') },
-    { value: 'debug', label: t('diagnosticsLogLevelDebug') },
-    { value: 'info', label: t('diagnosticsLogLevelInfo') },
-    { value: 'warn', label: t('diagnosticsLogLevelWarn') },
-    { value: 'error', label: t('diagnosticsLogLevelError') },
-  ]
-  // Supporting hosts publish the value even when it is set to Automatic.
-  if (!options.some(({ value }) => value === level)) return null
+  const text = settingText(t, 'UpdateChannel')
+  const value = usePrefString('general.update_channel', 'stable')
   return (
-    <PrefDropdownRow
-      prefKey={HOST_LOG_LEVEL_PREF}
-      fallback="auto"
-      titleKey="diagnosticsLogLevel"
-      descKey="diagnosticsLogLevelDesc"
-      options={options}
-      immediate
-    />
-  )
-}
-
-function ExportRow() {
-  const t = useT()
-  const disabled = useSettingsReadOnly()
-  const [busy, setBusy] = useState(false)
-  const exportNow = async () => {
-    if (busy) return
-    setBusy(true)
-    try {
-      await exportLogs()
-    } catch (error) {
-      toast.error(rpcErrorText(error, t), t('logExportFailed'))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <SettingsRow title={t('logExportButton')}>
-      <div className="flex desktop:justify-end">
-        <Button variant="primary" loading={busy} disabled={disabled} onClick={() => void exportNow()}>
-          {t('logExportButton')}
-        </Button>
-      </div>
+    <SettingsRow {...text} syncKey={prefSyncKey('general.update_channel')}>
+      <SegmentedTabs
+        aria-label={text.title}
+        value={value}
+        items={[
+          { value: 'stable', label: t('updateChannelStable') },
+          { value: 'frontier', label: t('updateChannelFrontier') },
+        ]}
+        onValueChange={(next) => setPref('general.update_channel', next)}
+      />
     </SettingsRow>
   )
 }
 
-export function AboutSettings() {
-  const units = useFileSizeUnits()
+/** 第三方数据 / 素材署名：专有名词署名行，按原文显示。 */
+function OpenSourceRow() {
   const t = useT()
-  const { locale } = useI18n()
+  const [open, setOpen] = useState(false)
+  return (
+    <>
+      <SettingsLinkRow title={t('setMobileOpenSource')} onOpen={() => setOpen(true)} />
+      <Dialog open={open} onOpenChange={setOpen} title={t('setMobileOpenSource')}>
+        <div className="flex flex-col gap-2 pb-2">
+          {OPEN_SOURCE.map((source) => (
+            <div key={source.url} className="flex items-center justify-between gap-3">
+              <span className="min-w-0 text-sm text-foreground">{source.name}</span>
+              <Button className="shrink-0" onClick={() => openUrl(source.url)}>
+                {source.label}
+              </Button>
+            </div>
+          ))}
+        </div>
+      </Dialog>
+    </>
+  )
+}
+
+export function AboutSettings() {
+  const t = useT()
   const hello = useRpcSelector((state) => state.hello)
-  const version = hello?.serviceVersion ?? ''
   const update = useUpdateStatus()
   const autoCheck = usePrefBoolean('general.auto_check_update', true)
   const silentSupported = update != null && (
@@ -233,78 +245,23 @@ export function AboutSettings() {
   )
 
   return (
-    <SettingsPage title={t('settingsCatAbout')} description={t('settingsCatAboutDesc')}>
-      <SettingsSection title="FluxDown">
-        <SettingsRow title={t('currentVersion')}>
-          <div className="flex flex-wrap items-center gap-2 desktop:justify-end">
-            <span className="text-sm tabular text-foreground">{version ? `v${version}` : '—'}</span>
-            <Button
-              onClick={() => {
-                copyText(diagnosticText({ serviceVersion: version, protocolVersion: hello?.protocolVersion ?? null, status: update, locale, userAgent: navigator.userAgent }))
-                toast.success(t('diagnosticInfoCopied'))
-              }}
-            >
-              {t('copyDiagnosticInfo')}
-            </Button>
-          </div>
-        </SettingsRow>
+    <SettingsPage title={t('setPageAbout')}>
+      <SettingsSection>
+        <VersionRow />
       </SettingsSection>
-      <SettingsSection title={t('softwareUpdate')}>
-        <PrefDropdownRow
-          prefKey="general.update_channel"
-          fallback="stable"
-          titleKey="updateChannel"
-          descKey="updateChannelDesc"
-          options={[
-            { value: 'stable', label: t('updateChannelStable') },
-            { value: 'frontier', label: t('updateChannelFrontier') },
-          ]}
-        />
-        <PrefSwitchRow prefKey="general.auto_check_update" fallback titleKey="autoCheckUpdate" descKey="autoCheckUpdateBackgroundDesc" />
-        {silentSupported ? (
-          <PrefSwitchRow
-            prefKey="general.silent_auto_update"
-            fallback={false}
-            titleKey="silentAutoUpdate"
-            descKey="silentAutoUpdateDesc"
-            disabled={!autoCheck}
-          />
-        ) : null}
-        <UpdateRow />
-        <SettingsRow title={t('webServerReleases')}>
-          <LinkButtons links={[{ label: 'GitHub', url: SERVER_RELEASES }]} />
-        </SettingsRow>
+      <SettingsSection title={t('setSecUpdates')}>
+        <UpdateChannelRow />
+        <SettingsKids open={silentSupported && autoCheck} row={<PrefSwitchRow prefKey="general.auto_check_update" fallback name="AutoCheckUpdate" />}>
+          <PrefSwitchRow prefKey="general.silent_auto_update" fallback={false} name="SilentAutoUpdate" />
+        </SettingsKids>
       </SettingsSection>
-      <SettingsSection title={t('logExport')} subtitle={t('logExportDesc')}>
-        <HostLogLevelRow />
-        <DaemonNumberRow configKey="log_max_size_mb" titleKey="logMaxSize" descKey="logMaxSizeDesc" unit={byteUnit(2, units)} />
-        <ExportRow />
-      </SettingsSection>
-      <SettingsSection title={t('extensionCardTitle')} subtitle={t('extensionCardDesc')}>
-        <SettingsRow title={t('extensionCardTitle')}>
-          <LinkButtons
-            links={[
-              { label: 'Chrome', url: CHROME_STORE },
-              { label: 'Firefox', url: FIREFOX_STORE },
-              { label: 'Edge', url: EDGE_STORE },
-            ]}
-          />
-        </SettingsRow>
-        <SettingsRow title={t('donateTitle')}>
-          <LinkButtons
-            links={[
-              { label: t('donateButton'), url: DONATE },
-              { label: t('officialWebsite'), url: WEBSITE },
-            ]}
-          />
-        </SettingsRow>
-      </SettingsSection>
-      <SettingsSection title={t('mobileOpenSource')}>
-        <SettingsRow title="IP Geolocation by DB-IP">
-          <LinkButtons links={[{ label: 'db-ip.com', url: DB_IP }]} />
-        </SettingsRow>
-        <SettingsRow title="flag-icons (MIT)">
-          <LinkButtons links={[{ label: 'GitHub', url: FLAG_ICONS }]} />
+      <SettingsSection>
+        <SettingsLinkRow title={t('setOfficialWebsite')} href={WEBSITE} />
+        <SettingsLinkRow title={t('setDonateTitle')} href={DONATE} />
+        <SettingsLinkRow title={t('webServerReleases')} value="GitHub" href={SERVER_RELEASES} />
+        <OpenSourceRow />
+        <SettingsRow title={t('setProtocolVersionLabel')} compact>
+          <span className="text-xs tabular text-muted-foreground">{hello?.protocolVersion ?? '—'}</span>
         </SettingsRow>
       </SettingsSection>
     </SettingsPage>

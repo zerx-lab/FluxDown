@@ -470,7 +470,7 @@ impl Render for DownloadSearchBox {
                 // 聚焦外观在渲染时判定（焦点变化会刷新窗口）；悬停样式在 gpui 里晚于
                 // 焦点样式应用，所以只在未聚焦时挂悬停，避免聚焦态被悬停盖成灰底。
                 if self.search_focus.contains_focused(window, cx) {
-                    this.bg(colors.surface)
+                    this.bg(theme.raised(colors.surface))
                         .border_color(colors.primary.opacity(0.6))
                 } else {
                     this.bg(chrome.nav_hover)
@@ -515,7 +515,7 @@ impl Render for DownloadSearchBox {
                         .rounded(tokens.radius.sm)
                         .border(extended.stroke.thin)
                         .border_color(chrome.hairline)
-                        .bg(colors.surface)
+                        .bg(theme.raised(colors.surface))
                         .text_size(caption.size)
                         .line_height(caption.line_height)
                         .text_color(chrome.text_tertiary)

@@ -213,38 +213,49 @@ fn task_facts(
                 ));
             }
         }
-        // Moving a download changes scheduling immediately, but not its live limiter.
-        let binding = super::queues::limiter_override(sample, &task.queue_id);
-        let limiter_queue = match binding {
-            Some(id) => super::queues::queue(&daemon.queues, id),
-            None => queue,
-        };
-        match limiter_queue {
-            Some(q) if q.speed_limit_kbps > 0 => out.push(metric(
-                "queueLimit",
-                "policy",
-                q.speed_limit_kbps.unsigned_abs(),
-            )),
-            _ if task.properties.download_limit_bps <= 0
-                && binding.is_some_and(|id| !id.is_empty()) =>
-            {
-                // Removing a queue drops the manager's handle, not the worker's.
-                // A zeroed queue still exists and its limiter follows the global policy.
-                let code = if limiter_queue.is_some() {
-                    "queueLimiterGlobal"
-                } else {
-                    "queueLimiterRetained"
-                };
-                out.push(fact(code, "policy", "info", None));
+        let bt = task
+            .url
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:?"))
+            || task.url.starts_with("torrent-file://");
+        if bt {
+            if task.bt_download_limit_bps > 0 {
+                out.push(metric(
+                    "btLimit",
+                    "policy",
+                    task.bt_download_limit_bps.unsigned_abs(),
+                ));
             }
-            _ => {}
-        }
-        for (code, limit) in [
-            ("taskLimit", task.properties.download_limit_bps),
-            ("btLimit", task.bt_download_limit_bps),
-        ] {
+        } else {
+            // Moving a download changes scheduling immediately, but not its live limiter.
+            let binding = super::queues::limiter_override(sample, &task.queue_id);
+            let limiter_queue = match binding {
+                Some(id) => super::queues::queue(&daemon.queues, id),
+                None => queue,
+            };
+            match limiter_queue {
+                Some(q) if q.speed_limit_kbps > 0 => out.push(metric(
+                    "queueLimit",
+                    "policy",
+                    q.speed_limit_kbps.unsigned_abs(),
+                )),
+                _ if task.properties.download_limit_bps <= 0
+                    && binding.is_some_and(|id| !id.is_empty()) =>
+                {
+                    // Removing a queue drops the manager's handle, not the worker's.
+                    // A zeroed queue still exists and its limiter follows the global policy.
+                    let code = if limiter_queue.is_some() {
+                        "queueLimiterGlobal"
+                    } else {
+                        "queueLimiterRetained"
+                    };
+                    out.push(fact(code, "policy", "info", None));
+                }
+                _ => {}
+            }
+            let limit = task.properties.download_limit_bps;
             if limit > 0 {
-                out.push(metric(code, "policy", limit.unsigned_abs()));
+                out.push(metric("taskLimit", "policy", limit.unsigned_abs()));
             }
         }
     }

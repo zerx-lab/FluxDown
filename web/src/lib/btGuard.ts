@@ -12,8 +12,8 @@ import type {
   BtPeerDto,
   EventFrame,
   JsonValue,
-} from './rpc'
-import { BT_GUARD_LAYERS, BT_GUARD_LIST_DEFAULT_LIMIT, BT_GUARD_REMOVE_MAX_IDS, BT_GUARD_RULES } from './rpc'
+} from './rpc/protocol'
+import { BT_GUARD_LAYERS, BT_GUARD_LIST_DEFAULT_LIMIT, BT_GUARD_REMOVE_MAX_IDS, BT_GUARD_RULES } from './rpc/protocol'
 
 // ── CIDR / IP 组校验 ──
 

@@ -17,6 +17,7 @@ Image: `ghcr.io/zerx-lab/fluxdown-server` (tags: a specific version like `0.1.54
 docker run -d \
   --name fluxdown-server \
   --restart unless-stopped \
+  --stop-timeout 100 \
   -p 17800:17800 \
   -v fluxdown-data:/data \
   -v /path/to/downloads:/root/Downloads \
@@ -25,6 +26,7 @@ docker run -d \
 
 - `/data` holds the database, logs, and the access key — keep it on a persistent volume. Upgrading from an older image? Reuse the same volume: the data and access key carry over.
 - `/root/Downloads` is the container's default download directory (`HOME=/root`); bind it to a host path you want files written to.
+- `--stop-timeout 100` leaves time to save download progress and BT state on shutdown. Docker kills the container after 10 seconds by default, which may be too short on slow disks; a normal stop takes a few seconds.
 
 On first visit to `http://<host>:17800/`, the Web UI opens an initialization wizard. It asks for a one-time setup code and the access key you want to keep (at least 8 characters, must include both letters and digits). The code is in the data volume at `/data/agent/setup-bootstrap` (mode `0600`); the startup log also prints the path and value once. Read it with `docker exec fluxdown-server cat /data/agent/setup-bootstrap`. A remote caller cannot set the key without that code. Use the key you choose to sign in to the Web UI and to authenticate the HTTP API, MCP endpoint (`Authorization: Bearer <token>`) and the `/rpc` JSON-RPC endpoint.
 
@@ -35,6 +37,7 @@ For docker-compose or other orchestration, you can pre-set the key with `FLUXDOW
 docker run -d \
   --name fluxdown-server \
   --restart unless-stopped \
+  --stop-timeout 100 \
   -p 17800:17800 \
   -e FLUXDOWN_TOKEN=replace-with-strong-key-2026 \
   -v fluxdown-data:/data \
@@ -50,6 +53,7 @@ services:
     image: ghcr.io/zerx-lab/fluxdown-server:latest
     container_name: fluxdown-server
     restart: unless-stopped
+    stop_grace_period: 100s
     ports:
       - "17800:17800"
     volumes:

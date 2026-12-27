@@ -5242,6 +5242,13 @@
           "lastSeenAt"
         ],
         "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "与该设备通信的首选地址（`ip:port` 或完整 `http(s)://` URL）：配对时连上的，或之后经\n已认证链路确认的。局域网里发现、还没验证的地址不会出现在这里。"
+          },
           "appVersion": {
             "type": [
               "string",

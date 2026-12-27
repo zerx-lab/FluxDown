@@ -147,7 +147,17 @@ final class TaskActions {
         run(onSuccess: { [toasts] in
             toasts.show(text: L("mobileMovedToQueueNamed", ["name": queueName]), tone: .success, systemImage: FluxSymbol.done)
         }) { session throws(HostError) in
-            for id in ids { try await session.moveToQueue(id, queueId: queueId) }
+            // 某个任务正在改目录等冲突不影响其余任务；全部处理完再报首个冲突。
+            var conflict: HostError?
+            for id in ids {
+                do throws(HostError) {
+                    try await session.moveToQueue(id, queueId: queueId)
+                } catch {
+                    guard error.code == .conflict else { throw error }
+                    conflict = conflict ?? error
+                }
+            }
+            if let conflict { throw conflict }
         }
     }
 

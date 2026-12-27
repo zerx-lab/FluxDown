@@ -51,6 +51,11 @@ pub fn toggle(cx: &mut App) {
                 handle
             }
         };
+        if crate::onboarding::is_active(cx)
+            && WindowRegistry::key_of(cx, host.window_id()) == Some(WindowKey::Main)
+        {
+            return;
+        }
         if let Err(error) = host.update(cx, |_, window, cx| {
             if fluxdown_ui_command_palette::is_open(window, cx) {
                 fluxdown_ui_command_palette::close(window, cx);
@@ -482,6 +487,9 @@ pub(crate) fn navigate_now(cx: &mut App, route: RouteId) {
 /// 主窗口到前台并进入 chrome 布局编辑模式。
 fn customize_layout(cx: &mut App) {
     cx.defer(|cx| {
+        if crate::onboarding::is_active(cx) {
+            return;
+        }
         crate::windows::main::reveal(cx);
         if let Some(shell) = Desktop::global(cx)
             .main_shell

@@ -200,8 +200,11 @@ function onSendHeadersHandler(
     }
   }
   const { tabId, frameId, requestId, type, method } = details;
-  const entry = {
+  const entry: CapturedRequestHeaders = {
     cookies, headers, ts: Date.now(), navigationPreload, cookiesHidden, incomplete, referrer,
+    // Chromium 只为导航接上请求头通道：`<a download>` / 另存为（类型 other）的 Cookie、Referer、UA
+    // 由网络层补上，extraHeaders 也看不到，缺失不等于没有发送。
+    ...(!import.meta.env.FIREFOX && type === "other" ? { partial: true } : {}),
     source: { tabId, frameId, requestId, type, method, documentId: requestDocumentId(details) },
     sourcePageUrl: getTabPageUrl(tabId),
   };
@@ -227,8 +230,21 @@ export function claimRequest(record: RequestRecord): boolean {
   return true;
 }
 
+/** 每个文件只交给 FluxDown 一次；返回 false 表示这是多出来的副本，取消即可。结束时必须调用 `endTakeover`。 */
+export function beginTakeover(record: RequestRecord): boolean {
+  if (record.takenOverAt !== undefined || requestRecordCache.repeatedTakeover(record)) return false;
+  record.takenOverAt = Infinity;
+  forgetRequestHeaders(record);
+  return true;
+}
+
+/** 交接有了结果。从这时起才计「紧接着」的时间，等待 App 启动的时长不算在内。 */
+export function endTakeover(record: RequestRecord): void {
+  record.takenOverAt = Date.now();
+}
+
 /** A takeover keeps the per-request response match, but its URL auth cache is no longer reusable. */
-export function forgetRequestHeaders(record: RequestRecord): void {
+function forgetRequestHeaders(record: RequestRecord): void {
   const sent = record.sentHeaders;
   if (sent) requestHeaderCache.delete(record.url, sent.source, sent);
 }
@@ -243,7 +259,7 @@ export function forgetRequestHeaders(record: RequestRecord): void {
  * Accept / Accept-Language 等头来判断请求是否来自真实的浏览器导航。
  * 缺少这些头会导致服务器返回 HTML 错误页面而非实际文件。
  */
-export const SKIP_HEADERS = new Set([
+const SKIP_HEADERS = new Set([
   "cookie", // 已单独提取为 cookieString 字段
   "host", // 由 URL 决定，reqwest 自动设置
   "connection", // HTTP 连接管理，reqwest 自动处理
@@ -344,8 +360,15 @@ export function installRequestCache(isInterceptActive: () => boolean): void {
 
   const finishSourceRequest = ({ requestId }: { requestId: string }) => browserDownloadSource.finishRequest(requestId);
   try {
-    browser.webRequest.onCompleted.addListener(finishSourceRequest, downloadFilter);
-    browser.webRequest.onErrorOccurred.addListener(finishSourceRequest, downloadFilter);
+    browser.webRequest.onCompleted.addListener((details) => {
+      finishSourceRequest(details);
+      // 错误响应不会变成下载；留着它，紧接着重试成功的下载就分不清来自哪次请求。
+      if (details.statusCode >= 400) requestRecordCache.fail(details.requestId);
+    }, downloadFilter);
+    browser.webRequest.onErrorOccurred.addListener((details) => {
+      finishSourceRequest(details);
+      requestRecordCache.fail(details.requestId);
+    }, downloadFilter);
   } catch (e) {
     logWarn("[FluxDown] Failed to register request completion listeners:", e);
   }

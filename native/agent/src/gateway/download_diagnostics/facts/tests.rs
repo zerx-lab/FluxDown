@@ -162,6 +162,38 @@ fn global_binding_survives_a_move_until_the_next_start() {
 }
 
 #[test]
+fn bt_uses_its_own_limit_and_keeps_queue_scheduling() {
+    let mut s = snapshot(1);
+    let mut destination = queue("private-queue", 10);
+    destination.schedule_enabled = true;
+    s.daemon.queues.push(destination);
+    s.daemon.tasks[0].properties.download_limit_bps = 100;
+    s.daemon.tasks[0].bt_download_limit_bps = 200;
+    s.daemon
+        .config
+        .values
+        .insert("speed_limit_bytes".into(), "1024".into());
+    for url in [
+        "magnet:?xt=urn:btih:abcd",
+        "MAGNET:?xt=urn:btih:abcd",
+        "MaGnEt:?xt=urn:btih:abcd",
+        "torrent-file://local",
+    ] {
+        s.daemon.tasks[0].url = url.into();
+        let items = report(&s);
+        assert!(has(&items, "queueSchedule"));
+        assert!(has(&items, "globalLimit"));
+        assert!(
+            items
+                .iter()
+                .any(|f| f.code == "btLimit" && f.value == Some(200))
+        );
+        assert!(!has(&items, "queueLimit"));
+        assert!(!has(&items, "taskLimit"));
+    }
+}
+
+#[test]
 fn selection_precedes_waiting_and_limits_keep_their_scope() {
     let mut s = snapshot(0);
     s.daemon.pending_selections.push(SelectionRequestDto {

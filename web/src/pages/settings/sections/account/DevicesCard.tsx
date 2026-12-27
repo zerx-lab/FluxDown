@@ -1,23 +1,17 @@
 // 受信任设备（GPUI devices.rs）：列表 + 重试 + 详情 / 重命名 / 删除（agent.device.*；删除当前设备 = 登出）。
+// 卡片只列前几台，其余经「管理全部」对话框（带搜索）查看。
 
-import { Info, Pencil, Power, RefreshCw, TriangleAlert, Trash2 } from 'lucide-react'
+import { Info, Pencil, Power, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
 import { rpc } from '../../../../lib/rpc'
 import type { CloudConnectionDto, CloudDevice } from '../../../../lib/rpc'
 import { canDisconnectDevice, cloudConnectionLabelKey, cloudPresenceKnown, devicePresenceKey, onlineLimitWaiting } from '../../../../lib/cloud-presence'
-import { Badge, Button, Card, ConfirmFooter, Dialog, FieldError, Form, FormField, Icon, Input, confirmDialog, toast } from '../../../../ui'
+import { Badge, Button, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, confirmDialog, toast } from '../../../../ui'
+import { SettingsCustomRow, SettingsSection } from '../../kit'
 import { accountErrorKey, REASON_KEYS } from './errorText'
-import { sortedDevices } from './deviceList'
-
-const PLATFORM_KEYS: Record<string, string> = {
-  windows: 'accountDevicePlatformWindows',
-  macos: 'accountDevicePlatformMacos',
-  linux: 'accountDevicePlatformLinux',
-  android: 'accountDevicePlatformAndroid',
-  ios: 'accountDevicePlatformIos',
-  web: 'accountDevicePlatformWeb',
-}
+import { matchesDeviceQuery, platformText, sortedDevices, VISIBLE_DEVICE_LIMIT } from './deviceList'
+import { EmptyRow, Notice, PresenceDot } from './parts'
 
 function RenameDialog({ device, onClose }: { device: CloudDevice; onClose: () => void }) {
   const t = useT()
@@ -65,9 +59,8 @@ function formatDate(value: string): string {
 
 function DetailDialog({ device, presenceKnown, onClose }: { device: CloudDevice; presenceKnown: boolean; onClose: () => void }) {
   const t = useT()
-  const platformKey = device.platform ? PLATFORM_KEYS[device.platform.toLowerCase()] : undefined
   const rows: [string, string][] = [
-    [t('accountDeviceFieldPlatform'), platformKey ? t(platformKey) : (device.platform ?? '—')],
+    [t('accountDeviceFieldPlatform'), platformText(t, device.platform) || '—'],
     [t('accountDeviceFieldAppVersion'), device.appVersion ?? '—'],
     [t('accountDeviceFieldLastIp'), device.lastIp ?? '—'],
     [t('accountDeviceFieldCreatedAt'), formatDate(device.createdAt)],
@@ -94,10 +87,7 @@ function DeviceRow({ device, disabled, presenceKnown, waiting }: { device: Cloud
   const t = useT()
   const [renaming, setRenaming] = useState(false)
   const [detail, setDetail] = useState(false)
-  const platformKey = device.platform ? PLATFORM_KEYS[device.platform.toLowerCase()] : undefined
-  const platform = platformKey ? t(platformKey) : (device.platform ?? '')
-  const lastSeen = Number.isNaN(Date.parse(device.lastSeenAt)) ? '' : new Date(device.lastSeenAt).toLocaleString()
-  const meta = [t(devicePresenceKey(device, presenceKnown)), platform, device.appVersion, lastSeen].filter((part): part is string => Boolean(part)).join(' · ')
+  const meta = [t(devicePresenceKey(device, presenceKnown)), platformText(t, device.platform), device.appVersion].filter((part): part is string => Boolean(part)).join(' · ')
 
   const remove = async () => {
     const description = device.isCurrent
@@ -126,16 +116,16 @@ function DeviceRow({ device, disabled, presenceKnown, waiting }: { device: Cloud
   }
 
   return (
-    <div className="flex items-center gap-2 px-3 py-2 coarse:min-h-touch">
-      <span className={`size-2 shrink-0 rounded-full ${presenceKnown && device.isOnline ? 'bg-success' : 'bg-text-tertiary/50'}`} aria-hidden />
+    <SettingsCustomRow className="flex items-center gap-2 py-2 coarse:min-h-touch">
+      <PresenceDot online={presenceKnown && device.isOnline} />
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="min-w-0 truncate text-sm font-medium text-foreground">{device.name}</span>
-          {device.isCurrent ? <Badge tone="accent">{t('accountDeviceCurrent')}</Badge> : null}
+          {device.isCurrent ? <Badge tone="accent" className="shrink-0">{t('accountDeviceCurrent')}</Badge> : null}
         </div>
         {meta ? <div className="truncate text-xs text-muted-foreground">{meta}</div> : null}
       </div>
-      <div className="flex shrink-0 items-center gap-0.5">
+      <div className="flex shrink-0 items-center gap-1">
         {canDisconnectDevice(device, presenceKnown, waiting) ? (
           <Button variant="ghost" iconOnly aria-label={t('accountDeviceDisconnectAction')} title={t('accountDeviceDisconnectAction')} className="text-muted-foreground hover:text-foreground" disabled={disabled} onClick={() => void disconnect()}>
             <Icon icon={Power} size="md" />
@@ -161,6 +151,47 @@ function DeviceRow({ device, disabled, presenceKnown, waiting }: { device: Cloud
       </div>
       {detail ? <DetailDialog device={device} presenceKnown={presenceKnown} onClose={() => setDetail(false)} /> : null}
       {renaming ? <RenameDialog device={device} onClose={() => setRenaming(false)} /> : null}
+    </SettingsCustomRow>
+  )
+}
+
+function ManageAllDialog({ devices, disabled, presenceKnown, waiting, onClose }: {
+  devices: readonly CloudDevice[]
+  disabled: boolean
+  presenceKnown: boolean
+  waiting: boolean
+  onClose: () => void
+}) {
+  const t = useT()
+  const [query, setQuery] = useState('')
+  const matched = devices.filter((device) => matchesDeviceQuery(device, query))
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()} title={t('accountDevicesManageAllTitle')} size="lg">
+      <div className="flex flex-col gap-3">
+        <Input value={query} placeholder={t('accountDevicesSearchHint')} aria-label={t('accountDevicesSearchHint')} onChange={(event) => setQuery(event.target.value)} />
+        <FieldHint>{t('accountDevicesManageAll', { count: devices.length })}</FieldHint>
+        <div className="max-h-[380px] overflow-y-auto">
+          {matched.length === 0 ? (
+            <div className="flex justify-center py-4">
+              <FieldHint>{t('accountDevicesSearchNoResults')}</FieldHint>
+            </div>
+          ) : (
+            <SettingsSection>
+              {matched.map((device) => <DeviceRow key={device.id} device={device} disabled={disabled} presenceKnown={presenceKnown} waiting={waiting} />)}
+            </SettingsSection>
+          )}
+        </div>
+      </div>
+    </Dialog>
+  )
+}
+
+/** 卡片组内的状态小标题（样式同分组标题）。 */
+function StatusHeading({ title, description }: { title: string; description?: string }) {
+  return (
+    <div className="flex flex-col gap-0.5 pl-4">
+      <div className="text-sm font-semibold text-foreground">{title}</div>
+      {description ? <div className="text-xs text-muted-foreground">{description}</div> : null}
     </div>
   )
 }
@@ -176,37 +207,36 @@ function OnlineLimitNotice({ devices, maxOnline, disabled }: { devices: readonly
     }
   }
   return (
-    <div role="status" aria-live="polite" className="flex flex-col gap-2 rounded-md border border-warning/30 bg-warning/8 px-3 py-2">
-      <div className="flex items-start gap-2 text-sm text-foreground">
-        <Icon icon={TriangleAlert} size="md" className="mt-0.5 shrink-0 text-warning" />
-        <span>{maxOnline === null ? t('cloudOnlineLimitNoticeNoMax') : t('cloudOnlineLimitNotice', { max: maxOnline })}</span>
-      </div>
+    <div role="status" aria-live="polite" className="flex flex-col gap-2">
+      <Notice tone="warning">{maxOnline === null ? t('cloudOnlineLimitNoticeNoMax') : t('cloudOnlineLimitNotice', { max: maxOnline })}</Notice>
       {occupying.length > 0 ? (
-        <div className="flex flex-col gap-1">
-          <div className="text-xs text-muted-foreground">{t('cloudOnlineLimitListTitle')}</div>
+        <>
+          <div className="px-4 text-xs text-muted-foreground">{t('cloudOnlineLimitListTitle')}</div>
           {occupying.map((device) => (
-            <div key={device.id} className="flex items-center justify-between gap-2">
+            <div key={device.id} className="flex items-center justify-between gap-3 px-4">
               <span className="min-w-0 truncate text-sm text-foreground">{device.name}</span>
               <Button disabled={disabled} onClick={() => void disconnect(device)}>
                 {t('accountDeviceDisconnectAction')}
               </Button>
             </div>
           ))}
-        </div>
+        </>
       ) : null}
     </div>
   )
 }
 
-export function DevicesCard({ devices, disabled, connection, maxOnline }: {
+export function DevicesCard({ devices, disabled, connection, maxOnline, onAddDevice }: {
   devices: readonly CloudDevice[]
   disabled: boolean
   connection: CloudConnectionDto | undefined
   maxOnline: number | null
+  onAddDevice: () => void
 }) {
   const t = useT()
   const [refreshing, setRefreshing] = useState(false)
   const [errorKey, setErrorKey] = useState<string | null>(null)
+  const [managing, setManaging] = useState(false)
   const presenceKnown = cloudPresenceKnown(connection, !disabled)
   const waiting = onlineLimitWaiting(connection, !disabled)
   const connectionErrorKey = connection?.lastErrorReason
@@ -228,33 +258,44 @@ export function DevicesCard({ devices, disabled, connection, maxOnline }: {
     }
   }
 
+  const sorted = sortedDevices(devices, presenceKnown)
+
   return (
-    <section className="flex flex-col gap-2">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <div className="text-sm font-medium text-foreground">{t('accountDevicesTitle')}</div>
-          <div className="text-xs text-muted-foreground">{t('accountDevicesDesc')}</div>
+    <>
+      <SettingsSection
+        bare
+        title={t('accountDevicesTitle')}
+        subtitle={t('accountDevicesDesc')}
+        action={
+          <>
+            <Button disabled={disabled} onClick={onAddDevice}>
+              {t('addDeviceEntry')}
+            </Button>
+            <Button disabled={disabled} loading={refreshing} onClick={() => void refresh()}>
+              {t(presenceKnown ? 'accountDevicesRetry' : 'cloudConnectionRetry')}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-2" role="status" aria-live="polite">
+          <StatusHeading title={t(cloudConnectionLabelKey(connection, !disabled))} description={t('cloudConnectionStatusHint')} />
+          {!disabled && connectionErrorKey && !waiting ? <StatusHeading title={t(connectionErrorKey)} /> : null}
         </div>
-        <Button icon={RefreshCw} disabled={disabled} loading={refreshing} onClick={() => void refresh()}>
-          {t(presenceKnown ? 'accountDevicesRetry' : 'cloudConnectionRetry')}
-        </Button>
-      </div>
-      <div className="flex flex-col gap-1 text-xs" role="status" aria-live="polite">
-        <span className={presenceKnown ? 'text-success' : 'text-muted-foreground'}>
-          {t(cloudConnectionLabelKey(connection, !disabled))}
-        </span>
-        {!presenceKnown ? <span className="text-muted-foreground">{t('cloudConnectionStatusHint')}</span> : null}
-        {!disabled && connectionErrorKey && !waiting ? <FieldError>{t(connectionErrorKey)}</FieldError> : null}
-      </div>
-      {waiting ? <OnlineLimitNotice devices={devices} maxOnline={maxOnline} disabled={disabled} /> : null}
-      {errorKey ? <FieldError>{t(errorKey)}</FieldError> : null}
-      <Card className="w-full overflow-hidden [&>*+*]:border-t [&>*+*]:border-hairline">
-        {devices.length === 0 ? (
-          <div className="flex justify-center p-4 text-xs text-muted-foreground">{t('accountDevicesEmpty')}</div>
-        ) : (
-          sortedDevices(devices, presenceKnown).map((device) => <DeviceRow key={device.id} device={device} disabled={disabled} presenceKnown={presenceKnown} waiting={waiting} />)
-        )}
-      </Card>
-    </section>
+        {waiting ? <OnlineLimitNotice devices={devices} maxOnline={maxOnline} disabled={disabled} /> : null}
+        {errorKey ? <FieldError>{t(errorKey)}</FieldError> : null}
+        <SettingsSection>
+          {sorted.length === 0 ? <EmptyRow>{t('accountDevicesEmpty')}</EmptyRow> : null}
+          {sorted.slice(0, VISIBLE_DEVICE_LIMIT).map((device) => <DeviceRow key={device.id} device={device} disabled={disabled} presenceKnown={presenceKnown} waiting={waiting} />)}
+          {sorted.length > VISIBLE_DEVICE_LIMIT ? (
+            <SettingsCustomRow className="flex justify-center py-1">
+              <Button variant="ghost" className="text-accent-text" onClick={() => setManaging(true)}>
+                {t('accountDevicesManageAll', { count: sorted.length })}
+              </Button>
+            </SettingsCustomRow>
+          ) : null}
+        </SettingsSection>
+      </SettingsSection>
+      {managing ? <ManageAllDialog devices={sorted} disabled={disabled} presenceKnown={presenceKnown} waiting={waiting} onClose={() => setManaging(false)} /> : null}
+    </>
   )
 }

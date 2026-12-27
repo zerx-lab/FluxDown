@@ -1,4 +1,4 @@
-// eD2K 设置里的两个即时探测：HighID / LowID 检测（「常规」页签）与 Kad 引导（「Kad 节点」页签）。
+// eD2K 设置里的两个即时探测：HighID / LowID 检测（主页面）与 Kad 引导（「Kad 节点」子页）。
 // 选项与结果只存页面内存，不落配置（仿 eMule 的单选布局，对齐 GPUI `sections/ed2k.rs`）。
 
 import { useState } from 'react'
@@ -71,7 +71,7 @@ function HostPortInputs({
   const t = useT()
   return (
     <div className="flex min-w-0 flex-1 items-center gap-2">
-      <Input value={host} onChange={(e) => onHost(e.target.value)} placeholder={t('ed2kHostPlaceholder')} aria-label={t('ed2kHostPlaceholder')} disabled={disabled} className="min-w-0 flex-1 sm:max-w-56" />
+      <Input value={host} onChange={(e) => onHost(e.target.value)} placeholder={t('ed2kHostPlaceholder')} aria-label={t('ed2kHostPlaceholder')} disabled={disabled} className="min-w-0 flex-1 desktop:max-w-[168px]" />
       <Input
         value={port}
         onChange={(e) => onPort(e.target.value)}
@@ -131,8 +131,8 @@ export function IdCheckRow() {
   }
 
   const footer = (
-    <div className="flex flex-col gap-2">
-      <div role="radiogroup" aria-label={t('ed2kIdCheck')} className="flex flex-col gap-1">
+    <div className="flex flex-col gap-2 pb-3">
+      <div role="radiogroup" aria-label={t('setEd2kIdCheck')} className="flex flex-col gap-1">
         {ID_CHECK_TARGETS.map((option) => (
           <RadioOption key={option.value} selected={target === option.value} disabled={busy} label={t(option.key)} onSelect={() => setTarget(option.value)}>
             {option.value === 'server' ? (
@@ -152,9 +152,9 @@ export function IdCheckRow() {
   )
 
   return (
-    <SettingsRow title={t('ed2kIdCheck')} description={t('ed2kIdCheckDesc')} footer={footer}>
+    <SettingsRow title={t('setEd2kIdCheck')} description={t('setEd2kIdCheckDesc')} footer={footer}>
       <Button variant="outline" loading={busy} disabled={busy} onClick={() => void run()} className="shrink-0">
-        {t(busy ? 'ed2kIdCheckRunning' : 'ed2kIdCheckRun')}
+        {t(busy ? 'ed2kIdCheckRunning' : 'setEd2kIdCheckRun')}
       </Button>
     </SettingsRow>
   )
@@ -192,8 +192,8 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
   const outcome = result?.outcome
   const nodes = result?.outcome.ok && result.dto ? result.dto.nodes ?? [] : []
   const footer = (
-    <div className="flex flex-col gap-2">
-      <div role="radiogroup" aria-label={t('ed2kKadBootstrap')} className="flex flex-col gap-1">
+    <div className="flex flex-col gap-2 pb-3">
+      <div role="radiogroup" aria-label={t('setEd2kKadBootstrap')} className="flex flex-col gap-1">
         <RadioOption selected={source === 'node'} disabled={locked} label={t('ed2kKadBootstrapFromNode')} onSelect={() => setSource('node')}>
           <HostPortInputs host={host} port={port} onHost={setHost} onPort={setPort} disabled={locked || source !== 'node'} />
         </RadioOption>
@@ -204,7 +204,7 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
             placeholder={t('ed2kKadBootstrapUrlPlaceholder')}
             aria-label={t('ed2kKadBootstrapFromUrl')}
             disabled={locked || source !== 'url'}
-            className="min-w-0 flex-1 basis-56"
+            className="min-w-0 flex-1 basis-56 desktop:max-w-[320px]"
           />
         </RadioOption>
         <RadioOption selected={source === 'known'} disabled={locked} label={t('ed2kKadBootstrapFromKnown', { n: knownCount })} onSelect={() => setSource('known')} />
@@ -221,9 +221,14 @@ export function KadBootstrapRow({ disabled }: { disabled: boolean }) {
   )
 
   return (
-    <SettingsRow title={t('ed2kKadBootstrap')} description={t('ed2kKadBootstrapDesc')} disabled={disabled} footer={footer}>
+    <SettingsRow
+      title={t('setEd2kKadBootstrap')}
+      description={disabled ? t('setNeedsOn', { name: t('setEd2kEnableKad') }) : t('ed2kKadBootstrapDesc')}
+      disabled={disabled}
+      footer={footer}
+    >
       <Button variant="outline" loading={busy} disabled={locked} onClick={() => void run()} className="shrink-0">
-        {t(busy ? 'ed2kKadBootstrapRunning' : 'ed2kKadBootstrapRun')}
+        {t(busy ? 'ed2kKadBootstrapRunning' : 'setEd2kKadBootstrapRun')}
       </Button>
     </SettingsRow>
   )

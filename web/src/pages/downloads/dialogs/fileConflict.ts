@@ -1,9 +1,6 @@
-// 「文件已存在」待选的聚合模型：把 `pendingSelections` 里所有 `fileExists` 请求归为一组，
-// 并维护「稍后决定」的本地隐藏状态（关闭对话框不发 RPC，请求照常等待超时）。
+// 「文件已存在」待选的聚合模型：把 `pendingSelections` 里所有 `fileExists` 请求归为一组。
 
-import { useMemo, useSyncExternalStore } from 'react'
-import { useDaemon } from '../../../lib/rpc'
-import type { FileExistsAction, SelectionKind, SelectionRequestDto } from '../../../lib/rpc'
+import type { FileExistsAction, SelectionKind, SelectionRequestDto } from '../../../lib/rpc/protocol'
 
 export type FileExistsKind = Extract<SelectionKind, { type: 'fileExists' }>
 
@@ -49,47 +46,4 @@ export function earliestDeadline(conflicts: readonly FileConflict[]): number | n
 /** 对话框是否应显示：存在尚未被「稍后决定」隐藏的请求（新请求 id 出现即重新弹出）。 */
 export function hasUndismissed(conflicts: readonly FileConflict[], dismissed: ReadonlySet<string>): boolean {
   return conflicts.some((conflict) => !dismissed.has(conflict.requestId))
-}
-
-// ── 本地隐藏状态 ──
-
-let dismissed: ReadonlySet<string> = new Set()
-const listeners = new Set<() => void>()
-
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
-}
-
-function publish(next: ReadonlySet<string>): void {
-  dismissed = next
-  for (const listener of listeners) listener()
-}
-
-/** 「稍后决定」：隐藏当前全部请求；顺带丢弃已不存在的旧 id。 */
-export function dismissFileConflicts(conflicts: readonly FileConflict[]): void {
-  publish(new Set(conflicts.map((conflict) => conflict.requestId)))
-}
-
-/** 点任务行角标：重新打开对话框。 */
-export function reopenFileConflicts(): void {
-  if (dismissed.size > 0) publish(new Set())
-}
-
-export function useDismissedFileConflicts(): ReadonlySet<string> {
-  return useSyncExternalStore(subscribe, () => dismissed)
-}
-
-const EMPTY_SELECTIONS: readonly SelectionRequestDto[] = []
-
-/** 所有待确认的 `fileExists` 请求（`pendingSelections` 变化时才重算）。 */
-export function useFileConflicts(): readonly FileConflict[] {
-  const selections = useDaemon((daemon) => daemon.pendingSelections, EMPTY_SELECTIONS)
-  return useMemo(() => collectFileConflicts(selections), [selections])
-}
-
-/** 任务列表用：有待确认冲突的任务 id 集合。 */
-export function useConflictTaskIds(): ReadonlySet<string> {
-  const conflicts = useFileConflicts()
-  return useMemo(() => conflictTaskIds(conflicts), [conflicts])
 }

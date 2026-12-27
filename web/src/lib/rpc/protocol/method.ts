@@ -33,6 +33,10 @@ export const METHOD = {
   // Local agent only; the gateway never forwards these methods.
   DAEMON_TASK_RENEW_OFFLINE: 'daemon.task.renewOffline',
   DAEMON_TASK_OFFLINE_RENEWAL_TARGET: 'daemon.task.offlineRenewalTarget',
+  DAEMON_TASK_BROWSER_START: 'daemon.task.browserStart',
+  DAEMON_TASK_BROWSER_PROGRESS: 'daemon.task.browserProgress',
+  DAEMON_TASK_BROWSER_COMPLETE: 'daemon.task.browserComplete',
+  DAEMON_TASK_BROWSER_FAIL: 'daemon.task.browserFail',
   /** 修改任务线程数（`{taskId, segments}`，≤0 = 自动），已下进度保留；完成或不存在的任务返回 not-found。 */
   DAEMON_TASK_SET_SEGMENTS: 'daemon.task.setSegments',
   /** 更新未完成 HTTP/FTP 任务的代理（`{taskId, proxyUrl}`）。 */

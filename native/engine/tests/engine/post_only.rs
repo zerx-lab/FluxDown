@@ -16,14 +16,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
-use fluxdown_engine::download_manager::{FileExistsBehavior, NewTaskSpec, TaskDonePhase};
-use fluxdown_engine::downloader::{
-    CapturedRequestBody, POST_ONLY_ENDPOINT_MESSAGE, POST_ONLY_RESUME_MESSAGE,
-};
+use fluxdown_engine::download_manager::NewTaskSpec;
+use fluxdown_engine::error::POST_ONLY_RESUME_MESSAGE;
+use fluxdown_engine::file_exists::FileExistsBehavior;
+use fluxdown_engine::http_exchange::POST_ONLY_ENDPOINT_MESSAGE;
 use fluxdown_engine::proxy_config::ProxyConfig;
+use fluxdown_engine::request_spec::CapturedRequestBody;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::driver::next_finished;
 
 const ZIP_BODY: &[u8] = b"PK\x03\x04 fake zip payload for the POST-only endpoint";
 const FORM: &str = "zipFileName=OneDrive.zip&files=%7B%22items%22%3A%5B%5D%7D";
@@ -173,18 +176,12 @@ struct Server {
 
 struct Harness {
     engine: Engine,
-    done_rx: tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
     addr: SocketAddr,
     server: Arc<Server>,
     work_dir: std::path::PathBuf,
 }
 
-async fn open_engine(
-    work_dir: &std::path::Path,
-) -> (
-    Engine,
-    tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
-) {
+async fn open_engine(work_dir: &std::path::Path) -> Engine {
     let dir = work_dir.to_string_lossy().to_string();
     let config = EngineConfig {
         max_concurrent: 5,
@@ -198,14 +195,9 @@ async fn open_engine(
         data_dir_override: Some(work_dir.to_path_buf()),
         database_url: None,
     };
-    let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
+    Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
         .await
-        .expect("engine");
-    if let Some(mut rx) = engine.manager.take_progress_rx() {
-        tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    }
-    let done_rx = engine.manager.take_done_rx().expect("done receiver");
-    (engine, done_rx)
+        .expect("engine")
 }
 
 impl Harness {
@@ -229,10 +221,9 @@ impl Harness {
             });
         }
 
-        let (engine, done_rx) = open_engine(&work_dir).await;
+        let engine = open_engine(&work_dir).await;
         Self {
             engine,
-            done_rx,
             addr,
             server,
             work_dir,
@@ -244,18 +235,15 @@ impl Harness {
     async fn restart_engine(self) -> Self {
         let Self {
             mut engine,
-            done_rx,
             addr,
             server,
             work_dir,
         } = self;
         engine.manager.shutdown().await;
-        drop(done_rx);
         drop(engine);
-        let (engine, done_rx) = open_engine(&work_dir).await;
+        let engine = open_engine(&work_dir).await;
         Self {
             engine,
-            done_rx,
             addr,
             server,
             work_dir,
@@ -288,14 +276,9 @@ impl Harness {
     }
 
     async fn finish(&mut self, task_id: &str) -> fluxdown_engine::model::TaskInfo {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let done = self.done_rx.recv().await.expect("done channel open");
-                self.engine.manager.on_task_done(&done).await;
-                if done.task_id == task_id && matches!(done.phase, TaskDonePhase::Finished) {
-                    break;
-                }
-            }
+        let limit = Duration::from_secs(30);
+        tokio::time::timeout(limit, async {
+            while next_finished(&mut self.engine, limit).await.task_id != task_id {}
         })
         .await
         .expect("download should settle");
@@ -921,7 +904,6 @@ async fn save_html_after_restart_uses_stored_url_without_resolve_or_prepare() {
         .await
         .unwrap();
 
-    let mut resolve_rx = h.engine.manager.take_resolve_rx().unwrap();
     h.clear_requests();
     let saved = h
         .engine
@@ -929,15 +911,15 @@ async fn save_html_after_restart_uses_stored_url_without_resolve_or_prepare() {
         .save_html_response(&original)
         .await
         .unwrap();
-    let page = tokio::select! {
-        biased;
-        _ = resolve_rx.recv() => Err("saving HTML entered resolve"),
-        page = h.finish(&saved) => Ok(page),
-    }
-    .expect("HTML save must complete without resolving");
+    let page = h.finish(&saved).await;
     assert_eq!(page.status, 3, "{}", page.error_message);
     assert_eq!(h.output(&page).await, HTML_BODY);
-    assert_eq!(h.requests(), [format!("GET {HTML_PATH}")]);
+    // Entering resolve or prepare would send the download to PLAIN_PATH instead.
+    assert_eq!(
+        h.requests(),
+        [format!("GET {HTML_PATH}")],
+        "saving HTML must not enter resolve or prepare"
+    );
     h.cleanup().await;
 }
 
@@ -1022,12 +1004,14 @@ async fn browser_hosted_post_and_blob_archive_end_to_end() {
             .await
     );
 
-    let done = h
-        .engine
-        .manager
-        .complete_browser_download(&task_id, &source_pdf, Some("B3_record.pdf"))
-        .await
-        .unwrap();
+    let done = crate::driver::archive_browser_download(
+        &mut h.engine,
+        &task_id,
+        &source_pdf,
+        Some("B3_record.pdf"),
+    )
+    .await
+    .unwrap();
     assert_eq!(done.status, 3);
     assert_eq!(done.request_method, "POST");
     assert_eq!(done.downloaded_bytes, payload.len() as i64);
@@ -1061,12 +1045,10 @@ async fn browser_hosted_post_and_blob_archive_end_to_end() {
         let link = browser_dir.join("link.txt");
         tokio::fs::write(&secret, b"secret").await.unwrap();
         std::os::unix::fs::symlink(&secret, &link).unwrap();
-        let err = h
-            .engine
-            .manager
-            .complete_browser_download(&blob_task_id, &link, None)
-            .await
-            .unwrap_err();
+        let err =
+            crate::driver::archive_browser_download(&mut h.engine, &blob_task_id, &link, None)
+                .await
+                .unwrap_err();
         assert!(err.contains("regular file"), "unexpected error: {err}");
         let rejected = h
             .engine
@@ -1118,12 +1100,14 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
     );
     tokio::fs::remove_file(&deleted_path).await.unwrap();
 
-    let err = h
-        .engine
-        .manager
-        .complete_browser_download(&deleted_task_id, &deleted_path, None)
-        .await
-        .unwrap_err();
+    let err = crate::driver::archive_browser_download(
+        &mut h.engine,
+        &deleted_task_id,
+        &deleted_path,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         err,
         fluxdown_engine::downloader::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
@@ -1171,12 +1155,10 @@ async fn browser_hosted_missing_or_moved_source_marks_task_failed() {
         .unwrap();
     tokio::fs::rename(&orig_path, &moved_path).await.unwrap();
 
-    let move_err = h
-        .engine
-        .manager
-        .complete_browser_download(&moved_task_id, &orig_path, None)
-        .await
-        .unwrap_err();
+    let move_err =
+        crate::driver::archive_browser_download(&mut h.engine, &moved_task_id, &orig_path, None)
+            .await
+            .unwrap_err();
     assert_eq!(
         move_err,
         fluxdown_engine::downloader::BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE,
@@ -1245,7 +1227,7 @@ async fn browser_hosted_blob_fail_refuses_resume() {
     assert_eq!(after.status, 4);
     assert_eq!(
         after.error_message,
-        fluxdown_engine::downloader::BROWSER_ONLY_RESUME_MESSAGE
+        fluxdown_engine::error::BROWSER_ONLY_RESUME_MESSAGE
     );
     assert!(h.requests().is_empty());
     h.cleanup().await;

@@ -3,6 +3,8 @@
 //! 写入走无界 mpsc + 插件 runtime 上的后台任务：每 2 s 或攒满 100 条落一批，累计写入
 //! 500 条做一次保留清理；没有事件时不触碰数据库（空闲静默）。
 
+#[cfg(feature = "plugins")]
+use crate::model::PluginAuditRow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,42 +24,6 @@ const DETAIL_MAX_BYTES: usize = 2048;
 const BATCH_MAX_ROWS: usize = 100;
 const BATCH_MAX_DELAY: Duration = Duration::from_secs(2);
 const PRUNE_EVERY_ROWS: usize = 500;
-
-/// 一条审计记录。`origin` ∈ `daemon|desktop`，`outcome` ∈ `ok|denied|error`。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginAuditRow {
-    pub id: i64,
-    pub at_ms: i64,
-    pub plugin_id: String,
-    pub origin: String,
-    pub action: String,
-    pub target: String,
-    pub outcome: String,
-    pub detail: String,
-}
-
-impl PluginAuditRow {
-    /// `id = 0`、`at_ms = 当前时间`；`target` / `detail` 在入队时截断。
-    pub fn new(
-        plugin_id: &str,
-        origin: &str,
-        action: &str,
-        target: impl Into<String>,
-        outcome: &str,
-        detail: impl Into<String>,
-    ) -> Self {
-        Self {
-            id: 0,
-            at_ms: crate::task_activity::timestamp_ms(),
-            plugin_id: plugin_id.to_string(),
-            origin: origin.to_string(),
-            action: action.to_string(),
-            target: target.into(),
-            outcome: outcome.to_string(),
-            detail: detail.into(),
-        }
-    }
-}
 
 /// 按字节上限截断，落在字符边界。
 pub(crate) fn truncate_bytes(mut s: String, max: usize) -> String {
@@ -124,10 +90,7 @@ async fn write_batch(db: &Db, buf: &mut Vec<PluginAuditRow>, since_prune: &mut u
     *since_prune += rows.len();
     if *since_prune >= PRUNE_EVERY_ROWS {
         *since_prune = 0;
-        if let Err(error) = db
-            .prune_plugin_audit(crate::task_activity::timestamp_ms())
-            .await
-        {
+        if let Err(error) = db.prune_plugin_audit(crate::model::timestamp_ms()).await {
             crate::logger::report_error("plugin-audit", "prune", &error);
         }
     }
@@ -265,14 +228,14 @@ impl PluginBridge for AuditingBridge {
         &self,
         plugin_id: &str,
         auth_ref: &str,
-    ) -> Result<Option<crate::auth::AuthProfile>, PluginError> {
+    ) -> Result<Option<crate::model::AuthProfile>, PluginError> {
         self.inner.auth_get(plugin_id, auth_ref).await
     }
 
     async fn auth_save(
         &self,
         plugin_id: &str,
-        profile: crate::auth::AuthProfile,
+        profile: crate::model::AuthProfile,
     ) -> Result<String, PluginError> {
         let result = self.inner.auth_save(plugin_id, profile).await;
         self.note(
@@ -389,7 +352,7 @@ impl PluginBridge for AuditingBridge {
     async fn run_ffmpeg(
         &self,
         plugin_id: &str,
-        jail_root: crate::intercept::FileScope,
+        jail_root: crate::intercept_port::FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         let target = argv_target(&spec.args);
@@ -405,7 +368,7 @@ impl PluginBridge for AuditingBridge {
     async fn run_ffprobe(
         &self,
         plugin_id: &str,
-        jail_root: crate::intercept::FileScope,
+        jail_root: crate::intercept_port::FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         let target = argv_target(&spec.args);
@@ -532,7 +495,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prune_drops_rows_older_than_90_days() {
         let (db, _audit) = fixture().await;
-        let now = crate::task_activity::timestamp_ms();
+        let now = crate::model::timestamp_ms();
         let mut old = PluginAuditRow::new("a@x", "daemon", "install", "", "ok", "");
         old.at_ms = now - 91 * 24 * 60 * 60 * 1000;
         let fresh = PluginAuditRow::new("a@x", "daemon", "enable", "", "ok", "");

@@ -35,8 +35,8 @@ use tokio_tungstenite::{Connector, connect_async_tls_with_config};
 
 use crate::error::{ErrorCodeDto, FluxError, HostErrorDto};
 use crate::link::{
-    Caller, CloseInfo, ConnectFailure, Connector as LinkConnector, Established, EventSource,
-    LinkEvent, call_result, uncertain_dispatch,
+    CallError, Caller, CloseInfo, ConnectFailure, Connector as LinkConnector, Established,
+    EventSource, LinkEvent, call_result, uncertain_dispatch,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -180,7 +180,7 @@ impl RemoteConnector {
         let response = timeout(HELLO_TIMEOUT, caller.round_trip(hello))
             .await
             .map_err(|_| ConnectFailure::Retry("hello timed out".to_owned()))?
-            .map_err(|error| ConnectFailure::Retry(error.to_string()))?;
+            .map_err(|error| ConnectFailure::Retry(error.error.to_string()))?;
         let value = match response {
             RpcResponse::Success(success) => success.result,
             RpcResponse::Failure(failure) => {
@@ -290,7 +290,7 @@ impl Outgoing {
     }
 }
 
-fn unsent_dispatch() -> FluxError {
+fn unsent_dispatch() -> CallError {
     RpcErrorObject::application(
         "connection closed before dispatch write started",
         RpcErrorData::new(ApplicationErrorCode::Unavailable, true).confirm_dispatch_rejection(),
@@ -305,7 +305,7 @@ struct RemoteCaller {
 }
 
 impl RemoteCaller {
-    async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, FluxError> {
+    async fn round_trip(&self, request: RpcRequest) -> Result<RpcResponse, CallError> {
         let dispatch = dispatch_task_id_pointer(&request.method).is_some();
         let torrent_import = request.method == DAEMON_TASK_CREATE_FROM_TORRENT
             || (request.method == DAEMON_TASK_CREATE
@@ -356,14 +356,14 @@ impl RemoteCaller {
             )
             .into()
         } else {
-            FluxError::transport("connection closed")
+            FluxError::transport("connection closed").into()
         })
     }
 }
 
 #[async_trait]
 impl Caller for RemoteCaller {
-    async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, CallError> {
         let id = RequestId::Integer(self.next_id.fetch_add(1, Ordering::Relaxed));
         let response = self.round_trip(RpcRequest::new(id, method, params)).await?;
         call_result(method, response)

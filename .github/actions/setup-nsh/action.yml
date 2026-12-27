@@ -1,0 +1,33 @@
+# 安装 NSH 命令行，构建与检查 app/ 的界面都要用。
+#
+# 版本取自 app/scripts/fetch-sdk.ts：字节码由 CLI 生成、由嵌入 SDK 执行，两者必须同版本。
+# 升级时改那里的版本，并同步这里的哈希；只改一处会在校验时失败。
+name: Set up NSH
+description: 下载并校验 NSH 命令行，加入 PATH
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        version="$(sed -n 's/^export const NSH_VERSION = "\(.*\)";$/\1/p' "${GITHUB_WORKSPACE}/app/scripts/fetch-sdk.ts")"
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64)
+            archive=nsh-linux-x86_64
+            sha256=518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
+            ;;
+          macOS-ARM64)
+            archive=nsh-macos-arm64
+            sha256=0a226c02f5fed9f2259394f8aabd0ffb5bbdbdf226711ea4be429639ca91761c
+            ;;
+          *)
+            echo "::error::setup-nsh 没有登记 ${RUNNER_OS}-${RUNNER_ARCH} 的安装包"
+            exit 1
+            ;;
+        esac
+        curl -fsSLo nsh.tar.gz "https://github.com/longbridge/nsh/releases/download/v${version}/${archive}.tar.gz"
+        echo "${sha256}  nsh.tar.gz" | shasum -a 256 --check
+        tar -xzf nsh.tar.gz
+        echo "${RUNNER_TEMP}/nsh/bin" >> "${GITHUB_PATH}"

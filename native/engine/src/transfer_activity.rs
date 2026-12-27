@@ -12,47 +12,6 @@ pub fn next_sample_sequence() -> u64 {
     NEXT_SAMPLE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
 }
 
-/// One file byte range; `active = None` means this protocol has no observation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TaskSegment {
-    pub index: i32,
-    pub start_byte: i64,
-    pub end_byte: i64,
-    pub downloaded_bytes: i64,
-    pub active: Option<bool>,
-}
-
-/// A sampled task runtime, independent from the daemon wire DTO.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TaskRuntime {
-    pub task_id: String,
-    pub sampled_at_ms: i64,
-    pub sample_sequence: u64,
-    pub active_transfers: Option<u32>,
-    pub connected_peers: Option<u32>,
-    pub parallelism_limit: Option<u32>,
-    pub total_bytes: i64,
-    pub segments: Vec<TaskSegment>,
-    /// HLS 点播已写入的媒体分片数与总数（含独立音轨）；直播不提供。
-    pub hls_fragments: Option<(u64, u64)>,
-    /// Display progress may include provisional bytes and is not a write counter.
-    pub display_only_progress: bool,
-    /// Live cumulative accelerated-source bytes (persisted base + this run,
-    /// including in-flight); `None` = this protocol/path has no attribution.
-    pub source_bytes: Option<crate::model::SourceBytes>,
-    /// Bytes per second, oldest window first; absent until three complete windows exist.
-    pub diagnostic_rates: Option<[u64; 3]>,
-    /// The sampled counter measures received bytes rather than written bytes.
-    pub diagnostic_received: bool,
-    pub diagnostic_write_stalled: bool,
-    /// Computed from byte deltas, not the rounded display rates.
-    pub diagnostic_no_progress: bool,
-    /// Largest limit for which every window reached at least 90% of the limit.
-    pub diagnostic_near_limit_bps: u64,
-    /// Actual queue bucket of this generation; the empty ID denotes the global limiter.
-    pub diagnostic_limiter_queue_id: Option<String>,
-}
-
 /// Count body reads, not worker slots, pending permits, or retry backoff.
 /// Multiple workers may share a segment index while a split is being reconciled.
 ///

@@ -42,16 +42,6 @@ export default {
     platforms: "Desktopplatforms",
     ads: "Advertenties, trackers, paywalls",
   },
-  workboardBanner: {
-    eyebrow: "Built in the Open · Live",
-    title: "See every commit behind FluxDown",
-    desc: "Track the author's daily commits, code volume, active builds, and upcoming improvements in real time.",
-    commitsLabel: "30d commits",
-    linesLabel: "lines added",
-    streakLabel: "day streak",
-    buildingNow: "Building now",
-    cta: "Open Workboard",
-  },
   engine: {
     eyebrow: "01 · Engine",
     title: "Segmenten die zichzelf <em>herbalanceren</em>.",

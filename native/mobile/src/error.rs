@@ -9,8 +9,11 @@ use fluxdown_protocol::{
     RpcErrorData, RpcErrorObject,
 };
 
+use crate::link::CallError;
+
 /// `ApplicationErrorCode`。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, uniffi::Enum)]
+#[serde(rename_all = "camelCase")]
 pub enum ErrorCodeDto {
     ProtocolIncompatible,
     Unauthorized,
@@ -41,8 +44,26 @@ impl From<ApplicationErrorCode> for ErrorCodeDto {
     }
 }
 
+impl From<ErrorCodeDto> for ApplicationErrorCode {
+    fn from(code: ErrorCodeDto) -> Self {
+        match code {
+            ErrorCodeDto::ProtocolIncompatible => Self::ProtocolIncompatible,
+            ErrorCodeDto::Unauthorized => Self::Unauthorized,
+            ErrorCodeDto::InvalidArgument => Self::InvalidArgument,
+            ErrorCodeDto::NotFound => Self::NotFound,
+            ErrorCodeDto::Conflict => Self::Conflict,
+            ErrorCodeDto::Unavailable => Self::Unavailable,
+            ErrorCodeDto::Timeout => Self::Timeout,
+            ErrorCodeDto::Cancelled => Self::Cancelled,
+            ErrorCodeDto::Unsupported => Self::Unsupported,
+            ErrorCodeDto::Internal => Self::Internal,
+        }
+    }
+}
+
 /// Redacted plugin operation diagnostic copied from the daemon's typed error.
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginDiagnosticDto {
     pub kind: String,
     pub path: Option<String>,
@@ -83,7 +104,8 @@ impl PluginDiagnosticDto {
 }
 
 /// 不可恢复的会话错误（协议不兼容、鉴权失败、主机退出等）。
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, uniffi::Record)]
+#[serde(rename_all = "camelCase")]
 pub struct HostErrorDto {
     pub code: ErrorCodeDto,
     /// `ErrorReason` 的 wire 名（camelCase）。
@@ -150,6 +172,74 @@ impl FluxError {
 
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::rpc(ErrorCodeDto::Internal, message)
+    }
+}
+
+impl FluxError {
+    /// 协议形式的错误数据，用于没有主机答复的失败。
+    pub(crate) fn to_data(&self) -> RpcErrorData {
+        match self {
+            Self::Rpc {
+                code,
+                reason,
+                retryable,
+                ..
+            } => {
+                let mut data = RpcErrorData::new((*code).into(), *retryable);
+                data.reason = reason.as_ref().and_then(|name| {
+                    serde_json::from_value(serde_json::Value::String(name.clone())).ok()
+                });
+                data
+            }
+            Self::Transport { .. } | Self::Closed => {
+                RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+            }
+        }
+    }
+}
+
+/// [`crate::HostSession::invoke`] 的失败。
+#[derive(Clone, Debug, thiserror::Error, uniffi::Error)]
+pub enum InvokeError {
+    #[error("{detail}")]
+    Failed {
+        code: ErrorCodeDto,
+        /// 人类可读说明（不叫 `message`：与 Kotlin `Throwable.message` 冲突）。
+        detail: String,
+        /// 协议 `RpcErrorData` 的 JSON 文本，外壳原样放进交给界面的 `data`。
+        data: String,
+    },
+}
+
+impl InvokeError {
+    /// 请求还没有发给主机：参数不合法，或等不到可用的连接。
+    pub(crate) fn not_sent(error: FluxError) -> Self {
+        let data = match &error {
+            FluxError::Rpc { .. } => error.to_data(),
+            FluxError::Transport { .. } | FluxError::Closed => RpcErrorData::not_dispatched(),
+        };
+        Self::new(error, &data.confirm_dispatch_rejection())
+    }
+
+    fn new(error: FluxError, data: &RpcErrorData) -> Self {
+        Self::Failed {
+            code: data.code.into(),
+            detail: match error {
+                FluxError::Rpc { detail, .. } | FluxError::Transport { detail } => detail,
+                FluxError::Closed => error.to_string(),
+            },
+            data: serde_json::to_string(data).unwrap_or_else(|error| {
+                tracing::error!(%error, "error data cannot be encoded");
+                r#"{"code":"internal","retryable":false}"#.to_owned()
+            }),
+        }
+    }
+}
+
+impl From<CallError> for InvokeError {
+    fn from(CallError { error, data }: CallError) -> Self {
+        let data = data.map_or_else(|| error.to_data(), |data| *data);
+        Self::new(*error, &data)
     }
 }
 

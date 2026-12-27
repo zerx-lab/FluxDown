@@ -5,12 +5,18 @@
 
 use std::sync::{Arc, OnceLock};
 
+use fluxdown_agent::hosted::HostedDownloads;
+use fluxdown_protocol::{
+    DaemonBrowserDownloadCompleteParams, DaemonBrowserDownloadFailParams,
+    DaemonBrowserDownloadProgressParams, DaemonBrowserDownloadStartParams, RpcErrorObject,
+};
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::Timing;
 use crate::error::FluxError;
+use crate::host_update::{self, HostUpdateLink};
 use crate::local::{LocalHost, LocalHostConfig};
 use crate::remote::RemoteConnector;
 use crate::session::{HostSession, open_session};
@@ -31,6 +37,27 @@ impl FluxCore {
             .as_ref()
             .map(Runtime::handle)
             .ok_or(FluxError::Closed)
+    }
+
+    /// 对本机主机里由浏览器写盘的下载执行一次操作；本机主机没有运行时返回 `Closed`。
+    async fn on_hosted<T, F, R>(&self, operation: F) -> Result<T, FluxError>
+    where
+        T: Send + 'static,
+        F: FnOnce(HostedDownloads) -> R + Send + 'static,
+        R: Future<Output = Result<T, RpcErrorObject>> + Send,
+    {
+        let local = Arc::clone(&self.local);
+        on_runtime(self.handle()?, async move {
+            // 归档可能很久，不能一直占着主机的锁。
+            let hosted = local
+                .lock()
+                .await
+                .as_ref()
+                .map(LocalHost::hosted_downloads)
+                .ok_or(FluxError::Closed)?;
+            Ok(operation(hosted).await?)
+        })
+        .await
     }
 }
 
@@ -101,6 +128,20 @@ impl FluxCore {
         .await
     }
 
+    /// 应用进入前台 / 退到后台时调用。后台期间本机主机暂停已配对设备的周期探测（下载、
+    /// 会话与云连接不受影响），回到前台立即补一轮。本机主机未启动时无作用，启动后默认为前台。
+    pub async fn set_foreground(&self, foreground: bool) -> Result<(), FluxError> {
+        let handle = self.handle()?;
+        let local = Arc::clone(&self.local);
+        on_runtime(handle, async move {
+            if let Some(host) = local.lock().await.as_ref() {
+                host.set_host_visible(foreground);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Android diagnostic sink directory, or `None` before the sink is initialized.
     /// This does not acquire the host lock or perform IO.
     pub fn android_log_directory(&self, engine: bool) -> Option<String> {
@@ -143,6 +184,22 @@ impl FluxCore {
         .await
     }
 
+    /// 打开一条只能更新主机的连接，不要求协议版本相等。[`Self::open_remote`] 以
+    /// `ProtocolIncompatible` 失败后，用它取得主机版本，并从这里更新较旧的主机。
+    pub async fn open_host_update(
+        &self,
+        endpoint: String,
+        access_key: String,
+    ) -> Result<Arc<HostUpdateLink>, FluxError> {
+        let handle = self.handle()?.clone();
+        let runtime = handle.clone();
+        on_runtime(&handle, async move {
+            let connector = RemoteConnector::new(&endpoint, &access_key)?;
+            host_update::open(&runtime, &connector).await
+        })
+        .await
+    }
+
     /// App 自更新器（进程内唯一；首次调用的 `config` 生效）。与主机会话无关；本机主机运行时
     /// 更新下载走它的统一出口（全局代理）并带上它登录的会员凭据，否则按系统默认网络、不带凭据。
     pub fn app_updater(&self, config: AppUpdateConfig) -> Result<Arc<AppUpdater>, FluxError> {
@@ -165,6 +222,73 @@ impl FluxCore {
             });
             Arc::new(AppUpdater::new(handle, config, egress, member))
         })))
+    }
+
+    /// 登记一个由内置浏览器写盘的下载（`blob:` / `data:`），返回任务 id。保存目录与分类按本机主机的
+    /// 免打扰偏好决定。`url` 只供显示与识别来源；`total_bytes` 未知时为 0。
+    pub async fn page_file_start(
+        &self,
+        url: String,
+        file_name: String,
+        referrer: String,
+        total_bytes: i64,
+    ) -> Result<String, FluxError> {
+        let params = DaemonBrowserDownloadStartParams {
+            url,
+            file_name,
+            referrer,
+            total_bytes,
+            ..Default::default()
+        };
+        self.on_hosted(|hosted| async move { hosted.start(params).await })
+            .await
+    }
+
+    /// 报告已写入的字节数。返回 `false` 表示用户已取消或删除任务，应停止写盘。
+    pub async fn page_file_progress(
+        &self,
+        task_id: String,
+        downloaded_bytes: i64,
+        total_bytes: i64,
+    ) -> Result<bool, FluxError> {
+        let params = DaemonBrowserDownloadProgressParams {
+            task_id,
+            downloaded_bytes,
+            total_bytes,
+            speed: None,
+        };
+        self.on_hosted(|hosted| async move { hosted.progress(params).await })
+            .await
+            .map(|cancelled| !cancelled)
+    }
+
+    /// 写盘完成：把 `source_path` 以 `file_name` 移进保存目录并完成任务。失败时任务已记为失败，
+    /// 源文件由调用方清理。
+    pub async fn page_file_complete(
+        &self,
+        task_id: String,
+        source_path: String,
+        file_name: String,
+    ) -> Result<(), FluxError> {
+        let params = DaemonBrowserDownloadCompleteParams {
+            task_id,
+            source_path,
+            // 不给出时引擎用源文件的名字，那是外壳的临时文件名。
+            file_name: Some(file_name),
+        };
+        self.on_hosted(|hosted| async move { hosted.complete(&params).await.map(|_| ()) })
+            .await
+    }
+
+    /// 写盘中断，任务记为失败。
+    pub async fn page_file_fail(&self, task_id: String, error: String) -> Result<(), FluxError> {
+        let params = DaemonBrowserDownloadFailParams {
+            task_id,
+            error,
+            cancelled: false,
+        };
+        self.on_hosted(|hosted| async move { hosted.fail(params).await })
+            .await
     }
 
     /// 停止本机主机（若在运行）：先放开所有本机会话，再停 agent 与 daemon。

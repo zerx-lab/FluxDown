@@ -3,8 +3,6 @@
 use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, REFERER};
 
-use crate::downloader::{BLOCKED_REQUEST_HEADERS, OriginHeaders};
-
 /// Host-local daemon configuration key.
 pub const KEY: &str = "site_request_headers";
 
@@ -105,6 +103,27 @@ fn valid_referer(value: &str) -> bool {
             && url.password().is_none()
             && url.fragment().is_none()
     })
+}
+
+/// 永不从外部输入（扩展捕获 / 插件改写）转发的请求头，由 HTTP 栈或下载引擎独占管理。
+/// 按小写比较（`HeaderName` 恒为小写）。
+pub(crate) const BLOCKED_REQUEST_HEADERS: [&str; 8] = [
+    "accept-encoding",
+    "content-encoding",
+    "transfer-encoding",
+    "host",
+    "content-length",
+    "connection",
+    "range",
+    "if-range",
+];
+
+/// 一条按站点附加的请求头规则：只对 [`crate::auth::site_key`] 等于 `origin` 的请求生效。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginHeaders {
+    pub origin: String,
+    pub headers: std::collections::HashMap<String, String>,
 }
 
 #[cfg(test)]

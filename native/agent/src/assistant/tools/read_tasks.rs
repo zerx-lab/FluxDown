@@ -504,7 +504,7 @@ fn seeding_label(code: i32) -> &'static str {
 
 fn seeding_json(task: &TaskDto) -> Value {
     let ratio = (task.total_bytes > 0 && task.uploaded_bytes > 0)
-        .then(|| task.uploaded_bytes as f64 / task.total_bytes as f64)
+        .then_some(task.uploaded_bytes as f64 / task.total_bytes as f64)
         .map(|ratio| (ratio * 100.0).round() / 100.0);
     json!({
         "status": seeding_label(task.seeding_status),

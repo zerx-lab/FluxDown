@@ -8,10 +8,12 @@
 //!   GNOME `gsettings org.gnome.system.proxy`
 //! - Parsing a Windows `ProxyServer` registry value (multi-protocol format)
 
+pub mod rules;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 use crate::logger::log_info;
 
 // ---------------------------------------------------------------------------
@@ -176,7 +178,7 @@ pub struct ProxyConfig {
     /// 产出的全局配置携带它**；[`Self::resolve`]、[`Self::from_proxy_url`] 与一切派生
     /// 出口配置（Auto 候选、规则出口、系统代理检测结果）恒为 `None`。
     /// `build_client_builder` 不读它：规则由调用方逐请求换 client 生效。
-    pub rules: Option<Arc<crate::proxy_rules::ProxyRuleSet>>,
+    pub rules: Option<Arc<crate::proxy_config::rules::ProxyRuleSet>>,
 }
 
 impl Default for ProxyConfig {
@@ -226,7 +228,7 @@ impl ProxyConfig {
             no_proxy_list: String::new(),
             rules: None,
         };
-        let rules = crate::proxy_rules::rules_from_config_map(map, &manual);
+        let rules = crate::proxy_config::rules::rules_from_config_map(map, &manual);
 
         Self {
             mode,
@@ -357,6 +359,23 @@ impl ProxyConfig {
             percent_encode_userinfo(&self.password),
             self.port
         ))
+    }
+
+    /// 解析要用到系统代理时，先在阻塞线程上刷新探测缓存：探测会拉起子进程，直接在单线程
+    /// 运行时上做会卡住全部下载。等待而不用旧值，免得刚切换代理就按旧线路起跑。
+    pub(crate) async fn warm_system_proxy(&self, task_proxy_url: &str) {
+        let needed = matches!(self.mode, ProxyMode::System | ProxyMode::Auto)
+            || task_proxy_url == Self::SYSTEM_SENTINEL
+            || self
+                .rules
+                .as_ref()
+                .is_some_and(|rules| rules.uses_system_proxy());
+        if needed
+            && let Err(error) =
+                tokio::task::spawn_blocking(|| detect_system_proxy().map(drop)).await
+        {
+            crate::logger::report_warning("proxy", "join system proxy probe", &error);
+        }
     }
 
     /// Resolve a `System` proxy config into a concrete `Manual` config by
@@ -705,23 +724,8 @@ pub fn detect_system_proxy() -> Result<Option<ProxyConfig>, DownloadError> {
     }))
 }
 
-/// `ProxyMode::Auto` 的系统代理候选端点（Auto 自己按 host 实测选路，这里只
-/// 判定「有没有系统代理、指向哪个端点」）。静态系统代理优先；否则系统配置了
-/// PAC（含 WPAD 自动发现）时取已缓存 PAC 脚本里出现的第一个代理端点——只读
-/// 缓存、不在调用线程上做网络 IO（见 [`crate::pac`]），逐链接的 PAC 结论由
-/// 任务起跑时的 [`crate::pac_route`] 修正。探测失败按无候选处理并记日志。
-pub fn detect_auto_system_proxy() -> Option<ProxyConfig> {
-    match detect_system_proxy() {
-        Ok(Some(found)) => return Some(found),
-        Ok(None) => {}
-        Err(error) => log_info!("[auto-proxy] 系统代理检测失败: {error}"),
-    }
-    let pac_url = system_pac_url()?;
-    crate::pac::resolve_pac_endpoint(&pac_url)
-}
-
 /// 系统当前生效的 PAC 地址：显式 PAC URL 优先；系统开启了「自动发现代理」
-/// 且无显式 URL 时为 WPAD 地址 [`crate::pac::WPAD_URL`]；都没有 → `None`。
+/// 且无显式 URL 时为 WPAD 地址 [`WPAD_URL`]；都没有 → `None`。
 /// 只读本地配置（macOS/Linux 带 30s 缓存），不做网络 IO。
 #[cfg(target_os = "windows")]
 pub(crate) fn system_pac_url() -> Option<String> {
@@ -743,7 +747,7 @@ pub(crate) fn system_pac_url() -> Option<String> {
         .open_subkey("Connections")
         .and_then(|connections| connections.get_raw_value("DefaultConnectionSettings"))
         .is_ok_and(|value| windows_auto_detect_enabled(&value.bytes));
-    auto_detect.then(|| crate::pac::WPAD_URL.to_string())
+    auto_detect.then(|| WPAD_URL.to_string())
 }
 
 /// `Internet Settings\Connections\DefaultConnectionSettings` 第 8 字节是连接标志位，
@@ -826,7 +830,8 @@ struct SystemProxySnapshot {
 
 /// macOS/Linux 探测结果的短时缓存 TTL。`ProxyConfig::resolve()` 在 actor 线程
 /// 上同步调用，每次都拉起 `scutil`/`gsettings` 子进程既慢又会在密集建
-/// client 时（RSS 批量抓取、插件 bridge 构造）反复阻塞；系统代理配置本身
+/// client 时（RSS 批量抓取、插件 bridge 构造）反复阻塞；单线程运行时上的调用方先经
+/// [`ProxyConfig::warm_system_proxy`] 在阻塞线程刷新它。系统代理配置本身
 /// 分钟级才会变，30s 内复用上次结果足够新鲜。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const SYSTEM_PROXY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1024,7 +1029,7 @@ fn parse_scutil_pac_url(text: &str) -> Option<String> {
     {
         return Some(url.to_string());
     }
-    enabled("ProxyAutoDiscoveryEnable").then(|| crate::pac::WPAD_URL.to_string())
+    enabled("ProxyAutoDiscoveryEnable").then(|| WPAD_URL.to_string())
 }
 
 /// 按 `https_proxy` > `http_proxy` > `all_proxy` 优先读取代理环境变量
@@ -1131,7 +1136,7 @@ fn detect_pac_url_from_gsettings() -> Option<String> {
     Some(
         gsettings_get("org.gnome.system.proxy", "autoconfig-url")
             .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| crate::pac::WPAD_URL.to_string()),
+            .unwrap_or_else(|| WPAD_URL.to_string()),
     )
 }
 
@@ -1366,13 +1371,13 @@ pub fn socks5_connect_sync(
         use std::net::ToSocketAddrs;
         proxy_addr
             .to_socket_addrs()
-            .map_err(|e| DownloadError::Other(format!("proxy DNS resolve error: {}", e)))?
+            .map_err(|e| crate::net_failure::dns_error("proxy DNS resolve error", &e))?
             .next()
             .ok_or_else(|| DownloadError::Other("proxy DNS returned no addresses".to_string()))
     })?;
 
     let stream = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 proxy connect error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 proxy connect error", &e))?;
 
     stream
         .set_read_timeout(Some(timeout))
@@ -1404,13 +1409,13 @@ fn socks5_handshake(
     };
     stream
         .write_all(&greeting)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 greeting write error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 greeting write error", &e))?;
 
     // Step 2: Read method selection
     let mut method_resp = [0u8; 2];
     stream
         .read_exact(&mut method_resp)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 method response read error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 method response read error", &e))?;
 
     if method_resp[0] != 0x05 {
         return Err(DownloadError::Other(format!(
@@ -1464,13 +1469,13 @@ fn socks5_handshake(
 
     stream
         .write_all(&connect_req)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 connect write error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 connect write error", &e))?;
 
     // Step 4: Read CONNECT response
     let mut resp_header = [0u8; 4];
     stream
         .read_exact(&mut resp_header)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 connect response read error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 connect response read error", &e))?;
 
     if resp_header[0] != 0x05 {
         return Err(DownloadError::Other(format!(
@@ -1573,12 +1578,12 @@ fn socks5_auth(
 
     stream
         .write_all(&auth_req)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 auth write error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 auth write error", &e))?;
 
     let mut auth_resp = [0u8; 2];
     stream
         .read_exact(&mut auth_resp)
-        .map_err(|e| DownloadError::Other(format!("SOCKS5 auth response read error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS5 auth response read error", &e))?;
 
     if auth_resp[1] != 0x00 {
         return Err(DownloadError::Other(
@@ -1628,13 +1633,13 @@ pub fn socks4_connect_sync(
     let sock_addr: std::net::SocketAddr = proxy_addr.parse().or_else(|_| {
         proxy_addr
             .to_socket_addrs()
-            .map_err(|e| DownloadError::Other(format!("proxy DNS resolve error: {}", e)))?
+            .map_err(|e| crate::net_failure::dns_error("proxy DNS resolve error", &e))?
             .next()
             .ok_or_else(|| DownloadError::Other("proxy DNS returned no addresses".to_string()))
     })?;
 
     let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| DownloadError::Other(format!("SOCKS4 proxy connect error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS4 proxy connect error", &e))?;
 
     stream
         .set_read_timeout(Some(timeout))
@@ -1650,7 +1655,7 @@ pub fn socks4_connect_sync(
         let target_addr = format!("{}:{}", target_host, target_port);
         let target_ip = target_addr
             .to_socket_addrs()
-            .map_err(|e| DownloadError::Other(format!("target DNS resolve error: {}", e)))?
+            .map_err(|e| crate::net_failure::dns_error("target DNS resolve error", &e))?
             .find(|a| a.is_ipv4())
             .ok_or_else(|| {
                 DownloadError::Other(format!(
@@ -1689,13 +1694,13 @@ pub fn socks4_connect_sync(
 
     stream
         .write_all(&req)
-        .map_err(|e| DownloadError::Other(format!("SOCKS4 request write error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS4 request write error", &e))?;
 
     // Read response (8 bytes)
     let mut resp = [0u8; 8];
     stream
         .read_exact(&mut resp)
-        .map_err(|e| DownloadError::Other(format!("SOCKS4 response read error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("SOCKS4 response read error", &e))?;
 
     // resp[0] = 0x00 (VN), resp[1] = status
     if resp[1] != 0x5A {
@@ -1769,13 +1774,13 @@ pub fn http_connect_proxy_sync(
     let sock_addr: std::net::SocketAddr = proxy_addr.parse().or_else(|_| {
         proxy_addr
             .to_socket_addrs()
-            .map_err(|e| DownloadError::Other(format!("proxy DNS resolve error: {}", e)))?
+            .map_err(|e| crate::net_failure::dns_error("proxy DNS resolve error", &e))?
             .next()
             .ok_or_else(|| DownloadError::Other("proxy DNS returned no addresses".to_string()))
     })?;
 
     let stream = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| DownloadError::Other(format!("HTTP CONNECT proxy connect error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("HTTP CONNECT proxy connect error", &e))?;
 
     stream
         .set_read_timeout(Some(timeout))
@@ -1800,7 +1805,7 @@ pub fn http_connect_proxy_sync(
     let mut stream = stream;
     stream
         .write_all(req.as_bytes())
-        .map_err(|e| DownloadError::Other(format!("HTTP CONNECT write error: {}", e)))?;
+        .map_err(|e| crate::net_failure::socket_error("HTTP CONNECT write error", &e))?;
 
     // Read the response header block byte-by-byte, stopping exactly at the
     // `\r\n\r\n` terminator.  We deliberately avoid `BufReader` here: it would
@@ -1821,11 +1826,12 @@ pub fn http_connect_proxy_sync(
     loop {
         let n = stream
             .read(&mut byte)
-            .map_err(|e| DownloadError::Other(format!("HTTP CONNECT read error: {}", e)))?;
+            .map_err(|e| crate::net_failure::socket_error("HTTP CONNECT read error", &e))?;
         if n == 0 {
-            return Err(DownloadError::Other(
+            return Err(DownloadError::Other(crate::net_failure::append_tag(
                 "HTTP CONNECT proxy closed connection before sending full response".to_string(),
-            ));
+                Some(crate::net_failure::NetFailure::Interrupted),
+            )));
         }
         header.push(byte[0]);
         if header.ends_with(b"\r\n\r\n") {
@@ -1925,7 +1931,7 @@ pub fn proxy_connect_sync(
 /// Connectivity check endpoints — tried in order until one succeeds.
 /// Using multiple providers avoids false negatives when a specific service
 /// is unreachable (e.g. Google blocked in certain regions).
-const CONNECTIVITY_CHECK_URLS: &[&str] = &[
+pub(crate) const CONNECTIVITY_CHECK_URLS: &[&str] = &[
     "http://www.msftconnecttest.com/connecttest.txt", // Microsoft — widely accessible
     "http://cp.cloudflare.com",                       // Cloudflare
     "http://connectivitycheck.gstatic.com/generate_204", // Google
@@ -1946,7 +1952,7 @@ pub const PROXY_TLS_ENDPOINT_HINT: &str = concat!(
 /// plaintext endpoint yields a transport-level TLS error rather than an HTTP
 /// status, because the endpoint answers the ClientHello with plain bytes, a
 /// `400`-ish response, or an immediate close (issue #183).
-fn is_proxy_tls_handshake_failure(proxy_type: &ProxyType, error: &str) -> bool {
+pub(crate) fn is_proxy_tls_handshake_failure(proxy_type: &ProxyType, error: &str) -> bool {
     if *proxy_type != ProxyType::Https {
         return false;
     }
@@ -1965,122 +1971,12 @@ fn is_proxy_tls_handshake_failure(proxy_type: &ProxyType, error: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-/// Test proxy connectivity by sending HTTP requests through the proxy.
-///
-/// Tries multiple connectivity check endpoints (Microsoft, Cloudflare, Google)
-/// in order — the first successful response determines the latency measurement.
-/// This avoids false negatives when a specific provider is blocked.
-///
-/// Returns the latency in milliseconds on success, or a `DownloadError` on failure.
-pub async fn test_proxy_connection(
-    proxy_type: &str,
-    proxy_host: &str,
-    proxy_port: &str,
-    proxy_username: &str,
-    proxy_password: &str,
-) -> Result<i64, DownloadError> {
-    use std::time::Instant;
-
-    // 类型无法识别时必须报错,不能悄悄按另一种协议去测:设置页那个「测试」
-    // 按钮的全部价值就在于它测的是用户真正会用的那条链路,测出来的「通过」
-    // 如果来自别的协议,比不测更有害。
-    let proxy_type = ProxyType::parse_str(proxy_type)
-        .ok_or_else(|| DownloadError::Other(format!("unsupported proxy type: {}", proxy_type)))?;
-    let config = ProxyConfig {
-        mode: ProxyMode::Manual,
-        proxy_type,
-        host: proxy_host.to_string(),
-        port: proxy_port.parse::<u16>().unwrap_or(0),
-        username: proxy_username.to_string(),
-        password: proxy_password.to_string(),
-        no_proxy_list: String::new(),
-        rules: None,
-    };
-
-    let proxy_url = config.to_proxy_url().ok_or_else(|| {
-        DownloadError::Other("incomplete proxy config (host or port missing)".to_string())
-    })?;
-
-    // 只记 scheme + host:port:`proxy_url` 的 userinfo 段带明文凭据,而日志
-    // 是用户提 issue 时会整份贴出来的东西(`build_client_inner` 同理)。
-    log_info!(
-        "[proxy-test] testing proxy: {}://{}:{}",
-        config.proxy_type.scheme(),
-        config.host,
-        config.port
-    );
-
-    let mut proxy = reqwest::Proxy::all(&proxy_url)
-        .map_err(|e| DownloadError::Other(format!("invalid proxy URL: {}", e)))?;
-
-    if !proxy_username.is_empty() {
-        proxy = proxy.basic_auth(proxy_username, proxy_password);
-    }
-
-    let client = crate::downloader::client_builder(crate::tls::HttpVersion::Any, false)
-        .proxy(proxy)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| DownloadError::Other(format!("failed to build test client: {}", e)))?;
-
-    let mut last_err = String::new();
-
-    for url in CONNECTIVITY_CHECK_URLS {
-        log_info!("[proxy-test] trying: {}", url);
-        let start = Instant::now();
-
-        match client.head(*url).send().await {
-            Ok(resp) => {
-                let latency = start.elapsed().as_millis() as i64;
-                let status = resp.status();
-
-                log_info!(
-                    "[proxy-test] {} → status={}, latency={}ms",
-                    url,
-                    status,
-                    latency,
-                );
-
-                // Any non-server-error response proves the proxy works.
-                // 200, 204, 301/302 are all acceptable.
-                if !status.is_server_error() {
-                    return Ok(latency);
-                }
-                last_err = format!("{}: HTTP {}", url, status);
-            }
-            Err(e) => {
-                log_info!("[proxy-test] {} → error: {}", url, e);
-                // Chained sources carry the actual TLS error; `{}` alone would
-                // only show reqwest's generic "error sending request" wrapper.
-                let mut detail = e.to_string();
-                let mut source = std::error::Error::source(&e);
-                while let Some(inner) = source {
-                    detail.push_str(": ");
-                    detail.push_str(&inner.to_string());
-                    source = inner.source();
-                }
-                last_err = format!("{}: {}", url, detail);
-            }
-        }
-    }
-
-    // A TLS failure against the endpoint itself means the type selector is
-    // wrong, not that the proxy is down — say so instead of surfacing a raw
-    // handshake error the user cannot act on.
-    if is_proxy_tls_handshake_failure(&config.proxy_type, &last_err) {
-        return Err(DownloadError::Other(PROXY_TLS_ENDPOINT_HINT.to_string()));
-    }
-
-    Err(DownloadError::Other(format!(
-        "all connectivity checks failed, last: {}",
-        last_err,
-    )))
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// WPAD 的 DNS 发现地址：解析 `wpad` 时由系统 DNS 套用搜索域。
+pub(crate) const WPAD_URL: &str = "http://wpad/wpad.dat";
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -2120,6 +2016,7 @@ mod tests {
         parse_windows_proxy_server, percent_decode, percent_encode_userinfo, socks4_connect_sync,
         strip_gsettings_quotes,
     };
+    use crate::proxy_config::WPAD_URL;
     use std::collections::HashMap;
 
     // -----------------------------------------------------------------------
@@ -2506,7 +2403,7 @@ mod tests {
             no_proxy_list: String::new(),
             rules: None,
         };
-        let client = crate::downloader::build_client_with_tls_policy(&config, "", false)
+        let client = crate::http_client::build_client_with_tls_policy(&config, "", false)
             .expect("build manual socks5 client");
         // 请求必然失败(stub 不回 reply),只用来驱动一次代理握手。
         let driver = tokio::spawn(async move {
@@ -3193,7 +3090,7 @@ mod tests {
             "<dictionary> {\n  ProxyAutoConfigEnable : 0\n  ProxyAutoDiscoveryEnable : 1\n}\n";
         assert_eq!(
             super::parse_scutil_pac_url(discovery).as_deref(),
-            Some(crate::pac::WPAD_URL)
+            Some(WPAD_URL)
         );
         // 显式 PAC URL 优先于自动发现。
         let both = "<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://10.0.0.1/p.pac\n  ProxyAutoDiscoveryEnable : 1\n}\n";

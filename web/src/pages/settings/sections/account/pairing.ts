@@ -1,6 +1,6 @@
 // 局域网配对的纯规则：发现结果 → 地址、配对码归一化、已配对过滤。
 
-import type { LinkDeviceInfo, LinkDiscoveredPeer } from '../../../../lib/rpc'
+import type { LinkDeviceInfo, LinkDiscoveredPeer } from '../../../../lib/rpc/protocol'
 
 export const PAIRING_CODE_LENGTH = 6
 

@@ -3,11 +3,11 @@
 //! 宿主实现 [`EventSink`]，将事件映射为自己的协议通知或本地状态更新；
 //! 引擎事件不依赖 UI、FFI 或具体传输协议。
 
+use crate::model::TaskRuntime;
 use crate::model::{
     GroupInfo, ManifestItemInfo, QueueInfo, QueueOrderEntry, QueuePosition, SegmentDetail, TaskInfo,
 };
-use crate::rss::model::{RssItemInfo, RssSourceInfo};
-use crate::transfer_activity::TaskRuntime;
+use crate::model::{RssItemInfo, RssSourceInfo};
 
 /// A directory observation for a specific completed artifact, not a task-table upsert.
 #[derive(Debug, Clone)]
@@ -32,7 +32,7 @@ pub enum EngineEvent {
     TaskRuntimeChanged(TaskRuntime),
 
     /// 仅在任务活动已成功写入持久日志之后广播。
-    TaskActivityAdded(crate::task_activity::TaskActivity),
+    TaskActivityAdded(crate::model::TaskActivity),
     /// 任务进度更新，下载过程中周期性发送。
     TaskProgress {
         task_id: String,
@@ -194,7 +194,7 @@ pub enum EngineEvent {
     /// 客户端整体替换插件列表并重新拉取插件相关查询。
     /// 仅 `plugins` feature 下由 `PluginManager::publish_state` 发出。
     #[cfg(feature = "plugins")]
-    PluginsChanged(Vec<crate::plugin::PluginInfo>),
+    PluginsChanged(Vec<crate::model::PluginInfo>),
 
     /// BT 重复添加检测：新任务的 info-hash 已被另一任务持有（下载或做种），
     /// 引擎已删除新建的占位任务行（不产生失败任务）。宿主据此提示用户并
@@ -347,7 +347,7 @@ pub enum EngineEvent {
     /// 撑不住。宿主按 `deliveryId` 合并进自己那份列表，完整历史走「打开面板
     /// 时拉一次」。dispatcher 侧已按 500ms 节流 + 尾随补发。
     /// daemon（`event_hub.rs`）→ `DaemonEvent`/`WsServerMsg::WebhookDeliveriesChanged`。
-    WebhookDeliveriesChanged(Vec<crate::webhook::WebhookDelivery>),
+    WebhookDeliveriesChanged(Vec<crate::model::WebhookDelivery>),
 
     /// 「等待自动重试」的任务数变化——自动重试 / 备用链路切换 / 插件 `requestRetry`
     /// 已排程、尚未回流重新派发的任务集合大小。这些任务在数据库里仍是 `status=4`，
@@ -360,7 +360,7 @@ pub enum EngineEvent {
     /// 每个触发点在 `webhook.emit` 之外再发一条，携带新生成的 `deliveryId`
     /// 与毫秒时间戳；daemon 映射为 `DaemonEvent::TaskNotice`，只由 agent 消费，
     /// 不转发给任何 UI。不关心的宿主直接忽略。
-    TaskNotice(crate::webhook::TaskNotice),
+    TaskNotice(crate::model::TaskNotice),
 
     /// BT 防吸血的条目 / 状态发生变化（条目增删、云名单 / 订阅应用、新的观察或处置记录）。
     /// daemon 映射为 `DaemonEvent::BtGuardChanged`，UI 据此重新拉取 `daemon.bt.guard.*`。
@@ -413,4 +413,12 @@ pub trait EventSink: Send + Sync {
     /// });
     /// ```
     fn emit(&self, event: EngineEvent);
+}
+
+#[cfg(feature = "plugins")]
+#[derive(Debug)]
+pub enum PluginRetryEvent {
+    Retry { task_id: String, delay_ms: u64 },
+    FailurePending { task_id: String, generation: u64 },
+    FailureSettled { task_id: String, generation: u64 },
 }

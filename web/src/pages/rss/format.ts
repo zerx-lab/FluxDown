@@ -1,9 +1,9 @@
 // RSS 页的纯展示逻辑：与 GPUI `crates/rss/src/{view,controller}.rs` 的文案/状态判定逐项对齐。
 
 import { byteUnit, type FileSizeUnits } from '../../lib/fileSizeUnits'
-import type { TFunction } from '../../i18n'
-import type { RssItemDto, RssSourceDto } from '../../lib/rpc'
-import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RSS_ITEM_STATUS } from '../../lib/rpc'
+import type { TFunction } from '../../i18n/types'
+import type { RssItemDto, RssSourceDto } from '../../lib/rpc/protocol'
+import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RSS_ITEM_STATUS } from '../../lib/rpc/protocol'
 import type { SourceSortKey } from './sourceView'
 
 /** 引擎默认抓取间隔（`intervalMinutes = 0` 时）。 */
@@ -89,6 +89,12 @@ export const TASK_STATE_UNKNOWN = -1
 
 /** 条目状态徽标文案键（GPUI `status_key`）：已建任务以真实任务状态为准。 */
 export function itemStatusKey(item: RssItemDto, tasks: LinkedTaskStates): string {
+  const sameTorrent = item.status === RSS_ITEM_STATUS.ignored && item.reason === 'duplicate_torrent'
+  return sameTorrent ? 'rssStatusDuplicateTorrent' : commonStatusKey(item, tasks)
+}
+
+/** 同上，种子去重的只写「已忽略」。移动端的商店版不提种子，用这一个。 */
+export function commonStatusKey(item: RssItemDto, tasks: LinkedTaskStates): string {
   switch (item.status) {
     case RSS_ITEM_STATUS.downloaded: {
       const state = item.taskId === '' ? undefined : tasks[item.taskId]
@@ -114,7 +120,6 @@ export function itemStatusKey(item: RssItemDto, tasks: LinkedTaskStates): string
       }
     }
     case RSS_ITEM_STATUS.ignored:
-      if (item.reason === 'duplicate_torrent') return 'rssStatusDuplicateTorrent'
       if (item.reason === 'task_removed') return 'rssStatusTaskRemoved'
       return 'rssStatusIgnored'
     case RSS_ITEM_STATUS.filtered:

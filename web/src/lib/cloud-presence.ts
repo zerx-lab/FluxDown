@@ -1,4 +1,4 @@
-import type { CloudConnectionDto, CloudDevice, Entitlements } from './rpc'
+import type { CloudConnectionDto, CloudDevice, Entitlements } from './rpc/protocol'
 
 export function cloudPresenceKnown(connection: CloudConnectionDto | undefined, localReady: boolean): boolean {
   return localReady && connection?.state === 'connected'

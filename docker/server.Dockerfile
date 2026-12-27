@@ -12,7 +12,7 @@
 #
 # 运行（首次打开 Web 界面时先输入一次性初始化口令——`docker logs <容器>` 或卷内 agent/setup-bootstrap——再自行设置访问密钥；
 # 也可用 -e FLUXDOWN_TOKEN=... 预置，此时不生成口令）：
-#   docker run -d -p 17800:17800 -v fluxdown-data:/data fluxdown-server
+#   docker run -d --stop-timeout 100 -p 17800:17800 -v fluxdown-data:/data fluxdown-server
 
 # ── Stage 1: Web 前端（Vite SPA，bun 锁文件；产物架构无关，跑在构建机架构）──
 FROM --platform=$BUILDPLATFORM oven/bun:1 AS web

@@ -51,8 +51,6 @@ pub const ACCESS_KEY_MAX_LEN: usize = 128;
 /// 默认监听地址：IPv4 + IPv6 双栈（飞牛 DDNS / FN Connect 等走 IPv6 访问）；本机不支持 IPv6
 /// 时网关退回 `0.0.0.0`（`runtime::bind_gateway_socket`）。
 pub const DEFAULT_BIND: &str = "[::]:17800";
-/// daemon `/blobs/*` 请求体上限（与 `fluxdown_daemon::http::REQUEST_BODY_LIMIT` 一致）。
-const BLOB_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
 /// 初始化请求体上限：访问密钥 + 一次性引导码。
 const SETUP_BODY_LIMIT: usize = 4 * 1024;
 /// 首次设置一次性引导码文件（`<agent data_dir>/setup-bootstrap`）。
@@ -1412,11 +1410,11 @@ async fn upload_blob(
     query_token: Option<&str>,
     body: Body,
 ) -> Response {
-    // 先鉴权再读体：未授权请求不会让服务器缓冲 4 MiB。
+    // 先鉴权再读体：未授权请求不会让服务器缓冲整个文件。
     if let Err(status) = handle.browser_authorized(peer, headers, query_token).await {
         return status.into_response();
     }
-    let Ok(bytes) = axum::body::to_bytes(body, BLOB_UPLOAD_LIMIT).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, kind.max_bytes()).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     match handle.blobs.upload(kind, bytes.to_vec()).await {

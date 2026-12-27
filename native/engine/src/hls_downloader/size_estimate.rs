@@ -268,7 +268,7 @@ struct TrackFacts {
 impl TrackFacts {
     /// 已知分段的实测码率(字节 / 秒)。
     fn measured_rate(&self) -> Option<f64> {
-        (self.known_secs > 0.0).then(|| self.known_bytes / self.known_secs)
+        (self.known_secs > 0.0).then_some(self.known_bytes / self.known_secs)
     }
 
     /// 只看本轨数据的未知分段预测;没有任何已知分段时 `None`。

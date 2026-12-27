@@ -30,6 +30,7 @@ mod event_pump;
 mod failure_notice;
 pub mod game_mode;
 pub mod gateway;
+pub mod hosted;
 #[cfg(feature = "desktop")]
 mod hotkey;
 mod http_client;

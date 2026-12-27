@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { batchExportRow, parseEntries } from '../dialogs/model'
-import { canCopyUrls, canShareTorrent, exportTaskInfo, taskInfoRow, taskInfoText, torrentFileName } from './actions'
+import { exportTaskInfo } from './actions'
+import { canCopyUrls, canShareTorrent, torrentFileName } from './share'
+import { taskInfoRow, taskInfoText } from './taskInfo'
 import type { DownloadTaskView } from './task'
 
 const view = (source: string, protocol: string) => ({ source, protocol }) as unknown as DownloadTaskView
