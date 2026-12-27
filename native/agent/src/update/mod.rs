@@ -1496,11 +1496,28 @@ mod tests {
         (service, metered)
     }
 
-    fn set_preferences(service: &UpdateService, values: serde_json::Value) {
+    /// 只发布偏好，不通知更新服务：等同云同步拉取写入。
+    fn sync_preferences(service: &UpdateService, values: serde_json::Value) {
         let mut prefs = events(service).inspect(|snapshot| snapshot.preferences.clone());
         prefs.values = serde_json::from_value(values).unwrap();
         events(service).publish(AgentEvent::PreferencesChanged(prefs));
+    }
+
+    fn set_preferences(service: &UpdateService, values: serde_json::Value) {
+        sync_preferences(service, values);
         service.preferences_changed();
+    }
+
+    #[tokio::test]
+    async fn auto_check_disabled_by_sync_clears_paused_on_next_check() {
+        let dir = temp_dir();
+        let (service, _metered) = metered_service(&dir, Arc::new(Mutex::new("2.0.0"))).await;
+        service.scheduled_check().await;
+        assert!(service.status().auto_download_paused);
+        sync_preferences(&service, serde_json::json!({ (PREF_AUTO_CHECK): false }));
+        service.scheduled_check().await;
+        assert!(!service.status().auto_download_paused);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

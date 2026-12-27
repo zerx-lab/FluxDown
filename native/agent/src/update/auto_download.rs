@@ -12,6 +12,8 @@ pub type MeteredProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 impl UpdateService {
     /// 一次到期的自动检查：查到可一键更新的新版本即后台下载，网络计费时只标记暂停。
     pub(super) async fn scheduled_check(self: &Arc<Self>) {
+        // 云同步写入的偏好不经过网关的 `preferences_changed` 调用：到期时按当前偏好复核一次。
+        self.preferences_changed();
         if !self.auto_check_enabled() || self.recovery_required().await {
             return;
         }
