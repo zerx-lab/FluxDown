@@ -294,6 +294,7 @@ fn main() -> ProcExitCode {
         }
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(fluxdown_engine::WORKER_STACK_SIZE)
         .enable_all()
         .build()
     {
