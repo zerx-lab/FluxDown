@@ -69,6 +69,8 @@ use gpui_component::{
     v_flex, v_resizable,
 };
 
+#[path = "downloads_detail_slide.rs"]
+mod detail_slide;
 #[path = "downloads_group_panel.rs"]
 mod group_panel;
 
@@ -248,6 +250,8 @@ pub struct DownloadView {
     pub(crate) detail_group: Option<String>,
     /// 详情面板 / 主内容拆分的独立 resizable 状态。
     pub(crate) detail_resizable_state: Entity<ResizableState>,
+    /// 详情面板开合动画。
+    detail_slide: detail_slide::DetailSlide,
     /// 上次渲染时的选中投影；表格选中变化时与之比较，变了才重绘本页（浮动选择条）。
     pub(crate) selection_summary: Cell<SelectionSummary>,
     /// 文件跟踪重扫节流（主窗口获焦触发）。
@@ -396,6 +400,7 @@ impl DownloadView {
             detail: None,
             detail_group: None,
             detail_resizable_state: cx.new(|_| ResizableState::default()),
+            detail_slide: detail_slide::DetailSlide::default(),
             selection_summary: Cell::new(SelectionSummary::default()),
             file_rescan: RescanThrottle::default(),
             refresh_gate: RefreshGate::default(),
@@ -1136,6 +1141,7 @@ impl DownloadView {
             None => ViewPrefs::default(),
         };
         self.prefs_loaded = true;
+        self.detail_slide.snap();
         self.table_state.update(cx, |table, cx| {
             table.delegate_mut().set_prefs(prefs);
             cx.notify();
@@ -1528,8 +1534,7 @@ impl DownloadView {
     }
 
     fn on_close_detail_panel(&mut self, cx: &mut Context<Self>) {
-        self.detail = None;
-        self.detail_group = None;
+        self.detail_slide.release_when_closed();
         self.mutate_prefs(|prefs| prefs.detail_open = false, cx);
     }
 
@@ -2589,7 +2594,11 @@ impl DownloadView {
             .into_any_element()
     }
 
-    pub(crate) fn render_main(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(crate) fn render_main(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let surface = fluxdown_ui_theme::active_theme(cx).pane(fluxdown_ui_theme::Pane::Surface);
         let prefs = self.table_state.read(cx).delegate().prefs().clone();
         let error_strip = self
@@ -2611,45 +2620,7 @@ impl DownloadView {
             .children(delete_strips)
             .child(v_flex().flex_1().min_w_0().min_h_0().child(table));
 
-        let body: gpui::AnyElement = if prefs.detail_open {
-            let panel = self.render_detail_panel(cx);
-            let on_resize = cx.listener(|this, state: &Entity<ResizableState>, _, cx| {
-                if let Some(size) = state.read(cx).sizes().get(1).copied() {
-                    let size = f32::from(size);
-                    if size > 0. {
-                        this.mutate_prefs(|prefs| prefs.detail_size = size, cx);
-                    }
-                }
-            });
-            match prefs.detail_placement {
-                DetailPlacement::Bottom => v_resizable("downloads-detail-split")
-                    .with_state(&self.detail_resizable_state)
-                    .on_resize(on_resize)
-                    .child(resizable_panel().child(content))
-                    .child(
-                        resizable_panel()
-                            .size(px(prefs.detail_size))
-                            .flex_none()
-                            .size_range(px(160.)..px(480.))
-                            .child(panel),
-                    )
-                    .into_any_element(),
-                DetailPlacement::Right => h_resizable("downloads-detail-split")
-                    .with_state(&self.detail_resizable_state)
-                    .on_resize(on_resize)
-                    .child(resizable_panel().child(content))
-                    .child(
-                        resizable_panel()
-                            .size(px(prefs.detail_size))
-                            .flex_none()
-                            .size_range(px(220.)..px(560.))
-                            .child(panel),
-                    )
-                    .into_any_element(),
-            }
-        } else {
-            content.into_any_element()
-        };
+        let body = self.render_detail_split(content.into_any_element(), &prefs, window, cx);
 
         // 侧栏 | 内容的结构线由 resizable 把手绘制（主题已映射为 hairline），这里不再画边框。
         div()

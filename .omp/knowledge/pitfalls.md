@@ -324,6 +324,7 @@
 - **事件回调里写表格状态前先读，没变化就返回**：没有高亮行时每次左键都写表格，会让 gpui-fast 把表格记为已变化 → `crates/downloads/src/components/task_table.rs`（`right_clicked_row().is_none()` 早退）。
 - **鼠标移动 / 滚轮路径不得写表格 entity**：每次写都会让随后的滚动 notify 变成整页重建；行序「保持期」只在刷新 / 重排定时器（非渲染路径）里读取 → `crates/downloads/src/model/row_order.rs`。
 - **悬停 / 按下 / 动画的状态层必须是挂在元素状态里的小视图，且不被外层视图观察**：`Window::use_keyed_state` 会让外层视图观察状态实体，动画帧就会重建整页 → `crates/components/src/motion.rs`（模块头注释）。
+- **分栏面板的开合动画不能逐帧改面板尺寸或临时换布局**：尺寸会被 `size_range` 夹住，换布局会改元素路径，使滚动位置与内部动画在首尾重置 → `crates/downloads/src/pages/downloads_detail_slide.rs`：撑大并裁剪分栏容器，动画期间面板 `.fixed()`；关闭时等完全收起再释放面板内容。
 - **不可缩放窗口不能用 gpui-component 的 `TitleBar` 自带窗口控件**：其 `WindowControls` 私有且在 Windows / Linux 总绘制最大化按钮，`is_resizable = false` 时最大化区域退化为拖动区、点了无效，因此自绘只含最小化 + 关闭的标题栏（Windows 靠 `WindowControlArea` 交原生非客户区命中测试）→ `crates/shell/src/window_controls.rs`。
 - **Windows 上最小化的窗口边界报告为 `Windowed`，最大化状态要与平台标志取或**：只看 bounds 会把「最小化的最大化窗口」存成普通窗口 → `crates/app/src/windows/bounds.rs::resolve_maximized`、回归 `minimized_maximized_window_keeps_maximized`。
 - **gpui-fast 0.1.14 在 Windows 上关窗时，HWND 销毁后仍派发一次边界回调**：`on_close` 改为延后 `remove_window`，排在它前面的失焦回调先跑 `bounds_changed`，此时 `window_bounds()` 的 `GetWindowPlacement` 失败、得到零 / 负尺寸矩形；照写会覆盖窗口记忆，下次以默认尺寸居中打开（#1104，0.6.7 起主窗口 / 设置窗口都受影响）。观察者只记能被恢复读回的值，校验与恢复共用 → `crates/app/src/windows/bounds.rs::is_restorable`、回归 `destroyed_window_captures_are_not_persisted`。
