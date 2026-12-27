@@ -3771,7 +3771,7 @@
   "downloadDiag_seedQueued": "下载已完成，正在等待做种空位。",
   "downloadDiag_btLimit": "此任务的 BT 下载限速：{value} B/s。",
   "downloadDiag_connectedPeers": "最近采样的已连接节点数：{value}，无法据此判断分片是否齐全。",
-  "downloadDiag_btTrackerProxy": "任务上次记录的出口：仅 Tracker 使用代理。",
+  "downloadDiag_btTrackerProxy": "任务上次记录的出口：Tracker 与 HTTP 源使用代理。",
   "downloadDiagTitle": "下载诊断",
   "androidDiagStartQueuePrompt": "启动 {host} 上的队列“{queue}”？此队列中所有符合条件的任务都可能开始使用流量并写入磁盘。",
   "downloadDiagQuick": "快速诊断",
