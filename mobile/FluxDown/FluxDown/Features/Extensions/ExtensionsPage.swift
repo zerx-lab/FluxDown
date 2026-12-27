@@ -494,7 +494,7 @@ private struct PermissionConfirmSheet: View {
                         .foregroundStyle(.primary)
                 }
             }
-            .navigationTitle(L(request.isUpdate ? "pluginPermConfirmUpdateTitle" : "pluginPermConfirmInstallTitle", ["name": entry.displayName]))
+            .navigationTitle(L(request.isUpdate ? "pluginPermConfirmUpdateTitle" : "pluginPermConfirmInstallTitle", ["name": entry.localized(L10n.shared.locale).displayName]))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

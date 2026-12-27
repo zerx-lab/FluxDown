@@ -253,16 +253,46 @@ class PluginsTest {
     }
 
     @Test
+    fun marketLocalizationUsesChineseParentsAndAliasesWithPerFieldFallback() {
+        val original = MarketEntry(
+            pluginId = "dev.x.alpha", version = "1.0.0", permissions = listOf("auth"),
+            name = "Original", description = "Original description",
+            localizations = mapOf(
+                "ZH-Hans" to MarketLocalization("简体", " \n"),
+                "zh-CN" to MarketLocalization("大陆", "简体说明"),
+                "zh-Hant-HK" to MarketLocalization(" ", "香港說明"),
+                "zh-TW" to MarketLocalization("繁體", "臺灣說明"),
+                "zh" to MarketLocalization("中文", "中文说明"),
+                "en" to MarketLocalization("English", "\t"),
+            ),
+        )
+        assertEquals(original.copy(name = "简体", description = "简体说明"), original.localized("zh-Hans-CN"))
+        assertEquals(original.copy(name = "繁體", description = "香港說明"), original.localized(" zh_Hant_HK "))
+        assertEquals(original.copy(name = "繁體", description = "臺灣說明"), original.localized("zh-HK"))
+        assertEquals(original.copy(name = "中文", description = "中文说明"), original.localized("zh"))
+        assertEquals(original.copy(name = "English"), original.localized("fr-CA"))
+    }
+
+    @Test
     fun marketFilterMatchesNameIdDescriptionAuthorAndTags() {
         val list = listOf(
-            MarketEntry(pluginId = "dev.x.alpha", version = "1.0.0", name = "Alpha", description = "Video grabber", author = "Zed", tags = listOf("media")),
+            MarketEntry(
+                pluginId = "dev.x.alpha", version = "1.0.0", name = "Alpha", description = "Video grabber",
+                author = "Zed", tags = listOf("media"), permissions = listOf("ffmpeg"),
+                localizations = mapOf("zh-Hant" to MarketLocalization("譯名", "本地說明")),
+            ),
             MarketEntry(pluginId = "dev.x.beta", version = "1.0.0", name = "Beta"),
         )
         assertEquals(2, PluginMarket.filter(list, "").size)
+        assertEquals(listOf("Alpha"), PluginMarket.filter(list, "alpha").map { it.name })
         assertEquals(listOf("Alpha"), PluginMarket.filter(list, "GRABBER").map { it.name })
         assertEquals(1, PluginMarket.filter(list, "zed").size)
         assertEquals(1, PluginMarket.filter(list, "MEDIA").size)
         assertEquals(listOf("Beta"), PluginMarket.filter(list, "dev.x.beta").map { it.name })
+        assertEquals(listOf("Alpha"), PluginMarket.filter(list, "譯名").map { it.name })
+        assertEquals(listOf("Alpha"), PluginMarket.filter(list, "本地說明").map { it.name })
+        assertTrue(PluginMarket.filter(list, "zh-Hant").isEmpty())
+        assertTrue(PluginMarket.filter(list, "ffmpeg").isEmpty())
     }
 
     // ───────────── 登录挑战 ─────────────

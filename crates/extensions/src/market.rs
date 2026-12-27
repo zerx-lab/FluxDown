@@ -93,6 +93,10 @@ pub fn filter_market<'a>(entries: &'a [MarketEntryDto], query: &str) -> Vec<&'a 
             hit(&entry.name)
                 || hit(&entry.plugin_id)
                 || hit(&entry.description)
+                || entry.localizations.values().any(|text| {
+                    text.name.as_deref().is_some_and(hit)
+                        || text.description.as_deref().is_some_and(hit)
+                })
                 || hit(&entry.author)
                 || entry.tags.iter().any(|tag| hit(tag))
         })
@@ -564,6 +568,7 @@ mod tests {
             min_app_version: String::new(),
             name: String::new(),
             description: String::new(),
+            localizations: Default::default(),
             author: String::new(),
             homepage: String::new(),
             mirrors: Vec::new(),
