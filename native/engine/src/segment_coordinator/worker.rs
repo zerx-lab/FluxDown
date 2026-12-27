@@ -56,10 +56,13 @@ use tokio_util::sync::CancellationToken;
 
 /// Range 能力裁决（`range_verdict: AtomicU8` 的取值）。
 /// hint 模式（probe 被跳过、Range 从未验证）从 UNKNOWN 起步：首连接发不带
-/// Range 的 plain GET，从首响应（206 或 `Accept-Ranges: bytes`）学习；裁决前
-/// 绝不发出任何带 Range 的请求——配额型端点（fnOS multiple-download）对
-/// bounded Range 一律 400 且【作废 token】（实测），一次 Range 风暴 = 任务判死。
-/// probe/resume 路径直接以 SUPPORTED 起步（行为与既往完全一致）。
+/// Range 的 plain GET，从首响应学习——206 或 `Accept-Ranges: bytes` 直接判
+/// 支持；200 且未宣告 `Accept-Ranges` 时补发【恰好一次】`Range: bytes=0-0`
+/// 探针（见 [`probe_hint_range_support`]），206 才判支持。裁决前除这一次
+/// 1 字节探针外绝不发出任何带 Range 的请求——配额型端点（fnOS
+/// multiple-download）对 bounded Range 一律 400 且【作废 token】（实测），
+/// 一次 Range 风暴 = 任务判死；探针失败/被拒只是维持单流，不拆已建立的
+/// plain GET 流。probe/resume 路径直接以 SUPPORTED 起步（行为与既往一致）。
 pub(super) const RANGE_VERDICT_UNKNOWN: u8 = 0;
 
 pub(super) const RANGE_VERDICT_SUPPORTED: u8 = 1;
@@ -853,6 +856,45 @@ pub(super) async fn do_segment_with_retry(
     }
 }
 
+/// hint 首响应为 200 且未宣告 `Accept-Ranges: bytes` 时的一次性 Range 探针。
+///
+/// 不宣告不等于不支持：不少 CDN 对 plain GET 不发 `Accept-Ranges`，收到
+/// Range 却照常回 206（issue #1493）。只发【一次】`GET Range: bytes=0-0`
+/// （与后续分段请求同形：经 `spec.request_for` + `build_request` 带齐捕获的
+/// Cookie / 请求头 / UA），首响应带强 ETag 时附 `If-Range`，文件已变化时
+/// 服务器按规范忽略 Range 回 200，不会误判支持。仅 206 且 `Content-Range`
+/// 起点为 0 判支持；200 / 416 / 其它状态 / 传输错误 / 超时 / 取消一律判
+/// 不支持——调用方维持既有单流，探针永不拆掉已建立的 plain GET 流。
+/// 响应体（至多 1 字节）直接丢弃。
+async fn probe_hint_range_support(
+    client: &Client,
+    spec: &crate::http_exchange::DownloadSpec,
+    url: &str,
+    first_etag: Option<&str>,
+    cancel: &CancellationToken,
+) -> bool {
+    let (target, used) = spec.request_for(url);
+    let mut req = crate::http_exchange::build_request(client, &target, reqwest::Method::GET, &used)
+        .header("Range", "bytes=0-0")
+        .timeout(crate::http_exchange::PROBE_TIMEOUT);
+    // If-Range 只接受强 validator：弱 ETag（W/ 前缀）附上只会让合规服务器
+    // 忽略 Range 回 200，把真支持误判为不支持。
+    if let Some(etag) = first_etag.filter(|e| !e.is_empty() && !e.starts_with("W/")) {
+        req = req.header("If-Range", etag);
+    }
+    let sent = tokio::select! {
+        _ = cancel.cancelled() => return false,
+        r = req.send() => r,
+    };
+    match sent {
+        Ok(resp) => {
+            resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                && crate::http_resume::parse_content_range_start(resp.headers()) == Some(0)
+        }
+        Err(_) => false,
+    }
+}
+
 /// Download a single segment.  Returns `downloaded_bytes` for the segment.
 ///
 /// The worker detects dynamic segment shrinking (from coordinator splits) by
@@ -1105,16 +1147,38 @@ pub(super) async fn do_segment(
 
     // --- Range 能力裁决（hint 模式，每任务恰好一次）------------------------
     // 依据首个成功响应：206（服务器履行了 Range）或 200 携带
-    // `Accept-Ranges: bytes`（plain GET 下服务器自述支持）→ SUPPORTED；
-    // 否则 UNSUPPORTED。CAS 保证只裁决一次；事件必须在进入写循环【之前】
-    // 送出——UNSUPPORTED 时 coordinator 要赶在本段预算耗尽前完成吸收合并。
+    // `Accept-Ranges: bytes`（plain GET 下服务器自述支持）→ SUPPORTED，
+    // 不发探针。200 且未宣告只说明服务器没自述、不说明不支持（issue
+    // #1493：凡科等 CDN 不宣告但照常回 206）——补发恰好一次
+    // `Range: bytes=0-0` 探针，206 才判 SUPPORTED，其余维持 UNSUPPORTED
+    // 单流。裁决在探针返回前保持 UNKNOWN，ramp 不会提前冻结/吸收；CAS
+    // 保证只裁决一次；事件必须在进入写循环【之前】送出——UNSUPPORTED 时
+    // coordinator 要赶在本段预算耗尽前完成吸收合并。
     if range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_UNKNOWN {
-        let supports_range = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        let advertised = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
             || resp
                 .headers()
                 .get(reqwest::header::ACCEPT_RANGES)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        let supports_range = if advertised {
+            true
+        } else if resp.status() == reqwest::StatusCode::OK {
+            let first_etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok());
+            let probed = probe_hint_range_support(client, spec, url, first_etag, cancel).await;
+            log_info!(
+                "[coordinator] task {} hint 首响应 200 未宣告 Accept-Ranges，\
+                 bytes=0-0 探针裁决 supports_range={}",
+                task_id,
+                probed
+            );
+            probed
+        } else {
+            false
+        };
         let verdict = if supports_range {
             RANGE_VERDICT_SUPPORTED
         } else {

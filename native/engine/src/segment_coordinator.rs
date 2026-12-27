@@ -2511,7 +2511,8 @@ pub async fn run_coordinated_download(
 
                 // Range 裁决门（hint 模式）：首响应未到（UNKNOWN）或已判不支持
                 // （UNSUPPORTED，吸收合并已由 RangeVerdict 事件完成）时，跳过
-                // 扩容与补充——裁决前绝不发出任何带 Range 的请求。
+                // 扩容与补充——裁决前除首 worker 的一次 bytes=0-0 探针外，
+                // 绝不发出任何带 Range 的分段请求。
                 let range_ok =
                     range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED;
                 if !serial_mode && !all_done(&segments) && range_ok {

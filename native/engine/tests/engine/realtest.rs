@@ -158,6 +158,9 @@ struct ServerState {
     full_get_count: AtomicUsize,
     plain_get_count: AtomicUsize,
     range_get_count: AtomicUsize,
+    /// 恰为 `Range: bytes=0-0` 的请求数（probe / hint 一次性探针），
+    /// 不论最终被服务还是被拒绝。
+    probe_range_count: AtomicUsize,
     swapped: AtomicUsize,
     rejected_range_count: AtomicUsize,
     rejected_if_range_count: AtomicUsize,
@@ -218,6 +221,7 @@ impl ServerState {
             full_get_count: AtomicUsize::new(0),
             plain_get_count: AtomicUsize::new(0),
             range_get_count: AtomicUsize::new(0),
+            probe_range_count: AtomicUsize::new(0),
             swapped: AtomicUsize::new(0),
             rejected_range_count: AtomicUsize::new(0),
             rejected_if_range_count: AtomicUsize::new(0),
@@ -365,6 +369,9 @@ async fn handle_conn(mut stream: TcpStream, st: Arc<ServerState>) -> std::io::Re
         Some(r) => r,
         None => return Ok(()),
     };
+    if req.range == Some((0, Some(0))) {
+        st.probe_range_count.fetch_add(1, Ordering::SeqCst);
+    }
     if st
         .drop_first_conns
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -1817,7 +1824,9 @@ async fn automatic_connection_recovery_retries_unverified_hint_as_plain_get() ->
     .await?;
     assert_eq!(status, 3);
     assert_eq!(tokio::fs::read(dest).await?, *body);
-    assert_eq!(st.rejected_range_count.load(Ordering::SeqCst), 1);
+    // 被拒两次：首枪 plain GET 的 429 + 裁决探针的 400；探针恰好一次。
+    assert_eq!(st.probe_range_count.load(Ordering::SeqCst), 1);
+    assert_eq!(st.rejected_range_count.load(Ordering::SeqCst), 2);
     assert_eq!(st.full_get_count.load(Ordering::SeqCst), 1);
     drop(db);
     drop(server);
@@ -4083,9 +4092,10 @@ fn range_restart_dirs(work_dir: &Path) -> impl Iterator<Item = std::fs::DirEntry
 /// 仅裸 GET 可用，且不发 Accept-Ranges。浏览器扩展提供 hint（跳过 probe）。
 ///
 /// 期望（保守启动）：hint 任务首连接是【不带 Range 的 plain GET】，响应 200
-/// 无 Accept-Ranges → RangeVerdict 判不支持 → coordinator 立即把全部 Pending
-/// 段吸收进首段流单流下完。全程【零】Range 请求（token 不会被风暴作废）、
-/// 恰好一次成功裸 GET、status=3 字节完整。
+/// 无 Accept-Ranges → 补发恰好一次 `bytes=0-0` 探针，被 400 拒后
+/// RangeVerdict 判不支持 → coordinator 立即把全部 Pending 段吸收进首段流
+/// 单流下完。全程只有这一次探针带 Range（绝无分段 Range 风暴）、恰好
+/// 一次成功裸 GET、status=3 字节完整。
 ///
 /// 修复前（乐观多段）：16 发 bounded Range 全 400 → token 已被作废 → 即使
 /// 回退单流 plain GET 也 400 → 任务必死（真实 fnOS 两次实测）。
@@ -4142,12 +4152,17 @@ async fn range_hostile_hint_first_shot_is_plain_get() {
     assert!(dest.exists(), "❌ 下载“成功”却没有产物文件");
     let got = sha256_file(&dest).await;
     assert_eq!(got, expected, "❌ 单流产出的文件不是字节完整的原文件");
-    // 配额语义核心断言：全程零 Range 请求（bounded Range 会作废 token），
-    // 恰好一次成功裸 GET。
+    // 配额语义核心断言：全程恰好一次 bytes=0-0 探针且被拒（绝无分段
+    // Range 风暴），恰好一次成功裸 GET。
+    assert_eq!(
+        st.probe_range_count.load(Ordering::SeqCst),
+        1,
+        "❌ hint 首响应未宣告 Accept-Ranges 时应恰好补发一次 bytes=0-0 探针"
+    );
     assert_eq!(
         st.rejected_range_count.load(Ordering::SeqCst),
-        0,
-        "❌ hint 任务在 Range 裁决前发出了带 Range 的请求（会作废配额型 token）"
+        1,
+        "❌ 被拒的应只有那一次探针，不得再发任何带 Range 的请求"
     );
     assert_eq!(
         st.full_get_count.load(Ordering::SeqCst),
@@ -4157,7 +4172,8 @@ async fn range_hostile_hint_first_shot_is_plain_get() {
     drop(server);
 }
 
-/// hint 偏小且源站拒绝 Range：扩容出的尾段由重发的那次普通 GET 一并下完，不得再发 Range 请求。
+/// hint 偏小且源站拒绝 Range：一次 bytes=0-0 探针被拒后判不支持，扩容出的
+/// 尾段由重发的那次普通 GET 一并下完，不得再发任何 Range 请求。
 #[tokio::test(flavor = "current_thread")]
 async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -4182,7 +4198,8 @@ async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
     .await;
     assert_eq!(status, 3);
     assert_eq!(sha256_file(&dest).await, expected);
-    assert_eq!(state.rejected_range_count.load(Ordering::SeqCst), 0);
+    assert_eq!(state.probe_range_count.load(Ordering::SeqCst), 1);
+    assert_eq!(state.rejected_range_count.load(Ordering::SeqCst), 1);
     assert_eq!(state.full_get_count.load(Ordering::SeqCst), 2);
     drop(server);
     db.close().await;
@@ -4190,18 +4207,14 @@ async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
     Ok(())
 }
 
-/// 取舍固化：服务器【真支持 Range】但 200 响应不主动宣告 `Accept-Ranges`
-/// （部分 CDN 只在收到 Range 请求时才回显该头）。hint 保守启动只凭首响应
-/// 被动裁决——此形态被判 UNSUPPORTED，整任务退化为单流。
-///
-/// 这是【有意的取舍】：主动补发一次小 Range 探测能救回多段吞吐,但对配额型
-/// 端点（fnOS）一发 bounded Range 即作废 token——风险不对称（探测=可能判死
-/// 任务,不探测=只损速度）,故不探测。本测试固化该行为：单流、字节完整、
-/// 全程零 Range 请求；若未来引入更聪明的二次裁决,本测试的
-/// range_get_count==0 断言应被有意识地更新。
+/// 服务器【真支持 Range】但 200 响应不主动宣告 `Accept-Ranges`（部分 CDN
+/// 只在收到 Range 请求时才回显该头，issue #1493 的凡科 CDN 即如此）。
+/// hint 首响应 200 无宣告时补发恰好一次 `bytes=0-0` 探针：探针得 206 →
+/// 判 SUPPORTED，ramp 放出多段连接，不再退化为单流。配额型端点的取舍由
+/// range_hostile_hint_first_shot_is_plain_get 守护（探针被拒后单流下完）。
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
-async fn hint_on_non_advertising_range_server_degrades_to_single_stream() {
+async fn hint_on_non_advertising_range_server_probes_once_and_upgrades() {
     let work_dir = unique_dir("noadvertise");
 
     if let Err(error) = tokio::fs::remove_dir_all(&work_dir).await {
@@ -4220,6 +4233,10 @@ async fn hint_on_non_advertising_range_server_degrades_to_single_stream() {
     let mut s = ServerState::new(body.clone(), "etag-noadv");
     // 真支持 Range（wants_range 走 206 分支），但 200 不带 Accept-Ranges。
     s.advertise_accept_ranges = false;
+    // 延迟首枪 plain GET 的 body，给 ramp tick 放出带 Range 分段的窗口
+    // （同 hint_plain_first_upgrades_to_multi_segment_on_accept_ranges）。
+    s.throttle_full_ms = 2600;
+    s.throttle_range_ms = 100;
     let st = Arc::new(s);
     let server = start_server(st.clone()).await;
     let url = server.url("/file");
@@ -4242,13 +4259,17 @@ async fn hint_on_non_advertising_range_server_degrades_to_single_stream() {
     )
     .await;
 
-    assert_eq!(status, 3, "❌ 应单流完成（status=3），实得 {status}");
+    assert_eq!(status, 3, "❌ 应完成（status=3），实得 {status}");
     let got = sha256_file(&dest).await;
-    assert_eq!(got, expected, "❌ 单流产出的文件不是字节完整的原文件");
+    assert_eq!(got, expected, "❌ 产出的文件不是字节完整的原文件");
     assert_eq!(
-        st.range_get_count.load(Ordering::SeqCst),
-        0,
-        "❌ 未宣告 Accept-Ranges 的 hint 任务不应发出任何 Range 请求（有意取舍）"
+        st.probe_range_count.load(Ordering::SeqCst),
+        1,
+        "❌ 未宣告 Accept-Ranges 时应恰好补发一次 bytes=0-0 探针"
+    );
+    assert!(
+        st.range_get_count.load(Ordering::SeqCst) >= 2,
+        "❌ 探针 206 后 ramp 应放出带 Range 的分段（range_get_count 含探针本身）"
     );
     assert_eq!(
         st.full_get_count.load(Ordering::SeqCst),
@@ -4260,9 +4281,9 @@ async fn hint_on_non_advertising_range_server_degrades_to_single_stream() {
 
 /// F2 守护：resume 一个【Range 未验证】的 hint 任务（tasks.range_verified==0，
 /// download_manager 以 DB total 作 hint 传入）必须延续保守启动——跳过 probe
-/// （probe 的 HEAD/Range 会作废配额型 token）、首连接 plain GET、全程零
-/// Range 请求。修复前：resume 恒 hint=0 → 完整 probe（HEAD+ranged GET）→
-/// fnOS token 被作废。
+/// 阶段（HEAD/Range 探测会作废配额型 token）、首连接 plain GET；首响应
+/// 未宣告 Accept-Ranges 时只补发一次 bytes=0-0 探针，被拒后单流下完。
+/// 修复前：resume 恒 hint=0 → 完整 probe（HEAD+ranged GET）→ token 作废。
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn resume_of_unverified_hint_task_stays_plain_get() {
@@ -4369,9 +4390,14 @@ async fn resume_of_unverified_hint_task_stays_plain_get() {
         "❌ resume 不应发出 probe HEAD（会作废配额型 token）"
     );
     assert_eq!(
+        st.probe_range_count.load(Ordering::SeqCst),
+        1,
+        "❌ resume 首响应未宣告时应恰好补发一次 bytes=0-0 探针"
+    );
+    assert_eq!(
         st.rejected_range_count.load(Ordering::SeqCst),
-        0,
-        "❌ resume 全程不应发出任何带 Range 的请求"
+        1,
+        "❌ resume 被拒的应只有那一次探针，不得再发带 Range 的请求"
     );
     assert_eq!(
         st.full_get_count.load(Ordering::SeqCst),
@@ -4556,6 +4582,11 @@ async fn hint_plain_first_upgrades_to_multi_segment_on_accept_ranges() {
     assert!(
         st.range_get_count.load(Ordering::SeqCst) >= 1,
         "❌ Accept-Ranges: bytes 后 ramp 应放出带 Range 的并发段（多段被误禁）"
+    );
+    assert_eq!(
+        st.probe_range_count.load(Ordering::SeqCst),
+        0,
+        "❌ 首响应已宣告 Accept-Ranges: bytes 时不得补发 bytes=0-0 探针"
     );
     drop(server);
 }
