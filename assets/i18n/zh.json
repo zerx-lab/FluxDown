@@ -1935,6 +1935,8 @@
   "updateRestartNow": "更新并重启",
   "updateReadyToast": "FluxDown v{v} 已准备就绪，重启即可完成更新。",
   "updateDownloadingProgress": "正在下载 v{v}… {percent}%",
+  "updatePausedMetered": "检测到按流量计费的网络，已暂停自动下载",
+  "updatePausedMeteredShort": "按流量计费，已暂停自动下载",
   "updateInstalling": "正在安装更新，FluxDown 即将重启…",
   "updateInstalledToast": "FluxDown 已更新到 v{v}。",
   "updateRestartingTitle": "正在更新 FluxDown",
