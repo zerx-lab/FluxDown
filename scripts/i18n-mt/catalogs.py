@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from common import (
+    DEFERRED,
     ROOT,
     CatalogPlan,
     ConfigError,
@@ -84,7 +85,9 @@ def sync_surface(
     limit: Optional[int],
     workers: int,
 ) -> bool:
-    """同步一个面的全部目标语言；translate 为 None 时只演练（不调接口、不写文件）。返回是否有改动。"""
+    """同步一个面的全部目标语言；translate 为 None 时只演练（不调接口、不写文件）。返回是否有改动。
+
+    每译完一种语言就写回译文与来源锁：中途停止时，已付费的译文都已落盘，下一轮不再重译。"""
     changed = False
     for locale in surface.locales:
         if wanted and locale.lower() not in wanted:
@@ -109,6 +112,8 @@ def sync_surface(
             report.add(surface.name + "（演练，译出=待译）", locale, counts, {})
             continue
         done, failures = _translate_plan(surface, config, plan, target, lock, translate, workers)
+        counts["deferred"] += sum(1 for reason in failures.values() if reason == DEFERRED)
+        failures = {key: reason for key, reason in failures.items() if reason != DEFERRED}
         counts["translated"] = len(done)
         counts["failed"] = len(failures)
         report.add(surface.name, locale, counts, failures)
@@ -127,9 +132,8 @@ def sync_surface(
             lock.pop(key, None)
         order = merge_order(existing_order, list(updates), set(plan.orphans), list(surface.source))
         surface.write(locale, target, order)
-        changed = True
-    if changed:
         surface.lock.save()
+        changed = True
     if translate is not None and surface.after is not None:
         surface.after()
     return changed
