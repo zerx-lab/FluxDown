@@ -3243,7 +3243,7 @@ mod single_resume_tests {
                 .is_some()
         );
         let fresh = spec
-            .refresh_after_rejection(&before, reqwest::StatusCode::UNAUTHORIZED)
+            .refresh_after_rejection(&before, reqwest::StatusCode::UNAUTHORIZED, None)
             .await
             .unwrap()
             .expect("refresh");

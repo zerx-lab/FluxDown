@@ -204,6 +204,7 @@ async fn explicit_user_agent_is_snapshotted_without_overriding_captured_header()
 
     let mut captured = HashMap::new();
     captured.insert("user-agent".to_string(), "Captured-UA/2.0".to_string());
+    captured.insert("User-Agent".to_string(), " \t".to_string());
     let captured_id = engine
         .manager
         .create_task(NewTaskSpec {
@@ -218,6 +219,13 @@ async fn explicit_user_agent_is_snapshotted_without_overriding_captured_header()
         .await
         .expect("create captured task");
     let captured_headers = task_headers(&engine, &captured_id).await;
+    assert_eq!(
+        captured_headers
+            .keys()
+            .filter(|key| key.eq_ignore_ascii_case("user-agent"))
+            .count(),
+        1
+    );
     assert_eq!(
         captured_headers.get("user-agent").map(String::as_str),
         Some("Captured-UA/2.0"),

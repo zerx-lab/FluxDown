@@ -783,8 +783,8 @@ async fn concurrent_rejections_with_same_identity_trigger_one_refresh() {
     let used = spec.current();
     let forbidden = reqwest::StatusCode::FORBIDDEN;
     let (a, b) = tokio::join!(
-        spec.refresh_after_rejection(&used, forbidden),
-        spec.refresh_after_rejection(&used, forbidden)
+        spec.refresh_after_rejection(&used, forbidden, None),
+        spec.refresh_after_rejection(&used, forbidden, None)
     );
     let (a, b) = (a.unwrap().unwrap(), b.unwrap().unwrap());
     assert_eq!(script.calls.load(Ordering::SeqCst), 1);
@@ -805,13 +805,13 @@ async fn refresh_declined_is_not_asked_again_for_same_generation() {
     let used = spec.current();
     let status = reqwest::StatusCode::UNAUTHORIZED;
     assert!(
-        spec.refresh_after_rejection(&used, status)
+        spec.refresh_after_rejection(&used, status, None)
             .await
             .unwrap()
             .is_none()
     );
     assert!(
-        spec.refresh_after_rejection(&used, status)
+        spec.refresh_after_rejection(&used, status, None)
             .await
             .unwrap()
             .is_none()
@@ -829,14 +829,14 @@ async fn refresh_stops_after_unconfirmed_limit() {
     for _ in 0..limit {
         let used = spec.current();
         let fresh = spec
-            .refresh_after_rejection(&used, reqwest::StatusCode::GONE)
+            .refresh_after_rejection(&used, reqwest::StatusCode::GONE, None)
             .await
             .unwrap();
         assert!(fresh.is_some());
     }
     let used = spec.current();
     assert!(
-        spec.refresh_after_rejection(&used, reqwest::StatusCode::GONE)
+        spec.refresh_after_rejection(&used, reqwest::StatusCode::GONE, None)
             .await
             .unwrap()
             .is_none()
@@ -857,7 +857,7 @@ async fn confirmed_identities_keep_refresh_available() {
         let used = spec.current();
         spec.confirm(&used);
         let fresh = spec
-            .refresh_after_rejection(&used, reqwest::StatusCode::FORBIDDEN)
+            .refresh_after_rejection(&used, reqwest::StatusCode::FORBIDDEN, None)
             .await
             .unwrap();
         assert!(
@@ -882,7 +882,7 @@ async fn refresh_ignores_statuses_other_than_401_403_410() {
         reqwest::StatusCode::RANGE_NOT_SATISFIABLE,
     ] {
         assert!(
-            spec.refresh_after_rejection(&used, status)
+            spec.refresh_after_rejection(&used, status, None)
                 .await
                 .unwrap()
                 .is_none()
@@ -973,7 +973,7 @@ async fn refreshed_url_only_replaces_the_task_url() {
     );
     let used = spec.current();
     assert!(
-        spec.refresh_after_rejection(&used, reqwest::StatusCode::FORBIDDEN)
+        spec.refresh_after_rejection(&used, reqwest::StatusCode::FORBIDDEN, None)
             .await
             .unwrap()
             .is_some()

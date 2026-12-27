@@ -25,32 +25,101 @@ use crate::route::{CandidateSource, RoutePath};
 
 use super::runtime::PluginError;
 
+/// Only the source origin may inherit task credentials. Site UA rules match each fetch target.
+#[derive(Debug)]
+pub(crate) struct ResolveUserAgent {
+    source: Option<url::Origin>,
+    explicit: Option<reqwest::header::HeaderValue>,
+    fallback: Option<reqwest::header::HeaderValue>,
+    rules: Option<Arc<crate::site_user_agent::Rules>>,
+    sites: Option<Arc<crate::site_request_headers::SiteRequestHeaders>>,
+}
+
+impl ResolveUserAgent {
+    pub(crate) fn new(
+        source: &str,
+        explicit: &str,
+        fallback: &str,
+        rules: Option<Arc<crate::site_user_agent::Rules>>,
+        sites: Option<Arc<crate::site_request_headers::SiteRequestHeaders>>,
+    ) -> Self {
+        let header = |value: &str| {
+            if value.trim().is_empty() {
+                return None;
+            }
+            reqwest::header::HeaderValue::from_str(value).ok()
+        };
+        Self {
+            source: url::Url::parse(source).ok().map(|url| url.origin()),
+            explicit: header(explicit),
+            fallback: header(fallback),
+            rules,
+            sites,
+        }
+    }
+
+    pub(crate) fn for_url(&self, target: &url::Url) -> Option<&reqwest::header::HeaderValue> {
+        let same = self.source.as_ref().is_some_and(|o| *o == target.origin());
+        if same && let Some(explicit) = &self.explicit {
+            return Some(explicit);
+        }
+        self.sites
+            .as_ref()
+            .and_then(|sites| sites.headers_for(target))
+            .and_then(|headers| headers.get(reqwest::header::USER_AGENT))
+            .or_else(|| self.rules.as_ref()?.for_url(target))
+            .or(if same { self.fallback.as_ref() } else { None })
+    }
+
+    pub(crate) fn scoped(self) -> Option<Arc<Self>> {
+        (self.explicit.is_some()
+            || self.fallback.is_some()
+            || self.rules.is_some()
+            || self.sites.is_some())
+        .then(|| Arc::new(self))
+    }
+}
+
 /// 一次插件调用的出口。由宿主注入（`HostContext.egress`），插件脚本不可见、不可改。
 #[derive(Debug)]
 pub struct CallEgress {
     /// 未命中站点规则的请求出口（已具体化：`None` 或 `Manual`，不带规则）。
-    fallback: ProxyConfig,
+    fallback: Option<ProxyConfig>,
     /// 出口来自显式设定：yt-dlp 必须注入 `--proxy`（直连注入空值强制直连）。
     /// 全局 None 模式与 Auto 的直连路径为 `false`，插件自带的 `--proxy` 仍可用。
     explicit: bool,
     /// 站点规则；任务 / 订阅自带代理时为 `None`。
     rules: Option<Arc<ProxyRuleSet>>,
     observer: NetObserver,
+    pub(crate) user_agent: Option<Arc<ResolveUserAgent>>,
 }
 
 impl CallEgress {
     #[must_use]
     pub fn new(fallback: ProxyConfig, explicit: bool, rules: Option<Arc<ProxyRuleSet>>) -> Self {
         Self {
-            fallback,
+            fallback: Some(fallback),
             explicit,
             rules,
             observer: NetObserver::default(),
+            user_agent: None,
         }
     }
 
-    pub(crate) fn fallback(&self) -> &ProxyConfig {
-        &self.fallback
+    pub(crate) fn unplanned(policy: Option<Arc<ResolveUserAgent>>) -> Option<Arc<Self>> {
+        policy.map(|user_agent| {
+            Arc::new(Self {
+                fallback: None,
+                explicit: false,
+                rules: None,
+                observer: NetObserver::default(),
+                user_agent: Some(user_agent),
+            })
+        })
+    }
+
+    pub(crate) fn fallback(&self) -> Option<&ProxyConfig> {
+        self.fallback.as_ref()
     }
 
     pub(crate) fn explicit(&self) -> bool {
@@ -402,6 +471,45 @@ mod tests {
 
     const MANUAL: RoutePath = RoutePath::Proxy(CandidateSource::ManualFields);
     const SYSTEM: RoutePath = RoutePath::Proxy(CandidateSource::System);
+
+    #[test]
+    fn resolve_user_agent_matches_target_without_forwarding_source_identity() {
+        let rules = crate::site_user_agent::Rules::parse(
+            r#"[{"domain":"cdn.test","includeSubdomains":true,"userAgent":"Domain/1"}]"#,
+        )
+        .unwrap();
+        let sites = Arc::new(
+            crate::site_request_headers::SiteRequestHeaders::parse(
+                r#"[{"origin":"https://cdn.test","headers":{"User-Agent":"Origin/1"}}]"#,
+            )
+            .unwrap(),
+        );
+        let source = "https://page.test/watch";
+        let policy =
+            ResolveUserAgent::new(source, "", "Queue/2", rules.clone(), Some(sites.clone()));
+        let check = |policy: &ResolveUserAgent, url: &str, expected: Option<&str>| {
+            let target = url::Url::parse(url).unwrap();
+            assert_eq!(
+                policy.for_url(&target).map(|ua| ua.to_str().unwrap()),
+                expected
+            );
+        };
+        check(&policy, "https://page.test/api", Some("Queue/2"));
+        check(&policy, "http://page.test/api", None);
+        check(&policy, "https://page.test:8443/api", None);
+        check(&policy, "https://cdn.test/list", Some("Origin/1"));
+        check(&policy, "https://sub.cdn.test/list", Some("Domain/1"));
+        let explicit = ResolveUserAgent::new(
+            "https://cdn.test/watch",
+            "Task/3",
+            "Queue/2",
+            rules,
+            Some(sites),
+        );
+        check(&explicit, "https://cdn.test/list", Some("Task/3"));
+        check(&explicit, "https://cdn.test:8443/list", Some("Domain/1"));
+        check(&explicit, "https://other.test/list", None);
+    }
 
     fn proxy(port: u16) -> ProxyConfig {
         ProxyConfig {

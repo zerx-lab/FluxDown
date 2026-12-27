@@ -10,8 +10,8 @@
 //! - 每一跳按 [`crate::credential_scope`] 对锚点重新判定 Cookie / Authorization /
 //!   Referer，按站点请求头（插件 `originHeaders`）按该跳 URL 重新匹配；没有原始
 //!   Referer 时以上一跳 URL 作 Referer（与浏览器一致）；
-//! - 捕获的 Cookie 只与**本条跳转链内**服务器下发的同站 Cookie 按名合并（新值优先）；
-//!   jar 跨任务、跨刷新的旧值从不覆盖捕获值；
+//! - 普通请求仅合并当前跳转链内的新 Cookie；HLS 跨请求共享当前凭据代际的独立 Cookie，
+//!   不能用进程 jar 的旧值覆盖捕获值；
 //! - 方法与请求体按 Fetch 规范改写：301 / 302 的 POST 与 303 的非 HEAD 改为无体 GET，
 //!   307 / 308 原样重放；
 //! - 超过 [`MAX_REDIRECTS`] 跳或跳往非 http(s) 时报错；`Location` 缺失或无法解析时
@@ -41,6 +41,7 @@ pub(crate) struct RequestTrace {
     pub(crate) non_neutral_site_ua: bool,
     pub(crate) last_site_browser_ua: bool,
     pub(crate) last_origin_user_agent: bool,
+    pub(crate) last_has_referrer: bool,
 }
 
 /// 一个待发送的下载请求。构造见 [`crate::http_exchange::build_request`]；`header` /
@@ -77,7 +78,25 @@ impl<'s> HttpRequest<'s> {
 
     /// 本请求专属的请求头（Range 等），每一跳都附加，覆盖同名的身份头。
     pub(crate) fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
+        let (name, value) = (name.into(), value.into());
+        // Leave malformed values to reqwest so they still fail the request.
+        if !is_not_user_agent(&name) && valid_header_bytes(&value) {
+            if value.trim().is_empty() {
+                return self;
+            }
+            if let Some(existing) = self
+                .headers
+                .iter_mut()
+                .find(|(key, _)| !is_not_user_agent(key))
+                && valid_header_bytes(&existing.1)
+            {
+                if ua_priority(&name) <= ua_priority(&existing.0) {
+                    *existing = (name, value);
+                }
+                return self;
+            }
+        }
+        self.headers.push((name, value));
         self
     }
 
@@ -180,7 +199,19 @@ impl<'s> HttpRequest<'s> {
                 None => None,
             };
             let client = routed.as_ref().unwrap_or(&self.client);
-            let resp = self.hop(client, &hop, trace.as_deref_mut()).send().await?;
+            let request = self.hop(client, &hop, trace.as_deref_mut()).build()?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.last_has_referrer = request.headers().contains_key(REFERER);
+            }
+            let resp = if let Some(cookies) = &self.spec.session_cookies {
+                let response = crate::http_client::LOCAL_COOKIES
+                    .scope((), async move { client.execute(request).await })
+                    .await?;
+                cookies.record(anchor.as_ref(), &response);
+                response
+            } else {
+                client.execute(request).await?
+            };
             let status = resp.status();
             if !is_redirect(status) {
                 return Ok(resp);
@@ -214,7 +245,9 @@ impl<'s> HttpRequest<'s> {
                 trace.redirected = true;
             }
             hops += 1;
-            learned.extend(set_cookie_pairs(&resp).map(|pair| (url.clone(), pair)));
+            if self.spec.session_cookies.is_none() {
+                learned.extend(set_cookie_pairs(&resp).map(|pair| (url.clone(), pair)));
+            }
             if rewrites_to_get(status, &method) {
                 method = Method::GET;
                 keeps_body = false;
@@ -309,7 +342,24 @@ impl<'s> HttpRequest<'s> {
         }
 
         let captured = header_value(spec, "cookie").unwrap_or(&spec.cookies).trim();
-        if !captured.is_empty() && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url)) {
+        let applicable =
+            !captured.is_empty() && anchor.is_some_and(|a| credential_scope::cookies_apply(a, url));
+        if let Some(cookies) = &spec.session_cookies {
+            // 先按当前跳选中站点专属凭据，再应用本次会话里的轮换和删除。
+            let base = headers
+                .origin_headers()
+                .rev()
+                .find_map(|rule| {
+                    rule.iter().find_map(|(name, value)| {
+                        name.eq_ignore_ascii_case("cookie").then_some(value.trim())
+                    })
+                })
+                .unwrap_or(if applicable { captured } else { "" });
+            let value = cookies.header(anchor, url, base);
+            if !value.is_empty() {
+                req = req.header(COOKIE, value.as_ref());
+            }
+        } else if applicable {
             // 手动 Cookie 头会让 reqwest 跳过 jar：并入本链内下发、作用于本跳的 Cookie。
             let fresh = learned
                 .iter()
@@ -370,7 +420,10 @@ impl<'s> HttpRequest<'s> {
                 && (!form_encoded_body || !name.eq_ignore_ascii_case("content-type"))
         });
         for origin in headers.origin_headers() {
-            req = crate::request_spec::apply_extra_headers_where(req, origin, is_not_user_agent);
+            req = crate::request_spec::apply_extra_headers_where(req, origin, |name| {
+                is_not_user_agent(name)
+                    && (spec.session_cookies.is_none() || !name.eq_ignore_ascii_case("cookie"))
+            });
         }
         if let Some((headers, issued)) = delivery
             && credential_scope::same_origin(issued, url)
@@ -470,23 +523,18 @@ impl<'a> HopHeaders<'a> {
 
     fn user_agent(&self, request_ua: bool) -> Option<UserAgent<'a>> {
         // originHeaders replace captured headers, and later matching rules replace earlier ones.
-        let mut has_ua_header = false;
+        if request_ua {
+            return None;
+        }
         for (headers, scoped) in self
             .origin_headers()
             .rev()
             .map(|headers| (headers, true))
             .chain([(&self.spec.extra_headers, false)])
         {
-            let mut ua = None;
-            for (name, value) in headers {
-                if name.eq_ignore_ascii_case("user-agent") {
-                    has_ua_header = true;
-                    if let Ok(value) = HeaderValue::from_str(value) {
-                        ua = Some(value);
-                    }
-                }
-            }
-            if let Some(ua) = ua {
+            if let Some(value) = selected_user_agent(headers)
+                && let Ok(ua) = HeaderValue::from_str(value)
+            {
                 return Some(if scoped {
                     UserAgent::OriginHeader(ua)
                 } else {
@@ -494,7 +542,7 @@ impl<'a> HopHeaders<'a> {
                 });
             }
         }
-        if has_ua_header || request_ua || self.spec.explicit_user_agent {
+        if self.spec.explicit_user_agent {
             return None;
         }
         // A site request header is scoped to one exact origin, so it outranks a domain rule.
@@ -511,6 +559,48 @@ impl<'a> HopHeaders<'a> {
             .and_then(|rules| rules.for_url(self.url))
             .map(UserAgent::SiteRule)
     }
+}
+
+// Match HeaderValue's allowed bytes without allocating a HeaderValue per candidate.
+fn valid_header_bytes(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= b' ' && b != 0x7f))
+}
+
+fn ua_priority(name: &str) -> (bool, &str) {
+    (name != "User-Agent", name)
+}
+
+fn valid_user_agent(value: &str) -> bool {
+    !value.trim().is_empty() && valid_header_bytes(value)
+}
+
+/// Keep the winning captured key and value intact across storage and resume.
+pub(crate) fn snapshot_task_user_agent(
+    headers: &mut std::collections::HashMap<String, String>,
+    explicit: &str,
+) {
+    let captured = headers
+        .extract_if(|name, _| !is_not_user_agent(name))
+        .filter(|(_, value)| valid_user_agent(value))
+        .min_by(|(a, _), (b, _)| ua_priority(a).cmp(&ua_priority(b)));
+    if let Some((name, value)) = captured {
+        headers.insert(name, value);
+    } else if valid_user_agent(explicit) {
+        headers.insert("User-Agent".to_owned(), explicit.to_owned());
+    }
+}
+
+/// Prefer the canonical spelling, then lexical order, independent of HashMap iteration.
+pub(crate) fn selected_user_agent(
+    headers: &std::collections::HashMap<String, String>,
+) -> Option<&str> {
+    headers
+        .iter()
+        .filter(|(name, value)| !is_not_user_agent(name) && valid_user_agent(value))
+        .min_by_key(|(name, _)| ua_priority(name))
+        .map(|(_, value)| value.as_str())
 }
 
 // UA is installed separately so plugin snapshots and HTTP hops use the same precedence.
@@ -563,12 +653,12 @@ fn is_body_header(name: &str) -> bool {
     .any(|body| name.eq_ignore_ascii_case(body))
 }
 
-fn is_redirect(status: StatusCode) -> bool {
+pub(crate) fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
 /// Fetch 规范 HTTP-redirect fetch 第 12 步：301 / 302 的 POST、303 的非 GET/HEAD 改为 GET。
-fn rewrites_to_get(status: StatusCode, method: &Method) -> bool {
+pub(crate) fn rewrites_to_get(status: StatusCode, method: &Method) -> bool {
     match status.as_u16() {
         301 | 302 => *method == Method::POST,
         303 => *method != Method::GET && *method != Method::HEAD,
@@ -578,7 +668,7 @@ fn rewrites_to_get(status: StatusCode, method: &Method) -> bool {
 
 /// 解析 `Location`（相对地址按当前 URL 解析）；只跟随 http(s)。非 UTF-8 的原始字节
 /// （GBK 等未编码的文件名）逐字节百分号编码后再解析。scheme 由调用方判定。
-fn redirect_target(current: &Url, location: &HeaderValue) -> Option<Url> {
+pub(crate) fn redirect_target(current: &Url, location: &HeaderValue) -> Option<Url> {
     let raw = location.as_bytes();
     let text = match std::str::from_utf8(raw) {
         Ok(text) => Cow::Borrowed(text),
@@ -944,6 +1034,59 @@ mod tests {
     }
 
     #[test]
+    fn user_agent_selection_skips_invalid_and_blank_candidates() {
+        let mut headers = HashMap::from([
+            ("User-Agent".into(), "bad\r\nInjected: value".into()),
+            ("USER-AGENT".into(), " \t".into()),
+            ("user-agent".into(), "lower".into()),
+            ("User-agent".into(), "mixed".into()),
+        ]);
+        assert_eq!(super::selected_user_agent(&headers), Some("mixed"));
+        headers.insert("User-Agent".into(), "canonical".into());
+        assert_eq!(super::selected_user_agent(&headers), Some("canonical"));
+    }
+
+    #[test]
+    fn request_user_agent_is_unique_and_blank_overrides_fall_through() {
+        let client = reqwest::Client::new();
+        let url = "https://example.test/file";
+        let mut spec = RequestSpec {
+            site_request_headers: Some(Arc::new(
+                crate::site_request_headers::SiteRequestHeaders::parse(
+                    r#"[{"origin":"https://example.test","headers":{"USER-AGENT":"  "}}]"#,
+                )
+                .unwrap(),
+            )),
+            site_user_agent_rules: crate::site_user_agent::Rules::parse(
+                r#"[{"domain":"example.test","includeSubdomains":false,"userAgent":"Domain"}]"#,
+            )
+            .unwrap(),
+            origin_headers: vec![crate::site_request_headers::OriginHeaders {
+                origin: "https://example.test".into(),
+                headers: HashMap::from([("User-Agent".into(), " \t".into())]),
+            }],
+            ..RequestSpec::empty_get()
+        };
+        spec.extra_headers.insert("user-agent".into(), " ".into());
+        let request = build_request(&client, url, reqwest::Method::GET, &spec)
+            .header("User-Agent", "  ")
+            .first_hop();
+        assert_eq!(request.headers()["user-agent"], "Domain");
+        assert_eq!(super::snapshot_user_agent(&spec, url, "client"), "Domain");
+
+        spec.extra_headers
+            .insert("user-agent".into(), "task".into());
+        let request = build_request(&client, url, reqwest::Method::GET, &spec)
+            .header("user-agent", "lower")
+            .header("User-Agent", "request")
+            .header("USER-AGENT", "upper")
+            .header("User-Agent", "\t")
+            .first_hop();
+        assert_eq!(request.headers().get_all("user-agent").iter().count(), 1);
+        assert_eq!(request.headers()["user-agent"], "request");
+    }
+
+    #[test]
     fn plugin_snapshot_matches_http_user_agent_precedence() {
         let client = reqwest::Client::new();
         let meta = crate::intercept_port::RunMeta {
@@ -1301,6 +1444,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_http_rejection_cannot_retry_with_https_referrer() -> anyhow::Result<()> {
+        use crate::http_exchange::{ProbeRejections, resolve_file_info_held_once};
+
+        let (port, log) = serve(|_, _| response("403 Forbidden", "", "")).await;
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .resolve("probe.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+            false,
+        )
+        .build()?;
+        let origin = format!("http://probe.ua.test:{port}");
+        let spec = RequestSpec {
+            origin_headers: vec![crate::site_request_headers::OriginHeaders {
+                origin: origin.clone(),
+                headers: [("User-Agent".into(), "Scoped-UA".into())].into(),
+            }],
+            ..RequestSpec::empty_get()
+        };
+        // 直接发送降级后的无 Referer 一跳，用原始入口判断是否能改变线上请求。
+        let mut rejected = ProbeRejections::default();
+        assert!(
+            resolve_file_info_held_once(&client, &format!("{origin}/file"), &spec, &mut rejected)
+                .await
+                .is_err()
+        );
+        assert!(
+            rejected
+                .scoped_retry(&spec, "https://entry.ua.test/start")
+                .is_none()
+        );
+        assert!(
+            rejected
+                .scoped_retry(&spec, "http://entry.ua.test/start")
+                .is_some()
+        );
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].header("referer"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_probe_only_retries_for_a_missing_referrer() -> anyhow::Result<()> {
+        fn route(seen: &Seen, port: u16) -> String {
+            if seen.host == "entry.ua.test" {
+                return redirect(
+                    "302 Found",
+                    &format!("http://probe.ua.test:{port}/target"),
+                    "",
+                );
+            }
+            if seen.path == "/needs-ref"
+                && seen.header("referer") == Some(format!("http://probe.ua.test:{port}/").as_str())
+            {
+                return response(
+                    "200 OK",
+                    "Content-Type: application/octet-stream\r\n",
+                    "data",
+                );
+            }
+            response("403 Forbidden", "", "")
+        }
+        let (port, log) = serve(route).await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .resolve("probe.ua.test", addr)
+                .resolve("entry.ua.test", addr),
+            false,
+        )
+        .build()?;
+        let mut spec = RequestSpec {
+            origin_headers: vec![crate::site_request_headers::OriginHeaders {
+                origin: format!("http://probe.ua.test:{port}"),
+                headers: [("User-Agent".into(), "Scoped-UA".into())].into(),
+            }],
+            ..RequestSpec::empty_get()
+        };
+        let probe = |path: &str| format!("http://probe.ua.test:{port}/{path}");
+        let (info, adapted, _) =
+            crate::downloader::resolve_file_info_held(&client, &probe("needs-ref"), &spec).await?;
+        assert_eq!(info.total_bytes, 4);
+        assert!(adapted.unwrap().extra_headers.is_empty());
+        let redirected = format!("http://entry.ua.test:{port}/entry");
+        assert!(
+            crate::downloader::resolve_file_info_held(&client, &redirected, &spec)
+                .await
+                .is_err()
+        );
+        spec.origin_headers[0]
+            .headers
+            .insert("Referer".into(), "https://ref.test/".into());
+        assert!(
+            crate::downloader::resolve_file_info_held(&client, &probe("fixed"), &spec)
+                .await
+                .is_err()
+        );
+        let seen = hops(&log);
+        assert_eq!(
+            seen.iter().map(|hop| hop.path.as_str()).collect::<Vec<_>>(),
+            ["/needs-ref", "/needs-ref", "/entry", "/target", "/fixed"]
+        );
+        assert!(
+            seen.iter()
+                .filter(|hop| hop.host == "probe.ua.test")
+                .all(|hop| hop.header("user-agent") == Some("Scoped-UA"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordinary_refusals_override_the_captured_client_default() -> anyhow::Result<()> {
+        use crate::http_client::{DEFAULT_BROWSER_UA, DEFAULT_UA};
+
+        fn route(seen: &Seen, port: u16) -> String {
+            if seen.header("user-agent") == Some(DEFAULT_UA)
+                && seen.header("referer") == Some(format!("http://probe.ua.test:{port}/").as_str())
+            {
+                return response(
+                    "200 OK",
+                    "Content-Type: application/octet-stream\r\n",
+                    "data",
+                );
+            }
+            response(
+                if seen.path == "/limited" {
+                    "429 Too Many Requests"
+                } else {
+                    "403 Forbidden"
+                },
+                "",
+                "",
+            )
+        }
+
+        let (port, log) = serve(route).await;
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .user_agent(DEFAULT_BROWSER_UA)
+                .resolve("probe.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+            false,
+        )
+        .build()?;
+        let mut spec = RequestSpec {
+            explicit_user_agent: true,
+            extra_headers: [("User-Agent".into(), DEFAULT_BROWSER_UA.into())].into(),
+            ..RequestSpec::empty_get()
+        };
+        for path in ["/forbidden", "/limited", "/replaced"] {
+            if path == "/replaced" {
+                spec.extra_headers.clear();
+            }
+            let url = format!("http://probe.ua.test:{port}{path}");
+            let (info, adapted, _) =
+                crate::downloader::resolve_file_info_held(&client, &url, &spec).await?;
+            assert_eq!(info.total_bytes, 4);
+            assert!(crate::http_exchange::has_neutral_ua(&adapted.unwrap()));
+            assert_eq!(
+                hops(&log)
+                    .iter()
+                    .filter(|hop| hop.path == path)
+                    .map(|hop| hop.header("user-agent"))
+                    .collect::<Vec<_>>(),
+                [Some(DEFAULT_BROWSER_UA), Some(DEFAULT_UA), Some(DEFAULT_UA)],
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn plain_probe_rejections_fall_back_to_client_ua_with_referrer() {
         use crate::downloader::resolve_file_info_held;
         use crate::http_client::DEFAULT_BROWSER_UA;
@@ -1539,7 +1855,7 @@ mod tests {
                 .unwrap();
             let (fresh, ()) = tokio::join!(
                 biased;
-                worker.refresh_after_rejection(&used, rejected.status()),
+                worker.refresh_after_rejection(&used, rejected.status(), Some(rejected.url())),
                 async {
                     assert_eq!(script.calls.load(Ordering::SeqCst), 1);
                     let neutral = worker

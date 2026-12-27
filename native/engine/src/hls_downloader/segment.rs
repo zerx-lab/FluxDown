@@ -144,18 +144,18 @@ pub(super) async fn refreshed_identity<T>(
     used: &Arc<RequestSpec>,
     outcome: &Result<T, DownloadError>,
 ) -> Result<Option<Arc<RequestSpec>>, RequestFailure> {
-    let status = match outcome {
+    let error = match outcome {
         Ok(_) => {
             spec.confirm(used);
             return Ok(None);
         }
-        Err(DownloadError::Request(error)) => error.status(),
-        Err(_) => None,
+        Err(DownloadError::Request(error)) => error,
+        Err(_) => return Ok(None),
     };
-    let Some(status) = status else {
+    let Some(status) = error.status() else {
         return Ok(None);
     };
-    spec.refresh_after_rejection(used, status)
+    spec.refresh_after_rejection(used, status, error.url())
         .await
         .map_err(RequestFailure::from_refresh)
 }

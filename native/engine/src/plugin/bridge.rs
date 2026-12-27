@@ -41,6 +41,8 @@ use crate::multi_nic::is_fake_ip;
 use crate::path_guard::task_target_path;
 use crate::proxy_config::ProxyConfig;
 
+mod scoped_fetch;
+
 use super::call_egress::{CallEgress, NetObserver};
 use super::runtime::{
     BridgeHttpRequest, BridgeHttpResponse, FfmpegAvailability, FfmpegOutcome, FfmpegSpec,
@@ -341,7 +343,7 @@ impl BridgeNet {
         &'a self,
         egress: Option<&'a CallEgress>,
     ) -> Option<&'a Arc<crate::proxy_config::rules::ProxyRuleSet>> {
-        match egress {
+        match egress.filter(|egress| egress.fallback().is_some()) {
             Some(egress) => egress.rules(),
             None => self.global.rules.as_ref(),
         }
@@ -373,8 +375,8 @@ impl BridgeNet {
                 via_fallback: false,
             });
         }
-        let proxy = match egress {
-            Some(egress) => egress.fallback().clone(),
+        let proxy = match egress.and_then(CallEgress::fallback) {
+            Some(proxy) => proxy.clone(),
             None => resolve_global(&self.global).await?,
         };
         // 走代理的 fallback 下，命中直连名单（环回 / 用户排除 / 开发模式私网）的请求实际
@@ -413,8 +415,8 @@ impl BridgeNet {
                 .unwrap_or_default();
             return Ok((Some(proxy_url), false));
         }
-        let (proxy, explicit) = match egress {
-            Some(egress) => (egress.fallback().clone(), egress.explicit()),
+        let (proxy, explicit) = match egress.and_then(CallEgress::fallback) {
+            Some(proxy) => (proxy.clone(), egress.is_some_and(CallEgress::explicit)),
             None => (resolve_global(&self.global).await?, false),
         };
         let proxy_url = crate::egress::proxy_endpoint(&proxy).map(|endpoint| endpoint.url);
@@ -438,12 +440,29 @@ async fn resolve_global(global: &ProxyConfig) -> Result<ProxyConfig, PluginError
         .map_err(|e| PluginError::Runtime(format!("检测系统代理失败: {e}")))
 }
 
-type GuardedClientKey = (String, bool, bool, Option<Vec<String>>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RedirectMode {
+    Follow,
+    SameOrigin,
+    PerHop,
+}
+
+impl RedirectMode {
+    fn automatic(same_origin: bool) -> Self {
+        if same_origin {
+            Self::SameOrigin
+        } else {
+            Self::Follow
+        }
+    }
+}
+
+type GuardedClientKey = (String, RedirectMode, bool, Option<Vec<String>>);
 
 /// 引擎侧 `PluginBridge` 实现。
 pub struct EngineBridge {
     net: std::sync::RwLock<Arc<BridgeNet>>,
-    /// 守卫 client 缓存：键 =（出口指纹, 认证同源跳转, 开发模式）。
+    /// 守卫 client 缓存只区分出口、跳转模式、开发模式和图片白名单，不缓存任务身份。
     clients: std::sync::Mutex<HashMap<GuardedClientKey, reqwest::Client>>,
     db: Db,
     plugin_retry_tx: mpsc::UnboundedSender<crate::events::PluginRetryEvent>,
@@ -535,13 +554,14 @@ impl EngineBridge {
         same_origin_redirects_only: bool,
         dev: bool,
     ) -> Result<reqwest::Client, PluginError> {
-        let key = client_key(proxy, same_origin_redirects_only, dev);
+        let mode = RedirectMode::automatic(same_origin_redirects_only);
+        let key = client_key(proxy, mode, dev);
         if let Some(client) = self.cached_client(&key) {
             return Ok(client);
         }
         let client = build_client(
             crate::egress::proxy_endpoint(proxy).as_ref(),
-            same_origin_redirects_only,
+            mode,
             dev,
             None,
         )?;
@@ -554,19 +574,18 @@ impl EngineBridge {
     async fn request_client(
         &self,
         proxy: &ProxyConfig,
-        same_origin_redirects_only: bool,
+        mode: RedirectMode,
         dev: bool,
     ) -> Result<reqwest::Client, PluginError> {
-        let key = client_key(proxy, same_origin_redirects_only, dev);
+        let key = client_key(proxy, mode, dev);
         if let Some(client) = self.cached_client(&key) {
             return Ok(client);
         }
         let endpoint = crate::egress::proxy_endpoint(proxy);
-        let client = tokio::task::spawn_blocking(move || {
-            build_client(endpoint.as_ref(), same_origin_redirects_only, dev, None)
-        })
-        .await
-        .map_err(|e| PluginError::Runtime(format!("构建 fetch Client 任务失败: {e}")))??;
+        let client =
+            tokio::task::spawn_blocking(move || build_client(endpoint.as_ref(), mode, dev, None))
+                .await
+                .map_err(|e| PluginError::Runtime(format!("构建 fetch Client 任务失败: {e}")))??;
         self.cache_client(key, &client);
         Ok(client)
     }
@@ -655,14 +674,10 @@ fn append_image_chunk(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), PluginErr
     bytes.extend_from_slice(chunk);
     Ok(())
 }
-fn client_key(
-    proxy: &ProxyConfig,
-    same_origin_redirects_only: bool,
-    dev: bool,
-) -> GuardedClientKey {
+fn client_key(proxy: &ProxyConfig, mode: RedirectMode, dev: bool) -> GuardedClientKey {
     (
         crate::client_cache::proxy_fingerprint(proxy),
-        same_origin_redirects_only,
+        mode,
         dev,
         None,
     )
@@ -691,7 +706,7 @@ fn image_client_cache_key_separates_host_allowlists_and_normalizes_order() {
     );
     assert_ne!(
         image_client_key(&proxy, false, false, &first),
-        client_key(&proxy, false, false)
+        client_key(&proxy, RedirectMode::Follow, false)
     );
     assert_ne!(
         image_client_key(&proxy, false, false, &first),
@@ -722,7 +737,7 @@ fn image_client_key(
     hosts.dedup();
     (
         crate::client_cache::proxy_fingerprint(proxy),
-        same_origin_redirects_only,
+        RedirectMode::automatic(same_origin_redirects_only),
         dev,
         Some(hosts),
     )
@@ -733,19 +748,28 @@ fn image_client_key(
 /// 恒直连（[`DEV_PRIVATE_NO_PROXY`]）。超时、最大跳数、认证同源跳转规则一致。
 fn build_client(
     proxy: Option<&crate::egress::ProxyEndpoint>,
-    same_origin_redirects_only: bool,
+    mode: RedirectMode,
     allow_private: bool,
     image_hosts: Option<Arc<std::collections::HashSet<String>>>,
 ) -> Result<reqwest::Client, PluginError> {
+    let same_origin_redirects_only = mode == RedirectMode::SameOrigin;
     let label = match (allow_private, same_origin_redirects_only) {
         (false, false) => "守卫",
         (false, true) => "认证守卫",
         (true, false) => "开发模式",
         (true, true) => "开发模式认证",
     };
-    let mut builder = crate::http_client::client_builder(crate::tls::HttpVersion::Any, false)
+    let mut builder = crate::http_client::client_builder(crate::tls::HttpVersion::Any, false);
+    if image_hosts.is_none() {
+        // 仅为 flux.fetch 补默认 UA；reqwest 优先采用插件显式提供的请求头。
+        builder = builder.user_agent(crate::http_client::DEFAULT_UA);
+    }
+    builder = builder
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if mode == RedirectMode::PerHop {
+                return attempt.stop();
+            }
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error(GuardError::TooManyRedirects);
             }
@@ -880,7 +904,13 @@ impl PluginBridge for EngineBridge {
             }
         }
 
+        let mut explicit = crate::http_request::selected_user_agent(&req.headers)
+            .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
         let auth_applied = self.apply_request_auth(plugin_id, &mut req).await?;
+        if auth_applied && explicit.is_none() {
+            explicit = crate::http_request::selected_user_agent(&req.headers)
+                .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok());
+        }
         let permit = self
             .fetch_sema
             .clone()
@@ -895,11 +925,28 @@ impl PluginBridge for EngineBridge {
         let route = net
             .route(req.egress.as_deref(), &parsed, req.private_network_allowed)
             .await?;
+        let egress = req.egress.as_ref();
+        let policy = egress
+            .and_then(|e| e.user_agent.as_deref())
+            .filter(|_| explicit.is_none());
+        // 即使没有 UA 策略，下一跳也可能命中不同的站点规则或直连名单。
+        let per_hop = egress.is_some() || net.rules(None).is_some();
+        let mode = if per_hop {
+            RedirectMode::PerHop
+        } else {
+            RedirectMode::automatic(auth_applied)
+        };
         let client = self
-            .request_client(&route.proxy, auth_applied, req.private_network_allowed)
+            .request_client(&route.proxy, mode, req.private_network_allowed)
             .await?;
         let mut rb = client.request(method, parsed);
+        if let Some(ua) = explicit {
+            rb = rb.header(reqwest::header::USER_AGENT, ua);
+        }
         for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
             if let (Ok(name), Ok(value)) = (
                 reqwest::header::HeaderName::from_bytes(k.as_bytes()),
                 reqwest::header::HeaderValue::from_str(v),
@@ -912,13 +959,29 @@ impl PluginBridge for EngineBridge {
         }
 
         // 观测：调用结束时仍未完成（墙钟超时丢弃）或断在传输层的请求，是换路与熔断豁免的判据。
-        let op = req
-            .egress
-            .as_ref()
-            .map(|egress| NetObserver::begin(egress, route.via_fallback));
-        let mut resp = match rb.send().await {
+        let mut op = egress.map(|egress| NetObserver::begin(egress, route.via_fallback));
+        let response = if per_hop {
+            let dev = req.private_network_allowed;
+            let routes = scoped_fetch::Routes {
+                bridge: self,
+                net: &net,
+                egress,
+                dev,
+                op: &mut op,
+            };
+            scoped_fetch::send(rb, policy, dev, auth_applied, routes).await
+        } else {
+            rb.send().await.map_err(scoped_fetch::Error::Http)
+        };
+        let mut resp = match response {
             Ok(resp) => resp,
-            Err(e) => {
+            Err(scoped_fetch::Error::Policy(error)) => {
+                if let Some(op) = op {
+                    op.finish(false);
+                }
+                return Err(error);
+            }
+            Err(scoped_fetch::Error::Http(e)) => {
                 let failure = (!is_guard_error(&e))
                     .then(|| crate::net_failure::classify(&e))
                     .flatten();
@@ -1033,7 +1096,12 @@ impl PluginBridge for EngineBridge {
             let proxy = crate::egress::proxy_endpoint(&route.proxy);
             let hosts = Arc::clone(&image_hosts);
             let client = tokio::task::spawn_blocking(move || {
-                build_client(proxy.as_ref(), same_origin, dev, Some(hosts))
+                build_client(
+                    proxy.as_ref(),
+                    RedirectMode::automatic(same_origin),
+                    dev,
+                    Some(hosts),
+                )
             })
             .await
             .map_err(|e| PluginError::Runtime(format!("构建图片 fetch Client 任务失败: {e}")))??;
@@ -2494,26 +2562,30 @@ mod tests {
         Ok(())
     }
 
-    /// 起一个只应答一次的本地 HTTP 服务，返回其端口。
-    fn serve_once() -> Result<u16, Box<dyn std::error::Error>> {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                if stream.read(&mut buf).is_ok()
-                    && stream
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                        )
-                        .is_err()
-                {
-                    eprintln!("serve_once: write failed");
-                }
+    const OK_RESPONSE: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    async fn serve_once(
+        listener: &tokio::net::TcpListener,
+        response: &[u8],
+    ) -> std::io::Result<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (mut stream, _) = listener.accept().await?;
+        let mut lines = BufReader::new(&mut stream).lines();
+        let mut agents = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            if line.is_empty() {
+                break;
             }
-        });
-        Ok(port)
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("user-agent")
+            {
+                agents.push(value.trim().to_owned());
+            }
+        }
+        stream.write_all(response).await?;
+        Ok(agents)
     }
 
     async fn test_bridge() -> Result<super::EngineBridge, Box<dyn std::error::Error>> {
@@ -2783,16 +2855,131 @@ mod tests {
     #[tokio::test]
     async fn fetch_loopback_allowed_for_dev_plugin() -> Result<(), Box<dyn std::error::Error>> {
         use super::PluginBridge;
-        let port = serve_once()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let bridge = test_bridge().await?;
-        let req = crate::plugin::runtime::BridgeHttpRequest {
-            url: format!("http://127.0.0.1:{port}/"),
-            private_network_allowed: true,
+        let url = format!("http://{}/playlist.m3u8", listener.local_addr()?);
+        let mut egress = super::CallEgress::new(Default::default(), false, None);
+        egress.user_agent = crate::plugin::call_egress::ResolveUserAgent::new(
+            &url, "Task/1", "Queue/1", None, None,
+        )
+        .scoped();
+        let scoped = Some(std::sync::Arc::new(egress));
+        let default = crate::http_client::DEFAULT_UA;
+        for (egress, mixed, canonical, expected) in [
+            (None, None, None, default),
+            (None, Some("Custom/2.0"), None, "Custom/2.0"),
+            (None, Some(""), Some("  "), default),
+            (scoped.clone(), Some("  "), None, "Task/1"),
+            (
+                scoped.clone(),
+                Some("Other/1"),
+                Some("Plugin/2"),
+                "Plugin/2",
+            ),
+            (scoped.clone(), Some("Plugin/3"), Some(""), "Plugin/3"),
+            (scoped, None, None, "Task/1"),
+            (None, None, None, default),
+        ] {
+            let mut req = crate::plugin::runtime::BridgeHttpRequest {
+                url: url.clone(),
+                private_network_allowed: true,
+                egress,
+                ..Default::default()
+            };
+            for (name, value) in [("uSeR-aGeNt", mixed), ("User-Agent", canonical)] {
+                if let Some(ua) = value {
+                    req.headers.insert(name.into(), ua.into());
+                }
+            }
+            let (resp, agents) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    bridge.http_request("acme@dev", req),
+                    serve_once(&listener, OK_RESPONSE)
+                )
+            })
+            .await?;
+            let resp = resp?;
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, "ok");
+            assert_eq!(agents?, [expected]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unplanned_resolve_reselects_proxy_and_user_agent_on_redirect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::PluginBridge;
+        use crate::proxy_config::{ProxyConfig, rules::ProxyRuleSet};
+        use std::sync::Arc;
+
+        let page = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let handoff = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let rules = format!(
+            r#"[
+                {{"id":"path","match":"regex","pattern":"/handoff$","action":"custom","proxy":"http://{}"}},
+                {{"id":"a","match":"domain","pattern":"page.test","action":"custom","proxy":"http://{}"}},
+                {{"id":"b","match":"domain","pattern":"cdn.test","action":"custom","proxy":"http://{}"}}
+            ]"#,
+            handoff.local_addr()?,
+            page.local_addr()?,
+            cdn.local_addr()?
+        );
+        let bridge = test_bridge().await?;
+        bridge.set_proxy_config(&ProxyConfig {
+            rules: Some(Arc::new(ProxyRuleSet::compile(
+                &rules,
+                &ProxyConfig::default(),
+            ))),
             ..Default::default()
-        };
-        let resp = bridge.http_request("acme@dev", req).await?;
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.body, "ok");
+        })?;
+        let url = "http://page.test/watch";
+        let policy = crate::plugin::call_egress::ResolveUserAgent::new(
+            url,
+            "Page/1",
+            "",
+            crate::site_user_agent::Rules::parse(
+                r#"[{"domain":"cdn.test","includeSubdomains":false,"userAgent":"CDN/2"}]"#,
+            )?,
+            None,
+        );
+        let scoped = super::CallEgress::unplanned(policy.scoped());
+        for (egress, explicit, first, last) in [
+            (scoped.clone(), None, "Page/1", "CDN/2"),
+            (scoped, Some("Pinned/3"), "Pinned/3", "Pinned/3"),
+            (
+                None,
+                None,
+                crate::http_client::DEFAULT_UA,
+                crate::http_client::DEFAULT_UA,
+            ),
+        ] {
+            let mut req = crate::plugin::runtime::BridgeHttpRequest {
+                url: url.to_owned(),
+                egress,
+                ..Default::default()
+            };
+            if let Some(value) = explicit {
+                req.headers.insert("User-Agent".into(), value.into());
+            }
+            let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://cdn.test/list.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let same = b"HTTP/1.1 302 Found\r\nLocation: /handoff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let (response, source, middle, target) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(
+                        bridge.http_request("acme@regular", req),
+                        serve_once(&page, same),
+                        serve_once(&handoff, redirect),
+                        serve_once(&cdn, OK_RESPONSE),
+                    )
+                })
+                .await?;
+            assert_eq!(response?.status, 200);
+            assert_eq!(source?, [first]);
+            assert_eq!(middle?, [first]);
+            assert_eq!(target?, [last]);
+        }
         Ok(())
     }
 
@@ -2908,7 +3095,8 @@ mod tests {
             url: format!("http://localhost:{port}"),
             no_proxy: String::new(),
         };
-        let client = super::build_client(Some(&endpoint), false, false, None)?;
+        let client =
+            super::build_client(Some(&endpoint), super::RedirectMode::Follow, false, None)?;
         let body = client
             .get("http://www.example.com/probe")
             .send()

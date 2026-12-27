@@ -302,11 +302,9 @@ impl DownloadManager {
                     .load_offline_delivery(task_id)
                     .await
                     .map_err(|error| MeasureError::Failed(format!("{error:#}")))?;
-                let persisted_ua = headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_else(|| task.properties.user_agent.clone());
+                let persisted_ua = crate::http_request::selected_user_agent(&headers)
+                    .unwrap_or(&task.properties.user_agent)
+                    .to_owned();
                 let task_connections = u32::try_from(task.segments)
                     .ok()
                     .filter(|segments| *segments > 0)

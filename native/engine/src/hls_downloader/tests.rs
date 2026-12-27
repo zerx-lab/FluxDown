@@ -1,4 +1,9 @@
 mod durability;
+mod http_handoff;
+mod identity_retry;
+mod rejected_url;
+mod resource_refusal;
+mod session_cookies;
 
 /// 写入先报成功、错误到下一次操作才返回的文件（tokio 的后台写就是这样）。
 struct DeferredFailure;
@@ -3457,6 +3462,10 @@ async fn segment_rejection_refreshes_credentials_once() -> Result<(), Box<dyn st
     let calls = refresh_calls(&interceptor)?;
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0]["status"], 403);
+    assert_eq!(
+        calls[0]["request"]["url"],
+        format!("http://{address}/s0.ts")
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

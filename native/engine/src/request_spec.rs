@@ -1,9 +1,12 @@
 //! 一次下载请求的规格：方法、请求体、附加头与来源头。
 
+mod session_cookies;
 use crate::logger::log_info;
 use crate::model::OfflineDeliverySource;
 use crate::site_request_headers::BLOCKED_REQUEST_HEADERS;
 use crate::site_request_headers::OriginHeaders;
+#[doc(hidden)]
+pub use session_cookies::SessionCookies;
 
 /// 将浏览器扩展捕获的额外 HTTP 头应用到请求构建器上。
 ///
@@ -103,6 +106,9 @@ pub enum RequestBodyDecoded {
 pub struct RequestSpec {
     pub method: reqwest::Method,
     pub cookies: String,
+    /// 仅本次运行有效，和捕获的请求身份一起换代，不进入持久化快照。
+    #[doc(hidden)]
+    pub session_cookies: Option<SessionCookies>,
     pub referrer: String,
     pub extra_headers: std::collections::HashMap<String, String>,
     pub body: Option<RequestBodyDecoded>,

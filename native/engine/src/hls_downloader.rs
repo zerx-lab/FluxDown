@@ -310,30 +310,34 @@ fn playlist_refused(error: &DownloadError) -> bool {
 /// 源站明确表示播放列表已不存在或不再放行(签名过期、对象已删)。与录制中一样连续失败
 /// [`MAX_RETRIES`] 次才算数,免得一次抖动就提前结束录制;其间用户暂停即「停止并保存」,
 /// 同样按已下线处理。
-async fn playlist_gone(p: &DownloadParams, url: &str, error: &DownloadError) -> bool {
-    if !playlist_refused(error) {
-        return false;
+async fn recheck_playlist(
+    p: &DownloadParams,
+    url: &str,
+    ctx: &HlsRequestCtx<'_>,
+    fetched: Result<FetchedPlaylist, DownloadError>,
+    recorded: bool,
+) -> Result<Option<FetchedPlaylist>, DownloadError> {
+    match fetched {
+        Ok(playlist) => return Ok(Some(playlist)),
+        Err(error) => {
+            if !recorded || !playlist_refused(&error) {
+                return Err(error);
+            }
+        }
     }
-    let spec = DownloadSpec::new(p.spec.clone());
-    let ctx = HlsRequestCtx {
-        spec: &spec,
-        header_origin_url: &p.url,
-    };
     for attempt in 1..MAX_RETRIES {
         tokio::select! {
-            () = p.cancel_token.cancelled() => return true,
+            () = p.cancel_token.cancelled() => return Ok(None),
             () = tokio::time::sleep(RETRY_BASE_DELAY * 2u32.pow(attempt - 1)) => {}
         }
-        match parse_m3u8(&p.client, url, &ctx, &p.cancel_token)
-            .await
-            .map_err(RequestFailure::into_error)
-        {
-            Err(DownloadError::Cancelled) => return true,
-            Err(error) if playlist_refused(&error) => {}
-            _ => return false,
+        match parse_m3u8(&p.client, url, ctx, &p.cancel_token).await {
+            Ok(playlist) => return Ok(Some(playlist)),
+            Err(RequestFailure::Retryable(DownloadError::Cancelled)) => return Ok(None),
+            Err(RequestFailure::Retryable(error)) if playlist_refused(&error) => continue,
+            Err(failure) => return Err(reject_not_hls(failure.into_error())),
         }
     }
-    true
+    Ok(None)
 }
 
 /// 恢复直播录制时没有新内容可录(播放列表已下线、原画质已撤):用已录内容定稿。
@@ -455,33 +459,39 @@ async fn run_hls_download_with_ffmpeg(
     let playlist_started = std::time::Instant::now();
     let (prefetch_time, prepared) = root.resolve(p).await;
     let playlist_elapsed = || (prefetch_time + playlist_started.elapsed()).as_millis() as u64;
-    let prepared = prepared.map_err(|e| if confirmed_hls { reject_not_hls(e) } else { e });
-    if let Err(error) = &prepared {
-        tracing::info!(
-            task_id = %p.task_id,
-            outcome = match error {
-                DownloadError::Cancelled => "cancelled",
-                DownloadError::NotAnHlsPlaylist(_) => "not_hls",
-                _ => "failed",
-            },
-            elapsed_ms = playlist_elapsed(),
-            "HLS root playlist lookup finished"
-        );
-        if recorded_live && playlist_gone(p, &p.url, error).await {
-            return finalize_recorded(p, ffmpeg, saved_variant, PLAYLIST_GONE, discard).await;
-        }
-    }
-    let root::PreparedRoot {
-        spec,
-        playlist: FetchedPlaylist {
-            content,
-            raw: root_raw,
-        },
-        ..
-    } = *prepared?;
+    let root::PreparedRoot { spec, playlist, .. } = *prepared;
     let root_ctx = HlsRequestCtx {
         spec: &spec,
         header_origin_url: &p.url,
+    };
+    let playlist = playlist.map_err(|e| if confirmed_hls { reject_not_hls(e) } else { e });
+    let checked = recheck_playlist(p, &p.url, &root_ctx, playlist, recorded_live).await;
+    let checked = match checked {
+        Ok(playlist) => playlist,
+        Err(error) => {
+            tracing::info!(
+                task_id = %p.task_id,
+                outcome = match error {
+                    DownloadError::Cancelled => "cancelled",
+                    DownloadError::NotAnHlsPlaylist(_) => "not_hls",
+                    _ => "failed",
+                },
+                elapsed_ms = playlist_elapsed(),
+                "HLS root playlist lookup finished"
+            );
+            if matches!(error, DownloadError::NotAnHlsPlaylist(_)) {
+                p.spec = (*spec.current()).clone();
+                p.sync_request_mirrors();
+            }
+            return Err(error);
+        }
+    };
+    let Some(FetchedPlaylist {
+        content,
+        raw: root_raw,
+    }) = checked
+    else {
+        return finalize_recorded(p, ffmpeg, saved_variant, PLAYLIST_GONE, discard).await;
     };
     let task_ctx = crate::intercept::ctx::task_ctx(p, ProtocolKind::Hls);
     let notes = ActivityNotes::of(p);
@@ -651,15 +661,12 @@ async fn run_hls_download_with_ffmpeg(
                 .await
                 .map_err(RequestFailure::into_error)
                 .map_err(reject_not_hls);
-            let FetchedPlaylist {
+            let Some(FetchedPlaylist {
                 content: media_content,
                 raw: media_raw,
-            } = match fetched {
-                Err(error) if recorded_live && playlist_gone(p, &selected_uri, &error).await => {
-                    return finalize_recorded(p, ffmpeg, saved_variant, PLAYLIST_GONE, discard)
-                        .await;
-                }
-                fetched => fetched?,
+            }) = recheck_playlist(p, &selected_uri, &root_ctx, fetched, recorded_live).await?
+            else {
+                return finalize_recorded(p, ffmpeg, saved_variant, PLAYLIST_GONE, discard).await;
             };
             match media_content {
                 M3u8Content::Media {
@@ -750,17 +757,16 @@ async fn run_hls_download_with_ffmpeg(
     // 丢弃音轨并留下 warning 活动;已同步录过的音轨除外,它只是先一步结束。
     let audio_fetched = match &audio_uri {
         Some(uri) => {
-            match parse_m3u8(&p.client, uri, &root_ctx, &p.cancel_token)
+            let fetched = parse_m3u8(&p.client, uri, &root_ctx, &p.cancel_token)
                 .await
                 .map_err(RequestFailure::into_error)
-                .map_err(reject_not_hls)
-            {
-                Err(error) if recorded_audio.is_some() && playlist_gone(p, uri, &error).await => {
-                    return finalize_recorded(p, ffmpeg, saved_variant, PLAYLIST_GONE, discard)
-                        .await;
-                }
-                fetched => Some(fetched?),
-            }
+                .map_err(reject_not_hls);
+            let Some(audio) =
+                recheck_playlist(p, uri, &root_ctx, fetched, recorded_audio.is_some()).await?
+            else {
+                return finalize_recorded(p, ffmpeg, saved_variant, PLAYLIST_GONE, discard).await;
+            };
+            Some(audio)
         }
         None => None,
     };
