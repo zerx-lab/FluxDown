@@ -58,7 +58,7 @@ repeatGap: 2
 |`native/agent/src/platform/app_icon/`|应用图标：Windows 跨进程 `WM_SETICON`（只认类名 `GpuiFast::Window` + 进程映像 = 同目录桌面程序，HICON 由 agent RAII 持有）、`.lnk` `IconLocation` 改写（`windows` 类型化 COM，目标 fail-closed）、`fluxdown-desktop.exe` 图标资源改写（`Begin/Update/EndUpdateResourceW` 只作用于同目录临时副本，句柄 RAII、失败丢弃；读资源用纯 Rust 有界 PE 解析，不碰 OS 映射；校验后 `MoveFileExW` 原子替换，从不改名运行中的 exe）；macOS `NSWorkspace.setIcon` 为安全 API；Linux X11 `_NET_WM_ICON` 用 x11rb 安全 API，零 unsafe|
 |`crates/app/src/app_icon.rs`（**`crates/*` 唯一例外**，用户 2026-10-30 决定）|macOS `NSApplication::setApplicationIconImage(Some(..))` 单个调用（objc2 因参数可为 `None` 标为 `unsafe fn`；Cmd-Tab / 强制退出窗口只读它，Dock tile 安全 API 覆盖不到）；主线程由 `MainThreadMarker` 证明、参数恒为 `Some`。不得扩到其他调用|
 
-`native/{api,protocol,daemon,server,mobile}`、`crates/*`（GPUI，上表 `crates/app/src/app_icon.rs` 单点例外除外）、`native/nmh`、`scripts/desktop-dev` 的项目源码保持零 unsafe；冻结 server 不改动。测试不自动豁免：先用安全 API，确需独立平台 oracle 才保留最小 FFI 并检查失败。
+`native/{api,protocol,server,mobile}`、`native/nmh`、`scripts/desktop-dev` 的项目源码保持零 unsafe；冻结 server 不改动。`native/daemon` 仅允许上表 `directory_check.rs` 的 Windows 目录身份查询边界，`crates/*` 仅允许上表 `crates/app/src/app_icon.rs` 的单点调用。测试不自动豁免：先用安全 API，确需独立平台 oracle 才保留最小 FFI 并检查失败。
 
 ## 防止回归
 

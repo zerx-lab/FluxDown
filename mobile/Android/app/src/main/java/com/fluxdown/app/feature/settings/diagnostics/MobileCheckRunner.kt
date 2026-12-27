@@ -34,7 +34,7 @@ import com.fluxdown.core.store.Connection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.IOException
+import java.util.UUID
 import java.net.Inet4Address
 import java.net.Inet6Address
 
@@ -99,23 +99,15 @@ internal object MobileCheckRunner {
 
     /** Only reached after explicit consent. Never create a missing target directory or overwrite an existing file. */
     private fun storage(context: Context, dir: File, cachedFree: Long?): MobileCheck {
-        val probe = try {
-            File.createTempFile(".fluxdown-probe-", null, dir)
-        } catch (_: IOException) {
-            return MobileChecks.storage(false, null) { Format.bytes(it).toString() }
-        } catch (_: SecurityException) {
-            return MobileChecks.storage(false, null) { Format.bytes(it).toString() }
+        val probe = File(dir, ".fluxdown-probe-${UUID.randomUUID()}.tmp")
+        return when (probeStorage(probe)) {
+            StorageProbeResult.Writable -> MobileChecks.storage(true, cachedFree ?: freeBytes(dir)) { Format.bytes(it).toString() }
+            StorageProbeResult.WriteFailed -> MobileChecks.storage(false, null) { Format.bytes(it).toString() }
+            StorageProbeResult.CleanupFailed -> {
+                val message = context.str(R.string.androidDiagCleanup) + "\n" + probe.name
+                MobileCheck(MobileCheckId.Storage, DiagnosticLevel.Error, listOf(MobileText(MobileCode.RAW, mapOf("text" to message))))
+            }
         }
-        val removed = try {
-            probe.delete()
-        } catch (_: SecurityException) {
-            false
-        }
-        if (!removed) {
-            val message = context.str(R.string.androidDiagCleanup) + "\n" + probe.name
-            return MobileCheck(MobileCheckId.Storage, DiagnosticLevel.Error, listOf(MobileText(MobileCode.RAW, mapOf("text" to message))))
-        }
-        return MobileChecks.storage(true, cachedFree ?: freeBytes(dir)) { Format.bytes(it).toString() }
     }
 
     /** 目录（或其最近的已存在祖先）所在卷的可用字节；取不到 → null。 */

@@ -232,7 +232,24 @@ fn probe_failures_use_the_final_download_response_not_earlier_probes_or_error_te
         ("plain GET=403", "http403", Some(403)),
         ("plain GET=407", "http407", Some(407)),
         ("POST=429", "http429", Some(429)),
-        ("plain GET=403 bot-challenge", "http403", Some(403)),
+        ("plain GET=403 bot-challenge", "failed", None),
+        ("plain GET=404 bot-challenge", "failed", None),
+        ("plain GET=404", "http404", Some(404)),
+        (
+            "HEAD=404 bot-challenge, ranged GET=404 bot-challenge, plain GET=404 bot-challenge",
+            "failed",
+            None,
+        ),
+        (
+            "HEAD=403, ranged GET=403 bot-challenge, plain GET=404",
+            "failed",
+            None,
+        ),
+        (
+            "HEAD=405, ranged GET=404, plain GET=404",
+            "http404",
+            Some(404),
+        ),
         (
             "HEAD=405, ranged GET=403, plain GET=429",
             "http429",

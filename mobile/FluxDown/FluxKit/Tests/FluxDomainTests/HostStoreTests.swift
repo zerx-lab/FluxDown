@@ -33,6 +33,27 @@ struct HostStoreTests {
     /// 合帧间隔设为一小时：非结构性事件只能经 `flush()` 发布，测试不依赖时序。
     private func store() -> HostStore { HostStore(clock: { 1_000_000 }, publishInterval: .seconds(3600)) }
 
+    @Test func diagnosticReportExpiresOnTargetFullUpdateEvenWhenMobileFieldsAreIdentical() throws {
+        let s = store()
+        let other = task("b", .pending)
+        s.apply(snapshot([task("a", .downloading), other]))
+        let selected = s.watchDiagnosticQueue(taskID: "a")
+        let environment = s.watchDiagnosticQueue(taskID: nil)
+        let report = selected.generation
+        let counts = environment.generation
+
+        s.apply(.event(.taskChanged(other)))
+        s.apply(progress("a", .downloading, speed: 100))
+        s.flush()
+        #expect(selected.generation == report)
+
+        // 仅哈希变化时，移动端收到的全量任务与当前快照完全相同。
+        let current = try #require(s.state.tasks.first { $0.taskId == "a" })
+        s.apply(.event(.taskChanged(current)))
+        #expect(selected.generation != report)
+        #expect(environment.generation == counts)
+    }
+
     @Test func diagnosticQueueDependenciesSurviveUnrelatedEditsButNotFastReverts() {
         let s = store()
         var target = task("a", .pending)
