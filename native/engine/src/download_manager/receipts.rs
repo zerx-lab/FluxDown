@@ -45,6 +45,22 @@ impl Receipts {
             .or_else(|| self.rx.as_mut()?.try_recv().ok())
     }
 
+    /// 等待 worker 退出时仍须给它的终态回执腾出通道容量。
+    /// 只读通道，不重放 early；原有回执与新到回执按顺序交回事件循环。
+    pub(super) async fn collect_while<T>(&mut self, wait: impl Future<Output = T>) -> T {
+        let Some(rx) = &mut self.rx else {
+            return wait.await;
+        };
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut wait => return result,
+                Some(done) = rx.recv() => self.early.push_back(done),
+            }
+        }
+    }
+
     /// 把已到达的回执取进内存，供按任务查询。
     pub(super) fn drain(&mut self) {
         if let Some(rx) = &mut self.rx {
