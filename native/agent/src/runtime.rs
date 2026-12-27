@@ -523,6 +523,7 @@ async fn run_agent(
                 let lifecycle = lifecycle.clone();
                 Box::new(move || lifecycle.request_restart())
             },
+            metered: Arc::new(crate::platform::is_network_metered),
         },
     ));
     update.start(cancel.clone(), true);
