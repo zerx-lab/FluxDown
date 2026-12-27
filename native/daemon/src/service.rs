@@ -407,6 +407,18 @@ impl DaemonService {
                     ))
                 }
             }
+            method::DAEMON_TASK_CREATE_FROM_TORRENT_URL => {
+                #[cfg(feature = "bt")]
+                {
+                    self.create_from_torrent_url(params).await
+                }
+                #[cfg(not(feature = "bt"))]
+                {
+                    Err(unsupported_error(
+                        "torrent import requires BitTorrent support",
+                    ))
+                }
+            }
             method::DAEMON_TASK_PREFLIGHT_CREATE => self.preflight_create(params).await,
             method::DAEMON_TASK_BROWSER_START => {
                 let params =
@@ -2411,6 +2423,55 @@ impl DaemonService {
             .execute(ActorOperation::CreateTask(Box::new(NewTask::new(
                 request, bytes,
             ))))
+            .await
+        {
+            Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
+                Ok(json!({ "taskId": task_id }))
+            }
+            Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => Err(actor_error(error)),
+        }
+    }
+
+    /// `daemon.task.createFromTorrentUrl`：先在 actor 之外取回种子字节并校验，再建 BT 任务。
+    /// 取不到有效种子时报错，不退化成把 `.torrent` 当普通文件下载。
+    #[cfg(feature = "bt")]
+    async fn create_from_torrent_url(
+        &self,
+        params: Option<Value>,
+    ) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("torrent attachments")?;
+        let params = parse_params::<fluxdown_protocol::DaemonCreateFromTorrentUrlParams>(params)?;
+        let request = params.request;
+        let fetch = fluxdown_engine::download_manager::TorrentUrlFetch {
+            url: request.url.clone(),
+            cookies: request.cookies.clone(),
+            referrer: request.referrer.clone(),
+            user_agent: request.user_agent.clone(),
+            proxy_url: request.proxy_url.clone(),
+            queue_id: request.queue_id.clone(),
+        };
+        let bytes = match self
+            .actor
+            .execute(ActorOperation::FetchTorrentUrl(fetch))
+            .await
+        {
+            Ok(ActorResult::TorrentBytes(Ok(bytes))) => bytes,
+            Ok(ActorResult::TorrentBytes(Err(error))) => {
+                return Err(invalid_argument(
+                    "url",
+                    &format!("could not fetch the torrent file: {error}"),
+                ));
+            }
+            Ok(_) => return Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => return Err(actor_error(error)),
+        };
+        let bytes = crate::torrent_import::validated_metainfo(bytes, "url").await?;
+        let mut task = NewTask::new(request, bytes);
+        task.unattended = params.unattended;
+        match self
+            .actor
+            .execute(ActorOperation::CreateTask(Box::new(task)))
             .await
         {
             Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
@@ -4836,7 +4897,9 @@ mod tests {
             || method_name.starts_with("daemon.component.")
             || (cfg!(not(feature = "bt"))
                 && (method_name.starts_with("daemon.bt.guard.")
-                    || method_name == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT))
+                    || method_name == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT
+                    || method_name
+                        == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT_URL))
     }
 }
 
