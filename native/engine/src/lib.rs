@@ -30,8 +30,6 @@ pub mod bt_move;
 /// BT 部分选择做种的 parts 边车（选中文件路径映射 + 跨文件边界字节）。
 #[cfg(feature = "bt")]
 pub mod bt_partfile;
-#[cfg(feature = "bt")]
-mod bt_rule_metadata;
 pub mod bt_seeding;
 /// Windows 的 NTFS sparse 标记（HTTP 多段预分配与 BT staging 共用）；BT staging
 /// 存储包装仅 `bt` feature 下编译。
@@ -164,7 +162,6 @@ pub mod subscription;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod subscription_folder;
 pub mod subscription_local;
-mod subscription_scope;
 pub mod task_activity;
 /// Unified task editing and write-only credential references.
 pub mod task_edit;

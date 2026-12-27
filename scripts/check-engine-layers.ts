@@ -13,16 +13,16 @@ export const LAYERS: readonly (readonly [name: string, modules: string])[] = [
     path_scheduler proc raster remux_scratch route segment_advisor selection site_auth site_request_headers
     site_user_agent speed_limiter speed_meter subscription_folder task_jobs temp_file_guard thunder tls transfer_activity
     ts_remux url_kind user_dirs write_leases`],
-  ["storage", "auth conn_policy db publication queue_order speed_history subscription_scope task_activity"],
+  ["storage", "auth conn_policy db publication queue_order speed_history task_activity"],
   ["net", `auto_proxy bt_config bt_types cdn client_cache components egress egress_router geoip http_client
     http_request http_resume multi_nic net_iface pac pac_js protocol_proxy proxy_config request_spec
     route_health tracker_subscription`],
   ["job", `category_route intercept intercept_port job landed_output media_output media_plan output pac_route
     rule_route subscription`],
-  ["protocol", `auto_probe bt_downloader bt_guard bt_local_seed bt_move bt_partfile bt_rule_metadata bt_seeding bt_sparse
+  ["protocol", `auto_probe bt_downloader bt_guard bt_local_seed bt_move bt_partfile bt_seeding bt_sparse
     bt_status bt_task_files bt_verify bt_window dash_downloader downloader drop_input ed2k ftp_downloader
-    hls_downloader http_exchange meta_prober segment_coordinator`],
-  ["extension", "plugin rss subscription_local webhook"],
+    hls_downloader http_exchange meta_prober segment_coordinator subscription_local`],
+  ["extension", "plugin rss webhook"],
   ["scheduling", "download_manager task_edit"],
   ["facade", "event_loop lib"],
 ];

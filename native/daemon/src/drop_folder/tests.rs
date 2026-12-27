@@ -1,6 +1,6 @@
 #![cfg(test)]
 use super::{Controller, Paths};
-use fluxdown_engine::drop_input::digest;
+use fluxdown_engine::file_hash::sha256_hex;
 use fluxdown_protocol::{DropFolderConfigure, DropFolderQuery};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -59,11 +59,15 @@ fn half_writes_links_special_files_and_directory_replacement_fail_closed() {
     let f = Fixture::new();
     let p = &f.paths;
     let bytes = b"https://example.test/file";
-    f.publish("a.txt", b"https://example.test/", digest(bytes).as_bytes());
+    f.publish(
+        "a.txt",
+        b"https://example.test/",
+        sha256_hex(bytes).as_bytes(),
+    );
     let grant = p.inspect().unwrap();
     let entries = grant.entries().unwrap();
     assert!(matches!(grant.read(&entries[0]), Err("incomplete")));
-    f.publish("a.txt", bytes, digest(bytes).as_bytes());
+    f.publish("a.txt", bytes, sha256_hex(bytes).as_bytes());
     assert!(matches!(grant.read(&entries[0]), Err("incomplete")));
     assert_eq!(grant.read(&grant.entries().unwrap()[0]).unwrap().len(), 1);
     mode(&p.input, 0o755);
@@ -203,7 +207,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     f.publish(
         "mixed.txt",
         input.as_bytes(),
-        digest(input.as_bytes()).as_bytes(),
+        sha256_hex(input.as_bytes()).as_bytes(),
     );
     let round = completed(first.scan_id).await;
     assert_eq!(round.created, 1, "{round:?}");
@@ -211,7 +215,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     assert_eq!(round.failed, 2);
     assert_eq!(db.load_all_tasks().await.unwrap().len(), 1);
     let created = round.results.iter().find(|r| r.code == "created").unwrap();
-    assert_eq!(created.file, digest(b"mixed.txt").get(..12).unwrap());
+    assert_eq!(created.file, sha256_hex(b"mixed.txt").get(..12).unwrap());
     assert_eq!(created.line, 1);
     let (one, two) = tokio::join!(controller.rescan(), controller.rescan());
     assert!(one.unwrap().scan_id > round.scan_id);
@@ -240,7 +244,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
         f.publish(
             &format!("page-{n}.txt"),
             repeated.as_bytes(),
-            digest(repeated.as_bytes()).as_bytes(),
+            sha256_hex(repeated.as_bytes()).as_bytes(),
         );
     }
     let before = controller.status(Default::default()).await.unwrap().scan_id;
@@ -255,7 +259,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     f.publish(
         "zzz.txt",
         later.as_bytes(),
-        digest(later.as_bytes()).as_bytes(),
+        sha256_hex(later.as_bytes()).as_bytes(),
     );
     let added = completed(cold.scan_id).await;
     assert_eq!(added.created, 1, "{added:?}");

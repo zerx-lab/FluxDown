@@ -1,5 +1,7 @@
 //! Read-only remote directory operations. Never expose a directory password to a generic task.
-use super::{DENIED, Db, STORAGE, ftp_version};
+use super::{DENIED, Db, STORAGE};
+use crate::ftp_downloader::ftp_version;
+use crate::proxy_config::strict::{strict_route, uses_proxy};
 use crate::{ftp_downloader::FtpEntry as Entry, job::DownloadParams, proxy_config::ProxyConfig};
 use std::time::Duration;
 use url::Url;
@@ -10,8 +12,6 @@ pub(crate) mod output;
 mod sftp;
 pub(super) mod trust;
 mod tunnel;
-
-pub(super) use trust::activate;
 
 struct Request {
     root: String,
@@ -135,7 +135,7 @@ impl Db {
             Some(("davs", tail)) => format!("https://{tail}"),
             _ => root.clone(),
         };
-        let proxy = crate::rss::directory_proxy(&global, &target).await?;
+        let proxy = directory_proxy(&global, &target).await?;
         Ok(Request {
             root,
             proxy: proxy.is_active().then_some(proxy),
@@ -216,6 +216,23 @@ async fn transfer(
         Some(super::SFTP) => sftp::transfer(req, file, offset, tx).await,
         _ => Err(DENIED.into()),
     }
+}
+
+async fn directory_proxy(global: &ProxyConfig, target: &str) -> Result<ProxyConfig, String> {
+    let url = Url::parse(target).map_err(|_| "remoteUnsafe")?;
+    let selected = strict_route(
+        "",
+        global,
+        &url,
+        || crate::proxy_config::verified_system_route().ok_or("remoteConnection"),
+        "remoteConnection",
+    )
+    .await?;
+    Ok(if uses_proxy(&selected, &url) {
+        selected
+    } else {
+        ProxyConfig::default()
+    })
 }
 
 #[cfg(test)]

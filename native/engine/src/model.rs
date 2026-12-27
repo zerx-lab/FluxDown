@@ -778,6 +778,35 @@ impl Default for RssSourceInfo {
     }
 }
 
+/// 首轮抓取的历史条目所带的原因码。
+pub const REASON_SEED_SKIPPED: &str = "seed_skipped";
+
+/// 一个 feed 条目的引擎投影。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedItem {
+    /// True for entries discovered below a subscribed directory's root.
+    pub nested: bool,
+    /// 去重主键，见 [`crate::rss::parser`] 的回退链说明。
+    pub guid: String,
+    /// 条目标题（空 = feed 未提供）。
+    pub title: String,
+    /// 条目页面链接。
+    pub link: String,
+    /// enclosure 直链（`.torrent`/媒体直链；空 = 无 enclosure）。
+    pub enclosure_url: String,
+    /// 下载目标声明的 MIME 类型（小写、不含参数；空 = 未声明）。来源优先级同
+    /// enclosure 直链：enclosure / media:content，其次是回退链接的 `type`。
+    pub enclosure_type: String,
+    /// 可选二段解析标识；非空时由核心把条目 link 交给对应 resolver。
+    pub resolver_item: String,
+    /// enclosure 声明大小（字节，0 = 未知）。
+    pub enclosure_length: i64,
+    /// 发布时间（Unix 秒，0 = 未知）。
+    pub pub_date: i64,
+    /// Normalized external image URLs in display order.
+    pub image_urls: Vec<String>,
+}
+
 /// 内置 RSS/Atom/JSON Feed provider 的稳定 ID。
 pub const RSS_PROVIDER_ID: &str = "rss";
 

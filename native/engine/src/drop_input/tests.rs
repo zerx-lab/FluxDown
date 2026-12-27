@@ -1,4 +1,4 @@
-use super::{digest, parse};
+use super::{parse, sha256_hex};
 
 #[test]
 fn mixed_text_preserves_physical_lines_and_exact_http_identity() {
@@ -9,7 +9,7 @@ fn mixed_text_preserves_physical_lines_and_exact_http_identity() {
     assert_eq!(lines[0].line, 2);
     let first = lines[0].item.as_ref().unwrap();
     assert_eq!(first.url, url);
-    assert_eq!(first.key, digest(url.as_bytes()));
+    assert_eq!(first.key, sha256_hex(url.as_bytes()));
     assert!(!first.bt);
     assert!(first.secondary_key.is_none());
     assert_eq!(lines[1].line, 3);
@@ -17,7 +17,7 @@ fn mixed_text_preserves_physical_lines_and_exact_http_identity() {
     assert_eq!(lines[2].line, 5);
     assert_ne!(first.key, lines[2].item.as_ref().unwrap().key);
     assert_eq!(
-        digest(b"abc"),
+        sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
@@ -94,7 +94,7 @@ fn disabled_bt_does_not_reject_adjacent_http() {
 
 #[cfg(feature = "bt")]
 mod bt {
-    use super::{digest, parse};
+    use super::{parse, sha256_hex};
     use crate::drop_input::{bencode, parse_line};
     use sha1::{Digest, Sha1};
 
@@ -109,13 +109,13 @@ mod bt {
         let pure = parse_line(&first).unwrap();
         assert!(pure.secondary_key.is_none());
         let key = pure.key;
-        assert_eq!(key, digest(format!("v2:{v2}").as_bytes()));
+        assert_eq!(key, sha256_hex(format!("v2:{v2}").as_bytes()));
         assert_ne!(key, parse_line(&second).unwrap().key);
         let item = parse_line(&hybrid).unwrap();
         assert!(item.bt);
         assert!(item.torrent.is_empty());
         assert_eq!(item.secondary_key, Some(key));
-        assert_eq!(item.key, digest(format!("v1:{v1}").as_bytes()));
+        assert_eq!(item.key, sha256_hex(format!("v1:{v1}").as_bytes()));
         let v1_only = parse_line(&base32).unwrap();
         assert!(v1_only.secondary_key.is_none());
         assert_eq!(item.key, v1_only.key);
@@ -162,13 +162,14 @@ mod bt {
         assert!(item.bt && item.url.is_empty());
         assert_eq!(item.torrent, bytes);
         assert_eq!(item.key, parse_line(&magnet).unwrap().key);
-        let exported = crate::bt_rule_metadata::restore_magnet(&bytes, &magnet).unwrap();
+        let exported =
+            crate::bt_downloader::rule_metadata::restore_magnet(&bytes, &magnet).unwrap();
         let round_trip = parse(exported, true).unwrap();
         assert_eq!(round_trip[0].item.as_ref().unwrap().key, item.key);
         let invalid = [b"d8:announce4:nope4:info".as_slice(), info, b"e"].concat();
         assert!(parse(invalid, true).is_err());
-        let v2 = format!("v2:{}", digest(info));
-        assert_eq!(item.secondary_key, Some(digest(v2.as_bytes())));
+        let v2 = format!("v2:{}", sha256_hex(info));
+        assert_eq!(item.secondary_key, Some(sha256_hex(v2.as_bytes())));
     }
 
     #[test]
@@ -179,7 +180,7 @@ mod bt {
         let bytes = [b"d4:info".as_slice(), info, b"e"].concat();
         let lines = parse(bytes, true).unwrap();
         let item = lines[0].item.as_ref().unwrap();
-        let magnet = format!("magnet:?xt=urn:btmh:1220{}", digest(info));
+        let magnet = format!("magnet:?xt=urn:btmh:1220{}", sha256_hex(info));
         assert_eq!(item.key, parse_line(&magnet).unwrap().key);
         assert!(item.secondary_key.is_none());
     }

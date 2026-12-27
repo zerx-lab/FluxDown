@@ -22,6 +22,7 @@ mod download;
 mod flat_paths;
 mod magnet;
 pub(crate) mod rule_discovery;
+pub(crate) mod rule_metadata;
 mod selection;
 mod session;
 #[cfg(test)]

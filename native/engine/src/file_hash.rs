@@ -580,6 +580,12 @@ pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) ->
     }
 }
 
+/// 内存数据的 SHA-256，小写十六进制。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
 fn digest_reader<D: sha2::Digest>(
     mut reader: impl Read,
     is_cancelled: &impl Fn() -> bool,

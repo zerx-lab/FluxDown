@@ -102,7 +102,7 @@ impl Db {
         if let Some(properties) = properties.flatten() {
             delete_inline_credential(&mut tx, &properties).await?;
         }
-        crate::subscription_local::collect_logins(&mut tx).await?;
+        super::subscriptions::collect_logins(&mut tx).await?;
         let receipt = self.remux_scratch_for_tasks(&mut tx, &[id]).await?;
         tx.commit().await?;
         self.reclaim_remux_scratch(receipt).await;
@@ -145,8 +145,8 @@ impl Db {
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
         for source in sources {
-            crate::subscription_local::activate(&mut tx, source).await?;
-            crate::subscription_scope::configure(&mut tx, source).await?;
+            super::subscriptions::activate(&mut tx, source).await?;
+            super::subscription_scope::configure(&mut tx, source).await?;
             sqlx::query(
             "INSERT INTO rss_sources (id, provider_id, provider_config, url, name, enabled, auto_download, start_paused, queue_id, save_dir, \
               interval_minutes, include_pattern, exclude_pattern, use_regex, smart_episode, size_min_bytes, \
@@ -202,8 +202,8 @@ impl Db {
         synced_position: Option<i32>,
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
-        crate::subscription_local::activate(&mut tx, source).await?;
-        crate::subscription_scope::configure(&mut tx, source).await?;
+        super::subscriptions::activate(&mut tx, source).await?;
+        super::subscription_scope::configure(&mut tx, source).await?;
         sqlx::query(
             "UPDATE rss_sources SET provider_id = $1, provider_config = $2, url = $3, name = $4, enabled = $5, auto_download = $6, start_paused = $7, \
              queue_id = $8, save_dir = $9, interval_minutes = $10, include_pattern = $11, exclude_pattern = $12, \
@@ -295,7 +295,7 @@ impl Db {
         ] {
             sqlx::query(sql).bind(id).execute(&mut *tx).await?;
         }
-        crate::subscription_local::collect_logins(&mut tx).await?;
+        super::subscriptions::collect_logins(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -497,7 +497,7 @@ impl Db {
     pub(crate) async fn insert_scoped_rss_items(
         &self,
         items: &[RssItemInfo],
-        snapshot: Option<(&RssSourceInfo, &[crate::subscription::ParsedItem])>,
+        snapshot: Option<(&RssSourceInfo, &[crate::model::ParsedItem])>,
     ) -> Result<u64, DbError> {
         if items.is_empty() && snapshot.is_none() {
             return Ok(0);
@@ -531,7 +531,7 @@ impl Db {
             inserted += r.rows_affected();
         }
         if let Some((source, parsed)) = snapshot {
-            crate::subscription_scope::publish(&mut tx, source, parsed).await?;
+            super::subscription_scope::publish(&mut tx, source, parsed).await?;
         }
         tx.commit().await?;
         Ok(inserted)

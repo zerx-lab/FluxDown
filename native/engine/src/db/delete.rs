@@ -176,7 +176,7 @@ impl Db {
             }
             receipts.extend(self.remux_scratch_for_tasks(&mut tx, chunk).await?);
         }
-        crate::subscription_local::collect_logins(&mut tx).await?;
+        super::subscriptions::collect_logins(&mut tx).await?;
         tx.commit().await?;
         self.reclaim_remux_scratch(receipts).await;
         let mut affected_sources: Vec<_> = affected_sources.into_iter().collect();

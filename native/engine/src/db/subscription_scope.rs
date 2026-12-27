@@ -1,11 +1,11 @@
 //! Directory subscriptions keep history independently of the last complete listing.
+use super::{
+    Db,
+    subscriptions::{Config, is_local},
+};
 use crate::{
-    db::Db,
     error::DbError,
-    model::{RssItemStatus, RssSourceInfo},
-    rss::REASON_SEED_SKIPPED,
-    subscription::ParsedItem,
-    subscription_local::{Config, is_local},
+    model::{ParsedItem, REASON_SEED_SKIPPED, RssItemStatus, RssSourceInfo},
 };
 use sqlx::{Any, AssertSqlSafe, Transaction};
 use std::{
@@ -239,7 +239,7 @@ pub(crate) async fn known(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subscription_local::FTP;
+    use crate::db::subscriptions::FTP;
 
     fn source(recursive: bool) -> RssSourceInfo {
         RssSourceInfo {

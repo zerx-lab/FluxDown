@@ -1,6 +1,7 @@
-use super::{Config, DENIED, Db, FOLDER, SubscriptionFetchRequest, digest, folder_id};
+use super::{Config, DENIED, Db, FOLDER, SubscriptionFetchRequest, folder_id};
 use crate::{
     drop_input::DropItem,
+    file_hash::sha256_hex,
     model::RssSourceInfo,
     subscription::{ParsedFeed, ParsedItem},
 };
@@ -52,7 +53,7 @@ pub(super) async fn fetch(db: &Db, req: SubscriptionFetchRequest) -> Result<Pars
     let items = second
         .into_iter()
         .map(|f| ParsedItem {
-            guid: super::ftp_version(&f),
+            guid: crate::ftp_downloader::ftp_version(&f),
             nested: f.nested,
             title: f.name,
             enclosure_url: f.url,
@@ -132,7 +133,7 @@ async fn entries(
             if item.bt && !cfg.allow_bt {
                 continue;
             }
-            let guid = digest(format!("{id}\0{}", item.key).as_bytes());
+            let guid = sha256_hex(format!("{id}\0{}", item.key).as_bytes());
             if !seen.insert(guid.clone()) {
                 continue;
             }

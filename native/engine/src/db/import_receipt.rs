@@ -1,20 +1,23 @@
 //! Atomic task admission receipts shared by import sources and BT selection.
-use crate::drop_input::DropItem;
-use crate::{db::Db, error::DbError};
+use super::Db;
+use super::subscriptions::{FOLDER, is_local};
+use crate::error::DbError;
+use crate::file_hash::sha256_hex;
+use crate::model::RssSourceInfo;
 #[cfg(feature = "bt")]
 use sqlx::Row;
 use sqlx::{Any, AssertSqlSafe, Transaction};
 use std::collections::HashSet;
 
 pub(crate) struct Receipt<'a> {
-    pub(super) label: &'a str,
-    pub(super) line: u32,
-    pub(super) target: &'a str,
-    pub(super) item: &'a str,
-    pub(super) alias: Option<&'a str>,
-    pub(super) task: &'a str,
-    pub(super) bt: bool,
-    pub(super) replacing: Option<&'a str>,
+    pub(crate) label: &'a str,
+    pub(crate) line: u32,
+    pub(crate) target: &'a str,
+    pub(crate) item: &'a str,
+    pub(crate) alias: Option<&'a str>,
+    pub(crate) task: &'a str,
+    pub(crate) bt: bool,
+    pub(crate) replacing: Option<&'a str>,
 }
 
 impl Receipt<'_> {
@@ -74,8 +77,58 @@ impl Receipt<'_> {
     }
 }
 
+/// 订阅条目与任务的绑定，和建任务同一事务写入。
+pub(crate) struct SubscriptionReceipt<'a> {
+    pub(crate) task: &'a str,
+    pub(crate) source: &'a RssSourceInfo,
+    /// 条目所属订阅与 GUID。
+    pub(crate) item: (&'a str, &'a str),
+    pub(crate) url: &'a str,
+    pub(crate) login: Option<&'a str>,
+}
+impl SubscriptionReceipt<'_> {
+    pub(crate) async fn store(
+        self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    ) -> Result<(), DbError> {
+        if self.source.provider_id == FOLDER {
+            let id = self
+                .source
+                .url
+                .strip_prefix("folder://")
+                .ok_or_else(|| DbError::InvalidConfig("folder authorization missing".into()))?;
+            let grant=sqlx::query("UPDATE subscription_folders SET expires=0 WHERE id=$1 AND owner='' AND save_dir=$2").bind(id).bind(&self.source.save_dir).execute(&mut **tx).await?;
+            if grant.rows_affected() != 1 {
+                return Err(DbError::InvalidConfig(
+                    "folder authorization revoked".into(),
+                ));
+            }
+        }
+        let changed = sqlx::query(
+            "UPDATE rss_items SET status=1,reason='',task_id=$1 WHERE source_id=$2 AND guid=$3",
+        )
+        .bind(self.task)
+        .bind(self.item.0)
+        .bind(self.item.1)
+        .execute(&mut **tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(DbError::InvalidConfig("subscription item missing".into()));
+        }
+        sqlx::query("UPDATE tasks SET rss_source_id=$1 WHERE id=$2")
+            .bind(self.item.0)
+            .bind(self.task)
+            .execute(&mut **tx)
+            .await?;
+        if is_local(&self.source.provider_id) && self.source.provider_id != FOLDER {
+            sqlx::query("INSERT INTO subscription_tasks(task_id,credential_ref,original_url,directory_url,version_id) VALUES($1,$2,$3,$4,$5)").bind(self.task).bind(self.login.unwrap_or_default()).bind(self.url).bind(&self.source.url).bind(self.item.1).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "bt")]
-pub(super) enum RuleConflict {
+pub(crate) enum RuleConflict {
     None = 0,
     // 1 is reserved for a removed duplicate that can be replaced.
     Retryable = 2,
@@ -83,7 +136,7 @@ pub(super) enum RuleConflict {
 }
 
 #[cfg(feature = "bt")]
-pub(super) async fn set_rule_conflict(
+pub(crate) async fn set_rule_conflict(
     tx: &mut Transaction<'_, Any>,
     task: &str,
     conflict: RuleConflict,
@@ -99,7 +152,7 @@ pub(super) async fn set_rule_conflict(
 }
 
 #[cfg(feature = "bt")]
-pub(super) async fn verify_aliases(
+pub(crate) async fn verify_aliases(
     tx: &mut Transaction<'_, Any>,
     task: &str,
     v1: Option<&str>,
@@ -119,9 +172,7 @@ pub(super) async fn verify_aliases(
     let seq: i64 = row.try_get("seq")?;
     let primary: String = row.try_get("item")?;
     let keys = [("v1", v1), ("v2", v2)].map(|(kind, hash)| {
-        hash.map(|h| {
-            crate::drop_input::digest(format!("{kind}:{}", h.to_ascii_lowercase()).as_bytes())
-        })
+        hash.map(|h| sha256_hex(format!("{kind}:{}", h.to_ascii_lowercase()).as_bytes()))
     });
     if !keys.iter().flatten().any(|key| key == &primary) {
         return Ok(false);
@@ -169,7 +220,7 @@ pub(super) async fn verify_aliases(
 
 impl Db {
     #[cfg(feature = "plugins")]
-    pub(super) async fn is_folder_import(&self, task: &str) -> Result<bool, DbError> {
+    pub(crate) async fn is_folder_import(&self, task: &str) -> Result<bool, DbError> {
         Ok(
             sqlx::query_scalar::<_, i64>("SELECT seq FROM drop_folder_receipts WHERE task_id=$1 UNION ALL SELECT CAST(1 AS BIGINT) FROM subscription_tasks WHERE task_id=$1 UNION ALL SELECT CAST(1 AS BIGINT) FROM previous_import_tasks WHERE task_id=$1 LIMIT 1")
                 .bind(task)
@@ -179,7 +230,7 @@ impl Db {
         )
     }
 
-    pub(super) async fn occupied_drop_slots(&self) -> Result<Vec<String>, DbError> {
+    pub(crate) async fn occupied_drop_slots(&self) -> Result<Vec<String>, DbError> {
         Ok(sqlx::query_scalar("SELECT t.id FROM tasks t WHERE t.status IN (0,1,2,5) AND EXISTS (SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=t.id AND r.bt=1 AND r.conflict=0 UNION ALL SELECT 1 FROM previous_import_tasks p WHERE p.task_id=t.id AND p.bt=1) LIMIT 4").fetch_all(self.pool()).await?)
     }
 
@@ -188,19 +239,15 @@ impl Db {
         Ok(sqlx::query_scalar("SELECT item FROM drop_folder_receipts r WHERE target=$1 AND task_id=$2 AND conflict=1 AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=$2) AND EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.target=r.target AND k.item=r.item AND k.receipt=r.seq)").bind(target).bind(task).fetch_optional(self.pool()).await?)
     }
 
-    pub(super) async fn imported_keys(
+    pub(crate) async fn imported_keys(
         &self,
         target: &str,
-        items: &[(u32, DropItem)],
+        keys: &[&str],
     ) -> Result<HashSet<String>, DbError> {
-        if items.is_empty() {
+        if keys.is_empty() {
             return Ok(HashSet::new());
         }
-        let count = items.len()
-            + items
-                .iter()
-                .filter(|(_, i)| i.secondary_key.is_some())
-                .count();
+        let count = keys.len();
         let params = (2..=count + 1)
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
@@ -208,33 +255,9 @@ impl Db {
         let sql =
             format!("SELECT item FROM drop_folder_keys WHERE target=$1 AND item IN ({params})");
         let mut q = sqlx::query_scalar(AssertSqlSafe(sql)).bind(target);
-        for (_, item) in items {
-            q = q.bind(&item.key);
-            if let Some(key) = &item.secondary_key {
-                q = q.bind(key);
-            }
+        for key in keys {
+            q = q.bind(*key);
         }
         Ok(q.fetch_all(self.pool()).await?.into_iter().collect())
-    }
-}
-
-#[cfg(feature = "bt")]
-impl super::DownloadManager {
-    /// Retry only a refusal belonging to this output, never an arbitrary task.
-    pub async fn retry_drop_refusal(
-        &mut self,
-        target: &str,
-        directory: &str,
-        task: &str,
-        revision: u64,
-    ) -> Result<bool, DbError> {
-        if self.rejects_new_bt_task("magnet:?", &[]) || self.available_drop_slots().await? == 0 {
-            return Ok(false);
-        }
-        let owned=sqlx::query_scalar::<_,i64>("SELECT seq FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND bt=1 AND conflict=2").bind(target).bind(task).fetch_optional(self.db.pool()).await?;
-        if owned.is_none() {
-            return Ok(false);
-        }
-        self.retry_import_in(task, revision, Some(directory)).await
     }
 }

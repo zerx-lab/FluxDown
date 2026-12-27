@@ -1,6 +1,6 @@
 //! Ordinary task creation with a permanent, output-scoped import receipt.
-use super::import_receipt::Receipt;
 use super::{CreateRejection, CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome};
+use crate::db::import_receipt::Receipt;
 use crate::drop_input::DropItem;
 use crate::{db::Db, error::DbError};
 use sqlx::{AssertSqlSafe, Row};
@@ -169,7 +169,8 @@ impl DownloadManager {
         if label.len() != 12 || !label.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(DbError::InvalidConfig("invalid drop source label".into()));
         }
-        let mut seen = self.db.imported_keys(target, &items).await?;
+        let keys: Vec<&str> = items.iter().flat_map(|(_, item)| item.keys()).collect();
+        let mut seen = self.db.imported_keys(target, &keys).await?;
         let mut slots = if items.iter().any(|(_, i)| i.bt) {
             self.available_drop_slots().await?
         } else {
@@ -263,5 +264,26 @@ impl DownloadManager {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(feature = "bt")]
+impl DownloadManager {
+    /// Retry only a refusal belonging to this output, never an arbitrary task.
+    pub async fn retry_drop_refusal(
+        &mut self,
+        target: &str,
+        directory: &str,
+        task: &str,
+        revision: u64,
+    ) -> Result<bool, DbError> {
+        if self.rejects_new_bt_task("magnet:?", &[]) || self.available_drop_slots().await? == 0 {
+            return Ok(false);
+        }
+        let owned=sqlx::query_scalar::<_,i64>("SELECT seq FROM drop_folder_receipts WHERE target=$1 AND task_id=$2 AND bt=1 AND conflict=2").bind(target).bind(task).fetch_optional(self.db.pool()).await?;
+        if owned.is_none() {
+            return Ok(false);
+        }
+        self.retry_import_in(task, revision, Some(directory)).await
     }
 }

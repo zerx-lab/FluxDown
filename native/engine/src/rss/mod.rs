@@ -29,8 +29,6 @@
 //! 3. 智能剧集去重（可选）——同源同集只下一个字幕组版本，**识别失败即放行**。
 
 mod discovery;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use discovery::directory_proxy;
 mod discovery_html;
 pub mod filter;
 pub mod model;
@@ -76,7 +74,7 @@ static FEED_PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 /// 超过这个量级的响应基本可以断定不是种子（登录页 / 误配的直链）。
 const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
 /// 首轮抓取的历史条目所带的原因码。
-pub const REASON_SEED_SKIPPED: &str = "seed_skipped";
+pub use crate::model::REASON_SEED_SKIPPED;
 /// 种子抓取失败时写入条目 `reason` 的稳定码（条目保持 New，派发时排后并进入退避）。
 pub const REASON_TORRENT_FETCH_FAILED: &str = "torrent_fetch_failed";
 /// 种子抓取失败后首次退避时长（秒），此后每次失败翻倍。
@@ -198,6 +196,21 @@ pub enum RssRefreshOutcome {
     NotFound,
 }
 
+/// 一批目录条目与读到的内容，交回 manager 建任务。
+pub struct FolderBatch {
+    pub(crate) manual: bool,
+    pub(crate) source: RssSourceInfo,
+    pub(crate) plans: Vec<RssDownloadPlan>,
+    pub(crate) items: Result<HashMap<String, crate::drop_input::DropItem>, String>,
+}
+impl std::fmt::Debug for FolderBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FolderBatch")
+            .field("count", &self.plans.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// off-actor worker 回流到 actor 的结果。
 #[derive(Debug)]
 pub enum RssEvent {
@@ -209,7 +222,7 @@ pub enum RssEvent {
     /// [`RssDownloadPlan::is_torrent_file`]）。
     TorrentReady(Box<RssTorrentOutcome>),
     FolderReady {
-        batch: Box<crate::subscription_local::FolderBatch>,
+        batch: Box<FolderBatch>,
         reply: Option<tokio::sync::oneshot::Sender<usize>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     },
@@ -453,7 +466,7 @@ impl RssManager {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let items = crate::subscription_local::materialize(&db, &source).await;
-            let batch = crate::subscription_local::FolderBatch {
+            let batch = FolderBatch {
                 source,
                 plans,
                 items,
@@ -1344,7 +1357,7 @@ impl RssManager {
         let first_round = !source.seeded && !source.include_existing;
         let local = crate::subscription_local::is_local(&source.provider_id);
         let nested_baseline = if local {
-            match crate::subscription_scope::baseline(&self.db, &source.source_id).await {
+            match crate::db::subscription_scope::baseline(&self.db, &source.source_id).await {
                 Ok(pending) => pending,
                 Err(e) => {
                     log_error!("[rss] scope baseline unavailable: {e:#}");
@@ -1355,7 +1368,8 @@ impl RssManager {
             false
         };
         let known = if local {
-            crate::subscription_scope::known(&self.db, &source.source_id, &outcome.feed.items).await
+            crate::db::subscription_scope::known(&self.db, &source.source_id, &outcome.feed.items)
+                .await
         } else {
             self.db.rss_known_guids(&source.source_id).await
         };

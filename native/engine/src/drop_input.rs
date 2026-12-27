@@ -1,5 +1,6 @@
 //! Pure preflight for shared-folder submissions. Errors never include submitted text.
 
+use crate::file_hash::sha256_hex;
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -22,8 +23,11 @@ pub struct DropItem {
     pub bt: bool,
 }
 
-pub fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+impl DropItem {
+    /// 去重要查的全部键。
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.key.as_str()).chain(self.secondary_key.as_deref())
+    }
 }
 
 pub fn parse(bytes: Vec<u8>, torrent: bool) -> Result<Vec<DropLine>, &'static str> {
@@ -36,7 +40,8 @@ pub fn parse(bytes: Vec<u8>, torrent: bool) -> Result<Vec<DropLine>, &'static st
         #[cfg(feature = "bt")]
         {
             bencode::check(&bytes)?;
-            let metadata = crate::bt_rule_metadata::inspect(&bytes, None).map_err(|_| "invalid")?;
+            let metadata = crate::bt_downloader::rule_metadata::inspect(&bytes, None)
+                .map_err(|_| "invalid")?;
             let (key, secondary_key) = bt_keys(metadata.v1, metadata.v2)?;
             return Ok(vec![DropLine {
                 line: 0,
@@ -89,7 +94,7 @@ fn parse_line(line: &str) -> Result<DropItem, &'static str> {
         magnet_keys(line)?
     } else {
         check_url(line, false)?;
-        (digest(line.as_bytes()), None)
+        (sha256_hex(line.as_bytes()), None)
     };
     Ok(DropItem {
         url: line.to_owned(),

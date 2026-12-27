@@ -101,15 +101,15 @@ pub(super) use runtime::{Admission, Decision, admission, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
-    use super::super::import_receipt::{RuleConflict, set_rule_conflict};
     use super::super::{DownloadManager, TaskDone, TaskDonePhase};
     use super::{
         Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, Source, current_policy,
         select_policy, snapshot_version,
     };
     use crate::bt_downloader::rule_discovery::{self, Discovery, Resolved};
+    use crate::bt_downloader::rule_metadata::{Metadata, inspect, validate_magnet};
     use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
-    use crate::bt_rule_metadata::{Metadata, inspect, validate_magnet};
+    use crate::db::import_receipt::{RuleConflict, set_rule_conflict};
     use crate::error::DownloadError;
     use crate::selection::{BtFileChoice, SelectionOutcome};
     use std::sync::Mutex;
@@ -138,7 +138,7 @@ mod runtime {
         pub(in crate::download_manager) all: bool,
         pending: Option<(String, Snapshot)>,
         verified_magnet: Option<Vec<u8>>,
-        cached_metadata: Option<crate::bt_rule_metadata::Metadata>,
+        cached_metadata: Option<crate::bt_downloader::rule_metadata::Metadata>,
     }
 
     impl Admission {
@@ -458,7 +458,7 @@ mod runtime {
             let unique = if state.import
                 && let Some(verified) = &state.verified
             {
-                super::super::import_receipt::verify_aliases(
+                crate::db::import_receipt::verify_aliases(
                     &mut tx,
                     id,
                     verified.v1.as_deref(),

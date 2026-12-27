@@ -1,78 +1,15 @@
 //! Commit provenance, permanent item receipt and FTP login binding before the scheduler sees a task.
 use super::create::CreateBatchContext;
-use super::{
-    CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome, import_receipt::Receipt,
-};
+use super::{CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome};
 use crate::{
+    db::import_receipt::{Receipt, SubscriptionReceipt},
     drop_input::DropItem,
     error::DbError,
     model::{RssItemStatus, RssSourceInfo},
-    rss::RssDownloadPlan,
-    subscription_local::{Config, FOLDER, FolderBatch},
+    rss::{FolderBatch, RssDownloadPlan},
+    subscription_local::{Config, FOLDER},
 };
 
-pub(crate) struct SubscriptionReceipt<'a> {
-    task: &'a str,
-    source: &'a RssSourceInfo,
-    plan: &'a RssDownloadPlan,
-    login: Option<&'a str>,
-}
-impl<'a> SubscriptionReceipt<'a> {
-    pub(crate) fn feed(
-        task: &'a str,
-        source: &'a RssSourceInfo,
-        plan: &'a RssDownloadPlan,
-    ) -> Self {
-        Self {
-            task,
-            source,
-            plan,
-            login: None,
-        }
-    }
-}
-impl SubscriptionReceipt<'_> {
-    pub(crate) async fn store(
-        self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    ) -> Result<(), DbError> {
-        if self.source.provider_id == FOLDER {
-            let id = self
-                .source
-                .url
-                .strip_prefix("folder://")
-                .ok_or_else(|| DbError::InvalidConfig("folder authorization missing".into()))?;
-            let grant=sqlx::query("UPDATE subscription_folders SET expires=0 WHERE id=$1 AND owner='' AND save_dir=$2").bind(id).bind(&self.source.save_dir).execute(&mut **tx).await?;
-            if grant.rows_affected() != 1 {
-                return Err(DbError::InvalidConfig(
-                    "folder authorization revoked".into(),
-                ));
-            }
-        }
-        let changed = sqlx::query(
-            "UPDATE rss_items SET status=1,reason='',task_id=$1 WHERE source_id=$2 AND guid=$3",
-        )
-        .bind(self.task)
-        .bind(&self.plan.source_id)
-        .bind(&self.plan.guid)
-        .execute(&mut **tx)
-        .await?;
-        if changed.rows_affected() != 1 {
-            return Err(DbError::InvalidConfig("subscription item missing".into()));
-        }
-        sqlx::query("UPDATE tasks SET rss_source_id=$1 WHERE id=$2")
-            .bind(&self.plan.source_id)
-            .bind(self.task)
-            .execute(&mut **tx)
-            .await?;
-        if crate::subscription_local::is_local(&self.source.provider_id)
-            && self.source.provider_id != FOLDER
-        {
-            sqlx::query("INSERT INTO subscription_tasks(task_id,credential_ref,original_url,directory_url,version_id) VALUES($1,$2,$3,$4,$5)").bind(self.task).bind(self.login.unwrap_or_default()).bind(&self.plan.url).bind(&self.source.url).bind(&self.plan.guid).execute(&mut **tx).await?;
-        }
-        Ok(())
-    }
-}
 pub(super) struct FolderImport<'a> {
     item: DropItem,
     context: &'a mut CreateBatchContext,
@@ -251,11 +188,11 @@ impl DownloadManager {
         };
         let target = if folder {
             let output = tokio::fs::canonicalize(&spec.save_dir).await?;
-            crate::drop_input::digest(output.as_os_str().as_encoded_bytes())
+            crate::file_hash::sha256_hex(output.as_os_str().as_encoded_bytes())
         } else {
             String::new()
         };
-        let label = crate::drop_input::digest(source.url.as_bytes());
+        let label = crate::file_hash::sha256_hex(source.url.as_bytes());
         let label = label.get(..12).unwrap_or_default();
         let mut key = None;
         let mut replacing = None;
@@ -284,9 +221,8 @@ impl DownloadManager {
                 }
                 spec.fresh_download = true;
             }
-            let entries = [(0, item)];
-            let imported = !self.db.imported_keys(&target, &entries).await?.is_empty();
-            let [(_, item)] = entries;
+            let keys: Vec<&str> = item.keys().collect();
+            let imported = !self.db.imported_keys(&target, &keys).await?.is_empty();
             if imported {
                 replacing = match prior {
                     Some(task) => Some(task),
@@ -342,7 +278,8 @@ impl DownloadManager {
         let binding = SubscriptionReceipt {
             task: &task.task_id,
             source,
-            plan,
+            item: (&plan.source_id, &plan.guid),
+            url: &plan.url,
             login: config.credential_ref.as_deref(),
         };
         let mut tasks = self
@@ -622,7 +559,7 @@ mod tests {
         let mut tx = db.begin_write().await?;
         let secondary = "cd".repeat(32);
         assert!(
-            super::super::import_receipt::verify_aliases(
+            crate::db::import_receipt::verify_aliases(
                 &mut tx,
                 &old,
                 Some(&format!("{:040x}", 1)),
@@ -674,7 +611,7 @@ mod tests {
         .execute(db.pool())
         .await?;
         let mut tx = db.begin_write().await?;
-        use super::super::import_receipt::{RuleConflict, set_rule_conflict};
+        use crate::db::import_receipt::{RuleConflict, set_rule_conflict};
         set_rule_conflict(&mut tx, &id, RuleConflict::Retryable).await?;
         tx.commit().await?;
         for n in 2..=5 {

@@ -1,20 +1,25 @@
 //! Device-local directory subscriptions. Only opaque references cross the feed boundary.
 use crate::{
     db::Db,
-    drop_input::digest,
+    file_hash::sha256_hex,
     subscription::{SubscriptionFetchFuture, SubscriptionFetchRequest, SubscriptionProvider},
 };
 use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
+    XNonce,
     aead::{Aead, Payload},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::{
-    path::{Path, PathBuf},
-    sync::OnceLock,
-};
+use std::path::Path;
 use uuid::Uuid;
+
+pub(crate) use crate::db::subscriptions::{
+    Config, DENIED, PROVIDERS, SFTP, STORAGE, collect_logins, folder_id, now,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use crate::db::subscriptions::{DAV, FTPS};
+pub use crate::db::subscriptions::{FOLDER, FTP, is_local};
+pub(crate) use crate::url_kind::remote_url;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod remote;
 mod scan;
@@ -22,98 +27,12 @@ mod scan;
 mod tests;
 pub(crate) use scan::materialize;
 
-pub const FOLDER: &str = "fluxdown.folder";
-pub const FTP: &str = "fluxdown.ftp";
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) const DAV: &str = "fluxdown.dav";
-pub(crate) const SFTP: &str = "fluxdown.sftp";
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) const FTPS: &str = "fluxdown.ftps";
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) const PROVIDERS: [&str; 5] = [FOLDER, FTP, DAV, SFTP, FTPS];
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) const PROVIDERS: [&str; 2] = [FOLDER, FTP];
-
-pub(crate) fn remote_url(raw: &str) -> bool {
-    raw.split_once("://").is_some_and(|(scheme, _)| {
-        ["dav", "davs", "sftp", "ftps"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
-    })
-}
-
 pub(crate) fn directory_child(directory: &str, file: &str, recursive: bool) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if remote_url(directory) {
         return remote::child(directory, file, recursive);
     }
     crate::ftp_downloader::entry_parent(directory, file, recursive).is_some()
-}
-pub fn is_local(id: &str) -> bool {
-    PROVIDERS.contains(&id)
-}
-const DENIED: &str = "subscription authorization unavailable";
-const STORAGE: &str = "subscription storage unavailable";
-#[derive(Default)]
-pub(crate) struct Store {
-    data: OnceLock<PathBuf>,
-    key_lock: std::sync::Mutex<()>,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    challenges: std::sync::Mutex<std::collections::HashMap<String, remote::trust::Challenge>>,
-    pub(crate) changes: tokio::sync::Notify,
-    watch_dirs: std::sync::Mutex<std::collections::HashMap<String, Vec<PathBuf>>>,
-}
-impl Store {
-    pub(crate) fn initialize(&self, data: &Path) {
-        self.data.get_or_init(|| data.to_owned());
-    }
-    fn data(&self) -> Result<&Path, String> {
-        self.data
-            .get()
-            .map(PathBuf::as_path)
-            .ok_or_else(|| STORAGE.into())
-    }
-    fn cipher(&self, create: bool) -> Result<XChaCha20Poly1305, String> {
-        use std::io::Write;
-        let _guard = self.key_lock.lock().map_err(|_| STORAGE)?;
-        let path = self.data()?.join("subscription.key");
-        let key = match std::fs::read(&path) {
-            Ok(bytes) => <[u8; 32]>::try_from(bytes).map_err(|_| STORAGE)?,
-            Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
-                let key = rand::random::<[u8; 32]>();
-                let mut options = std::fs::OpenOptions::new();
-                options.create_new(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(path).map_err(|_| STORAGE)?;
-                file.write_all(&key)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|_| STORAGE)?;
-                key
-            }
-            Err(_) => return Err(STORAGE.into()),
-        };
-        Ok(XChaCha20Poly1305::new((&key).into()))
-    }
-}
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Config {
-    pub recursive: bool,
-    pub allow_bt: bool,
-    pub watch: bool,
-    pub credential_ref: Option<String>,
-}
-impl Config {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
-        if raw.is_empty() {
-            return Ok(Self::default());
-        }
-        serde_json::from_str(raw).map_err(|_| "invalid subscription options".into())
-    }
 }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -153,12 +72,7 @@ impl Folder {
 }
 fn owner(session: &str) -> Result<String, String> {
     Uuid::parse_str(session).map_err(|_| DENIED)?;
-    Ok(digest(session.as_bytes()))
-}
-fn folder_id(url: &str) -> Result<&str, String> {
-    let id = url.strip_prefix("folder://").ok_or(DENIED)?;
-    Uuid::parse_str(id).map_err(|_| DENIED)?;
-    Ok(id)
+    Ok(sha256_hex(session.as_bytes()))
 }
 impl Db {
     pub fn subscription_changes(&self) -> tokio::sync::futures::Notified<'_> {
@@ -434,7 +348,7 @@ impl Db {
                 self.upgrade_ftp_login(id, url, &sealed).await?
             };
             roots
-                .get(&digest(scope.as_bytes()))
+                .get(&sha256_hex(scope.as_bytes()))
                 .cloned()
                 .ok_or(DENIED)?
         };
@@ -505,7 +419,7 @@ impl Db {
                     )
                     .map_err(|_| STORAGE)?;
                 updated.insert(
-                    digest(scope.as_bytes()),
+                    sha256_hex(scope.as_bytes()),
                     format!("{}{}", hex::encode(nonce), hex::encode(encoded)),
                 );
             }
@@ -543,7 +457,7 @@ impl Db {
         &self,
         task: &str,
         url: &str,
-    ) -> Result<Option<FtpSubscription>, String> {
+    ) -> Result<Option<crate::ftp_downloader::FtpSubscription>, String> {
         let row:Option<(String,String,String,String)>=sqlx::query_as("SELECT credential_ref,original_url,directory_url,version_id FROM subscription_tasks WHERE task_id=$1").bind(task).fetch_optional(self.pool()).await.map_err(|_|STORAGE)?;
         let Some((id, original, directory, version)) = row else {
             return Ok(None);
@@ -557,7 +471,7 @@ impl Db {
             Some(self.login(&id, &directory).await?)
         };
         let parent = crate::ftp_downloader::entry_parent(&directory, url, true).ok_or(DENIED)?;
-        Ok(Some(FtpSubscription {
+        Ok(Some(crate::ftp_downloader::FtpSubscription {
             parent,
             version,
             login,
@@ -565,33 +479,6 @@ impl Db {
     }
 }
 
-pub(crate) struct FtpSubscription {
-    parent: String,
-    version: String,
-    pub(crate) login: Option<(String, String)>,
-}
-
-impl FtpSubscription {
-    pub(crate) async fn matches(
-        &self,
-        url: &str,
-        proxy: &crate::proxy_config::ProxyConfig,
-    ) -> Result<bool, String> {
-        let entries = crate::ftp_downloader::list_directory(
-            &self.parent,
-            proxy.is_active().then(|| proxy.clone()),
-            self.login.clone(),
-            false,
-        )
-        .await?;
-        Ok(entries
-            .iter()
-            .any(|entry| entry.url == url && ftp_version(entry) == self.version))
-    }
-}
-pub(crate) fn ftp_version(f: &crate::ftp_downloader::FtpEntry) -> String {
-    digest(format!("{}\0{}\0{}", f.url, f.identity, f.revision).as_bytes())
-}
 #[cfg(test)]
 fn ftp_child(directory: &str, file: &str) -> bool {
     crate::ftp_downloader::entry_parent(directory, file, false).is_some()
@@ -641,86 +528,6 @@ fn ftp_scope(raw: &str) -> Result<String, String> {
         return Err(DENIED.into());
     }
     Ok(u.origin().ascii_serialization())
-}
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-pub(crate) async fn collect_logins(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-) -> Result<(), crate::error::DbError> {
-    sqlx::query("DELETE FROM subscription_logins WHERE expires<$1 AND NOT EXISTS(SELECT 1 FROM subscription_bindings WHERE credential_ref=subscription_logins.id) AND NOT EXISTS(SELECT 1 FROM subscription_tasks WHERE credential_ref=subscription_logins.id)").bind(now()).execute(&mut **tx).await?;
-    sqlx::query("DELETE FROM subscription_trust_drafts WHERE expires<$1")
-        .bind(now())
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-pub(crate) async fn activate(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    source: &crate::model::RssSourceInfo,
-) -> Result<(), crate::error::DbError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if source.provider_id == SFTP {
-        let id = Config::parse(&source.provider_config)
-            .map_err(crate::error::DbError::InvalidConfig)?
-            .credential_ref
-            .ok_or_else(|| crate::error::DbError::InvalidConfig(DENIED.into()))?;
-        remote::activate(tx, &id, &source.source_id).await?;
-    }
-    let released = sqlx::query("DELETE FROM subscription_bindings WHERE source_id=$1")
-        .bind(&source.source_id)
-        .execute(&mut **tx)
-        .await?;
-    if is_local(&source.provider_id)
-        && source.provider_id != FOLDER
-        && let Some(id) = Config::parse(&source.provider_config)
-            .map_err(crate::error::DbError::InvalidConfig)?
-            .credential_ref
-    {
-        let claimed = sqlx::query(
-            "UPDATE subscription_logins SET expires=0 WHERE id=$1 AND (expires=0 OR expires>=$2)",
-        )
-        .bind(&id)
-        .bind(now())
-        .execute(&mut **tx)
-        .await?;
-        if claimed.rows_affected() != 1 {
-            return Err(crate::error::DbError::InvalidConfig(DENIED.into()));
-        }
-        sqlx::query("INSERT INTO subscription_bindings(source_id,credential_ref) VALUES($1,$2)")
-            .bind(&source.source_id)
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-    }
-    if released.rows_affected() != 0 {
-        collect_logins(tx).await?;
-    }
-    if source.provider_id == FOLDER {
-        let id = folder_id(&source.url).map_err(crate::error::DbError::InvalidConfig)?;
-        let rows=sqlx::query("UPDATE subscription_folders SET owner='', expires=0 WHERE id=$1 AND save_dir=$2 AND (owner='' OR expires>=$3)").bind(id).bind(&source.save_dir).bind(now()).execute(&mut **tx).await?;
-        if rows.rows_affected() != 1 {
-            return Err(crate::error::DbError::InvalidConfig(DENIED.into()));
-        }
-    }
-    Ok(())
-}
-pub struct FolderBatch {
-    pub(crate) manual: bool,
-    pub(crate) source: crate::model::RssSourceInfo,
-    pub(crate) plans: Vec<crate::rss::RssDownloadPlan>,
-    pub(crate) items:
-        Result<std::collections::HashMap<String, crate::drop_input::DropItem>, String>,
-}
-impl std::fmt::Debug for FolderBatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FolderBatch")
-            .field("count", &self.plans.len())
-            .finish_non_exhaustive()
-    }
 }
 pub(crate) struct LocalProvider(pub &'static str, pub Db);
 impl SubscriptionProvider for LocalProvider {

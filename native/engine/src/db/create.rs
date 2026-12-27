@@ -178,8 +178,8 @@ impl Db {
         &self,
         rows: &[NewTaskRow<'_>],
         batch: Option<CreateBatchRecord<'_>>,
-        receipt: Option<crate::download_manager::import_receipt::Receipt<'_>>,
-        subscription: Option<crate::download_manager::subscription_import::SubscriptionReceipt<'_>>,
+        receipt: Option<super::import_receipt::Receipt<'_>>,
+        subscription: Option<super::import_receipt::SubscriptionReceipt<'_>>,
     ) -> Result<Vec<TaskInfo>, DbError> {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

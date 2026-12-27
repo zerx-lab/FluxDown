@@ -255,7 +255,7 @@ impl Controller {
     // Bind the displayed authorization to the directory pair, even before first consent.
     // Thirteen hex digits survive JSON's number representation exactly.
     fn generation(consent: &Consent, identity: &str) -> Checked<u64> {
-        let digest = fluxdown_engine::drop_input::digest(
+        let digest = fluxdown_engine::file_hash::sha256_hex(
             format!("{}:{identity}", consent.generation).as_bytes(),
         );
         u64::from_str_radix(digest.get(..13).ok_or("failed")?, 16).map_err(|_| "failed")

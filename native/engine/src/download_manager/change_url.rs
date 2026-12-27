@@ -275,8 +275,8 @@ impl DownloadManager {
             Ok(None) => return Err("not-found".to_string()),
             Err(e) => return Err(format!("db: {e}")),
         };
-        if crate::subscription_local::remote_url(&t.url)
-            || crate::subscription_local::remote_url(new_url)
+        if crate::url_kind::remote_url(&t.url)
+            || crate::url_kind::remote_url(new_url)
             || (crate::url_kind::is_ftp_url(&t.url)
                 && sqlx::query_scalar::<_, String>(
                     "SELECT task_id FROM subscription_tasks WHERE task_id=$1",

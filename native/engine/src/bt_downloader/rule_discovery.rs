@@ -3,7 +3,7 @@ use super::{
     BtDownloadParams, DUPLICATE_TORRENT_MSG_PREFIX, STATUS_PREPARING, TorrentSource,
     normalize_magnet,
 };
-use crate::bt_rule_metadata::{Metadata, inspect, restore_magnet};
+use crate::bt_downloader::rule_metadata::{Metadata, inspect, restore_magnet};
 use crate::error::DownloadError;
 use crate::job::ProgressUpdate;
 use librqbit::{AddTorrentOptions, AddTorrentResponse, Magnet, api::TorrentIdOrHash};

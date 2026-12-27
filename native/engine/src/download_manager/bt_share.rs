@@ -1,9 +1,9 @@
 //! BEP 9 快照可用于分享磁力，但缺少 BEP 52 分片层时不能作为种子导出。
 
 use super::{Db, SharedBtSession, is_magnet};
+use crate::bt_downloader::rule_metadata::restore_magnet;
 use crate::bt_downloader::{self, TorrentSource};
 use crate::bt_local_seed::{LocalSeedError, TorrentShare, torrent_share};
-use crate::bt_rule_metadata::restore_magnet;
 use crate::bt_types::BtHandle;
 use crate::bt_verify::matching_layer_update;
 use crate::logger::log_info;
@@ -39,7 +39,10 @@ pub(super) async fn prepare(
         if let Some(bytes) = stored {
             let mut share = torrent_share(&bytes, &extras)?;
             if is_magnet(&url) {
-                crate::bt_rule_metadata::append_magnet_web_seeds(&mut share.magnet, &url);
+                crate::bt_downloader::rule_metadata::append_magnet_web_seeds(
+                    &mut share.magnet,
+                    &url,
+                );
             }
             let torrent = if !include_torrent {
                 None

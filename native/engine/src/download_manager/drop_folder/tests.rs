@@ -1,7 +1,8 @@
 #![cfg(test)]
 use super::{Consent, Db, Receipt};
 use crate::db::NewTaskRow;
-use crate::drop_input::{DropItem, digest};
+use crate::drop_input::DropItem;
+use crate::file_hash::sha256_hex;
 
 fn item(key: &str) -> DropItem {
     DropItem {
@@ -148,7 +149,7 @@ async fn permanent_receipts_survive_deletion_old_batches_and_restart() {
     })
     .await
     .unwrap();
-    let key = digest(b"https://example.test/a");
+    let key = sha256_hex(b"https://example.test/a");
     insert(&db, "out", &key, "a", None).await.unwrap();
     assert!(insert(&db, "out", &key, "b", None).await.is_err());
     assert!(db.load_task_by_id("b").await.unwrap().is_none());
@@ -162,7 +163,7 @@ async fn permanent_receipts_survive_deletion_old_batches_and_restart() {
     let db = Db::open(work.path()).await.unwrap();
     assert!(db.drop_consent().await.unwrap().enabled);
     assert!(
-        db.imported_keys("out", &[(1, item(&key))])
+        db.imported_keys("out", &[&key])
             .await
             .unwrap()
             .contains(&key)
@@ -181,7 +182,7 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
     let mut manager =
         super::super::tests::bt_test_manager(db.clone(), work.path(), Default::default());
     for id in ["a", "b", "c", "d"] {
-        insert(&db, "out", &digest(id.as_bytes()), id, None)
+        insert(&db, "out", &sha256_hex(id.as_bytes()), id, None)
             .await
             .unwrap();
     }
@@ -204,7 +205,9 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
         std::time::Duration::from_secs(60),
     );
     assert_eq!(manager.available_drop_slots().await.unwrap(), 1);
-    insert(&db, "out", &digest(b"e"), "e", None).await.unwrap();
+    insert(&db, "out", &sha256_hex(b"e"), "e", None)
+        .await
+        .unwrap();
     assert!(!manager.may_resume_drop("d").await.unwrap());
     sqlx::query("UPDATE tasks SET url='magnet:?xt=urn:btih:0123456789012345678901234567890123456789' WHERE id='d'")
         .execute(db.pool()).await.unwrap();
@@ -225,13 +228,13 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
 async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
     let work = tempfile::tempdir().unwrap();
     let db = Db::open(work.path()).await.unwrap();
-    let one = digest(b"v1:first");
-    let two = digest(b"v2:second");
+    let one = sha256_hex(b"v1:first");
+    let two = sha256_hex(b"v2:second");
     insert(&db, "out", &two, "v2", None).await.unwrap();
     let mut torrent = item(&one);
     torrent.secondary_key = Some(two.clone());
     assert!(
-        db.imported_keys("out", &[(0, torrent)])
+        db.imported_keys("out", &torrent.keys().collect::<Vec<_>>())
             .await
             .unwrap()
             .contains(&two)
@@ -244,14 +247,9 @@ async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
     let mut tx = db.begin_write().await.unwrap();
     for (id, winner) in [("v1", true), ("v2", false), ("v1", true)] {
         assert_eq!(
-            super::super::import_receipt::verify_aliases(
-                &mut tx,
-                id,
-                Some("first"),
-                Some("second")
-            )
-            .await
-            .unwrap(),
+            crate::db::import_receipt::verify_aliases(&mut tx, id, Some("first"), Some("second"))
+                .await
+                .unwrap(),
             winner
         );
     }
@@ -269,7 +267,7 @@ async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
     drop(manager);
     let mut tx = db.begin_write().await.unwrap();
     assert!(
-        !super::super::import_receipt::verify_aliases(&mut tx, "v2", Some("first"), Some("second"))
+        !crate::db::import_receipt::verify_aliases(&mut tx, "v2", Some("first"), Some("second"))
             .await
             .unwrap()
     );
@@ -282,38 +280,33 @@ async fn hybrid_magnets_have_one_winner_and_paused_refusals_release_capacity() {
 async fn aliases_require_verified_primary_and_conflict_retry_is_single_use() {
     let work = tempfile::tempdir().unwrap();
     let db = Db::open(work.path()).await.unwrap();
-    let key = digest(b"v1:first");
-    let other = digest(b"v2:other");
-    let alias = digest(b"v2:alias");
+    let key = sha256_hex(b"v1:first");
+    let other = sha256_hex(b"v2:other");
+    let alias = sha256_hex(b"v2:alias");
     insert(&db, "out", &key, "a", None).await.unwrap();
     insert(&db, "out", &other, "b", None).await.unwrap();
     let mut tx = db.begin_write().await.unwrap();
     assert!(
-        !super::super::import_receipt::verify_aliases(&mut tx, "a", Some("wrong"), Some("alias"))
+        !crate::db::import_receipt::verify_aliases(&mut tx, "a", Some("wrong"), Some("alias"))
             .await
             .unwrap()
     );
     assert!(
-        !super::super::import_receipt::verify_aliases(&mut tx, "a", Some("first"), Some("other"))
+        !crate::db::import_receipt::verify_aliases(&mut tx, "a", Some("first"), Some("other"))
             .await
             .unwrap()
     );
     tx.commit().await.unwrap();
-    assert!(
-        db.imported_keys("out", &[(1, item(&alias))])
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(db.imported_keys("out", &[&alias]).await.unwrap().is_empty());
     let mut tx = db.begin_write().await.unwrap();
     assert!(
-        super::super::import_receipt::verify_aliases(&mut tx, "a", Some("first"), Some("alias"))
+        crate::db::import_receipt::verify_aliases(&mut tx, "a", Some("first"), Some("alias"))
             .await
             .unwrap()
     );
     tx.commit().await.unwrap();
     assert!(
-        db.imported_keys("out", &[(1, item(&alias))])
+        db.imported_keys("out", &[&alias])
             .await
             .unwrap()
             .contains(&alias)

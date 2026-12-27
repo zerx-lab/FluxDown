@@ -4,7 +4,9 @@ use super::{Entry, resolve, transfer};
 use crate::downloader::{BUF_WRITER_CAPACITY, DB_SAVE_INTERVAL_SECS};
 use crate::error::DownloadError;
 use crate::file_exists::OverwritePolicy;
-use crate::ftp_downloader::{persist_ftp_single_checkpoint, publish_output, single_progress};
+use crate::ftp_downloader::{
+    begin_ftp_run, finish_ftp_run, persist_ftp_single_checkpoint, publish_output, single_progress,
+};
 use crate::job::{DownloadParams, ProgressUpdate};
 use crate::output::dedup_output_name;
 use crate::path_guard::TEMP_EXT;
@@ -20,9 +22,16 @@ use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
 
-pub(crate) async fn download(
-    p: &DownloadParams,
-) -> Result<(i64, String, Arc<Path>), DownloadError> {
+/// 一轮目录来源下载：状态与收尾同 FTP。
+pub(crate) async fn run(params: DownloadParams) -> crate::downloader::outcome::WorkerOutcome {
+    let result = match begin_ftp_run(&params).await {
+        Ok(()) => download(&params).await,
+        Err(error) => Err(error),
+    };
+    finish_ftp_run(&params, result).await
+}
+
+async fn download(p: &DownloadParams) -> Result<(i64, String, Arc<Path>), DownloadError> {
     let (request, entry) = tokio::select! {
         biased;
         _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),

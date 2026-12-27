@@ -856,11 +856,13 @@ impl DownloadManager {
                     .rss
                     .source(&plan.source_id)
                     .ok_or_else(|| DbError::InvalidConfig("subscription removed".into()))?;
-                Some(super::subscription_import::SubscriptionReceipt::feed(
-                    &task.task_id,
+                Some(crate::db::import_receipt::SubscriptionReceipt {
+                    task: &task.task_id,
                     source,
-                    plan,
-                ))
+                    item: (&plan.source_id, &plan.guid),
+                    url: &plan.url,
+                    login: None,
+                })
             } else {
                 None
             };
@@ -978,7 +980,7 @@ impl DownloadManager {
         } else {
             None
         };
-        if crate::subscription_local::remote_url(&url) && !context.folder_import {
+        if crate::url_kind::remote_url(&url) && !context.folder_import {
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
         }
         // BT 禁用门禁：BT 被用户显式禁用时，拒绝创建 magnet 链接或种子文件任务。

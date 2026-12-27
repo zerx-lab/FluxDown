@@ -1,6 +1,7 @@
 //! Interactive built-in RSS preview only. A declaration (including one selected by
 //! the user) and every redirect are untrusted destinations, not new user input.
 
+use crate::proxy_config::strict::{strict_route, uses_proxy};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{StatusCode, header, redirect::Policy};
 use url::Url;
@@ -10,7 +11,6 @@ use super::{
     PreviewFailure as Failure, ProxyConfig, ProxyMode, discovery_html, parse_feed_at, preview,
 };
 use crate::net_failure::{self, NetFailure};
-use crate::proxy_config::{host_matches_no_proxy, proxy_bypass_list};
 use crate::subscription::ParsedFeed;
 use crate::{auto_proxy, egress};
 
@@ -214,69 +214,6 @@ fn system_route() -> Result<ProxyConfig, Failure> {
     Err(Failure::Unsupported)
 }
 
-// Resolve anew for each hop. A rule owns its own bypass semantics, while a
-// subscription-specific proxy bypasses site rules altogether.
-async fn route(
-    proxy_url: &str,
-    global: &ProxyConfig,
-    url: &Url,
-    probe: fn() -> Result<ProxyConfig, Failure>,
-) -> Result<ProxyConfig, Failure> {
-    let rule_system = if !proxy_url.is_empty() {
-        let proxy = ProxyConfig::from_proxy_url(proxy_url);
-        if proxy.mode != ProxyMode::System {
-            return Ok(proxy);
-        }
-        false
-    } else if let Some(rule) = global
-        .rules
-        .as_ref()
-        .and_then(|rules| rules.first_match_url(url))
-    {
-        if !rule.egress().needs_detection() {
-            return Ok(rule.egress().resolve());
-        }
-        true
-    } else {
-        if global.mode != ProxyMode::System {
-            return Ok(global.clone());
-        }
-        false
-    };
-    // Unlike normal background polling, fail closed if a proxy may be required
-    // but its routing cannot be verified. Never substitute a direct request.
-    let mut config = tokio::task::spawn_blocking(probe)
-        .await
-        .map_err(|_| Failure::Unknown)??;
-    if rule_system {
-        config.no_proxy_list.clear();
-    }
-    Ok(config)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) async fn directory_proxy(
-    global: &ProxyConfig,
-    target: &str,
-) -> Result<ProxyConfig, String> {
-    let url = Url::parse(target).map_err(|_| "remoteUnsafe")?;
-    let selected = route("", global, &url, system_route)
-        .await
-        .map_err(|_| "remoteConnection")?;
-    Ok(if uses_proxy(&selected, &url) {
-        selected
-    } else {
-        ProxyConfig::default()
-    })
-}
-
-fn uses_proxy(proxy: &ProxyConfig, url: &Url) -> bool {
-    proxy.mode == ProxyMode::Manual
-        && !url.host_str().is_some_and(|host| {
-            host_matches_no_proxy(host, &proxy_bypass_list(&proxy.no_proxy_list))
-        })
-}
-
 enum Hop {
     Redirect(Url),
     Final(Body),
@@ -292,11 +229,12 @@ async fn fetch(
     // A discovered feed must work without the page visit, just like polling.
     let mut learned = Jar::default();
     for _ in 0..=5 {
-        let proxy = route(
+        let proxy = strict_route(
             &session.request.proxy_url,
             global,
             &url,
             session.system_route,
+            Failure::Unknown,
         )
         .await?;
         let mut result = attempt(session, &learned, &url, &proxy, derived).await;
@@ -703,15 +641,24 @@ mod tests {
         )));
         let page = Url::parse("https://www.example.org/")?;
         let feed = Url::parse("https://feeds.example.org/rss")?;
-        let Ok(page_route) = route("", &global, &page, system_route).await else {
+        let Ok(page_route) = strict_route("", &global, &page, system_route, Failure::Unknown).await
+        else {
             anyhow::bail!("page route");
         };
         assert!(!uses_proxy(&page_route, &page));
-        let Ok(feed_route) = route("", &global, &feed, system_route).await else {
+        let Ok(feed_route) = strict_route("", &global, &feed, system_route, Failure::Unknown).await
+        else {
             anyhow::bail!("feed route");
         };
         assert!(uses_proxy(&feed_route, &feed));
-        let Ok(custom) = route(ProxyConfig::DIRECT_SENTINEL, &global, &feed, system_route).await
+        let Ok(custom) = strict_route(
+            ProxyConfig::DIRECT_SENTINEL,
+            &global,
+            &feed,
+            system_route,
+            Failure::Unknown,
+        )
+        .await
         else {
             anyhow::bail!("subscription route");
         };

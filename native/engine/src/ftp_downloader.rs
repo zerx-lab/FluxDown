@@ -35,7 +35,6 @@ use crate::path_guard::TEMP_EXT;
 use crate::proxy_config::{self, ProxyConfig, host_matches_no_proxy};
 use crate::publication::ReusePublication;
 use crate::speed_limiter::SpeedLimiter;
-use crate::subscription_local::FtpSubscription;
 use crate::transfer_activity::TransferTracker;
 
 mod cancel;
@@ -925,9 +924,18 @@ async fn verify_ftp_rest_honoured(
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn run_ftp_download(params: DownloadParams) -> WorkerOutcome {
-    let result = match run_ftp_download_inner(&params).await {
+    let result = run_ftp_download_inner(&params).await;
+    finish_ftp_run(&params, result).await
+}
+
+/// FTP 类传输（含目录来源的 SFTP / WebDAV / FTPS）的收尾：按分类落位并交回结果。
+pub(crate) async fn finish_ftp_run(
+    params: &DownloadParams,
+    result: Result<(i64, String, Arc<Path>), DownloadError>,
+) -> WorkerOutcome {
+    let result = match result {
         Ok((total, file_name, landed)) => crate::category_route::finalize_output(
-            &params,
+            params,
             crate::url_kind::ProtocolKind::Ftp,
             Some(landed),
         )
@@ -942,7 +950,7 @@ pub(crate) async fn run_ftp_download(params: DownloadParams) -> WorkerOutcome {
                 params.task_id,
                 total
             );
-            WorkerOutcome::completed(params.task_id, total, file_name)
+            WorkerOutcome::completed(params.task_id.clone(), total, file_name)
         }
         Err(error) => {
             if matches!(error, DownloadError::Cancelled) {
@@ -1030,6 +1038,31 @@ async fn subscription_matches(
     }
 }
 
+/// 目录订阅建的 FTP 任务：下载前与发布前核对文件仍是订阅时的版本。
+pub(crate) struct FtpSubscription {
+    pub(crate) parent: String,
+    pub(crate) version: String,
+    pub(crate) login: Option<(String, String)>,
+}
+
+impl FtpSubscription {
+    pub(crate) async fn matches(&self, url: &str, proxy: &ProxyConfig) -> Result<bool, String> {
+        let entries = list_directory(
+            &self.parent,
+            proxy.is_active().then(|| proxy.clone()),
+            self.login.clone(),
+            false,
+        )
+        .await?;
+        Ok(entries
+            .iter()
+            .any(|entry| entry.url == url && ftp_version(entry) == self.version))
+    }
+}
+pub(crate) fn ftp_version(f: &FtpEntry) -> String {
+    crate::file_hash::sha256_hex(format!("{}\0{}\0{}", f.url, f.identity, f.revision).as_bytes())
+}
+
 async fn resolve_ftp_task_url(
     db: &Db,
     task_id: &str,
@@ -1055,9 +1088,8 @@ async fn resolve_ftp_task_url(
     Ok((ftp_url, subscription))
 }
 
-async fn run_ftp_download_inner(
-    p: &DownloadParams,
-) -> Result<(i64, String, Arc<Path>), DownloadError> {
+/// 进入「准备中」并通知界面。
+pub(crate) async fn begin_ftp_run(p: &DownloadParams) -> Result<(), DownloadError> {
     log_info!("[ftp-download] task {} starting", p.task_id);
 
     // Transition to status=5 (preparing) — probing FTP server, resolving file info
@@ -1078,6 +1110,13 @@ async fn run_ftp_download_inner(
     {
         tracing::debug!("FTP progress receiver closed");
     }
+    Ok(())
+}
+
+async fn run_ftp_download_inner(
+    p: &DownloadParams,
+) -> Result<(i64, String, Arc<Path>), DownloadError> {
+    begin_ftp_run(p).await?;
 
     let size_known = p.is_resume
         && !p.db.task_source_changed(&p.task_id).await?
@@ -1085,11 +1124,6 @@ async fn run_ftp_download_inner(
             .load_task_by_id(&p.task_id)
             .await?
             .is_some_and(|task| task.total_bytes > 0 && task.downloaded_bytes > 0);
-    // SFTP / WebDAV / FTPS 目录来源走各自的传输实现。
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if crate::subscription_local::remote_url(&p.url) {
-        return crate::subscription_local::remote::output::download(p).await;
-    }
 
     let (ftp_url, subscription) =
         resolve_ftp_task_url(&p.db, &p.task_id, &p.url, &p.proxy_config, &p.cancel_token).await?;
@@ -3676,7 +3710,7 @@ mod tests {
                 crate::intercept::noop(),
             )
             .await?;
-            let version = crate::subscription_local::ftp_version(&super::FtpEntry {
+            let version = super::ftp_version(&super::FtpEntry {
                 name: "f.bin".into(),
                 url: url.clone(),
                 size: 8,

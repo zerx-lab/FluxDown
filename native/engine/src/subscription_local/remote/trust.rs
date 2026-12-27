@@ -1,20 +1,11 @@
 //! A test may create a temporary credential, but only saving it changes active trust.
 use super::{DENIED, Db, Request, STORAGE, sftp};
-use crate::error::DbError;
+use crate::db::subscriptions::{Challenge, SFTP, now};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const EXPIRED: &str = "remoteChallengeExpired";
-pub(crate) struct Challenge {
-    deadline: Instant,
-    session: String,
-    revision: String,
-    root: String,
-    credential: String,
-    generation: String,
-    fingerprint: String,
-}
 
 async fn key(db: &Db, id: &str) -> Result<(String, String), String> {
     Ok(sqlx::query_as::<_, (String, String)>(
@@ -47,7 +38,7 @@ impl Pin {
 }
 
 pub(super) async fn fingerprint(db: &Db, id: &str) -> Result<Option<Pin>, String> {
-    let row=sqlx::query_as::<_,(String,String,String)>("SELECT k.generation,k.fingerprint,k.expected FROM subscription_host_keys k JOIN subscription_logins l ON l.id=k.credential_ref WHERE k.credential_ref=$1 AND (l.expires=0 OR l.expires>=$2)").bind(id).bind(super::super::now()).fetch_optional(db.pool()).await.map_err(|_|STORAGE)?;
+    let row=sqlx::query_as::<_,(String,String,String)>("SELECT k.generation,k.fingerprint,k.expected FROM subscription_host_keys k JOIN subscription_logins l ON l.id=k.credential_ref WHERE k.credential_ref=$1 AND (l.expires=0 OR l.expires>=$2)").bind(id).bind(now()).fetch_optional(db.pool()).await.map_err(|_|STORAGE)?;
     let Some((generation, value, expected)) = row else {
         return Ok(None);
     };
@@ -59,7 +50,7 @@ pub(super) async fn fingerprint(db: &Db, id: &str) -> Result<Option<Pin>, String
                 SELECT 1 FROM rss_sources s LEFT JOIN subscription_bindings b ON b.source_id=s.id
                 WHERE s.id=d.source_id AND COALESCE(b.credential_ref,'')=d.binding
              ))"
-        ).bind(first).bind(super::super::now()).fetch_optional(db.pool()).await.map_err(|_|STORAGE)?;
+        ).bind(first).bind(now()).fetch_optional(db.pool()).await.map_err(|_|STORAGE)?;
         if valid.is_none(){return Err("remoteExpired".into());}
     } else if !expected.is_empty() && sqlx::query_scalar::<_,String>("SELECT b.source_id FROM subscription_bindings b JOIN subscription_host_keys k ON b.credential_ref=k.credential_ref WHERE k.generation=$1 AND k.expected='' LIMIT 1").bind(expected).fetch_optional(db.pool()).await.map_err(|_|STORAGE)?.is_none(){return Err("remoteExpired".into());}
     Ok((!value.is_empty()).then(|| Pin {
@@ -68,71 +59,6 @@ pub(super) async fn fingerprint(db: &Db, id: &str) -> Result<Option<Pin>, String
         generation,
         value,
     }))
-}
-
-pub(crate) async fn activate(
-    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    id: &str,
-    source: &str,
-) -> Result<(), DbError> {
-    let Some((expected, pin)) = sqlx::query_as::<_, (String, String)>(
-        "SELECT expected,fingerprint FROM subscription_host_keys WHERE credential_ref=$1",
-    )
-    .bind(id)
-    .fetch_optional(&mut **tx)
-    .await?
-    else {
-        sqlx::query("INSERT INTO subscription_host_keys(credential_ref,generation,expected,fingerprint) VALUES($1,$1,'','')").bind(id).execute(&mut **tx).await?;
-        return Ok(());
-    };
-    if expected.is_empty() {
-        return Ok(());
-    }
-    if let Some(first) = expected.strip_prefix("first:") {
-        let current = sqlx::query_scalar::<_, String>(
-            "SELECT credential_ref FROM subscription_bindings WHERE source_id=$1",
-        )
-        .bind(source)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let baseline = sqlx::query_as::<_, (String, String)>(
-            "SELECT source_id,binding FROM subscription_trust_drafts WHERE lineage=$1",
-        )
-        .bind(first)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some((owner, binding)) = baseline else {
-            return Err(DbError::InvalidConfig("remoteExpired".into()));
-        };
-        if (!owner.is_empty() && owner != source)
-            || current.as_deref().unwrap_or_default() != binding
-        {
-            return Err(DbError::InvalidConfig("remoteExpired".into()));
-        }
-        let committed=sqlx::query("UPDATE subscription_trust_drafts SET committed=$1 WHERE lineage=$2 AND committed='' AND expires>=$3").bind(id).bind(first).bind(super::super::now()).execute(&mut **tx).await?;
-        if committed.rows_affected() != 1 {
-            return Err(DbError::InvalidConfig("remoteExpired".into()));
-        }
-        sqlx::query("UPDATE subscription_host_keys SET expected='' WHERE credential_ref=$1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-        return Ok(());
-    }
-    let current=sqlx::query_scalar::<_,String>("SELECT k.generation FROM subscription_bindings b JOIN subscription_host_keys k ON b.credential_ref=k.credential_ref WHERE b.source_id=$1").bind(source).fetch_optional(&mut **tx).await?;
-    if current.as_deref() != Some(expected.as_str()) {
-        return Err(DbError::InvalidConfig("remoteExpired".into()));
-    }
-    // Move every committed alias in the same credential lineage (including outstanding tasks).
-    let changed=sqlx::query("UPDATE subscription_host_keys SET generation=$1,fingerprint=$2 WHERE generation=$3 AND expected='' AND EXISTS(SELECT 1 FROM subscription_logins WHERE id=credential_ref AND expires=0)").bind(id).bind(&pin).bind(&expected).execute(&mut **tx).await?;
-    if changed.rows_affected() == 0 {
-        return Err(DbError::InvalidConfig("remoteExpired".into()));
-    }
-    sqlx::query("UPDATE subscription_host_keys SET expected='' WHERE credential_ref=$1")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }
 
 impl Db {
@@ -150,7 +76,7 @@ impl Db {
             sqlx::query_scalar::<_,String>("SELECT COALESCE((SELECT credential_ref FROM subscription_bindings WHERE source_id=$1),'') FROM rss_sources WHERE id=$1").bind(source).fetch_optional(self.pool()).await.map_err(|_|STORAGE)?.ok_or("remoteExpired")?
         };
         let id = self.store_subscription_login(url, user, password).await?;
-        sqlx::query("INSERT INTO subscription_trust_drafts(lineage,committed,expires,source_id,binding) VALUES($1,'',$2,$3,$4)").bind(&id).bind(super::super::now()+1800).bind(source).bind(binding).execute(self.pool()).await.map_err(|_|STORAGE)?;
+        sqlx::query("INSERT INTO subscription_trust_drafts(lineage,committed,expires,source_id,binding) VALUES($1,'',$2,$3,$4)").bind(&id).bind(now()+1800).bind(source).bind(binding).execute(self.pool()).await.map_err(|_|STORAGE)?;
         Ok(id)
     }
 
@@ -175,10 +101,7 @@ impl Db {
             return Ok(json!({"credentialRef":id}));
         }
         let rev = field("revision");
-        if rev.is_empty()
-            || rev.len() > 128
-            || super::provider(field("url")) != Some(super::super::SFTP)
-        {
+        if rev.is_empty() || rev.len() > 128 || super::provider(field("url")) != Some(SFTP) {
             return Err(DENIED.into());
         }
         let req = self.remote_request(field("url"), id).await?;
@@ -254,8 +177,8 @@ impl Db {
             .store_subscription_login(&req.root, user, password)
             .await?;
         // Carry an independent first-use CAS lineage even if the original draft is discarded.
-        sqlx::query("INSERT INTO subscription_trust_drafts(lineage,committed,expires,source_id,binding) VALUES($1,'',$2,'','') ON CONFLICT(lineage) DO NOTHING").bind(id).bind(super::super::now()+1800).execute(self.pool()).await.map_err(|_|STORAGE)?;
-        let changed=sqlx::query("INSERT INTO subscription_host_keys(credential_ref,generation,expected,fingerprint) SELECT $1,$1,CASE WHEN l.expires=0 THEN $2 ELSE COALESCE(NULLIF(k.expected,''),$6) END,$3 FROM subscription_logins l LEFT JOIN subscription_host_keys k ON k.credential_ref=l.id WHERE l.id=$4 AND (l.expires=0 OR l.expires>=$5) AND COALESCE(k.generation,l.id)=$2").bind(&next).bind(generation).bind(pin).bind(id).bind(super::super::now()).bind(format!("first:{id}")).execute(self.pool()).await.map_err(|_|STORAGE)?;
+        sqlx::query("INSERT INTO subscription_trust_drafts(lineage,committed,expires,source_id,binding) VALUES($1,'',$2,'','') ON CONFLICT(lineage) DO NOTHING").bind(id).bind(now()+1800).execute(self.pool()).await.map_err(|_|STORAGE)?;
+        let changed=sqlx::query("INSERT INTO subscription_host_keys(credential_ref,generation,expected,fingerprint) SELECT $1,$1,CASE WHEN l.expires=0 THEN $2 ELSE COALESCE(NULLIF(k.expected,''),$6) END,$3 FROM subscription_logins l LEFT JOIN subscription_host_keys k ON k.credential_ref=l.id WHERE l.id=$4 AND (l.expires=0 OR l.expires>=$5) AND COALESCE(k.generation,l.id)=$2").bind(&next).bind(generation).bind(pin).bind(id).bind(now()).bind(format!("first:{id}")).execute(self.pool()).await.map_err(|_|STORAGE)?;
         if changed.rows_affected() != 1 {
             return Err(EXPIRED.into());
         }
@@ -278,7 +201,7 @@ mod tests {
                 .await?;
             let mut source = RssSourceInfo {
                 source_id: source_id.clone(),
-                provider_id: super::super::super::SFTP.into(),
+                provider_id: super::SFTP.into(),
                 url: root.into(),
                 provider_config: json!({"credentialRef":original}).to_string(),
                 ..Default::default()

@@ -7,7 +7,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use fluxdown_engine::drop_input::{DropLine, digest, parse};
+use fluxdown_engine::drop_input::{DropLine, parse};
+use fluxdown_engine::file_hash::sha256_hex;
 use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, open, openat, statat};
 use rustix::io::Errno;
 
@@ -108,14 +109,14 @@ impl Paths {
             AtFlags::EACCESS,
         )
         .map_err(|_| "permission")?;
-        let identity = digest(
+        let identity = sha256_hex(
             format!(
                 "{:?}:{:?}:{:?}:{:?}",
                 self.input, input.id, self.output, output.id
             )
             .as_bytes(),
         );
-        let target = digest(
+        let target = sha256_hex(
             self.output
                 .canonicalize()
                 .map_err(|_| "identity")?
@@ -222,7 +223,7 @@ impl Grant {
             }
             let mut marker = name.clone();
             marker.push(".ready");
-            let label = digest(bytes).chars().take(12).collect();
+            let label = sha256_hex(bytes).chars().take(12).collect();
             let stamps = if names.contains(&marker) {
                 pairs += 1;
                 if pairs > 128 {
@@ -272,7 +273,7 @@ impl Grant {
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
             .unwrap_or(text);
-        if !digest(&bytes).eq_ignore_ascii_case(text) {
+        if !sha256_hex(&bytes).eq_ignore_ascii_case(text) {
             return Err("incomplete");
         }
         let ((_, after), (_, published)) = self.pair(&entry.name, entry.torrent)?;
