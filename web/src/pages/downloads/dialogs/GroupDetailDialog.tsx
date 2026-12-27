@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 // 任务组详情：概览 + 成员表（暂停 / 继续 / 重试失败 / 删除）。对应 GPUI `pages/group_detail.rs`。
 
 import { Copy, Download, MoreHorizontal, Pause, Play, RotateCw, Trash2 } from 'lucide-react'

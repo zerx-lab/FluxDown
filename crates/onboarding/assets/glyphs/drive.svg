@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="220" viewBox="0 0 220 220">
+  <mask id="cut">
+    <rect width="220" height="220" fill="#fff"/>
+    <g fill="#000">
+      <rect x="40" y="63" width="78" height="12" rx="6"/>
+      <circle cx="173" cy="69" r="9"/>
+      <rect x="40" y="145" width="78" height="12" rx="6"/>
+      <circle cx="173" cy="151" r="9"/>
+    </g>
+  </mask>
+  <g mask="url(#cut)">
+    <rect x="18" y="36" width="184" height="66" rx="16"/>
+    <rect x="18" y="118" width="184" height="66" rx="16"/>
+  </g>
+</svg>

@@ -1,6 +1,6 @@
 # FluxDown — AI 工作契约（核心）
 
-多协议下载管理器（IDM 的免费替代），官网 <https://fluxdown.com>（旧域名 `fluxdown.zerx.dev` 长期保留）。**一套 Rust 引擎 `fluxdown_engine` + 多宿主 + 多客户端**：PC = GPUI（`fluxdown-desktop → fluxdown-agent → fluxdownd → fluxdown_engine`）；移动端 = `mobile/Android`（Compose + Flux Lumen，零 Material）与 `mobile/FluxDown`（SwiftUI + Liquid Glass），经 UniFFI（`native/mobile`）共享核心；NAS / 服务器 = `fluxdown-agent --server` + `fluxdownd`（React Web SPA 经 agent `/rpc`）。另有 CLI、WXT 浏览器扩展、Tampermonkey 用户脚本、JS 插件系统与 MCP / REST / aria2 API。旧 Flutter 工程、hub 与 `native/server` 已移除（维护边界见 `.omp/RULES.md`）。
+多协议下载管理器（IDM 的免费替代），官网 <https://fluxdown.com>（旧域名 `fluxdown.zerx.dev` 长期保留）。**一套 Rust 引擎 `fluxdown_engine` + 多宿主 + 多客户端**：PC = GPUI（`fluxdown-desktop → fluxdown-agent → fluxdownd → fluxdown_engine`）；移动端 = `mobile/Android`（Compose + Flux Lumen，零 Material）与 `mobile/FluxDown`（SwiftUI + Liquid Glass），经 UniFFI（`native/mobile`）共享核心，正以 NSH（TSX 界面 + Kotlin / Swift 外壳）重写于 `app/`，切换发布前旧工程仍是现役；NAS / 服务器 = `fluxdown-agent --server` + `fluxdownd`（React Web SPA 经 agent `/rpc`）。另有 CLI、WXT 浏览器扩展、Tampermonkey 用户脚本、JS 插件系统与 MCP / REST / aria2 API。旧 Flutter 工程、hub 与 `native/server` 已移除（维护边界见 `.omp/RULES.md`）。
 
 ---
 
@@ -36,7 +36,7 @@
 |契约|位置|
 |---|---|
 |设置键|`native/protocol/src/{daemon_config,settings}.rs` 的规范目录；下载设置存引擎 `db.rs` 的 `config` 表，客户端偏好由 agent 管理|
-|DB schema|`native/engine/src/db.rs`：`SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + `add_column_if_missing`|
+|DB schema|`native/engine/src/db/schema.rs`：`SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + `add_column_if_missing`|
 |HTTP 契约|`native/protocol/src/`（wire，camelCase）+ `native/api/src/routes.rs`；规范文件 `website-v2/public/openapi.json`|
 |本机服务协议 / daemon 双向鉴权|`native/protocol/src/{rpc,handshake}.rs`：角色、版本、挑战应答与会话 HTTP 凭据；daemon 保留旧 agent 静态 Bearer 兼容，新 agent 不发送长期密钥|
 |本机端点 / 启动失败记录|`native/protocol/src/local_service.rs`：`gateway-endpoint.json`、`daemon-endpoint.json`（各与对应 token 同目录）、`agent-startup-failure.json`|
@@ -81,7 +81,13 @@ cd web && bun run dev                 # Web SPA :5173（代理到 :17800 的 age
 cd website-v2 && bun run dev          # 官网 :4321
 cd fluxDown && npm run dev            # 扩展（Chrome）；dev:firefox / build / zip
 
-# ── 原生移动端 ──
+# ── NSH 移动端（app/；设计 app/DESIGN.md，桥接契约 app/CONTRACT.md）──
+task app:ios | app:ios:ui | app:android   # 装到模拟器并打开，真实核心与外壳；:ui 只换界面，几秒完成。直接 `nsh run` 没有外壳，显示的是演示数据
+bun app/scripts/sync-i18n.ts && cd app && nsh check && nsh test src/<目录>/__tests__/<名>.test.ts   # nsh 版本须与 app/scripts/fetch-sdk.ts 相同
+app/ios/scripts/build-core.sh [--flavor store|full] && app/ios/scripts/typecheck.sh && swift test --package-path app/ios/ShellKit
+cd app/android && ./gradlew :core:testDebugUnitTest :app:assembleDebug
+
+# ── 原生移动端（旧工程）──
 cd mobile/Android && ./gradlew :core:testDebugUnitTest :bridge:testDebugUnitTest :app:assembleDebug   # JAVA_HOME = Android Studio 自带 JBR
 mobile/FluxDown/scripts/build-core.sh [--release] [--flavor store|full]   # 改 Rust 后必须重跑；store = --no-default-features 剔除 BT/eD2K
 cd mobile/FluxDown/FluxKit && xcodebuild test -scheme FluxKit-Package -destination 'platform=iOS Simulator,name=iPhone 18 Pro'
@@ -124,7 +130,9 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 - **headless Web UI 编译期内嵌**（`web-ui` feature，`FLUXDOWN_EMBED_WEBROOT` 缺省 `web/dist`）：改前端必须先 `cd web && bun run build` 再重编 agent；Vite 别名引用 `assets/i18n` 与 `website-v2/src/lib/gpui-theme`，打包上下文须包含两处。
 
 **运行期不变式**
-- 持有引擎的宿主 actor **必须** drain `resolve_rx` 与 `plugin_retry_rx`，否则命中 resolver 的下载永久挂起。
+- 宿主只驱动一个循环：`Engine::start` → `next` / `handle` → `stop`（`engine/src/event_loop.rs`）。`next` 可取消，放进宿主 `select!`；`handle` 写库，**不得**放进会被取消的分支。引擎不再向外交出内部通道，新增通道只改 `event_loop.rs`。
+- 下载终态（状态 3 / 4）只由 actor 经 `download_manager/settle.rs` 提交；worker 只返回 `WorkerOutcome`。同一任务最多一个 writer，由 `run_registry.rs` 保证。
+- 引擎顶层模块按层依赖，`task check:engine-layers`（接入 CI）拒绝向上依赖与同层环；新增顶层模块在 `scripts/check-engine-layers.ts` 登记层级。
 - pg 字节列必须 `BIGINT`（`INTEGER` >2GB 静默截断）；新表同时进 `SQLITE_SCHEMA` + `POSTGRES_SCHEMA` + 迁移。
 - 每个 console 子进程 spawn 都包 `proc::no_console_window`（Windows 闪黑窗）。
 - **anyhow 错误一律 `{e:#}`**：`{e}` 吞掉根因（BT `dht.json` 撞 Windows 端口排除区间致全部 BT 任务失败就是这么被吞的）。
@@ -150,7 +158,8 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 |规则|覆盖|
 |---|---|
 |`rule://mirror-wire-protocol`|帧判定 `judge_frame` / 合帧、队列增量、任务表分页载入、protocol DTO / 方法 / 事件 ↔ agent、GPUI、移动端、`web/src/lib/rpc`|
-|`rule://mirror-mobile-bridge`|UniFFI DTO / 通用分区 / 方法名 / 设置目录、reducer、内置分类基线 ↔ Android / iOS|
+|`rule://mirror-mobile-bridge`|UniFFI DTO / 通用分区 / 方法名 / 设置目录、reducer、内置分类基线 ↔ Android / iOS（旧工程）|
+|`rule://mirror-app`|NSH 移动端：外壳调用与事件契约、事件流 `WireItem`、两端外壳各自实现的规则、与 GPUI 一致的设置分类与文案、`app/src/shared` 直接引用的 `web/src` 纯模块|
 |`rule://mirror-downloads`|下载页纯模型（新建解析 / aria2c / 菜单事实 / 远程命令 / 做种 / 排序 / 任务组 / 剧集名称 / 来源构成 / 设备 / 重扫节流 / 历史与限速记忆 / 任务信息导出）↔ Web / 移动端；扩展 → Android App 外部唤起载荷（Intent extra / 协议参数）|
 |`rule://mirror-category-route`|分类目录路由、新建下载分类选择器、一键分类目录名推导（四端）|
 |`rule://mirror-engine-logic`|RSS 过滤、Content-Disposition / 字符集、Webhook 事件与端点、线程数风险档、代理直连名单归一化（engine ↔ agent）、站点代理规则与路由标签、站点 User-Agent 规则（engine ↔ 四端）、防吸血名字规则宽松解析（engine ↔ GPUI / Web / FluxCloud）|
@@ -189,5 +198,5 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 - 复用已有 trait / error 类型；单文件 >600 行考虑拆分，单函数 >80 行需说明。
 - **一个 crate 只有一个集成测试二进制**：`tests/<名>/main.rs` + 按领域分模块，不新建 `tests/*.rs`；feature 门控模块文件头写 `#![cfg(feature = "…")]`。
 - **并行子代理**：子代理只跑自己改动 crate 的精准命令（`cargo check|clippy|nextest run -p <crate>`）；全量 clippy、无 `-p` 的构建 / 测试、gradlew / xcodebuild / `build-core.sh` 由主会话或 `build-verifier` 串行跑一次（`guard.ts` 强制），子代理在报告里写明需要跑的命令。
-- **高风险路径（主会话实现，不派 `task` 任务）**：`native/engine/src/{download_manager,bt_downloader,downloader,db}.rs`、`native/{protocol,daemon}/**`、`native/agent/src/{server_mode,egress}.rs` 与鉴权 / 凭据代码、`installer/**`。
+- **高风险路径（主会话实现，不派 `task` 任务）**：`native/engine/src/{download_manager,bt_downloader,downloader,db}{.rs,/**}`、`native/engine/src/event_loop.rs`、`native/{protocol,daemon}/**`、`native/agent/src/{server_mode,egress}.rs` 与鉴权 / 凭据代码、`installer/**`。
 - 查文档：`cargo path <crate>` 本地源码 > docs.rs > web 搜索。新增 / 改 public API、trait、error 类型、unsafe / FFI / 性能关键路径、新增 crate、写 doc comment 前先读 `rust-router` skill；本机未安装时按本节、§4、`rule://dependency-policy` 和 `rule://no-unsafe-in-rust` 核对。

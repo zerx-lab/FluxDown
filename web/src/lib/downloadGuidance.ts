@@ -1,4 +1,4 @@
-import type { DownloadDiagnosticFinding as Finding } from './rpc'
+import type { DownloadDiagnosticFinding as Finding } from './rpc/protocol'
 
 // Match the agent's facts, not translated text or arbitrary action hints from a host.
 const schemas = new Map<string, { layer: Finding['layer']; level: Finding['level']; metric: boolean }>()
@@ -101,31 +101,6 @@ export function previewGuidance(item?: Finding): PreviewGuidance {
 
 export function sampleDelay(received: number, now: number) {
   return now < received ? 0 : Math.max(0, received + 30_000 - now)
-}
-
-/** Timers can be suspended while the tab or device sleeps. Re-read wall time on return. */
-export function watchSampleExpiry(received: number, expire: () => void, page: EventTarget = document, viewport: EventTarget = window) {
-  let timer: ReturnType<typeof setTimeout>
-  const stop = () => {
-    clearTimeout(timer)
-    page.removeEventListener('visibilitychange', check)
-    viewport.removeEventListener('pageshow', check)
-    viewport.removeEventListener('focus', check)
-  }
-  const check = () => {
-    clearTimeout(timer)
-    const delay = sampleDelay(received, Date.now())
-    if (delay) timer = setTimeout(check, delay)
-    else {
-      stop()
-      expire()
-    }
-  }
-  page.addEventListener('visibilitychange', check)
-  viewport.addEventListener('pageshow', check)
-  viewport.addEventListener('focus', check)
-  check()
-  return stop
 }
 
 export function limitRate(item: Finding) {

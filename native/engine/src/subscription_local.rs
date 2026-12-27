@@ -650,7 +650,7 @@ fn now() -> i64 {
 }
 pub(crate) async fn collect_logins(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-) -> Result<(), crate::db::DbError> {
+) -> Result<(), crate::error::DbError> {
     sqlx::query("DELETE FROM subscription_logins WHERE expires<$1 AND NOT EXISTS(SELECT 1 FROM subscription_bindings WHERE credential_ref=subscription_logins.id) AND NOT EXISTS(SELECT 1 FROM subscription_tasks WHERE credential_ref=subscription_logins.id)").bind(now()).execute(&mut **tx).await?;
     sqlx::query("DELETE FROM subscription_trust_drafts WHERE expires<$1")
         .bind(now())
@@ -660,14 +660,14 @@ pub(crate) async fn collect_logins(
 }
 pub(crate) async fn activate(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-    source: &crate::rss::model::RssSourceInfo,
-) -> Result<(), crate::db::DbError> {
+    source: &crate::model::RssSourceInfo,
+) -> Result<(), crate::error::DbError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if source.provider_id == SFTP {
         let id = Config::parse(&source.provider_config)
-            .map_err(crate::db::DbError::InvalidConfig)?
+            .map_err(crate::error::DbError::InvalidConfig)?
             .credential_ref
-            .ok_or_else(|| crate::db::DbError::InvalidConfig(DENIED.into()))?;
+            .ok_or_else(|| crate::error::DbError::InvalidConfig(DENIED.into()))?;
         remote::activate(tx, &id, &source.source_id).await?;
     }
     let released = sqlx::query("DELETE FROM subscription_bindings WHERE source_id=$1")
@@ -677,7 +677,7 @@ pub(crate) async fn activate(
     if is_local(&source.provider_id)
         && source.provider_id != FOLDER
         && let Some(id) = Config::parse(&source.provider_config)
-            .map_err(crate::db::DbError::InvalidConfig)?
+            .map_err(crate::error::DbError::InvalidConfig)?
             .credential_ref
     {
         let claimed = sqlx::query(
@@ -688,7 +688,7 @@ pub(crate) async fn activate(
         .execute(&mut **tx)
         .await?;
         if claimed.rows_affected() != 1 {
-            return Err(crate::db::DbError::InvalidConfig(DENIED.into()));
+            return Err(crate::error::DbError::InvalidConfig(DENIED.into()));
         }
         sqlx::query("INSERT INTO subscription_bindings(source_id,credential_ref) VALUES($1,$2)")
             .bind(&source.source_id)
@@ -700,17 +700,17 @@ pub(crate) async fn activate(
         collect_logins(tx).await?;
     }
     if source.provider_id == FOLDER {
-        let id = folder_id(&source.url).map_err(crate::db::DbError::InvalidConfig)?;
+        let id = folder_id(&source.url).map_err(crate::error::DbError::InvalidConfig)?;
         let rows=sqlx::query("UPDATE subscription_folders SET owner='', expires=0 WHERE id=$1 AND save_dir=$2 AND (owner='' OR expires>=$3)").bind(id).bind(&source.save_dir).bind(now()).execute(&mut **tx).await?;
         if rows.rows_affected() != 1 {
-            return Err(crate::db::DbError::InvalidConfig(DENIED.into()));
+            return Err(crate::error::DbError::InvalidConfig(DENIED.into()));
         }
     }
     Ok(())
 }
 pub struct FolderBatch {
     pub(crate) manual: bool,
-    pub(crate) source: crate::rss::model::RssSourceInfo,
+    pub(crate) source: crate::model::RssSourceInfo,
     pub(crate) plans: Vec<crate::rss::RssDownloadPlan>,
     pub(crate) items:
         Result<std::collections::HashMap<String, crate::drop_input::DropItem>, String>,

@@ -1,9 +1,10 @@
 //! BEP 9 快照可用于分享磁力，但缺少 BEP 52 分片层时不能作为种子导出。
 
-use super::{Db, SharedBtSession, TorrentSource, is_magnet};
-use crate::bt_downloader::{self, BtHandle};
+use super::{Db, SharedBtSession, is_magnet};
+use crate::bt_downloader::{self, TorrentSource};
 use crate::bt_local_seed::{LocalSeedError, TorrentShare, torrent_share};
 use crate::bt_rule_metadata::restore_magnet;
+use crate::bt_types::BtHandle;
 use crate::bt_verify::matching_layer_update;
 use crate::logger::log_info;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ pub(super) async fn prepare(
     session: Option<Arc<SharedBtSession>>,
     data_dir: String,
 ) -> Result<(TorrentShare, Option<Vec<u8>>), LocalSeedError> {
-    let db_error = |error: crate::db::DbError| LocalSeedError::Operation(format!("{error:#}"));
+    let db_error = |error: crate::error::DbError| LocalSeedError::Operation(format!("{error:#}"));
     let task = db
         .load_task_by_id(&task_id)
         .await

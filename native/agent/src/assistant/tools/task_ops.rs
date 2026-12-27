@@ -2,8 +2,8 @@
 //!
 //! 参数校验与逐任务执行都在这里,`tasks.rs` 的 `manage_tasks` 只负责解析任务、分发与汇总。
 //! RPC 对应:
-//! - `restart`:`daemon.task.restartFile`(`recreateIfPresent`)+ 必要时 `daemon.task.create`(与界面
-//!   「重新下载」同一条路径:有产物则连文件一起删掉,再按原请求重建);
+//! - `restart`:`daemon.task.restartFile`(与界面「重新下载」同一条路径:有产物则由守护进程一次完成
+//!   删旧和按原请求重建;旧守护进程只删旧,再补一次 `daemon.task.create`);
 //! - `changeUrl`:`daemon.task.changeUrl`;
 //! - `recheck` / `reannounce`:`daemon.task.recheck` / `daemon.task.reannounce`;
 //! - `setSeedLimits`:`daemon.task.setSeedLimits`;
@@ -348,10 +348,14 @@ pub(super) async fn restart(rpc: &impl ToolRpc, tasks: &[TaskView]) -> Result<Ou
             ));
             continue;
         }
+        let create = json!({
+            "request": encode(method::DAEMON_TASK_CREATE, &recreate_request(task))?,
+            "freshDownload": true,
+        });
         let outcome: TaskRestartFileOutcome = match rpc_json(
             rpc,
             method::DAEMON_TASK_RESTART_FILE,
-            json!({ "taskId": task.task_id, "recreateIfPresent": true }),
+            json!({ "taskId": task.task_id, "recreateIfPresent": true, "recreate": &create }),
         )
         .await
         {
@@ -361,25 +365,32 @@ pub(super) async fn restart(rpc: &impl ToolRpc, tasks: &[TaskView]) -> Result<Ou
                 continue;
             }
         };
-        if outcome == TaskRestartFileOutcome::RestartedInPlace {
-            out.applied.push(json!({
-                "taskId": task.task_id, "name": task.file_name, "mode": "restarted",
-            }));
-            continue;
-        }
-        // 守护进程已删除任务及其文件:按原请求重建。
-        let request = recreate_request(task);
-        let params = json!({
-            "request": encode(method::DAEMON_TASK_CREATE, &request)?,
-            "freshDownload": true,
-        });
-        match rpc.call(method::DAEMON_TASK_CREATE, params).await {
-            Ok(created) => out.applied.push(json!({
+        let recreated = |new_task_id: Value| {
+            json!({
                 "taskId": task.task_id,
                 "name": task.file_name,
                 "mode": "recreated",
-                "newTaskId": created.get("taskId").cloned().unwrap_or(Value::Null),
-            })),
+                "newTaskId": new_task_id,
+            })
+        };
+        match outcome {
+            TaskRestartFileOutcome::RestartedInPlace => {
+                out.applied.push(json!({
+                    "taskId": task.task_id, "name": task.file_name, "mode": "restarted",
+                }));
+                continue;
+            }
+            TaskRestartFileOutcome::Recreated(new_task_id) => {
+                out.applied.push(recreated(json!(new_task_id)));
+                continue;
+            }
+            TaskRestartFileOutcome::Recreate => {}
+        }
+        // 旧守护进程只删除了任务及其文件:按原请求重建。
+        match rpc.call(method::DAEMON_TASK_CREATE, create).await {
+            Ok(created) => out.applied.push(recreated(
+                created.get("taskId").cloned().unwrap_or(Value::Null),
+            )),
             Err(error) => out.failed.push(task.describe_with(&format!(
                 "the task and its files were removed but it could not be recreated: {}",
                 soft(error)?
@@ -735,6 +746,26 @@ mod tests {
         assert_eq!(create[0]["request"]["url"], "https://origin.example/f");
         assert_eq!(create[0]["request"]["checksum"], "sha256=ab");
         assert_eq!(create[0]["request"]["saveDir"], "/dl");
+        assert_eq!(restart[0]["recreate"], create[0]);
+    }
+
+    #[tokio::test]
+    async fn restart_reports_the_replacement_the_host_created() {
+        let mock = MockRpc::new(|name, _| match name {
+            method::DAEMON_TASK_GET => Ok(task("t1", "https://origin.example/f", 3)),
+            method::DAEMON_TASK_RESTART_FILE => Ok(json!({ "taskId": "new-1" })),
+            _ => unreachable!(),
+        });
+        let result = manage_tasks_versioned(
+            &mock,
+            json!({ "taskIds": ["t1"], "action": "restart" }),
+            true,
+        )
+        .await
+        .expect("replaced by the host");
+        assert_eq!(result["applied"][0]["mode"], "recreated");
+        assert_eq!(result["applied"][0]["newTaskId"], "new-1");
+        assert!(mock.calls_of(method::DAEMON_TASK_CREATE).is_empty());
     }
 
     #[tokio::test]

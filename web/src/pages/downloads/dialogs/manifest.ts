@@ -12,7 +12,7 @@
 // 不做大小写折叠，非 locale-aware collation。
 
 import { compareNatural } from '../model/viewPrefs'
-import type { GroupItemRequest, PreviewItemDto } from '../../../lib/rpc'
+import type { GroupItemRequest, PreviewItemDto } from '../../../lib/rpc/protocol'
 
 // =============================================================================
 // 1. 可见性（扩展名筛选 ∧ 搜索词匹配）

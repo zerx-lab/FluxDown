@@ -25,11 +25,13 @@ pub(crate) fn group_heading(title: SharedString, desc: Option<SharedString>, cx:
         .flex()
         .flex_col()
         .gap(tokens.spacing.xxs)
+        // 标题与卡片内的行文字共用一条左边线。
+        .pl(tokens.spacing.md)
         .child(
             div()
                 .text_size(typography.sm.size)
                 .line_height(typography.sm.line_height)
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tokens.colors.foreground)
                 .child(title),
         )

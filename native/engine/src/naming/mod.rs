@@ -33,7 +33,7 @@ pub(crate) use sanitize::{MAX_FILENAME_BYTES, sanitize_directory_name};
 pub use sanitize::{is_dot_directory_component, is_safe_filename_component, sanitize_filename};
 pub use sniff::sniff_extension;
 
-use charset::percent_decode_bytes;
+pub(crate) use charset::percent_decode_bytes;
 use file_name::{append_type_extension, is_dotfile, reference_extension};
 
 /// 解码所需的上下文先验。

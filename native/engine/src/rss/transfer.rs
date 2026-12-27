@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::model::{MAX_PER_FETCH_RANGE, MIN_INTERVAL_MINUTES, RSS_PROVIDER_ID, RssSourceInfo};
 use super::{RssManager, merge_runtime_from_memory, unix_now};
-use crate::db::DbError;
+use crate::error::DbError;
+use crate::model::{MAX_PER_FETCH_RANGE, MIN_INTERVAL_MINUTES, RSS_PROVIDER_ID, RssSourceInfo};
 
 const MAX_ROWS: usize = 500;
 const MAX_BYTES: usize = 1024 * 1024;
@@ -357,9 +357,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{MAX_BYTES, MAX_ROWS, RssManager, RssSourceInfo, export};
-    use crate::db::{Db, DbError};
     use crate::events::{EngineEvent, EventSink};
     use crate::rss::{due_sources, unix_now};
+    use crate::{db::Db, error::DbError};
 
     #[derive(Default)]
     struct Snapshots(Mutex<Vec<Vec<RssSourceInfo>>>);

@@ -25,7 +25,7 @@ import type {
   RemoteTaskDto,
   TaskRuntimeDto,
 } from '../../lib/rpc'
-import { CategoryIndex, categoriesFromPreference } from './model/categories'
+import { CategoryIndex, categoriesFromPreference, categoryLabel } from './model/categories'
 import { RescanThrottle } from '../../lib/rescanThrottle'
 import { currentDeviceId, visibleRemoteTasks } from './model/devices'
 import { SELECTION_ALL } from './model/filters'
@@ -44,6 +44,7 @@ import type { DownloadTaskView, RowKey } from './model/task'
 import { useRowEngine } from './model/useRowEngine'
 import { queueLabelById } from './dialogs/utils'
 import { useDaemonReady } from './statusbar/widget'
+import { stateLabel } from './table/text'
 import { compareViews, dateBucketOf, DATE_BUCKET_ORDER, parseViewPrefs, VIEW_PREFS_KEY } from './model/viewPrefs'
 import type { ViewPrefs } from './model/viewPrefs'
 
@@ -928,8 +929,6 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
 
 // ── 分组标签辅助（i18n 键与 GPUI strings.rs 一致） ──
 
-type Translate = (key: string, params?: Record<string, string | number>) => string
-
 const DATE_LABEL_KEY = {
   today: 'today',
   yesterday: 'yesterday',
@@ -937,30 +936,3 @@ const DATE_LABEL_KEY = {
   this_month: 'thisMonth',
   older: 'older',
 } as const
-
-const STATE_LABEL_KEY = {
-  pending: 'statusPending',
-  downloading: 'statusDownloading',
-  paused: 'statusPaused',
-  completed: 'statusCompleted',
-  failed: 'statusError',
-} as const
-
-export const stateLabel = (t: Translate, state: keyof typeof STATE_LABEL_KEY): string => t(STATE_LABEL_KEY[state])
-
-const BUILTIN_LABEL_KEY: Record<string, string> = {
-  all: 'tabAll',
-  video: 'categoryVideo',
-  audio: 'categoryAudio',
-  document: 'categoryDocument',
-  image: 'categoryImage',
-  program: 'categoryProgram',
-  archive: 'categoryArchive',
-  other: 'categoryOther',
-}
-
-/** 分类显示名：内置项走 i18n（categoryVideo…），自定义项用 name。 */
-export function categoryLabel(t: Translate, dto: { builtinType: string | null; name: string }): string {
-  const key = dto.builtinType ? BUILTIN_LABEL_KEY[dto.builtinType] : undefined
-  return key ? t(key) : dto.name
-}

@@ -106,17 +106,7 @@ async fn private_magnet_resumes_selected_files_without_announcing_to_extra_track
         .expect("store private metadata");
     let mut leech = leech.restart(&extra).await;
     leech.engine.manager.resume_task(&id).await;
-    let decision = tokio::time::timeout(std::time::Duration::from_secs(30), leech.done_rx.recv())
-        .await
-        .expect("metadata deadline")
-        .expect("metadata decision");
-    assert_eq!(decision.task_id, id);
-    assert!(matches!(
-        decision.phase,
-        fluxdown_engine::download_manager::TaskDonePhase::BtRuleDecision(_)
-    ));
-    leech.engine.manager.on_task_done(&decision).await;
-    leech.wait_for_status(&id, 1).await;
+    leech.drive_until_status(&id, 1).await;
     leech
         .wait_for_files(&id, "first selected piece", |files| {
             files

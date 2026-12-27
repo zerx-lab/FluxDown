@@ -1,7 +1,7 @@
 // 套餐购买 / 推介的纯逻辑（镜像 GPUI `crates/account/src/billing.rs`，两端用同一组用例）。
 // 金额一律为「分」整数；格式化不经浮点。
 
-import type { CloudPlan, CloudSubscription } from '../../../../lib/rpc'
+import type { CloudPlan, CloudSubscription } from '../../../../lib/rpc/protocol'
 
 /** 每人最多推荐码个数。 */
 export const MAX_REFERRAL_CODES = 10

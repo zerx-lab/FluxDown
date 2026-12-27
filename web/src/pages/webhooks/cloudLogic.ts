@@ -9,7 +9,7 @@ import type {
   CloudNotifyOverviewDto,
   CloudNotifyUsageDto,
   ErrorReason,
-} from '../../lib/rpc'
+} from '../../lib/rpc/protocol'
 
 export type PushTab = 'cloud' | 'selfHosted'
 

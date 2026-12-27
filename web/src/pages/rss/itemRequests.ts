@@ -1,4 +1,4 @@
-import type { OkResult, RssDownloadResult, RssItemActionParams, RssItemDto } from '../../lib/rpc'
+import type { OkResult, RssDownloadResult, RssItemActionParams, RssItemDto } from '../../lib/rpc/protocol'
 
 const PAGE_SIZE = 500
 const DOWNLOAD_BATCH_SIZE = 500

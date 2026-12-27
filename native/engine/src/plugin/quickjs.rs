@@ -302,8 +302,15 @@ impl QuickJsScriptRuntime {
                 Err(PluginError::Timeout)
             }
             Some(r) => {
-                // 尽力回收 job 队列（不阻塞主流程）。
-                rt.idle().await;
+                // 脚本没等的宿主调用（漏写 `await`、`Promise.race` 的落选方）最多等到本次
+                // 执行的截止时间，到点随运行时一起丢弃。
+                let deadline = started + budget.timeout + wall_pause.total();
+                if tokio::time::timeout_at(deadline.into(), rt.idle())
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!(entry, "plugin left host calls running past its timeout");
+                }
                 r.map_err(reclassify_oom)
             }
             None => Err(PluginError::Timeout),
@@ -821,7 +828,7 @@ pub(super) fn inject_bridge(
     retry_task_id: Option<String>,
     artifact_task_id: Option<String>,
     ffmpeg_permitted: bool,
-    ffmpeg_root: Option<crate::intercept::FileScope>,
+    ffmpeg_root: Option<crate::intercept_port::FileScope>,
     ytdlp_permitted: bool,
     auth_permitted: bool,
     private_network_allowed: bool,
@@ -906,7 +913,7 @@ pub(super) fn inject_bridge(
                 let pid = pid.clone();
                 async move {
                     let payload =
-                        match serde_json::from_str::<crate::auth::AuthProfile>(&profile_json) {
+                        match serde_json::from_str::<crate::model::AuthProfile>(&profile_json) {
                             Ok(profile) => match b.auth_save(&pid, profile).await {
                                 Ok(auth_ref) => serde_json::json!({ "value": auth_ref }),
                                 Err(e) => serde_json::json!({ "__fluxError": e.to_string() }),
@@ -1619,6 +1626,77 @@ mod tests {
             matches!(err, PluginError::Timeout),
             "expected Timeout, got: {err:?}"
         );
+    }
+
+    /// 永不返回的网络请求。
+    struct HangingBridge;
+
+    #[async_trait::async_trait]
+    impl PluginBridge for HangingBridge {
+        async fn http_request(
+            &self,
+            _plugin_id: &str,
+            _req: BridgeHttpRequest,
+        ) -> Result<BridgeHttpResponse, PluginError> {
+            std::future::pending().await
+        }
+        async fn storage_get(&self, _plugin_id: &str, _key: &str) -> Option<String> {
+            None
+        }
+        async fn storage_set(
+            &self,
+            _plugin_id: &str,
+            _key: &str,
+            _value: String,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn log(&self, _plugin_id: &str, _level: PluginLogLevel, _message: &str) {}
+        fn request_retry(&self, _plugin_id: &str, _task_id: &str, _delay_ms: u64) {}
+    }
+
+    /// 脚本返回后仍有没等的网络请求：结果照常交出，且不超过本次执行的时限。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_host_calls_do_not_outlive_the_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = QuickJsScriptRuntime::new(1)?;
+        let script = PluginScript {
+            identity: "test@race".to_string(),
+            source: "globalThis.resolve = async () => { \
+                     flux.fetch('http://example.com/'); return null; };"
+                .to_string(),
+            entry_fn_hint: PluginEntryKind::Resolve,
+            version: "1.0.0".to_string(),
+            app_version: "0.0.0".to_string(),
+        };
+        let req = ResolveRequest {
+            task_id: "t1".to_string(),
+            url: "http://example.com/".to_string(),
+            auth_ref: String::new(),
+            cookies: String::new(),
+            referrer: String::new(),
+            user_agent: String::new(),
+            extra_headers: Default::default(),
+            resolver_item: String::new(),
+        };
+        let budget = ExecutionBudget {
+            timeout: Duration::from_millis(500),
+            memory_limit_bytes: 16 * 1024 * 1024,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            rt.invoke_resolve(
+                &script,
+                req,
+                "{}".to_string(),
+                Arc::new(HangingBridge),
+                budget,
+                HostContext::default(),
+            ),
+        )
+        .await?;
+        assert!(result.is_ok(), "{:?}", result.err());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

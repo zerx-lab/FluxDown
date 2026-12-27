@@ -12,8 +12,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::run_control::may_auto_resume;
 use super::{DownloadManager, QueuedTask};
-use crate::db::DbError;
+use crate::error::DbError;
+use std::collections::HashSet;
+
 use crate::events::EngineEvent;
 use crate::logger::log_info;
 
@@ -49,6 +52,15 @@ impl DownloadManager {
     /// - Otherwise: auto-pause all other active/queued tasks, ensure the target
     ///   task is downloading, and broadcast the new state to the host.
     pub async fn set_priority_task(&mut self, task_id: String) -> Result<(), BoostError> {
+        // 先停下其他任务、再启动目标：中间的空档不能误报「队列完成」。
+        let held = std::mem::replace(&mut self.queue.occupancy_held, true);
+        let result = self.switch_priority_task(task_id).await;
+        self.queue.occupancy_held = held;
+        self.sync_queue_occupancy();
+        result
+    }
+
+    async fn switch_priority_task(&mut self, task_id: String) -> Result<(), BoostError> {
         if task_id.is_empty() || self.priority_task_id.as_deref() == Some(task_id.as_str()) {
             self.clear_priority().await;
             return Ok(());
@@ -74,10 +86,11 @@ impl DownloadManager {
         //      a different queued task to active, causing it to immediately get paused again.
         // By removing the target first we guarantee it won't be touched by drain_queue.
         let target_queued: Option<QueuedTask> = self
-            .pending_queue
+            .queue
+            .pending
             .iter()
             .position(|q| q.task_id == task_id)
-            .and_then(|pos| self.pending_queue.remove(pos));
+            .and_then(|pos| self.queue.pending.remove(pos));
 
         // Step 2: Auto-pause all currently active tasks (except the target itself,
         // which may already be downloading).
@@ -86,20 +99,41 @@ impl DownloadManager {
         // 重建连接 flush 窗口内的任务（`pending_resume_task_ids`）同样算活跃：不让位的话旧
         // writer 收尾后会自动恢复，与优先任务并行下载。
         let mut active_ids: Vec<String> = self
-            .active_tasks
-            .keys()
+            .runs
+            .active_ids()
             .filter(|id| id.as_str() != task_id.as_str())
             .cloned()
             .collect();
+        let mut resuming = self.pending_resume_task_ids();
+        if !resuming.is_empty() {
+            // 改属性期间请求做种的已完成任务也在其中：做种不占下载名额，让位后也不会被恢复。
+            match self.db.load_tasks_by_ids(&resuming).await {
+                Ok(tasks) => resuming.retain(|id| {
+                    !tasks
+                        .iter()
+                        .any(|task| task.task_id == *id && task.status == 3)
+                }),
+                Err(error) => {
+                    crate::logger::report_error("download-manager", "load resuming tasks", &error);
+                }
+            }
+        }
         active_ids.extend(
-            self.pending_resume_task_ids()
+            resuming
                 .into_iter()
                 .filter(|id| id.as_str() != task_id.as_str()),
         );
+        // 等待自动重试的任务到点会自行起跑，同样要让位。
+        for id in self.retry_pending_task_ids() {
+            if id != task_id && !active_ids.contains(&id) {
+                active_ids.push(id);
+            }
+        }
         // 先按恢复优先级登记暂停顺序：先前活跃的任务在前，排队任务按原 FIFO 在后。
         // （暂停活跃任务时 drain_queue 会提拔排队头部，必须在此之前固定顺序。）
         let queued_before: Vec<String> = self
-            .pending_queue
+            .queue
+            .pending
             .iter()
             .filter(|t| t.task_id != task_id.as_str())
             .map(|t| t.task_id.clone())
@@ -107,13 +141,19 @@ impl DownloadManager {
         for id in active_ids.iter().chain(queued_before.iter()) {
             self.record_auto_paused(id);
         }
+        // 先落库再逐个暂停：中途被强杀，让位任务在库里已是用户暂停的样子，只有名单能认出它们。
+        // 目标此刻也可能是暂停（原本让位，或用户暂停过），一并记下，起跑前被强杀才接得上。
+        let mut listed = self.auto_paused_ids.clone();
+        listed.push(task_id.clone());
+        self.save_boost(&task_id, listed).await;
         for id in active_ids {
             self.pause_task_silent(&id).await;
         }
 
         // Step 3: Pause all remaining tasks in the pending queue (excluding the target).
         let queued_ids: Vec<String> = self
-            .pending_queue
+            .queue
+            .pending
             .iter()
             .filter(|t| t.task_id != task_id.as_str())
             .map(|t| t.task_id.clone())
@@ -126,8 +166,8 @@ impl DownloadManager {
         // Step 4: Mop up — drain_queue() calls in step 2/3 may have promoted additional
         // tasks to active.  Pause anything that slipped through.
         let stray_active: Vec<String> = self
-            .active_tasks
-            .keys()
+            .runs
+            .active_ids()
             .filter(|id| id.as_str() != task_id.as_str())
             .cloned()
             .collect();
@@ -142,7 +182,7 @@ impl DownloadManager {
         // For a previously-queued target: it was removed from pending_queue in step 1
         // so resume_task() will proceed normally (no early-return guard).
         // For an already-active target: nothing to do.
-        if !self.active_tasks.contains_key(&task_id) {
+        if !self.runs.is_active(&task_id) {
             // Remove from auto_paused_ids so clear_priority won't try to resume
             // the task that's already running as priority.
             self.auto_paused_ids.retain(|id| id != &task_id);
@@ -150,22 +190,19 @@ impl DownloadManager {
                 // Task was queued but never actually started (pending_queue slot) —
                 // start it with its original request (method/body, webhook, plugin
                 // hooks) since all other tasks were paused above.
-                if queued.is_resume {
-                    self.do_resume_task(&task_id).await;
-                } else {
-                    self.do_start_task(queued).await;
-                }
+                self.start_queued(queued).await;
             } else {
                 // Task was paused — use the full resume path.
                 self.resume_task(&task_id).await;
             }
         }
 
-        // 验证目标任务是否真的启动成功（或处于重建连接 flush 窗口、旧 writer 收尾即恢复）。
+        // 验证目标任务是否真的启动成功（或处于重建连接 flush 窗口、旧 writer 收尾即恢复，或
+        // 等 BT 会话重建完成后启动）。
         // 若 do_resume_task / resume_task 内部出错（DB 读取失败、BT 初始化失败等），
         // 任务不会出现在 active_tokens 中。此时必须取消 boost 并恢复已暂停的任务，
         // 否则客户端会显示 boost 激活但实际无任务下载，产生莫名其妙的结果。
-        if !self.active_tasks.contains_key(&task_id) && !self.has_pending_resume(&task_id) {
+        if !self.is_in_flight(&task_id) {
             log_info!(
                 "[manager] boost: target task {} failed to start — cancelling boost mode",
                 task_id
@@ -195,23 +232,45 @@ impl DownloadManager {
         }
     }
 
+    /// 让位期间又被用户停下的任务（单独或批量暂停、停止队列）：Boost 结束后不再恢复。
+    pub(super) async fn forget_auto_paused(&mut self, stopped: &HashSet<&str>) {
+        let before = self.auto_paused_ids.len();
+        self.auto_paused_ids
+            .retain(|id| !stopped.contains(id.as_str()));
+        if self.auto_paused_ids.len() == before {
+            return;
+        }
+        self.persist_boost().await;
+        if let Some(priority) = &self.priority_task_id {
+            self.sink.emit(EngineEvent::PriorityTaskChanged {
+                priority_task_id: priority.clone(),
+                auto_paused_count: self.auto_paused_ids.len() as i32,
+            });
+        }
+    }
+
     /// Cancel boost mode and resume all auto-paused tasks.
+    ///
+    /// 停机期间不动：让位任务已无法恢复，留着持久化的 Boost 由下次启动处理
+    /// （[`Self::resume_on_start`]）。
     pub(super) async fn clear_priority(&mut self) {
+        if self.runs.is_closed() {
+            return;
+        }
         let was_active = self.priority_task_id.take().is_some();
         // 按暂停顺序恢复：先前活跃的任务优先拿回槽位，其后是原 FIFO 顺序的排队任务。
         let to_resume: Vec<String> = std::mem::take(&mut self.auto_paused_ids);
-        if was_active {
-            self.persist_boost().await;
-        }
         log_info!(
             "[manager] boost cancelled, resuming {} tasks",
             to_resume.len()
         );
+        // 逐个恢复的中途，后面的任务所在队列还是空的。
+        let held = std::mem::replace(&mut self.queue.occupancy_held, true);
         for id in &to_resume {
-            // 跳过已完成的任务，避免 clear_priority 误重启已完成下载。
             // 场景：boost 激活期间某任务恰好完成，clear_priority 时不应再 resume 它。
-            let is_completed = match self.db.load_task_by_id(id).await {
-                Ok(task) => task.is_some_and(|t| t.status == 3),
+            // 不看队列是否运行：让位前它可能正是用户在停止的队列里单独启动的。
+            let is_ended = match self.db.load_task_by_id(id).await {
+                Ok(task) => task.is_some_and(|task| !may_auto_resume(&task)),
                 Err(error) => {
                     crate::logger::report_error(
                         "download-manager",
@@ -221,11 +280,22 @@ impl DownloadManager {
                     continue;
                 }
             };
-            if is_completed {
-                log_info!("[manager] clear_priority: skipping completed task {}", id);
+            if is_ended {
+                log_info!(
+                    "[manager] clear_priority: skipping ended or scheduled task {}",
+                    id
+                );
                 continue;
             }
             self.resume_task(id).await;
+        }
+        self.queue.occupancy_held = held;
+        if !to_resume.is_empty() {
+            self.sync_queue_occupancy();
+        }
+        // 恢复完才删：中途被强杀，剩下的让位任务下次启动仍要恢复。
+        if was_active {
+            self.persist_boost().await;
         }
         // 在发出 PriorityTaskChanged 之前广播最新队列位置。
         // resume_task 对于无空余槽的任务只是将其入队，不会主动广播。
@@ -238,6 +308,16 @@ impl DownloadManager {
         });
     }
 
+    /// 正在下载，或无需用户操作就会继续：排队、解析中、内部重建连接（改线程数 / 换全局出口）
+    /// 后旧 writer 收尾即恢复，以及改属性或搬移结束后恢复。
+    fn is_in_flight(&self, task_id: &str) -> bool {
+        self.runs.is_active(task_id)
+            || self.runs.is_resuming(task_id)
+            || self.has_pending_resolve(task_id)
+            || self.queue.pending.iter().any(|q| q.task_id == task_id)
+            || self.edit_resumes.get(task_id).is_some_and(Option::is_some)
+    }
+
     /// 兜底：优先任务已不在途（活跃 / 解析中 / 排队都不是）→ 结束 Boost 并恢复让位任务。
     ///
     /// 引擎回流入口（`on_task_done` / `on_resolve_ready`）处理完后调用，覆盖完成、失败、
@@ -246,16 +326,7 @@ impl DownloadManager {
         let Some(priority) = self.priority_task_id.as_deref() else {
             return;
         };
-        // 内部重建连接（改线程数 / 换全局出口）暂停后挂起的恢复：旧 writer 收尾即重新起飞，
-        // 仍算在途。
-        let in_flight = self.active_tasks.contains_key(priority)
-            || self.has_pending_resolve(priority)
-            || self.pending_queue.iter().any(|q| q.task_id == priority)
-            || self
-                .pending_pauses
-                .get(priority)
-                .is_some_and(|pending| pending.resume_requested);
-        if in_flight {
+        if self.is_in_flight(priority) {
             return;
         }
         log_info!(
@@ -265,44 +336,57 @@ impl DownloadManager {
         self.clear_priority().await;
     }
 
-    /// 批量暂停摘掉 Boost 登记后同步持久化（不经 [`Self::clear_priority`]）。
-    pub(super) async fn release_priority_for_batch(&mut self) -> Vec<String> {
-        self.priority_task_id = None;
+    /// 批量暂停包含优先任务时摘掉 Boost 登记（不经 [`Self::clear_priority`]），返回让位任务。
+    /// `keep` 是批量结束后要恢复的那部分：先留在库里，恢复完由 [`Self::persist_boost`] 清掉。
+    pub(super) async fn release_priority_for_batch(
+        &mut self,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let priority = self.priority_task_id.take();
         let paused = std::mem::take(&mut self.auto_paused_ids);
-        self.persist_boost().await;
+        let kept: Vec<String> = paused.iter().filter(|id| keep(id)).cloned().collect();
+        match priority {
+            Some(priority) if !kept.is_empty() => self.save_boost(&priority, kept).await,
+            _ => self.persist_boost().await,
+        }
         paused
     }
 
     /// 把当前 Boost 状态写入 config（无 Boost 时删除 key）。只在 Boost 变化时调用，
     /// 不引入周期写。
-    async fn persist_boost(&self) {
-        let result = match self.priority_task_id.as_deref() {
-            None => self.db.delete_config(BOOST_STATE_KEY).await,
+    pub(super) async fn persist_boost(&self) {
+        match self.priority_task_id.as_deref() {
             Some(priority) => {
-                let state = PersistedBoost {
-                    priority: priority.to_owned(),
-                    auto_paused: self.auto_paused_ids.clone(),
-                };
-                match serde_json::to_string(&state) {
-                    Ok(json) => self.db.set_config(BOOST_STATE_KEY, &json).await,
-                    Err(error) => {
-                        crate::logger::report_error(
-                            "download-manager",
-                            "encode boost state",
-                            &error,
-                        );
-                        return;
-                    }
+                self.save_boost(priority, self.auto_paused_ids.clone())
+                    .await;
+            }
+            None => {
+                if let Err(error) = self.db.delete_config(BOOST_STATE_KEY).await {
+                    crate::logger::report_error("download-manager", "clear boost state", &error);
                 }
             }
+        }
+    }
+
+    async fn save_boost(&self, priority: &str, auto_paused: Vec<String>) {
+        let state = PersistedBoost {
+            priority: priority.to_owned(),
+            auto_paused,
         };
-        if let Err(error) = result {
+        let json = match serde_json::to_string(&state) {
+            Ok(json) => json,
+            Err(error) => {
+                crate::logger::report_error("download-manager", "encode boost state", &error);
+                return;
+            }
+        };
+        if let Err(error) = self.db.set_config(BOOST_STATE_KEY, &json).await {
             crate::logger::report_error("download-manager", "persist boost state", &error);
         }
     }
 
-    /// 读取并删除上次运行遗留的 Boost 状态。
-    async fn take_persisted_boost(&self) -> Option<PersistedBoost> {
+    /// 读取上次运行遗留的 Boost 状态。恢复收尾后才删，中途被强杀下次还能接上。
+    async fn load_persisted_boost(&self) -> Option<PersistedBoost> {
         let raw = match self.db.get_config(BOOST_STATE_KEY).await {
             Ok(Some(raw)) => raw,
             Ok(None) => return None,
@@ -311,9 +395,6 @@ impl DownloadManager {
                 return None;
             }
         };
-        if let Err(error) = self.db.delete_config(BOOST_STATE_KEY).await {
-            crate::logger::report_error("download-manager", "clear boost state", &error);
-        }
         match serde_json::from_str::<PersistedBoost>(&raw) {
             Ok(state) if !state.priority.is_empty() => Some(state),
             Ok(_) => None,
@@ -329,7 +410,7 @@ impl DownloadManager {
     ///   一起登记为让位暂停，Boost 结束时按序恢复；
     /// - 否则 Boost 随重启结束，原让位任务与被中断任务同等对待（开关开则恢复，关则保持暂停）。
     pub(super) async fn resume_on_start(&mut self, reset_ids: Vec<String>) {
-        let Some(state) = self.take_persisted_boost().await else {
+        let Some(state) = self.load_persisted_boost().await else {
             self.auto_resume_on_start(reset_ids).await;
             return;
         };
@@ -342,6 +423,7 @@ impl DownloadManager {
                 }
             }
             self.auto_resume_on_start(ids).await;
+            self.persist_boost().await;
             return;
         }
         let mut yielded = state.auto_paused;
@@ -361,6 +443,7 @@ impl DownloadManager {
         if let Err(error) = self.set_priority_task(state.priority).await {
             log_info!("[manager] boost restore rejected: {:#}", error);
             self.clear_priority().await;
+            self.persist_boost().await;
         }
     }
 }

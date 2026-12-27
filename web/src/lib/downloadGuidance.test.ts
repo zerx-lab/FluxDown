@@ -1,6 +1,7 @@
 import { expect, jest, spyOn, test } from 'bun:test'
 import type { DownloadDiagnosticFinding as Finding } from './rpc'
-import { downloadGuidance, limitRate, previewGuidance, sampleDelay, watchSampleExpiry } from './downloadGuidance'
+import { downloadGuidance, limitRate, previewGuidance, sampleDelay } from './downloadGuidance'
+import { watchSampleExpiry } from './sampleExpiry'
 
 // Read the shared protocol fixture only in Bun tests.
 declare const Bun: { file(path: URL): { json(): Promise<unknown> } }

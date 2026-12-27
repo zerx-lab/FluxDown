@@ -11,8 +11,8 @@ use crate::actor::{ActorError, ActorOperation, ActorResult, DaemonActorHandle};
 use files::{Checked, Grant, Paths};
 use fluxdown_engine::Engine;
 use fluxdown_engine::bt_file_rule::{KEY, Policy};
-use fluxdown_engine::db::DbError;
 use fluxdown_engine::download_manager::drop_folder::{Consent, DropPage, Refusal};
+use fluxdown_engine::error::DbError;
 use fluxdown_protocol::{
     DropFolderConfigure, DropFolderQuery, DropFolderRejection, DropFolderRetry, DropFolderStatus,
 };
@@ -120,6 +120,8 @@ impl Command {
                 {
                     return Ok(Reply::Retry(None));
                 }
+                #[cfg(not(feature = "bt"))]
+                let _ = directory;
                 Err(ActorError::Conflict("conflict".into()))
             }
             Self::Page {

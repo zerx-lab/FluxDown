@@ -1,11 +1,10 @@
 //! Directory subscriptions keep history independently of the last complete listing.
 use crate::{
-    db::{Db, DbError},
-    rss::{
-        REASON_SEED_SKIPPED,
-        model::{RssItemStatus, RssSourceInfo},
-        parser::ParsedItem,
-    },
+    db::Db,
+    error::DbError,
+    model::{RssItemStatus, RssSourceInfo},
+    rss::REASON_SEED_SKIPPED,
+    subscription::ParsedItem,
     subscription_local::{Config, is_local},
 };
 use sqlx::{Any, AssertSqlSafe, Transaction};
@@ -37,7 +36,7 @@ pub(crate) async fn configure(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some((provider, url, _)) = &previous
-        && provider == crate::rss::RSS_PROVIDER_ID
+        && provider == crate::model::RSS_PROVIDER_ID
         && (provider != &source.provider_id || url != &source.url)
     {
         // Archive on departure, even when the next provider is a directory.
@@ -318,7 +317,7 @@ mod tests {
         let db = Db::connect("sqlite::memory:").await?;
         let mut feed = RssSourceInfo {
             source_id: "s".into(),
-            provider_id: crate::rss::RSS_PROVIDER_ID.into(),
+            provider_id: crate::model::RSS_PROVIDER_ID.into(),
             url: "https://example.org/a".into(),
             ..Default::default()
         };
@@ -352,7 +351,7 @@ mod tests {
         db.update_rss_source(&source(false), None).await?;
         let feed = RssSourceInfo {
             source_id: "s".into(),
-            provider_id: crate::rss::RSS_PROVIDER_ID.into(),
+            provider_id: crate::model::RSS_PROVIDER_ID.into(),
             url: "https://example.org/feed".into(),
             ..Default::default()
         };
@@ -388,7 +387,7 @@ mod tests {
         let history = db.load_rss_items("s", 10).await?;
         assert!(history.iter().any(|row| row.guid.ends_with(":fresh")
             && row.status == RssItemStatus::SeedSkipped));
-        let incoming = crate::rss::model::RssItemInfo {
+        let incoming = crate::model::RssItemInfo {
             source_id: "s".into(),
             guid: "fresh".into(),
             enclosure_url: "https://example.org/other-file".into(),

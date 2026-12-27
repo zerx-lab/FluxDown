@@ -39,27 +39,28 @@ pub mod preview;
 mod schedule;
 mod transfer;
 
-pub use model::RSS_PROVIDER_ID;
+use crate::model::RSS_PROVIDER_ID;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{FutureExt as _, StreamExt as _, stream};
+use futures_util::FutureExt as _;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::auto_proxy::{self, CandidateSource};
+use crate::auto_proxy;
 use crate::db::Db;
-use crate::downloader;
+use crate::egress_router::EgressRouter;
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::log_error;
+use crate::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 use crate::proxy_config::{ProxyConfig, ProxyMode};
+use crate::route::CandidateSource;
 use crate::rss::filter::{CompiledRule, FilterRule, Verdict};
-use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
-use crate::rss::parser::{MAX_FEED_BYTES, ParsedFeed, parse_feed_at};
-use crate::rule_route::EgressRouter;
+use crate::rss::parser::{MAX_FEED_BYTES, parse_feed_at};
+use crate::subscription::ParsedFeed;
 use crate::subscription::{SubscriptionFetchRequest, SubscriptionProvider};
 
 /// 每源展示的条目上限；待下载、已下载和首轮跳过的条目在窗口外仍保留。
@@ -71,9 +72,6 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// 同站上次抓取结束到下次派发的最小间隔。
 const SITE_POLL_GAP: Duration = Duration::from_secs(schedule::cooldown_seconds());
 static FEED_PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-const DIGEST_CONCURRENCY: usize = 4;
-static DIGEST_PROBES: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(DIGEST_CONCURRENCY);
 /// 单个 `.torrent` 文件的大小上限（4 MiB）。真实种子几 KB 到几百 KB；
 /// 超过这个量级的响应基本可以断定不是种子（登录页 / 误配的直链）。
 const MAX_TORRENT_BYTES: usize = 4 * 1024 * 1024;
@@ -152,9 +150,9 @@ impl PreviewFailure {
         }
     }
 
-    fn request_error(error: downloader::DownloadError) -> Self {
+    fn request_error(error: crate::error::DownloadError) -> Self {
         match error {
-            downloader::DownloadError::Request(error) => discovery::transport(error),
+            crate::error::DownloadError::Request(error) => discovery::transport(error),
             // Other can contain an arbitrary redirect URL, including forged network tags.
             _ => Self::Unknown,
         }
@@ -200,15 +198,6 @@ pub enum RssRefreshOutcome {
     NotFound,
 }
 
-/// 探测时的来源、按原顺序保留的计划与摘要、目标目录、实际 UA 和代理快照。
-pub type RssDigestBatch = (
-    RssSourceInfo,
-    Vec<(RssDownloadPlan, Option<String>)>,
-    String,
-    String,
-    ProxyConfig,
-);
-
 /// off-actor worker 回流到 actor 的结果。
 #[derive(Debug)]
 pub enum RssEvent {
@@ -224,7 +213,6 @@ pub enum RssEvent {
         reply: Option<tokio::sync::oneshot::Sender<usize>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     },
-    DigestReady(Box<RssDigestBatch>),
 }
 
 /// 为一个 BT 条目抓取 `.torrent` 字节的结果。
@@ -302,44 +290,6 @@ impl RssDownloadPlan {
             } else {
                 self.referrer.is_empty()
             }
-    }
-
-    fn can_probe_digest(&self, source: &RssSourceInfo) -> bool {
-        source.provider_id == RSS_PROVIDER_ID
-            && source.enabled
-            && source.auto_download
-            && self.url.starts_with("https://")
-            && self.resolver_item.is_empty()
-            && self.referrer.is_empty()
-            && self.cookies.is_empty()
-            && self.proxy_url.is_empty()
-            && self.user_agent.is_empty()
-            && !self.start_paused
-            && self.matches_source(source)
-            && !self.is_torrent_file()
-    }
-
-    async fn probe_digest(
-        &self,
-        source: &RssSourceInfo,
-        proxy: &ProxyConfig,
-        user_agent: &str,
-    ) -> Option<String> {
-        if !self.can_probe_digest(source) {
-            return None;
-        }
-        let Ok(_permit) = DIGEST_PROBES.acquire().await else {
-            return None;
-        };
-        let probe =
-            crate::file_hash::digest::probe(&self.url, Some(proxy.clone()), user_agent.to_owned());
-        match AssertUnwindSafe(probe).catch_unwind().await {
-            Ok(digest) => digest,
-            Err(_) => {
-                tracing::warn!("subscription digest probe panicked; falling back to download");
-                None
-            }
-        }
     }
 
     /// 下载地址是否指向一个 `.torrent` 文件。
@@ -488,35 +438,6 @@ impl RssManager {
         }
     }
 
-    pub(crate) fn probe_before_create(
-        &self,
-        source: RssSourceInfo,
-        plans: Vec<RssDownloadPlan>,
-        dir: String,
-        proxy: ProxyConfig,
-        user_agent: String,
-    ) {
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            // buffered 保留计划顺序；跨订阅的总并发由 DIGEST_PROBES 约束。
-            let results = stream::iter(plans)
-                .map(|plan| {
-                    let (source, proxy, user_agent) = (&source, &proxy, &user_agent);
-                    async move {
-                        let digest = plan.probe_digest(source, proxy, user_agent).await;
-                        (plan, digest)
-                    }
-                })
-                .buffered(DIGEST_CONCURRENCY)
-                .collect()
-                .await;
-            let batch = (source, results, dir, user_agent, proxy);
-            if tx.send(RssEvent::DigestReady(Box::new(batch))).is_err() {
-                tracing::debug!("subscription probe receiver closed");
-            }
-        });
-    }
-
     pub(crate) fn prepare_folder(
         &self,
         source: RssSourceInfo,
@@ -553,7 +474,7 @@ impl RssManager {
 
     /// 交出回流接收端给宿主 actor 的事件循环（同 `take_resolve_rx` 惯例，
     /// 只能取一次）。
-    pub fn take_event_rx(&mut self) -> Option<mpsc::UnboundedReceiver<RssEvent>> {
+    pub(crate) fn take_event_rx(&mut self) -> Option<mpsc::UnboundedReceiver<RssEvent>> {
         self.rx.take()
     }
 
@@ -681,7 +602,7 @@ impl RssManager {
         &mut self,
         mut source: RssSourceInfo,
         synced_position: Option<i32>,
-    ) -> Result<bool, crate::db::DbError> {
+    ) -> Result<bool, crate::error::DbError> {
         source.normalize();
         let Some(old) = self.source(&source.source_id).cloned() else {
             return Ok(false);
@@ -719,7 +640,7 @@ impl RssManager {
     }
 
     /// Stop fetching without revalidating an unreachable source or replacing its credentials.
-    pub async fn disable_source(&mut self, id: &str) -> Result<bool, crate::db::DbError> {
+    pub async fn disable_source(&mut self, id: &str) -> Result<bool, crate::error::DbError> {
         let Some(source) = self
             .sources
             .iter_mut()
@@ -752,7 +673,7 @@ impl RssManager {
     }
 
     /// 原子重排全部订阅源。成员缺失、重复或列表已过期返回 `false`。
-    pub async fn reorder_sources(&mut self, ids: &[String]) -> Result<bool, crate::db::DbError> {
+    pub async fn reorder_sources(&mut self, ids: &[String]) -> Result<bool, crate::error::DbError> {
         if ids.len() != self.sources.len() || i32::try_from(ids.len()).is_err() {
             return Ok(false);
         }
@@ -1821,7 +1742,7 @@ fn due_sources(
 ///
 /// ```
 /// use fluxdown_engine::rss::effective_interval_secs;
-/// use fluxdown_engine::rss::model::RssSourceInfo;
+/// use fluxdown_engine::model::RssSourceInfo;
 ///
 /// let healthy = RssSourceInfo { interval_minutes: 30, ..Default::default() };
 /// assert_eq!(effective_interval_secs(&healthy), 1800);
@@ -1835,7 +1756,11 @@ fn due_sources(
 /// ```
 #[must_use]
 pub fn effective_interval_secs(source: &RssSourceInfo) -> i64 {
-    let base = i64::from(source.interval_minutes.max(model::MIN_INTERVAL_MINUTES)) * 60;
+    let base = i64::from(
+        source
+            .interval_minutes
+            .max(crate::model::MIN_INTERVAL_MINUTES),
+    ) * 60;
     let shift = source.fail_count.clamp(0, 32) as u32;
     let scaled = base.checked_shl(shift).unwrap_or(i64::MAX);
     scaled.min(MAX_BACKOFF_SECS).max(base)
@@ -1863,7 +1788,7 @@ fn rule_of(source: &RssSourceInfo) -> FilterRule {
 
 pub fn item_from_parsed(
     source_id: &str,
-    parsed: &parser::ParsedItem,
+    parsed: &crate::subscription::ParsedItem,
     fetched_at: i64,
 ) -> RssItemInfo {
     RssItemInfo {
@@ -2044,18 +1969,19 @@ impl SubscriptionProvider for BuiltinRssProvider {
 
 /// 抓取并解析一个 feed。**只在 off-actor 任务里调用。**
 async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, PreviewFailure> {
-    let client = downloader::build_client(&req.proxy, &req.user_agent)
+    let client = crate::http_client::build_client(&req.proxy, &req.user_agent)
         .map_err(PreviewFailure::request_error)?;
-    let spec = downloader::RequestSpec {
+    let spec = crate::request_spec::RequestSpec {
         cookies: req.cookies.clone(),
         egress: req.egress.clone(),
-        ..downloader::RequestSpec::empty_get()
+        ..crate::request_spec::RequestSpec::empty_get()
     };
-    let mut resp = downloader::build_request(&client, &req.url, reqwest::Method::GET, &spec)
-        .timeout(FETCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(PreviewFailure::request_error)?;
+    let mut resp =
+        crate::http_exchange::build_request(&client, &req.url, reqwest::Method::GET, &spec)
+            .timeout(FETCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(PreviewFailure::request_error)?;
     let status = resp.status();
     if !status.is_success() {
         return Err(PreviewFailure::Http(status.as_u16()));
@@ -2093,15 +2019,15 @@ async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, PreviewFailure> {
 /// 带上订阅级 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
 /// （`send_referer` 开关的实际用武之地）。
 async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, String> {
-    let client = downloader::build_client(&req.proxy, &req.user_agent)
+    let client = crate::http_client::build_client(&req.proxy, &req.user_agent)
         .map_err(|e| format!("failed to build http client: {e}"))?;
-    let spec = downloader::RequestSpec {
+    let spec = crate::request_spec::RequestSpec {
         cookies: req.cookies.clone(),
         referrer: referrer.to_string(),
         egress: req.egress.clone(),
-        ..downloader::RequestSpec::empty_get()
+        ..crate::request_spec::RequestSpec::empty_get()
     };
-    let resp = downloader::build_request(&client, &req.url, reqwest::Method::GET, &spec)
+    let resp = crate::http_exchange::build_request(&client, &req.url, reqwest::Method::GET, &spec)
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
@@ -2136,8 +2062,8 @@ mod tests {
         feed_origin, fetch_with_auto_failover, plan_for, rule_of, runtime_needs_persist,
         runtime_reset_on_update, torrent_retry_delay_secs, url_looks_like_torrent,
     };
+    use crate::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
     use crate::proxy_config::{ProxyConfig, ProxyMode};
-    use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 
     #[tokio::test]
     async fn rss_discovery_is_opt_in_and_never_follows_private_candidates() -> anyhow::Result<()> {
@@ -2205,7 +2131,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let req = FetchRequest {
             url: format!("http://{}/feed", listener.local_addr()?),
-            provider_id: super::RSS_PROVIDER_ID.into(),
+            provider_id: crate::model::RSS_PROVIDER_ID.into(),
             source_id: String::new(),
             provider_config: String::new(),
             cookies: String::new(),
@@ -2446,77 +2372,6 @@ mod tests {
         assert_eq!(feed_origin("not a url"), "not a url");
     }
 
-    #[tokio::test]
-    async fn digest_batch_keeps_skipped_plans_in_feed_order() {
-        use super::{DIGEST_CONCURRENCY, RssEvent};
-        let mut manager = manager().await;
-        let mut rx = manager.take_event_rx().expect("RSS event receiver");
-        let mut source = source("s1", 30, 0);
-        source.send_referer = false;
-        let plans = (0..DIGEST_CONCURRENCY + 2)
-            .map(|i| {
-                let item = RssItemInfo {
-                    guid: i.to_string(),
-                    enclosure_url: format!("http://cdn.example/{i}.mp4"),
-                    ..Default::default()
-                };
-                plan_for(&source, &item)
-            })
-            .collect();
-        manager.probe_before_create(
-            source,
-            plans,
-            "downloads".into(),
-            ProxyConfig::default(),
-            "agent".into(),
-        );
-        drop(manager);
-        let Some(RssEvent::DigestReady(batch)) = rx.recv().await else {
-            panic!("missing digest batch");
-        };
-        let (_, results, _, _, _) = *batch;
-        assert_eq!(results.len(), DIGEST_CONCURRENCY + 2);
-        for (i, (plan, digest)) in results.into_iter().enumerate() {
-            assert_eq!(plan.guid, i.to_string());
-            assert_eq!(digest, None);
-        }
-    }
-
-    #[test]
-    fn digest_probe_rejects_mixed_sources_and_private_or_non_file_plans() {
-        use super::{RssDownloadPlan, TORRENT_MIME};
-        let mut source = source("s1", 30, 0);
-        source.enabled = true;
-        source.auto_download = true;
-        source.send_referer = false;
-        source.start_paused = false;
-        let item = RssItemInfo {
-            enclosure_url: "https://cdn.example/video.mp4".to_string(),
-            ..Default::default()
-        };
-        let plan = plan_for(&source, &item);
-        assert!(plan.can_probe_digest(&source));
-        for change in [
-            |p: &mut RssDownloadPlan| p.source_id.push('2'),
-            |p: &mut RssDownloadPlan| p.queue_id.push('2'),
-            |p: &mut RssDownloadPlan| p.save_dir.push('2'),
-            |p: &mut RssDownloadPlan| p.cookies.push('x'),
-            |p: &mut RssDownloadPlan| p.proxy_url.push('x'),
-            |p: &mut RssDownloadPlan| p.user_agent.push('x'),
-            |p: &mut RssDownloadPlan| p.start_paused = true,
-            |p: &mut RssDownloadPlan| p.referrer.push('x'),
-            |p: &mut RssDownloadPlan| p.resolver_item.push('x'),
-            |p: &mut RssDownloadPlan| p.url = "http://cdn.example/video.mp4".into(),
-            |p: &mut RssDownloadPlan| p.enclosure_type = TORRENT_MIME.into(),
-        ] {
-            let mut other = plan.clone();
-            change(&mut other);
-            assert!(!other.can_probe_digest(&source));
-        }
-        source.cookies = "session=private".into();
-        assert!(!plan_for(&source, &item).can_probe_digest(&source));
-    }
-
     #[test]
     fn plan_prefers_enclosure_and_honours_referer_switch() {
         let mut s = source("s1", 30, 0);
@@ -2586,7 +2441,7 @@ mod tests {
 
     use super::{RssFetchOutcome, RssManager};
     use crate::db::Db;
-    use crate::rss::parser::{ParsedFeed, ParsedItem};
+    use crate::subscription::{ParsedFeed, ParsedItem};
 
     async fn manager() -> RssManager {
         let db = Db::connect("sqlite::memory:").await.expect("open mem db");
@@ -3160,7 +3015,7 @@ mod tests {
 
     #[test]
     fn redirect_text_cannot_supply_transport_evidence() {
-        let error = crate::downloader::DownloadError::Other(
+        let error = crate::error::DownloadError::Other(
             "redirect to unsupported scheme: ftp://host/[net:dns]".into(),
         );
         assert_eq!(

@@ -1,7 +1,7 @@
 //! 网络诊断：引擎模型 ↔ protocol DTO。
 
+use fluxdown_engine::download_manager::net_probe::{MeasureReport, MeasureRequest, RouteReport};
 use fluxdown_engine::net_iface::{AddressScope, InterfaceKind, NetInterfaces};
-use fluxdown_engine::net_probe::{MeasureReport, MeasureRequest, RouteReport};
 use fluxdown_protocol::net_diag::{
     NET_MEASURE_DEFAULT_MEGABYTES, NET_MEASURE_DEFAULT_SECONDS, NET_MEASURE_MAX_MEGABYTES,
     NET_MEASURE_MAX_SECONDS, NET_MEASURE_MIN_SECONDS, NetAddressScope, NetDnsServerDto,

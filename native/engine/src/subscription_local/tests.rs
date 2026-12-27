@@ -1,5 +1,5 @@
 use super::{Db, FOLDER, FTP, ftp_child};
-use crate::rss::model::RssSourceInfo;
+use crate::model::RssSourceInfo;
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 async fn legacy_login_upgrades_only_existing_roots(db: &Db) -> Result {

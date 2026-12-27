@@ -8,6 +8,35 @@ import type { DraftOptions } from './model'
 import type { DaemonPreflightCreateResult } from '../../../lib/rpc'
 import { LOCAL_TARGET } from './target'
 
+describe('parseEntries', () => {
+  const entry = (url: string, fileName = '') => ({ url, fileName, checksum: '' })
+
+  test('手动输入：查询串里未编码的空格属于链接（#131）', () => {
+    expect(parseEntries(
+      'http://a.example/x.zip?n=aaa bbb ccc  \nhttps://b.example/y?q=1 2 https://c.example/z.bin', false,
+    )).toEqual([entry('http://a.example/x.zip?n=aaa bbb ccc'), entry('https://b.example/y?q=1 2')])
+  })
+
+  test('迅雷链接与 http(s) / ftp 同等识别，原样保留（#696）', () => {
+    expect(parseEntries(
+      'thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=\n  out=c.zip\nTHUNDER://QUFodHRwOi8vYS5iL2QuemlwWlo= 迅雷\nhttps://a.example/x?q=1 2 thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=',
+      false,
+    )).toEqual([
+      entry('thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=', 'c.zip'),
+      entry('THUNDER://QUFodHRwOi8vYS5iL2QuemlwWlo='),
+      entry('https://a.example/x?q=1 2'),
+    ])
+    expect(parseEntries('迅雷：thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=.\n', true))
+      .toEqual([entry('thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=')])
+  })
+
+  test('删除一行时，带空格的查询串与迅雷链接都能对上', () => {
+    const rows = ['https://a.example/x?q=1 2', 'thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=', 'https://b.example/y']
+    const draft = { text: rows.join('\n'), literalUrls: new Set<string>() }
+    expect(removeDraftUrls(draft, new Set(rows.slice(0, 2))).text).toBe('https://b.example/y')
+  })
+})
+
 describe('captureEntry', () => {
   test('省略与 URL 末段（含百分号解码后）相同的 out=', () => {
     expect(captureEntry('https://x.example/a.zip?s=1', 'a.zip').fileName).toBe('')

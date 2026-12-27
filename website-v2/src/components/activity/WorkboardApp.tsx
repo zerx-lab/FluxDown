@@ -21,7 +21,8 @@ import {
 } from "lucide-react";
 import { activity } from "@/i18n/messages/activity";
 import type { Lang } from "@/i18n/config";
-import { withBase } from "@/lib/base";
+import { href } from "@/i18n/routing";
+import { fetchActivity, readActivityCache } from "@/lib/activity-client";
 import {
   formatCompactNumber,
   formatDuration,
@@ -38,40 +39,6 @@ interface Props {
 
 type ChartMode = "commits" | "lines";
 type PrTab = "open" | "merged";
-
-const CLIENT_CACHE_KEY = "fd:activity:workboard:v2";
-const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
-
-interface ClientCacheRecord {
-  savedAt: number;
-  data: ActivityPayload;
-}
-
-function readClientCache(): { data: ActivityPayload; fresh: boolean } | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.sessionStorage.getItem(CLIENT_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as ClientCacheRecord;
-    if (!parsed?.data || typeof parsed.savedAt !== "number") return null;
-    return {
-      data: parsed.data,
-      fresh: Date.now() - parsed.savedAt <= CLIENT_CACHE_TTL_MS,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeClientCache(data: ActivityPayload): void {
-  if (typeof window === "undefined") return;
-  try {
-    const record: ClientCacheRecord = { savedAt: Date.now(), data };
-    window.sessionStorage.setItem(CLIENT_CACHE_KEY, JSON.stringify(record));
-  } catch {
-    // storage quota or private mode
-  }
-}
 
 function heatLevel(commits: number, maxCommits: number): 0 | 1 | 2 | 3 | 4 {
   if (commits <= 0 || maxCommits <= 0) return 0;
@@ -600,13 +567,7 @@ export default function WorkboardApp({ lang }: Props) {
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const res = await fetch(withBase("/api/activity"));
-      const json = (await res.json()) as ActivityPayload & { error?: string };
-      if (!res.ok) {
-        throw new Error(json.error || `HTTP ${res.status}`);
-      }
-      setData(json);
-      writeClientCache(json);
+      setData(await fetchActivity());
     } catch (err) {
       if (!silent) {
         setError(err instanceof Error ? err.message : "Failed to load");
@@ -617,7 +578,7 @@ export default function WorkboardApp({ lang }: Props) {
   }, []);
 
   useEffect(() => {
-    const cached = readClientCache();
+    const cached = readActivityCache();
     if (cached) {
       setData(cached.data);
       setLoading(false);
@@ -834,6 +795,10 @@ export default function WorkboardApp({ lang }: Props) {
         >
           <span>{t.metaBar.viewGithub}</span>
           <ArrowUpRight size={12} aria-hidden />
+        </a>
+        <span aria-hidden="true">·</span>
+        <a href={href("/room", lang)} className="wb-foot-link">
+          <span>{t.metaBar.viewRoom}</span>
         </a>
       </footer>
     </div>

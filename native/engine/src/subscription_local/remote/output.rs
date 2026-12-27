@@ -1,12 +1,13 @@
 //! Single-stream output for directory tasks. The protocol owns the remote checks;
 //! only a verified, complete transfer may enter the ordinary FTP publication path.
 use super::{Entry, resolve, transfer};
-use crate::downloader::{
-    BUF_WRITER_CAPACITY, DB_SAVE_INTERVAL_SECS, DownloadError, DownloadParams, ProgressUpdate,
-    TEMP_EXT, dedup_output_name,
-};
+use crate::downloader::{BUF_WRITER_CAPACITY, DB_SAVE_INTERVAL_SECS};
+use crate::error::DownloadError;
 use crate::file_exists::OverwritePolicy;
 use crate::ftp_downloader::{persist_ftp_single_checkpoint, publish_output, single_progress};
+use crate::job::{DownloadParams, ProgressUpdate};
+use crate::output::dedup_output_name;
+use crate::path_guard::TEMP_EXT;
 use crate::temp_file_guard::TempFileGuard;
 use crate::transfer_activity::{LocalWorkGuard, TransferTracker};
 use bytes::Bytes;
@@ -59,7 +60,7 @@ struct Partial {
 impl Partial {
     async fn open(p: &DownloadParams, entry: &Entry) -> Result<Self, DownloadError> {
         let dir = Path::new(&p.save_dir);
-        crate::output::ensure_dir(dir).await?;
+        crate::path_guard::ensure_dir(dir).await?;
         let name = crate::naming::sanitize_filename(if p.file_name.is_empty() {
             &entry.name
         } else {

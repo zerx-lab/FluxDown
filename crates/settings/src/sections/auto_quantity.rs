@@ -3,14 +3,11 @@
 use std::rc::Rc;
 
 use fluxdown_protocol::{DaemonConfigKind, daemon_config_field};
-use fluxdown_ui_theme::active_theme;
-use gpui::{App, ParentElement as _, SharedString, Styled as _, Window};
-use gpui_component::h_flex;
+use fluxdown_ui_components::level_transition;
+use gpui::{App, SharedString, Window};
 
 use super::SectionContext;
-use crate::ui::{
-    Control, DROPDOWN_MIN_WIDTH, Getter, NUMBER_WIDTH, Setter, dropdown_button, render_number,
-};
+use crate::ui::{Control, Getter, Setter, dropdown_button, mode_field, render_number};
 
 fn custom_target(current: i64, remembered: Option<i64>, default: i64, max: i64) -> i64 {
     if current > 0 {
@@ -38,7 +35,6 @@ pub(super) fn control(
         (SharedString::from("custom"), ctx.t("customThreads")),
     ];
     Control::field(
-        DROPDOWN_MIN_WIDTH,
         move |disabled, row_key, width, window: &mut Window, cx: &mut App| {
             let current = store.read(cx).daemon_i64(key);
             let mode_store = store.clone();
@@ -47,7 +43,7 @@ pub(super) fn control(
                 &options,
                 SharedString::from(if current == 0 { "auto" } else { "custom" }),
                 disabled,
-                width,
+                None,
                 Rc::new(move |mode: SharedString, cx: &mut App| {
                     if disabled {
                         return;
@@ -76,11 +72,14 @@ pub(super) fn control(
                 }),
                 cx,
             );
-            let mut controls = h_flex()
-                .gap(active_theme(cx).tokens().spacing.sm)
-                .items_center()
-                .child(dropdown);
-            if current > 0 {
+            let level = level_transition(
+                SharedString::from(format!("{row_key}-custom-level")),
+                if current > 0 { 1. } else { 0. },
+                window,
+                cx,
+            );
+            // 切回自动时数字框收起完才移除。
+            let number = (level > 0.).then(|| {
                 let get_store = store.clone();
                 let set_store = store.clone();
                 let get: Getter<f64> =
@@ -101,7 +100,7 @@ pub(super) fn control(
                         }
                     });
                 });
-                controls = controls.child(render_number(
+                render_number(
                     1.0,
                     max as f64,
                     1.0,
@@ -109,12 +108,12 @@ pub(super) fn control(
                     &set,
                     disabled,
                     &SharedString::from(format!("{row_key}-{key}-custom")),
-                    Some(active_theme(cx).text_extent(NUMBER_WIDTH)),
+                    None,
                     window,
                     cx,
-                ));
-            }
-            controls
+                )
+            });
+            mode_field(width, level, dropdown, number, cx)
         },
     )
 }

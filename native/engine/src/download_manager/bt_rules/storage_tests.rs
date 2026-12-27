@@ -1,4 +1,5 @@
 use super::super::tests::{bt_test_config, bt_test_manager};
+use super::runtime::Verdict;
 use super::{Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, admission, new_state};
 use crate::selection::BtFileChoice;
 use futures_util::FutureExt;
@@ -81,12 +82,13 @@ async fn deleted_hybrid_alias_owner_blocks_policy_retry() {
         save_dir: None,
         custom_name: None,
     };
-    assert!(
-        !manager
-            .store_bt_rule("v1", &snapshot, identity, Some(&choice))
+    assert!(matches!(
+        manager
+            .store_bt_rule("v1", &snapshot, identity, Some(choice.clone()))
             .await
-            .unwrap()
-    );
+            .unwrap(),
+        Verdict::Refused(_)
+    ));
     assert_eq!(
         manager.bt_rule_rejection("v1").await.unwrap(),
         Some((1, "duplicate_torrent"))
@@ -149,8 +151,8 @@ async fn exercise_drop_retry(url: &str, work: &Path) {
             &snapshot,
         )
         .await;
-        assert!(
-            !manager
+        assert!(matches!(
+            manager
                 .store_bt_rule(
                     id,
                     &snapshot,
@@ -158,11 +160,12 @@ async fn exercise_drop_retry(url: &str, work: &Path) {
                         v1: Some(hash),
                         v2: None
                     },
-                    Some(&choice)
+                    Some(choice.clone())
                 )
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            Verdict::Refused(_)
+        ));
         db.update_task_status(id, 2, "").await.unwrap();
     }
     drop(manager);
@@ -327,12 +330,17 @@ async fn exercise_storage(url: &str, work: &Path) {
         save_dir: None,
         custom_name: None,
     };
-    assert!(
-        !manager(&db)
-            .store_bt_rule("import", &before, identity(), Some(&no_match))
+    assert!(matches!(
+        manager(&db)
+            .store_bt_rule("import", &before, identity(), Some(no_match.clone()))
             .await
-            .unwrap()
-    );
+            .unwrap(),
+        Verdict::Refused(_)
+    ));
+    // 终态由 worker 的结束回执经 settle 写入；这里没有 worker，直接写同样的终态。
+    db.update_task_status("import", 4, "bt_rule_no_match")
+        .await
+        .unwrap();
     db.close().await;
 
     let db = Db::connect(url).await.unwrap();
@@ -395,6 +403,9 @@ async fn exercise_storage(url: &str, work: &Path) {
         .await
         .unwrap();
         active.resume_task("import").await;
+        while let Some(done) = active.receipts.try_next() {
+            active.on_task_done(done).await;
+        }
         assert!(!active.bt_port_status().running);
         assert!(active.retry_bt_rule_import("import", 2).await.is_err());
         let values: (String, String) =
@@ -426,7 +437,7 @@ async fn exercise_storage(url: &str, work: &Path) {
             .unwrap()
             .unwrap()
             .seeding_status,
-        crate::bt_seeding::SEEDING_STATUS_QUEUED
+        crate::model::SEEDING_STATUS_QUEUED
     );
     assert!(!active.bt_port_status().running);
     active.shutdown().await;
@@ -442,7 +453,7 @@ async fn exercise_storage(url: &str, work: &Path) {
     db.update_task_status("import", 1, "").await.unwrap();
     assert!(matches!(
         first
-            .store_bt_rule("import", &before, identity(), Some(&no_match))
+            .store_bt_rule("import", &before, identity(), Some(no_match.clone()))
             .await,
         Err(DbError::InvalidConfig(_))
     ));
@@ -453,12 +464,13 @@ async fn exercise_storage(url: &str, work: &Path) {
         indices: vec![1],
         ..no_match
     };
-    assert!(
-        !first
-            .store_bt_rule("import", &raw, identity(), Some(&matched))
+    assert!(matches!(
+        first
+            .store_bt_rule("import", &raw, identity(), Some(matched))
             .await
-            .unwrap()
-    );
+            .unwrap(),
+        Verdict::Refused(_)
+    ));
     assert!(!second.retry_bt_rule_import("import", 1).await.unwrap());
     assert_eq!(
         first.bt_rule_rejection("import").await.unwrap(),

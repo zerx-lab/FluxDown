@@ -21,6 +21,9 @@
 //! `http://` 明文默认拒绝，需端点级 `allowHttp` 显式开启（防误配把签名密钥
 //! 泄漏进明文链路）。
 
+use crate::model::WebhookDelivery;
+use crate::model::WebhookEvent;
+use crate::model::WebhookEventKind;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -32,9 +35,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore};
 
-use crate::db::{Db, WebhookDeliveryRow};
+use crate::db::Db;
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::log_info;
+use crate::model::WebhookDeliveryRow;
 use crate::proxy_config::ProxyConfig;
 
 /// config 表键：端点列表（JSON 数组，元素为 [`EndpointSpec`]）。
@@ -79,183 +83,6 @@ const EMIT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 // ---------------------------------------------------------------------------
 // 事件
 // ---------------------------------------------------------------------------
-
-/// v1 事件集。wire 名一经发布即为契约，不可改。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WebhookEventKind {
-    /// 任务创建成功（含外部请求确认后）。
-    TaskCreated,
-    /// 任务首次进入 downloading。
-    TaskStarted,
-    /// 任务进入终态 completed。
-    TaskCompleted,
-    /// 自动重试耗尽后仍为 error（重试期间不发）。
-    TaskFailed,
-    /// 用户显式暂停单任务（全局暂停/退出保存不触发，防通知风暴）。
-    TaskPaused,
-    /// 某队列由空闲转为有活跃 / 待启动任务（启动恢复不触发）。
-    QueueStarted,
-    /// 某队列活跃 + 待启动任务清零。
-    QueueDrained,
-}
-
-impl WebhookEventKind {
-    /// 全部事件，顺序即 UI 展示顺序。
-    pub const ALL: [WebhookEventKind; 7] = [
-        WebhookEventKind::TaskCreated,
-        WebhookEventKind::TaskStarted,
-        WebhookEventKind::TaskCompleted,
-        WebhookEventKind::TaskFailed,
-        WebhookEventKind::TaskPaused,
-        WebhookEventKind::QueueStarted,
-        WebhookEventKind::QueueDrained,
-    ];
-
-    /// wire 名（payload `event` 字段与 `X-FluxDown-Event` 头）。
-    pub fn wire(self) -> &'static str {
-        match self {
-            WebhookEventKind::TaskCreated => "task.created",
-            WebhookEventKind::TaskStarted => "task.started",
-            WebhookEventKind::TaskCompleted => "task.completed",
-            WebhookEventKind::TaskFailed => "task.failed",
-            WebhookEventKind::TaskPaused => "task.paused",
-            WebhookEventKind::QueueStarted => "queue.started",
-            WebhookEventKind::QueueDrained => "queue.drained",
-        }
-    }
-
-    /// wire 名反解；未知名返回 `None`（订阅列表里的未知项被忽略）。
-    pub fn from_wire(s: &str) -> Option<WebhookEventKind> {
-        WebhookEventKind::ALL.into_iter().find(|k| k.wire() == s)
-    }
-
-    /// `{event.title}` 的默认取值。
-    ///
-    /// 引擎不做 i18n（无 locale 概念），默认模板一律英文；需要本地化文案的
-    /// 用户填 `bodyTemplate`（UI 提供变量插入与实时预览）。
-    fn title(self) -> &'static str {
-        match self {
-            WebhookEventKind::TaskCreated => "Download created",
-            WebhookEventKind::TaskStarted => "Download started",
-            WebhookEventKind::TaskCompleted => "Download completed",
-            WebhookEventKind::TaskFailed => "Download failed",
-            WebhookEventKind::TaskPaused => "Download paused",
-            WebhookEventKind::QueueStarted => "Queue started",
-            WebhookEventKind::QueueDrained => "Queue drained",
-        }
-    }
-}
-
-/// 事件里的任务快照。字段名对齐 `fluxdown_protocol::daemon::TaskDto`。
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebhookTask {
-    pub id: String,
-    pub file_name: String,
-    pub url: String,
-    pub save_dir: String,
-    pub total_bytes: i64,
-    pub status: i32,
-    pub error_message: String,
-}
-
-/// 一条待投递的语义事件。
-#[derive(Debug, Clone)]
-pub struct WebhookEvent {
-    pub kind: WebhookEventKind,
-    /// `queue.drained` 无任务，其余事件必有。
-    pub task: Option<WebhookTask>,
-    pub queue_id: String,
-    pub queue_name: String,
-}
-
-impl WebhookEvent {
-    /// 任务类事件。
-    pub fn task(
-        kind: WebhookEventKind,
-        task: WebhookTask,
-        queue_id: String,
-        queue_name: String,
-    ) -> Self {
-        Self {
-            kind,
-            task: Some(task),
-            queue_id,
-            queue_name,
-        }
-    }
-
-    /// 队列开始事件（队列由空闲转为有活跃/待启动任务）。
-    pub fn queue_started(queue_id: String, queue_name: String) -> Self {
-        Self {
-            kind: WebhookEventKind::QueueStarted,
-            task: None,
-            queue_id,
-            queue_name,
-        }
-    }
-
-    /// 队列清空事件。
-    pub fn queue_drained(queue_id: String, queue_name: String) -> Self {
-        Self {
-            kind: WebhookEventKind::QueueDrained,
-            task: None,
-            queue_id,
-            queue_name,
-        }
-    }
-
-    /// 「发送测试 / 模拟一次投递」用的样例事件——用户配完端点无需真下载一个
-    /// 文件即可端到端验证。
-    pub fn sample() -> Self {
-        Self::task(
-            WebhookEventKind::TaskCompleted,
-            WebhookTask {
-                id: "00000000-0000-4000-8000-000000000000".to_string(),
-                file_name: "ubuntu-24.04.2-desktop-amd64.iso".to_string(),
-                url: "https://releases.ubuntu.com/24.04/ubuntu-24.04.2-desktop-amd64.iso"
-                    .to_string(),
-                save_dir: "/downloads".to_string(),
-                total_bytes: 6_442_450_944,
-                status: 3,
-                error_message: String::new(),
-            },
-            "main".to_string(),
-            "Main".to_string(),
-        )
-    }
-}
-
-/// 云端推送用的语义事件载荷（[`crate::events::EngineEvent::TaskNotice`]）。
-///
-/// 与 [`WebhookEvent`] 同源同语义，额外带一次性 `delivery_id`（云端幂等键）与毫秒时间戳。
-#[derive(Debug, Clone)]
-pub struct TaskNotice {
-    /// UUID v4，云端按 `(user, deliveryId)` 去重。
-    pub delivery_id: String,
-    /// 事件 wire 名（同 [`WebhookEventKind::wire`]）。
-    pub event: String,
-    /// Unix 毫秒。
-    pub timestamp_ms: i64,
-    pub queue_id: String,
-    pub queue_name: String,
-    /// `queue.drained` 无任务，其余事件必有。
-    pub task: Option<WebhookTask>,
-}
-
-impl TaskNotice {
-    /// 由 webhook 事件派生；生成新的投递 ID 与当前时间戳。
-    pub fn from_event(event: &WebhookEvent) -> Self {
-        Self {
-            delivery_id: uuid::Uuid::new_v4().to_string(),
-            event: event.kind.wire().to_string(),
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            queue_id: event.queue_id.clone(),
-            queue_name: event.queue_name.clone(),
-            task: event.task.clone(),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 端点
@@ -884,54 +711,6 @@ fn sign_header(secret: &str, unix_secs: i64, body: &str) -> String {
 // ---------------------------------------------------------------------------
 // 投递记录
 // ---------------------------------------------------------------------------
-
-/// 一条投递记录（内存环形缓冲，不落盘）。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebhookDelivery {
-    pub delivery_id: String,
-    /// Unix 毫秒。
-    pub timestamp_ms: i64,
-    /// 事件 wire 名。
-    pub event: String,
-    pub endpoint_id: String,
-    pub endpoint_name: String,
-    /// 实际投递 URL（ntfy 已剥 topic）。
-    pub url: String,
-    /// 请求头摘录，每行 `K: V`；鉴权类值已掩码。
-    pub request_headers: String,
-    pub request_body: String,
-    /// HTTP 状态码；0 = 未拿到响应（网络错误/超时）。
-    pub status_code: i32,
-    pub response_body: String,
-    pub latency_ms: i64,
-    /// 实际尝试次数（含首次）。
-    pub attempts: i32,
-    pub success: bool,
-    /// 失败原因（成功时为空）。
-    pub error: String,
-}
-
-impl From<WebhookDeliveryRow> for WebhookDelivery {
-    fn from(r: WebhookDeliveryRow) -> Self {
-        Self {
-            delivery_id: r.delivery_id,
-            timestamp_ms: r.timestamp_ms,
-            event: r.event,
-            endpoint_id: r.endpoint_id,
-            endpoint_name: r.endpoint_name,
-            url: r.url,
-            request_headers: r.request_headers,
-            request_body: r.request_body,
-            status_code: r.status_code,
-            response_body: r.response_body,
-            latency_ms: r.latency_ms,
-            attempts: r.attempts,
-            success: r.success,
-            error: r.error,
-        }
-    }
-}
 
 impl From<&WebhookDelivery> for WebhookDeliveryRow {
     fn from(d: &WebhookDelivery) -> Self {
@@ -1875,7 +1654,7 @@ fn url_host(url: &str) -> Option<String> {
 /// 把签名与自定义令牌头转发出去；也不启用 cookie。
 fn build_webhook_client(proxy_config: &ProxyConfig) -> Result<Client, reqwest::Error> {
     use crate::proxy_config::{ProxyMode, detect_system_proxy};
-    let mut builder = crate::downloader::client_builder(crate::tls::HttpVersion::Any, false)
+    let mut builder = crate::http_client::client_builder(crate::tls::HttpVersion::Any, false)
         .user_agent(format!("FluxDown/{}", env!("FLUXDOWN_APP_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15));
@@ -1950,6 +1729,7 @@ fn event_summary(event: &WebhookEvent) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::model::WebhookTask;
     use std::io::Write as _;
     use std::sync::atomic::AtomicUsize;
 

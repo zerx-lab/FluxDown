@@ -81,6 +81,16 @@ function settingLocaleCandidates(locale: string): string[] {
   return candidates
 }
 
+/** Resolve marketplace display text without changing the plugin identity. */
+export function localizedMarketEntry(entry: MarketEntryDto, locale: string): MarketEntryDto {
+  const translations = settingLocaleCandidates(locale).map((candidate) =>
+    Object.entries(entry.localizations ?? {}).find(([key]) => key.toLowerCase() === candidate)?.[1],
+  )
+  const text = (key: 'name' | 'description') =>
+    translations.map((translation) => translation?.[key]).find((value) => value?.trim()) ?? entry[key]
+  return { ...entry, name: text('name'), description: text('description') }
+}
+
 /** Derive presentation-only field text; setting keys, defaults and option values stay untouched. */
 export function localizedSettingField(field: SettingFieldDto, locale: string): SettingFieldDto {
   const localizations = field.localizations ?? {}
@@ -140,7 +150,8 @@ export function filterMarket(entries: readonly MarketEntryDto[], query: string):
   const hit = (value: string) => value.toLowerCase().includes(needle)
   return entries.filter(
     (entry) =>
-      hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit),
+      hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit)
+      || Object.values(entry.localizations ?? {}).some((text) => hit(text.name ?? '') || hit(text.description ?? '')),
   )
 }
 
@@ -238,6 +249,25 @@ export function marketAction(entry: MarketEntryDto, installed: PluginDto | undef
   if (installed.source === 'private' && !isPrivateEntry(entry)) return 'installed'
   if (!installed.devMode && installable(entry) && versionNewer(entry.version, installed.version)) return 'update'
   return 'installed'
+}
+
+/** 已安装插件的可用更新：私有商店安装的只看私有目录条目，其余只看公开目录条目（GPUI `available_update`）。 */
+export function availableUpdate(
+  plugin: PluginDto,
+  publicEntry: MarketEntryDto | undefined,
+  privateEntry: MarketEntryDto | undefined,
+): MarketEntryDto | undefined {
+  const candidate = plugin.source === 'private' ? privateEntry : publicEntry
+  return candidate !== undefined && marketAction(candidate, plugin) === 'update' ? candidate : undefined
+}
+
+/** 本地化短日期；locale 不被 Intl 接受时退回浏览器默认。 */
+export function shortDate(locale: string, date: Date): string {
+  try {
+    return date.toLocaleDateString(locale, { dateStyle: 'medium' })
+  } catch {
+    return date.toLocaleDateString()
+  }
 }
 
 /** 需要用户确认的权限：新装取条目全部权限，更新只取已安装版本没有的新增权限。 */

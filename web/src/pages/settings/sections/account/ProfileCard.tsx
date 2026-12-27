@@ -355,7 +355,7 @@ export function ProfileCard({ session, disabled }: { session: AgentSessionDto; d
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-3">
-        <span className="text-xs text-muted-foreground">{t('accountPlanLabel')}</span>
+        <span className="text-sm text-muted-foreground">{t('accountPlanLabel')}</span>
         <span className="min-w-0 truncate text-sm font-medium text-foreground">{session.currentPlan ? session.currentPlan.name || session.currentPlan.code : '—'}</span>
         {session.currentPlan ? <PlanBadge plan={session.currentPlan} ordinal={session.user.membershipOrdinal} /> : null}
         {session.activeSubscription ? (

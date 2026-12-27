@@ -12,17 +12,55 @@ use serde_json::Value;
 
 use crate::error::{FluxError, HostErrorDto};
 
+/// 一次协议调用的失败。
+#[derive(Clone, Debug)]
+pub(crate) struct CallError {
+    pub error: Box<FluxError>,
+    /// 主机给出的应用错误，或本机得出的等价结论。[`FluxError`] 只保留外壳用到的部分，
+    /// 界面要靠其余字段判断（例如是否确定没有送达）。
+    pub data: Option<Box<RpcErrorData>>,
+}
+
+impl From<RpcErrorObject> for CallError {
+    fn from(error: RpcErrorObject) -> Self {
+        Self {
+            data: error.data.clone().map(Box::new),
+            error: Box::new(error.into()),
+        }
+    }
+}
+
+impl From<FluxError> for CallError {
+    fn from(error: FluxError) -> Self {
+        Self {
+            error: Box::new(error),
+            data: None,
+        }
+    }
+}
+
+impl From<CallError> for FluxError {
+    fn from(error: CallError) -> Self {
+        *error.error
+    }
+}
+
 /// 一条已握手连接上的 RPC 调用端（可并发共享）。
 #[async_trait]
 pub(crate) trait Caller: Send + Sync {
-    async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError>;
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, CallError>;
+
+    /// 同 [`Self::request`]，只留外壳用到的错误信息。
+    async fn call(&self, method: &str, params: Option<Value>) -> Result<Value, FluxError> {
+        Ok(self.request(method, params).await?)
+    }
 }
 
-pub(crate) fn uncertain_dispatch(message: impl Into<String>) -> FluxError {
+pub(crate) fn uncertain_dispatch(message: impl Into<String>) -> CallError {
     RpcErrorObject::application(message, RpcErrorData::dispatch_delivery_uncertain()).into()
 }
 
-pub(crate) fn call_result(method: &str, response: RpcResponse) -> Result<Value, FluxError> {
+pub(crate) fn call_result(method: &str, response: RpcResponse) -> Result<Value, CallError> {
     let receipt = dispatch_task_id_pointer(method);
     match response {
         RpcResponse::Success(success)
@@ -42,7 +80,17 @@ pub(crate) fn call_result(method: &str, response: RpcResponse) -> Result<Value, 
         {
             Err(uncertain_dispatch(failure.error.message))
         }
-        RpcResponse::Failure(failure) => Err(failure.error.into()),
+        RpcResponse::Failure(failure) => {
+            let mut error = CallError::from(failure.error);
+            if receipt.is_some() {
+                // 前一分支已排除「不确定」。协议级拒绝不带 `data`，也要让界面知道确定没有送达。
+                let data = error
+                    .data
+                    .map_or_else(|| error.error.to_data(), |data| *data);
+                error.data = Some(Box::new(data.confirm_dispatch_rejection()));
+            }
+            Err(error)
+        }
     }
 }
 

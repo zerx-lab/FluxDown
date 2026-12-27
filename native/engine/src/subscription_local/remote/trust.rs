@@ -1,6 +1,6 @@
 //! A test may create a temporary credential, but only saving it changes active trust.
 use super::{DENIED, Db, Request, STORAGE, sftp};
-use crate::db::DbError;
+use crate::error::DbError;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -266,7 +266,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rss::model::RssSourceInfo;
+    use crate::model::RssSourceInfo;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     async fn first_confirmation_cas(db: &Db) -> TestResult {

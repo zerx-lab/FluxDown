@@ -1,8 +1,6 @@
 //! Read-only remote directory operations. Never expose a directory password to a generic task.
 use super::{DENIED, Db, STORAGE, ftp_version};
-use crate::{
-    downloader::DownloadParams, ftp_downloader::FtpEntry as Entry, proxy_config::ProxyConfig,
-};
+use crate::{ftp_downloader::FtpEntry as Entry, job::DownloadParams, proxy_config::ProxyConfig};
 use std::time::Duration;
 use url::Url;
 

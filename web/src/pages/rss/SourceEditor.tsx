@@ -1,13 +1,13 @@
 // 订阅编辑器（GPUI `crates/rss/src/editor.rs`）：基本 / 过滤 / 高级三个 Tab，
 // 远程目录可直接保存；其余新建来源须先预览。编辑保留只读运行态字段。
-// 来源类型（内置 RSS / 插件 provider）与 provider 配置的规则见 `./provider.ts`。
+// 字段校验与 wire 输入见 `./sourceForm.ts`，地址识别见 `./sourceAddress.ts`，来源类型与 provider 配置的规则见 `./provider.ts`。
 // 桌面居中 Dialog，移动端全屏。
 
 import { CheckCircle2, FolderOpen } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { useT } from '../../i18n'
 import { previewGuidance, type PreviewGuidance } from '../../lib/downloadGuidance'
-import { MAIN_QUEUE_ID, RpcError, errorMessage, rpc } from '../../lib/rpc'
+import { RpcError, errorMessage, rpc } from '../../lib/rpc'
 import type { PluginDto, QueueDto, RssItemDto, RssSourceDto, RssSourceInput, SubscriptionFolder } from '../../lib/rpc'
 import {
   Button,
@@ -32,9 +32,8 @@ import {
 import { PathText } from '../../ui/PathText'
 import { loadItems } from './itemRequests'
 import { SourceDirectoryPicker } from '../../shell/RssIntegrations'
-import { formatSize, parseSize } from './filter'
-import type { RssFilterRule } from './filter'
-import { DEFAULT_INTERVAL_MINUTES, DEFAULT_MAX_PER_FETCH, effectiveInterval, intervalLabel, queueLabel } from './format'
+import { formatSize } from './filter'
+import { intervalLabel, queueLabel } from './format'
 import { remoteErrorKey } from '../../lib/remoteError'
 import { accountError, RemoteDraft, type PendingHost } from './remoteDraft'
 import { FilterPreview } from './FilterPreview'
@@ -45,30 +44,10 @@ import {
 } from './sourceAddress'
 import { SourceAddressFields } from './SourceAddressFields'
 import type { ProviderChoice } from './provider'
+import { filterRuleOf, initialSourceForm, intervalChoices, sourceSettings } from './sourceForm'
+import type { SourceForm, SourceFormTab } from './sourceForm'
 
-const INTERVALS = [10, 30, 60, 120, 360, 720, 1440]
-
-type Tab = 'basic' | 'filter' | 'advanced'
-
-interface EditorForm extends AddressForm {
-  name: string
-  includeExisting: boolean
-  saveDir: string
-  include: string
-  exclude: string
-  sizeMin: string
-  sizeMax: string
-  maxPerFetch: string
-  interval: number
-  queueId: string
-  enabled: boolean
-  autoDownload: boolean
-  startPaused: boolean
-  useRegex: boolean
-  smartEpisode: boolean
-  sendReferer: boolean
-  notifyOnDownload: boolean
-}
+type EditorForm = SourceForm & AddressForm & { includeExisting: boolean }
 
 interface ValidatedFeed {
   title: string
@@ -77,39 +56,12 @@ interface ValidatedFeed {
 
 function initialForm(source: RssSourceDto | null): EditorForm {
   return {
+    ...initialSourceForm(source),
     ...addressForm(source),
-    name: source?.name ?? '',
     // A legacy built-in config is stripped on save, which also resets the engine's first check.
     includeExisting: !!source?.includeExisting && (normalizeProviderId(source.providerId) !== BUILTIN_PROVIDER_ID || !source.providerConfig.trim()),
     saveDir: source?.url.startsWith('folder://') ? '' : source?.saveDir ?? '',
-    include: source?.includePattern ?? '',
-    exclude: source?.excludePattern ?? '',
-    sizeMin: source ? formatSize(source.sizeMinBytes) : '',
-    sizeMax: source ? formatSize(source.sizeMaxBytes) : '',
-    maxPerFetch: String(source && source.maxPerFetch > 0 ? source.maxPerFetch : DEFAULT_MAX_PER_FETCH),
-    interval: source ? effectiveInterval(source) : DEFAULT_INTERVAL_MINUTES,
-    queueId: source && source.queueId !== '' ? source.queueId : MAIN_QUEUE_ID,
-    enabled: source?.enabled ?? true,
-    autoDownload: source?.autoDownload ?? true,
-    startPaused: source?.startPaused ?? false,
-    useRegex: source?.useRegex ?? false,
-    smartEpisode: source?.smartEpisode ?? false,
-    sendReferer: source?.sendReferer ?? true,
-    notifyOnDownload: source?.notifyOnDownload ?? true,
   }
-}
-
-/** 空体积 = 不限（0）；非法返回 null。 */
-function sizeField(text: string): number | null {
-  return text.trim() === '' ? 0 : parseSize(text)
-}
-
-/** 抓取上限：1..=100 的整数。 */
-function fetchLimit(text: string): number | null {
-  const trimmed = text.trim()
-  if (!/^\d+$/.test(trimmed)) return null
-  const value = Number(trimmed)
-  return value >= 1 && value <= 100 ? value : null
 }
 
 function remoteCode(error: unknown) {
@@ -142,7 +94,7 @@ export function SourceEditor({
   const t = useT()
   const [form, setForm] = useState<EditorForm>(() => initialForm(source))
   const [choices] = useState<ProviderChoice[]>(() => providerChoices(plugins, source?.providerId ?? ''))
-  const [tab, setTab] = useState<Tab>('basic')
+  const [tab, setTab] = useState<SourceFormTab>('basic')
   const [validated, setValidated] = useState<ValidatedFeed | null>(null)
   const [feeds, setFeeds] = useState<FeedChoice | null>(null)
   const [diagnosis, setDiagnosis] = useState<PreviewGuidance | null>(null)
@@ -247,22 +199,16 @@ export function SourceEditor({
     setFolderLoad((value) => value + 1)
   }
 
-  const rule = useMemo<RssFilterRule>(
-    () => ({
-      include: form.include,
-      exclude: form.exclude,
-      useRegex: form.useRegex,
-      smartEpisode: form.smartEpisode,
-      sizeMinBytes: sizeField(form.sizeMin) ?? 0,
-      sizeMaxBytes: sizeField(form.sizeMax) ?? 0,
-    }),
-    [form.include, form.exclude, form.useRegex, form.smartEpisode, form.sizeMin, form.sizeMax],
+  const { include, exclude, useRegex, smartEpisode, sizeMin, sizeMax } = form
+  const rule = useMemo(
+    () => filterRuleOf({ include, exclude, useRegex, smartEpisode, sizeMin, sizeMax }),
+    [include, exclude, useRegex, smartEpisode, sizeMin, sizeMax],
   )
   const previewItems = validated?.items ?? (unchanged && !dirty ? cached : null) ?? []
   const repeats = useMemo(() => validated ? repeatCount(validated.items, unchanged && cached ? cached : []) : 0,
     [validated, unchanged, cached])
 
-  const fail = (target: Tab, key: string) => {
+  const fail = (target: SourceFormTab, key: string) => {
     setTab(target)
     setError(t(key))
   }
@@ -349,12 +295,8 @@ export function SourceEditor({
     if (!eligible || !address) return fail('basic', 'rssValidateBeforeSave')
     const missing = remote && accountError(form, address)
     if (missing) return fail('basic', missing)
-    const min = sizeField(form.sizeMin)
-    const max = sizeField(form.sizeMax)
-    if (min === null || max === null) return fail('filter', 'rssInvalidNumber')
-    if (min > 0 && max > 0 && max < min) return fail('filter', 'rssInvalidSizeRange')
-    const limit = fetchLimit(form.maxPerFetch)
-    if (limit === null) return fail('advanced', 'rssInvalidNumber')
+    const settings = sourceSettings(form)
+    if (!settings.ok) return fail(settings.tab, settings.key)
     const revision = draft.revision
     setError(null)
     setDiagnosis(null)
@@ -365,29 +307,17 @@ export function SourceEditor({
       const request = validationRequest(form, address, source, ref, feeds)
       const input: RssSourceInput = {
         ...(source ?? {}),
+        ...settings.fields,
         providerId: request.providerId ?? BUILTIN_PROVIDER_ID,
         providerConfig: request.providerConfig ?? '',
         url: request.url,
         name: form.name.trim() || (existing ? '' : validated?.title ?? ''),
-        enabled: form.enabled,
-        autoDownload: form.autoDownload,
-        startPaused: form.startPaused,
-        intervalMinutes: form.interval,
-        queueId: form.queueId,
-        saveDir: folder?.saveDir ?? form.saveDir.trim(),
+        saveDir: folder?.saveDir ?? settings.fields.saveDir,
         includeExisting: scopeLocked ? source?.includeExisting ?? false : form.includeExisting,
-        includePattern: form.include.trim(),
-        excludePattern: form.exclude.trim(),
-        useRegex: form.useRegex,
-        smartEpisode: form.smartEpisode,
-        sizeMinBytes: min,
-        sizeMaxBytes: max,
         cookies: request.cookies ?? '',
         userAgent: request.userAgent ?? '',
         proxyUrl: request.proxyUrl ?? '',
-        maxPerFetch: limit,
         sendReferer: !directory && form.sendReferer,
-        notifyOnDownload: form.notifyOnDownload,
       }
       const id = await draft.commit(async () => {
         if (!source) return (await rpc.daemon.rss.createSource(input)).sourceId
@@ -410,8 +340,7 @@ export function SourceEditor({
 
   const queueOptions = queues.map((queue) => ({ value: queue.queueId, label: queueLabel(t, queue.queueId, queue.name) }))
   if (!queueOptions.some((option) => option.value === form.queueId)) queueOptions.push({ value: form.queueId, label: form.queueId })
-  const intervalValues = INTERVALS.includes(form.interval) ? INTERVALS : [...INTERVALS, form.interval]
-  const intervalOptions = intervalValues.map((minutes) => ({ value: String(minutes), label: intervalLabel(t, minutes) }))
+  const intervalOptions = intervalChoices(form.interval).map((minutes) => ({ value: String(minutes), label: intervalLabel(t, minutes) }))
 
   const toggle = (title: string, description: string, checked: boolean, onChange: (value: boolean) => void) => (
     <OptionRow title={title} description={description} control={<Switch checked={checked} onCheckedChange={onChange} aria-label={title} />} />
@@ -641,7 +570,7 @@ export function SourceEditor({
         }
       >
         <Form onSubmit={() => void (canSave ? save() : validate())}>
-          <SegmentedTabs<Tab>
+          <SegmentedTabs<SourceFormTab>
             value={tab}
             onValueChange={setTab}
             items={[

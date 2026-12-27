@@ -1,4 +1,4 @@
-import { useByteFormatter } from '../../../lib/fileSizeUnits'
+import { useByteFormatter } from '../../../lib/useFileSizeUnits'
 import { Copy, Download, Layers, Link2, Pen } from 'lucide-react'
 import { useT } from '../../../i18n'
 import { usePrefBool } from '../../../lib/rpc'

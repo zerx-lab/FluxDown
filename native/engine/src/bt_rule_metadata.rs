@@ -3,7 +3,8 @@
 use std::io::Write;
 use std::path::Path;
 
-use crate::bt_downloader::{normalize_magnet, torrent_relative_path_is_safe};
+use crate::bt_downloader::normalize_magnet;
+use crate::bt_types::torrent_relative_path_is_safe;
 use crate::model::BtFileEntry;
 use url::Url;
 

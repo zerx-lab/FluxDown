@@ -1,6 +1,6 @@
 // 移植 crates/downloads/src/pages/task_detail_activity.rs：历史页与实时事件按源端 ID 合并的持久游标。
 
-import type { TaskActivityDto, TaskActivityPage, TaskActivityQuery } from '../../../lib/rpc'
+import type { TaskActivityDto, TaskActivityPage, TaskActivityQuery } from '../../../lib/rpc/protocol'
 
 type Fetch = 'latest' | 'after' | 'before'
 

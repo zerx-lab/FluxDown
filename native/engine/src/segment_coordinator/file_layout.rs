@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 
 /// Unix `FileLayout::GrowOnWrite` 下拆分时持有者最多保留的字节数。
 ///

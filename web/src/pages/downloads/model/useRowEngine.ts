@@ -3,10 +3,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { RowEngine } from './rowEngine'
 import type { RowEngineInput, RowSnapshot } from './rowEngine'
-import { holdExpiresAt, isDynamicSortKey, isMenuOpen, pointerActivity } from './rowOrder'
+import { holdExpiresAt, isDynamicSortKey, pointerActivity } from './rowOrder'
 
 /** 菜单打开时的复查间隔。 */
 const MENU_RECHECK_MS = 300
+
+/** 有菜单（右键菜单 / 下拉）处于打开状态。 */
+function isMenuOpen(): boolean {
+  return typeof document !== 'undefined' && document.querySelector('[role="menu"][data-state="open"]') !== null
+}
 
 export interface RowEngineState {
   /** 稳定的引擎实例（按键查视图 / 命中标记 / 任务组汇总 / 全部视图）。 */

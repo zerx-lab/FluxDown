@@ -5,7 +5,7 @@ import type { DirectoryItem, DirectoryKind } from './directoryTree'
 // 按分组方式分桶、展开成员 / 目录行，并给出选择用的可见任务序列。与 GPUI 的同名管线逐条对齐
 // （规格：任务组文件夹行 §1 / §2）。
 
-import type { GroupDto } from '../../../lib/rpc'
+import type { GroupDto } from '../../../lib/rpc/protocol'
 import { aggregateOf, displayName, flatten, groupSortView, memberDir } from './groupTree'
 import type { TreeMember } from './groupTree'
 import type { TaskRow } from './rowEngine'

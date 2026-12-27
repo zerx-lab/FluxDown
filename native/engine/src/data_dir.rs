@@ -24,7 +24,7 @@
 //!
 //! - 迁移幂等——目标已存在则跳过，进程内至多执行一次；
 //! - SQLite 三件套（`flux_down.db` / `-wal` / `-shm`）作为原子组迁移，
-//!   WAL 持有未 checkpoint 的事务，绝不与主库分离；
+//!   WAL 持有未 checkpoint 的事务，先于主库搬移，任何一步中断后下次启动都能接上；
 //! - 失败的条目原地保留并记录到 `<portable_data>/migration_errors.log`
 //!   （GUI 进程无可见 stderr），下次启动自动重试；主库 rename 失败时额外写
 //!   `.db_migration_pending` 哨兵，下次启动将本进程自建的空库备份后重试整组。
@@ -310,64 +310,73 @@ fn migrate_portable_layout(old_root: &Path, new_dir: &Path) -> Vec<String> {
 
 /// SQLite 三件套（主库 / WAL / SHM）原子组迁移。
 ///
-/// WAL 持有未 checkpoint 的最近事务，必须与主库同进退，否则新目录里的
-/// 主库会静默丢失最近提交：
+/// WAL 持有未 checkpoint 的最近事务，新目录里的主库一旦缺了它就会静默丢失最近
+/// 提交。主库是否已在新目录是「迁移完成」的唯一标志，所以 WAL 必须先到位：
 ///
 /// - 旧主库不存在（含孤儿 WAL）或新主库已存在 → 整组跳过，绝不单独搬 WAL；
-/// - 主库 rename 失败 → 整组放弃；
-/// - WAL rename 失败 → 已移动的主库回滚回原位，下次启动重试整组；
+/// - WAL rename 失败 → 什么都没动，整组放弃；
+/// - 主库 rename 失败 → WAL 搬回原位，下次启动重试整组；
+/// - 上次在两步之间中断（旧侧只剩主库、新侧只有 WAL）→ 直接续搬主库；
 /// - SHM 是共享内存索引，SQLite 会按需重建——失败仅记录、不回滚。
 #[cfg(any(target_os = "windows", test))]
 fn migrate_db_group(old_root: &Path, new_dir: &Path, failures: &mut Vec<String>) {
+    migrate_db_group_with(old_root, new_dir, failures, &|from, to| {
+        std::fs::rename(from, to)
+    });
+}
+
+/// 测试借此注入改名失败与中断。
+#[cfg(any(target_os = "windows", test))]
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+#[cfg(any(target_os = "windows", test))]
+fn migrate_db_group_with(
+    old_root: &Path,
+    new_dir: &Path,
+    failures: &mut Vec<String>,
+    rename: Rename<'_>,
+) {
     let old_db = old_root.join(DB_FILE);
     let new_db = new_dir.join(DB_FILE);
-    let pending = new_dir.join(DB_MIGRATION_PENDING).exists();
+    let old_wal = old_root.join(DB_WAL);
+    let new_wal = new_dir.join(DB_WAL);
     if !old_db.exists() {
         return;
     }
-    if new_db.exists() {
-        // 新库存在且无哨兵 → 已迁移（或用户在新布局下使用过），绝不覆盖。
-        // 有哨兵 → 新库是上次主库 rename 失败后本进程自建的空库，备份后重试。
-        if !pending {
-            return;
-        }
-        if let Err(e) = backup_fresh_db(new_dir) {
-            failures.push(e);
-            return;
-        }
-    }
-    if let Err(e) = std::fs::rename(&old_db, &new_db) {
-        failures.push(format!(
-            "移动失败 {} → {}: {e}",
-            old_db.display(),
-            new_db.display()
-        ));
-        // 引擎随后会在新目录自建空库；哨兵让下次启动识别并重试。
-        if let Err(error) = std::fs::write(new_dir.join(DB_MIGRATION_PENDING), b"") {
-            failures.push(format!("写迁移哨兵失败 {}: {error}", new_dir.display()));
-        }
+    // 新库存在且无哨兵 → 已迁移（或用户在新布局下使用过），绝不覆盖。
+    // 有哨兵 → 新库是上次迁移失败后本进程自建的空库，备份后重试。
+    if new_db.exists() && !new_dir.join(DB_MIGRATION_PENDING).exists() {
         return;
     }
-    let old_wal = old_root.join(DB_WAL);
-    let new_wal = new_dir.join(DB_WAL);
+    // 两侧都有 WAL 时，旧主库旁边那份才属于它，新侧的不能被覆盖也不能混用。
+    if (new_db.exists() || (old_wal.exists() && new_wal.exists()))
+        && let Err(e) = backup_fresh_db(new_dir, rename)
+    {
+        failures.push(e);
+        mark_migration_pending(new_dir, failures);
+        return;
+    }
     if old_wal.exists()
-        && let Err(e) = std::fs::rename(&old_wal, &new_wal)
+        && let Err(e) = rename(&old_wal, &new_wal)
     {
         failures.push(format!(
             "移动失败 {} → {}: {e}",
             old_wal.display(),
             new_wal.display()
         ));
-        // WAL 搬不动 → 主库回滚，保持三件套同处一地。
-        if let Err(e) = std::fs::rename(&new_db, &old_db) {
-            failures.push(format!(
-                "回滚失败 {} → {}: {e}",
-                new_db.display(),
-                old_db.display()
-            ));
-        }
-        if let Err(error) = std::fs::write(new_dir.join(DB_MIGRATION_PENDING), b"") {
-            failures.push(format!("写迁移哨兵失败 {}: {error}", new_dir.display()));
+        mark_migration_pending(new_dir, failures);
+        return;
+    }
+    if let Err(e) = rename(&old_db, &new_db) {
+        failures.push(format!(
+            "移动失败 {} → {}: {e}",
+            old_db.display(),
+            new_db.display()
+        ));
+        // 旧主库已不在：另一个进程抢先搬走了它，WAL 必须留在新目录陪它。
+        if old_db.exists() {
+            restore_wal(&new_wal, &old_wal, failures, rename);
+            mark_migration_pending(new_dir, failures);
         }
         return;
     }
@@ -385,19 +394,66 @@ fn migrate_db_group(old_root: &Path, new_dir: &Path, failures: &mut Vec<String>)
     }
 }
 
+/// 引擎随后会在新目录自建空库；哨兵让下次启动识别并重试。
+#[cfg(any(target_os = "windows", test))]
+fn mark_migration_pending(new_dir: &Path, failures: &mut Vec<String>) {
+    if let Err(error) = std::fs::write(new_dir.join(DB_MIGRATION_PENDING), b"") {
+        failures.push(format!("写迁移哨兵失败 {}: {error}", new_dir.display()));
+    }
+}
+
+/// 主库没搬成时把 WAL 送回旧主库旁边。留在新目录会被引擎随后自建的空库清掉，
+/// 所以改名失败时退回复制。
+#[cfg(any(target_os = "windows", test))]
+fn restore_wal(new_wal: &Path, old_wal: &Path, failures: &mut Vec<String>, rename: Rename<'_>) {
+    if !new_wal.exists() {
+        return;
+    }
+    if let Err(e) = rename(new_wal, old_wal) {
+        failures.push(format!(
+            "回滚失败 {} → {}: {e}",
+            new_wal.display(),
+            old_wal.display()
+        ));
+        if let Err(e) = std::fs::copy(new_wal, old_wal) {
+            failures.push(format!(
+                "回滚复制失败 {} → {}: {e}",
+                new_wal.display(),
+                old_wal.display()
+            ));
+        }
+    }
+}
+
 /// 把本进程在迁移失败后新建的空库三件套改名备份，给旧库让位。
 /// 备份而非删除：万一新库里已有用户数据也不会丢。
+///
+/// 主库最后改名：中断后若只剩新库的 WAL，下次启动会把它误认成旧主库已搬到位的 WAL。
+/// 中途失败则全部改回，否则引擎会打开一个缺 WAL 的新库。
 #[cfg(any(target_os = "windows", test))]
-fn backup_fresh_db(new_dir: &Path) -> Result<(), String> {
+fn backup_fresh_db(new_dir: &Path, rename: Rename<'_>) -> Result<(), String> {
     let ts = chrono::Local::now().format("%Y%m%d%H%M%S");
-    for name in [DB_FILE, DB_WAL, DB_SHM] {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for name in [DB_WAL, DB_SHM, DB_FILE] {
         let src = new_dir.join(name);
         if !src.exists() {
             continue;
         }
         let dst = new_dir.join(format!("{name}.pre_migration_{ts}"));
-        std::fs::rename(&src, &dst)
-            .map_err(|e| format!("备份新库失败 {} → {}: {e}", src.display(), dst.display()))?;
+        if let Err(e) = rename(&src, &dst) {
+            let mut message = format!("备份新库失败 {} → {}: {e}", src.display(), dst.display());
+            for (src, dst) in moved.iter().rev() {
+                if let Err(e) = rename(dst, src) {
+                    message.push_str(&format!(
+                        "；还原失败 {} → {}: {e}",
+                        dst.display(),
+                        src.display()
+                    ));
+                }
+            }
+            return Err(message);
+        }
+        moved.push((src, dst));
     }
     Ok(())
 }
@@ -442,8 +498,8 @@ fn exe_dir() -> PathBuf {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        DB_FILE, DB_SHM, DB_WAL, migrate_db_group, migrate_portable_layout,
-        persist_migration_failures,
+        DB_FILE, DB_MIGRATION_PENDING, DB_SHM, DB_WAL, migrate_db_group, migrate_db_group_with,
+        migrate_portable_layout, persist_migration_failures,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -616,6 +672,179 @@ mod tests {
         {
             eprintln!("best-effort test directory cleanup: {error}");
         }
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// 旧布局目录：主库里有 1 行，另有 1 行只存在于 WAL。
+    async fn legacy_root_with_uncheckpointed_row(name: &str) -> TestResult<PathBuf> {
+        use sqlx::{ConnectOptions, Connection};
+        let root = fresh_root(name);
+        let source = root.join("source.db");
+        let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&source)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .pragma("wal_autocheckpoint", "0")
+            .connect()
+            .await?;
+        for statement in [
+            "CREATE TABLE tasks (id INTEGER)",
+            "INSERT INTO tasks VALUES (1)",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            "INSERT INTO tasks VALUES (2)",
+        ] {
+            sqlx::query(statement).execute(&mut db).await?;
+        }
+        // 连接仍打开时复制，等同进程被杀后留下的文件：正常关闭会 checkpoint 并删除 WAL。
+        fs::copy(&source, root.join(DB_FILE))?;
+        fs::copy(root.join("source.db-wal"), root.join(DB_WAL))?;
+        db.close().await?;
+        Ok(root)
+    }
+
+    async fn row_count(db: &Path) -> TestResult<i64> {
+        use sqlx::{ConnectOptions, Connection};
+        let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(db)
+            .connect()
+            .await?;
+        let rows = sqlx::query_scalar("SELECT COUNT(*) FROM tasks")
+            .fetch_one(&mut db)
+            .await?;
+        db.close().await?;
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn migration_interrupted_at_any_rename_keeps_the_latest_commit() -> TestResult {
+        for completed in 0..=2 {
+            let root = legacy_root_with_uncheckpointed_row(&format!("crash_{completed}")).await?;
+            let new_dir = root.join("portable_data");
+            fs::create_dir_all(&new_dir)?;
+            let renames = std::cell::Cell::new(0);
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                migrate_db_group_with(&root, &new_dir, &mut Vec::new(), &|from, to| {
+                    assert!(renames.get() < completed, "simulated crash");
+                    renames.set(renames.get() + 1);
+                    fs::rename(from, to)
+                });
+            }));
+            assert_eq!(crash.is_err(), completed < 2);
+
+            let failures = migrate_portable_layout(&root, &new_dir);
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(
+                row_count(&new_dir.join(DB_FILE)).await?,
+                2,
+                "commit lost after a crash following {completed} renames"
+            );
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wal_moved_without_its_database_is_completed_on_the_next_start() -> TestResult {
+        let root = legacy_root_with_uncheckpointed_row("wal_only_moved").await?;
+        let new_dir = root.join("portable_data");
+        fs::create_dir_all(&new_dir)?;
+        fs::rename(root.join(DB_WAL), new_dir.join(DB_WAL))?;
+
+        let failures = migrate_portable_layout(&root, &new_dir);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!root.join(DB_FILE).exists());
+        assert_eq!(row_count(&new_dir.join(DB_FILE)).await?, 2);
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// 主库改名失败；`wal_stuck` 时搬过去的 WAL 也改不回来。
+    fn migrate_with_locked_database(root: &Path, new_dir: &Path, wal_stuck: bool) -> Vec<String> {
+        let mut failures = Vec::new();
+        migrate_db_group_with(root, new_dir, &mut failures, &|from, to| {
+            if from == root.join(DB_FILE) || (wal_stuck && from == new_dir.join(DB_WAL)) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            fs::rename(from, to)
+        });
+        failures
+    }
+
+    #[tokio::test]
+    async fn failed_database_rename_puts_the_wal_back() -> TestResult {
+        for wal_stuck in [false, true] {
+            let root = legacy_root_with_uncheckpointed_row(&format!("locked_{wal_stuck}")).await?;
+            let new_dir = root.join("portable_data");
+            fs::create_dir_all(&new_dir)?;
+            let wal = fs::read(root.join(DB_WAL))?;
+
+            let failures = migrate_with_locked_database(&root, &new_dir, wal_stuck);
+            assert!(!failures.is_empty());
+            assert!(root.join(DB_FILE).exists());
+            assert_eq!(fs::read(root.join(DB_WAL))?, wal);
+            assert!(!new_dir.join(DB_FILE).exists());
+            assert!(new_dir.join(DB_MIGRATION_PENDING).exists());
+
+            // 引擎随后在新目录自建空库；下次启动仍须换回旧库且不混入新库的 WAL。
+            write(&new_dir.join(DB_FILE), "fresh-db");
+            write(&new_dir.join(DB_WAL), "fresh-wal");
+            let failures = migrate_portable_layout(&root, &new_dir);
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(row_count(&new_dir.join(DB_FILE)).await?, 2);
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
+    }
+
+    /// 两个进程同时迁移：输家发现主库已被搬走时，不能再把 WAL 从它身边拿走。
+    #[test]
+    fn losing_a_migration_race_leaves_the_wal_with_the_database() -> TestResult {
+        let root = fresh_root("race");
+        let new_dir = root.join("portable_data");
+        fs::create_dir_all(&new_dir)?;
+        write(&root.join(DB_FILE), "db");
+        write(&root.join(DB_WAL), "wal");
+        migrate_db_group_with(&root, &new_dir, &mut Vec::new(), &|from, to| {
+            fs::rename(from, to)?;
+            if from == root.join(DB_FILE) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(())
+        });
+        assert_eq!(fs::read_to_string(new_dir.join(DB_FILE))?, "db");
+        assert_eq!(fs::read_to_string(new_dir.join(DB_WAL))?, "wal");
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// 备份自建空库时中断，不能让下次启动把空库的 WAL 配给旧主库。
+    #[test]
+    fn interrupted_fresh_db_backup_never_pairs_its_wal_with_the_old_database() -> TestResult {
+        for completed in 0..=3 {
+            let root = fresh_root(&format!("backup_crash_{completed}"));
+            let new_dir = root.join("portable_data");
+            write(&root.join(DB_FILE), "old-db");
+            write(&new_dir.join(DB_MIGRATION_PENDING), "");
+            write(&new_dir.join(DB_FILE), "fresh-db");
+            write(&new_dir.join(DB_WAL), "fresh-wal");
+            let renames = std::cell::Cell::new(0);
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                migrate_db_group_with(&root, &new_dir, &mut Vec::new(), &|from, to| {
+                    assert!(renames.get() < completed, "simulated crash");
+                    renames.set(renames.get() + 1);
+                    fs::rename(from, to)
+                });
+            }));
+            assert_eq!(crash.is_err(), completed < 3);
+
+            let failures = migrate_portable_layout(&root, &new_dir);
+            assert!(failures.is_empty(), "{failures:?}");
+            assert_eq!(fs::read_to_string(new_dir.join(DB_FILE))?, "old-db");
+            assert!(!new_dir.join(DB_WAL).exists());
+            fs::remove_dir_all(&root)?;
+        }
+        Ok(())
     }
 
     #[test]

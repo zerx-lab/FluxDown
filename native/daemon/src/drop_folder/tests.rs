@@ -107,7 +107,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     let f = Fixture::new();
     let paths = &f.paths;
     let data = paths.data.to_string_lossy().into_owned();
-    let mut engine = fluxdown_engine::Engine::new(
+    let engine = fluxdown_engine::Engine::new(
         fluxdown_engine::EngineConfig {
             max_concurrent: 1,
             speed_limit_bps: 0,
@@ -140,11 +140,9 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
             matches!(super::require_bt(&engine).await, Err(super::ActorError::Conflict(code)) if code == "bt_disabled")
         );
     }
-    let receivers = crate::runtime::take_engine_receivers(&mut engine).unwrap();
     let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
     let selection = crate::selection::DaemonSelection::new(events.clone());
-    let (actor, task) =
-        crate::actor::spawn_actor(engine, receivers, selection, events, Default::default());
+    let (actor, task) = crate::actor::spawn_actor(engine, selection, events, Default::default());
     let controller = Controller {
         actor: actor.clone(),
         paths: Some(Arc::new(paths.clone())),
@@ -308,6 +306,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     );
     controller.stop().await;
     actor.shutdown().await.unwrap();
-    task.await.unwrap();
+    let report = task.await.unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
     db.close().await;
 }

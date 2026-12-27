@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use super::consent_tests::{Fixture, ID, fixture, fxplug};
-use super::{PluginError, PluginInfo, REMOVAL_KEY_PREFIX, SOURCE_PRIVATE};
+use super::{PluginError, REMOVAL_KEY_PREFIX, SOURCE_PRIVATE};
+use crate::model::PluginInfo;
 
 fn zip_of(manifest: serde_json::Value) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));

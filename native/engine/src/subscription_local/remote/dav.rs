@@ -87,7 +87,7 @@ impl<'a> Session<'a> {
         if proxy.mode == ProxyMode::Manual && (proxy.host.is_empty() || proxy.port == 0) {
             return Err(CONNECTION);
         }
-        let client = crate::downloader::build_client_builder(proxy, "", false)
+        let client = crate::http_client::build_client_builder(proxy, "", false)
             .map_err(|_| CONNECTION)?
             .redirect(reqwest::redirect::Policy::none())
             .cookie_store(false)

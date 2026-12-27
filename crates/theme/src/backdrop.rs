@@ -8,6 +8,14 @@
 //! 叠在其上、原本同色的整块底色改为透明（[`FluxThemeState::nested_pane`]），避免半透明叠加
 //! 后越叠越实。
 //!
+//! 开启系统模糊且没有背景图片时为**玻璃材质**：模糊只抹平细节，不改变窗口后方的明暗，文字能否
+//! 看清只取决于底色厚度。因此各层有厚度下限 [`PaneFloors`]：窗口后方无论是近黑还是近白，正文
+//! 对比度在 chrome 上仍 ≥ 4.5:1（WCAG AA）、在文字密集的内容面上仍 ≥ 7:1（AAA）。不透明度
+//! 10% ~ 100% 映射到「下限 ~ 不透明」，导航层因此总比内容层更通透。
+//!
+//! 悬停 / 选中 / 分隔线等小面积底色在半透明时换成等效的叠加色（[`veil`]）：叠在实色底上与主题
+//! 原色相同，叠在玻璃上只相对加深或提亮，不会变成一块实色。
+//!
 //! 背景图片只用于主窗口（经 [`show_backdrop_image`] 登记）：宿主解码（含预模糊）后经
 //! [`set_backdrop_image`] 提供；有图时主窗口保持不透明、图片铺满窗口，各层半透明底色叠在
 //! 图片上。其余窗口与无图的主窗口按偏好透明或交给系统模糊。
@@ -26,7 +34,7 @@ use crate::FluxThemeState;
 
 /// 设备本地键：窗口不透明度百分比（10 ~ 100，100 = 不透明）。
 pub const BACKDROP_OPACITY_KEY: &str = "desktop.backdrop.opacity";
-/// 设备本地键：窗口半透明时是否请系统模糊窗口后方内容（有背景图的主窗口除外）。
+/// 设备本地键：窗口半透明时是否请系统模糊窗口后方内容（有背景图的主窗口除外），默认开。
 pub const BACKDROP_BLUR_KEY: &str = "desktop.backdrop.blur";
 /// 设备本地键：主窗口背景图片的本机绝对路径。
 pub const BACKDROP_IMAGE_KEY: &str = "desktop.backdrop.image";
@@ -59,7 +67,7 @@ impl Default for BackdropPreferences {
     fn default() -> Self {
         Self {
             opacity: 100,
-            blur: false,
+            blur: true,
             image: None,
             image_blur: 0,
         }
@@ -67,7 +75,7 @@ impl Default for BackdropPreferences {
 }
 
 impl BackdropPreferences {
-    /// 从偏好快照解析；缺失或非法的键回退到默认值（不透明、无图）。
+    /// 从偏好快照解析；缺失或非法的键回退到默认值（不透明、半透明时模糊、无图）。
     #[must_use]
     pub fn from_values(values: &BTreeMap<String, Value>) -> Self {
         Self {
@@ -79,7 +87,7 @@ impl BackdropPreferences {
             blur: values
                 .get(BACKDROP_BLUR_KEY)
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(true),
             image: values
                 .get(BACKDROP_IMAGE_KEY)
                 .and_then(Value::as_str)
@@ -105,12 +113,27 @@ impl BackdropPreferences {
         self.image.as_deref().filter(|_| self.is_translucent())
     }
 
-    /// 层次权重为 `weight` 的层在当前窗口不透明度下的不透明度系数：
-    /// `o + w × o × (1 − o)`，不透明时恒为 1。
+    /// 是否为玻璃材质：半透明、系统模糊、没有背景图片（图片由用户自选并自带预模糊）。
     #[must_use]
-    pub fn pane_alpha(&self, weight: f32) -> f32 {
+    pub fn is_glass(&self) -> bool {
+        self.is_translucent() && self.blur && self.image.is_none()
+    }
+
+    /// 层次权重为 `weight` 的层在当前窗口不透明度下的不透明度系数：
+    /// `t + w × t × (1 − t)`，不透明时恒为 1。
+    ///
+    /// `t` 平时就是窗口不透明度；玻璃材质下把 10% ~ 100% 按平方曲线铺到 0 ~ 1，再映射到
+    /// `floor` ~ 1（低段才看得出通透，平方曲线让常用的中段也保持玻璃感）。
+    #[must_use]
+    pub fn pane_alpha(&self, weight: f32, floor: f32) -> f32 {
         let opacity = f32::from(self.opacity.clamp(BACKDROP_OPACITY_MIN, 100)) / 100.;
-        opacity + weight.clamp(0., 1.) * opacity * (1. - opacity)
+        let layered = |t: f32| t + weight.clamp(0., 1.) * t * (1. - t);
+        if !self.is_glass() {
+            return layered(opacity);
+        }
+        let lowest = f32::from(BACKDROP_OPACITY_MIN) / 100.;
+        let position = (opacity - lowest) / (1. - lowest);
+        floor + (1. - floor) * layered(position * position)
     }
 
     /// 窗口应采用的系统背景外观；`has_image` = 该窗口铺有已加载的背景图片。
@@ -137,6 +160,55 @@ fn parse_percent(value: &Value, max: u8) -> Option<u8> {
     (number.is_finite() && (0. ..=f64::from(max)).contains(&number)).then_some(number as u8)
 }
 
+/// 玻璃材质下各层底色的最低不透明度，由主题自身的底色与正文色求得
+/// （深色主题的下限更高：亮背景对浅色文字的影响比暗背景对深色文字更大）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct PaneFloors {
+    background: f32,
+    chrome: f32,
+    surface: f32,
+}
+
+impl PaneFloors {
+    /// 非玻璃材质没有下限。
+    pub(crate) fn resolve(theme: &crate::ResolvedTheme, backdrop: &BackdropPreferences) -> Self {
+        if !backdrop.is_glass() {
+            return Self::default();
+        }
+        let colors = &theme.base.colors;
+        Self {
+            background: legible_alpha(colors.background, colors.foreground, READING_MIN_CONTRAST),
+            chrome: legible_alpha(
+                theme.extended.colors.chrome,
+                colors.foreground,
+                TEXT_MIN_CONTRAST,
+            ),
+            surface: legible_alpha(
+                colors.surface,
+                colors.surface_foreground,
+                READING_MIN_CONTRAST,
+            ),
+        }
+    }
+}
+
+/// `fill` 盖在近黑与近白两种极端背景上时，都让 `text` 达到 `min` 对比度的最低不透明度。
+/// 主题自身对比度不足时止于 [`GLASS_MAX_FLOOR`]，仍留出玻璃感。
+fn legible_alpha(fill: Hsla, text: Hsla, min: f32) -> f32 {
+    let text = crate::builtin::relative_luminance(text);
+    let legible = |alpha: f32| {
+        [true, false].into_iter().all(|dark| {
+            let ground = composite(fill, alpha, backdrop_estimate(dark));
+            crate::extended::contrast_ratio(text, crate::builtin::relative_luminance(ground)) >= min
+        })
+    };
+    (0..=100u8)
+        .map(|step| f32::from(step) / 100.)
+        .take_while(|alpha| *alpha < GLASS_MAX_FLOOR)
+        .find(|alpha| legible(*alpha))
+        .unwrap_or(GLASS_MAX_FLOOR)
+}
+
 /// 窗口的底色分层。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -159,21 +231,30 @@ impl FluxThemeState {
         self.backdrop.is_translucent()
     }
 
-    fn pane_color_and_weight(&self, pane: Pane) -> (Hsla, f32) {
+    fn pane_color(&self, pane: Pane) -> Hsla {
         let theme = self.resolved();
-        let weights = theme.translucency;
         match pane {
-            Pane::Background => (theme.base.colors.background, weights.background),
-            Pane::Chrome => (theme.extended.colors.chrome, weights.chrome),
-            Pane::Surface => (theme.base.colors.surface, weights.surface),
+            Pane::Background => theme.base.colors.background,
+            Pane::Chrome => theme.extended.colors.chrome,
+            Pane::Surface => theme.base.colors.surface,
         }
+    }
+
+    fn pane_opacity(&self, pane: Pane) -> f32 {
+        let weights = self.resolved().translucency;
+        let (weight, floor) = match pane {
+            Pane::Background => (weights.background, self.pane_floors.background),
+            Pane::Chrome => (weights.chrome, self.pane_floors.chrome),
+            Pane::Surface => (weights.surface, self.pane_floors.surface),
+        };
+        self.backdrop.pane_alpha(weight, floor)
     }
 
     /// 区域底色：窗口中一块区域（标题栏、侧栏、内容面……）唯一的整块底色。不透明时即主题原色。
     pub fn pane(&self, pane: Pane) -> Hsla {
-        let (color, weight) = self.pane_color_and_weight(pane);
+        let color = self.pane_color(pane);
         if self.is_translucent() {
-            color.opacity(self.backdrop.pane_alpha(weight))
+            color.opacity(self.pane_opacity(pane))
         } else {
             color
         }
@@ -185,32 +266,67 @@ impl FluxThemeState {
         if self.is_translucent() {
             gpui::transparent_black()
         } else {
-            self.pane_color_and_weight(pane).0
+            self.pane_color(pane)
         }
     }
 
     /// 用于遮住下方文字的局部底色（悬停操作条、选择条、删除动画遮罩）：不透明时原样；透明时
-    /// 按内容面不透明度减淡，与下方内容面叠加后仍基本遮住文字。
+    /// 至少取 [`MASK_MIN_ALPHA`]，下方文字不会透出来与上层文字混在一起。
     pub fn mask(&self, color: Hsla) -> Hsla {
         if self.is_translucent() {
-            color.opacity(
-                self.backdrop
-                    .pane_alpha(self.resolved().translucency.surface),
-            )
+            color.opacity(self.pane_opacity(Pane::Surface).max(MASK_MIN_ALPHA))
         } else {
             color
         }
     }
 
     /// 浮在区域底色之上的元素底色（卡片、输入框、下拉框、默认按钮）：不透明时原样；半透明时
-    /// 取窗口不透明度，叠在区域底色上仍略实一档，保持元素轮廓。
+    /// 只比所在区域亮一档，见 [`raised_fill`]。
     pub fn raised(&self, color: Hsla) -> Hsla {
         if self.is_translucent() {
-            color.opacity(f32::from(self.backdrop.opacity) / 100.)
+            raised_fill(color)
         } else {
             color
         }
     }
+}
+
+/// 半透明窗口里抬起元素的底色，取 WinUI `CardBackgroundFillColorDefault` /
+/// `ControlFillColorDefault` 的做法：浅色为 70% 的原色，深色为约 6% 的白。深色若直接减淡原色，
+/// 叠在被背景照亮的玻璃上会比四周更暗，看起来像一个洞。
+pub(crate) fn raised_fill(color: Hsla) -> Hsla {
+    if color.l >= 0.5 {
+        color.opacity(0.7)
+    } else {
+        gpui::white().opacity(0.06)
+    }
+}
+
+/// 把实色 `color` 换成叠在 `base` 上效果相同、不透明度最低的叠加色。本身半透明的颜色原样返回。
+fn veil(color: Hsla, base: Hsla) -> Hsla {
+    if color.a < 1. {
+        return color;
+    }
+    let (top, bottom) = (color.to_rgb(), base.to_rgb());
+    let channels = [(top.r, bottom.r), (top.g, bottom.g), (top.b, bottom.b)];
+    // 每个通道至少要这么多不透明度，才能从 `bottom` 走到 `top` 而不越过 0 或 1。
+    let alpha = channels
+        .iter()
+        .map(|&(top, bottom)| {
+            if top < bottom {
+                (bottom - top) / bottom
+            } else if top > bottom {
+                (top - bottom) / (1. - bottom)
+            } else {
+                0.
+            }
+        })
+        .fold(0., f32::max);
+    if alpha <= 0. {
+        return gpui::transparent_black();
+    }
+    let [r, g, b] = channels.map(|(top, bottom)| (bottom + (top - bottom) / alpha).clamp(0., 1.));
+    Hsla::from(gpui::Rgba { r, g, b, a: alpha })
 }
 
 /// 半透明窗口里背景的亮度估计：无法得知桌面 / 背景图的实际内容，按系统明暗外观取近黑或近白。
@@ -231,40 +347,58 @@ fn composite(color: Hsla, alpha: f32, under: Hsla) -> Hsla {
     })
 }
 
+/// 内容面正文的最低对比度（WCAG AAA）：文字小而密，决定内容面玻璃的厚度下限。
+const READING_MIN_CONTRAST: f32 = 7.;
 /// 正文类文字的最低对比度（WCAG AA）。
 const TEXT_MIN_CONTRAST: f32 = 4.5;
 /// 次级 / 三级文字的最低对比度。
 const MUTED_MIN_CONTRAST: f32 = 3.;
+/// 玻璃厚度下限的上界。
+const GLASS_MAX_FLOOR: f32 = 0.9;
+/// 遮字底色的最低不透明度。
+const MASK_MIN_ALPHA: f32 = 0.88;
 
 /// 半透明时按「有效底色」修正主题：文字色沿亮度推到与内容面、chrome 的合成底色都达标
-/// （保持色相），选中 / 悬停 / 强调浅底按窗口不透明度减淡。区域底色（`background` /
-/// `surface` / `chrome`）不动，由 [`FluxThemeState::pane`] 按层权重处理。不透明时不做任何事。
+/// （保持色相），选中 / 悬停 / 分隔线换成叠加色。区域底色（`background` / `surface` /
+/// `chrome`）不动，由 [`FluxThemeState::pane`] 按层权重处理。不透明时不做任何事。
 ///
-/// `dark_backdrop` = 系统处于深色外观（窗口背后多半是深色内容）。
+/// 玻璃材质下按近黑与近白两种背景都达标来修正：厚度下限保证两者方向一致，移动窗口或切换
+/// 桌面都不用重算。否则底色可能薄到两者互相矛盾，只能按 `dark_backdrop`（系统处于深色
+/// 外观，窗口背后多半是深色内容）估计一种。
 pub(crate) fn adapt_for_backdrop(
     theme: &mut crate::ResolvedTheme,
     backdrop: &BackdropPreferences,
+    floors: PaneFloors,
     dark_backdrop: bool,
 ) {
     if !backdrop.is_translucent() {
         return;
     }
-    let under = backdrop_estimate(dark_backdrop);
     let weights = theme.translucency;
-    let grounds = [
-        composite(
-            theme.base.colors.surface,
-            backdrop.pane_alpha(weights.surface),
-            under,
-        ),
-        composite(
-            theme.extended.colors.chrome,
-            backdrop.pane_alpha(weights.chrome),
-            under,
-        ),
-    ];
+    let (surface, chrome) = (theme.base.colors.surface, theme.extended.colors.chrome);
+    let ground = |dark: bool| {
+        let under = backdrop_estimate(dark);
+        [
+            composite(
+                surface,
+                backdrop.pane_alpha(weights.surface, floors.surface),
+                under,
+            ),
+            composite(
+                chrome,
+                backdrop.pane_alpha(weights.chrome, floors.chrome),
+                under,
+            ),
+        ]
+    };
+    let likely = ground(dark_backdrop);
+    let other = if backdrop.is_glass() {
+        ground(!dark_backdrop)
+    } else {
+        likely
+    };
     let fit = |color: Hsla, min: f32| {
-        grounds.iter().fold(color, |color, ground| {
+        likely.iter().chain(&other).fold(color, |color, ground| {
             crate::extended::with_min_contrast(color, *ground, min)
         })
     };
@@ -280,20 +414,37 @@ pub(crate) fn adapt_for_backdrop(
     let extended = &mut theme.extended.colors;
     extended.nav_selected_foreground = fit(extended.nav_selected_foreground, TEXT_MIN_CONTRAST);
     extended.accent_text = fit(extended.accent_text, TEXT_MIN_CONTRAST);
-    extended.text_tertiary = fit(extended.text_tertiary, MUTED_MIN_CONTRAST);
+    for text in [
+        &mut extended.text_tertiary,
+        &mut extended.nav_selected_icon,
+        &mut extended.status_downloading,
+        &mut extended.status_completed,
+        &mut extended.status_failed,
+        &mut extended.status_paused,
+        &mut extended.status_queued,
+    ] {
+        *text = fit(*text, MUTED_MIN_CONTRAST);
+    }
 
-    let opacity = f32::from(backdrop.opacity) / 100.;
     let colors = &mut theme.base.colors;
-    for fill in [&mut colors.accent, &mut colors.muted, &mut colors.secondary] {
-        *fill = fill.opacity(opacity);
+    for fill in [
+        &mut colors.muted,
+        &mut colors.secondary,
+        &mut colors.border,
+        &mut colors.input,
+    ] {
+        *fill = veil(*fill, surface);
     }
     let extended = &mut theme.extended.colors;
     for fill in [
         &mut extended.row_hover,
-        &mut extended.nav_hover,
-        &mut extended.nav_selected,
+        &mut extended.hairline,
+        &mut extended.progress_track,
     ] {
-        *fill = fill.opacity(opacity);
+        *fill = veil(*fill, surface);
+    }
+    for fill in [&mut extended.nav_hover, &mut extended.nav_selected] {
+        *fill = veil(*fill, chrome);
     }
 }
 
@@ -431,7 +582,7 @@ mod tests {
         ]);
         assert_eq!(invalid, BackdropPreferences::default());
         assert!(!invalid.is_translucent());
-        assert_eq!(invalid.pane_alpha(0.), 1.);
+        assert_eq!(invalid.pane_alpha(0., 0.), 1.);
         // 低于下限的不透明度视为未设置，而不是截到下限。
         assert_eq!(prefs(&[(BACKDROP_OPACITY_KEY, json!(5))]).opacity, 100);
     }
@@ -451,27 +602,54 @@ mod tests {
     }
 
     #[test]
-    fn pane_alpha_follows_opacity_with_layer_weight() {
+    fn clear_pane_alpha_follows_opacity_with_layer_weight() {
+        let at = |opacity| BackdropPreferences {
+            opacity,
+            blur: false,
+            ..BackdropPreferences::default()
+        };
+        assert_eq!(at(100).pane_alpha(0.55, 0.), 1.);
+        // 权重 0：层不透明度等于窗口不透明度；10% 时几乎完全透明。
+        assert!((at(10).pane_alpha(0., 0.) - 0.1).abs() < 1e-6);
+        assert!(at(10).pane_alpha(1., 0.) < 0.2);
+        // 中段：0.5 + 0.5 × 0.5 × 0.5。
+        assert!((at(50).pane_alpha(0.5, 0.) - 0.625).abs() < 1e-6);
+        // 权重越界按 0 ~ 1 截断。
+        assert_eq!(at(50).pane_alpha(1.5, 0.), at(50).pane_alpha(1., 0.));
+        // 不透明度越低，层越透明。
+        assert!(at(30).pane_alpha(0.55, 0.) < at(60).pane_alpha(0.55, 0.));
+    }
+
+    #[test]
+    fn glass_pane_alpha_spans_floor_to_opaque() {
         let at = |opacity| BackdropPreferences {
             opacity,
             ..BackdropPreferences::default()
         };
-        assert_eq!(at(100).pane_alpha(0.55), 1.);
-        // 权重 0：层不透明度等于窗口不透明度；10% 时几乎完全透明。
-        assert!((at(10).pane_alpha(0.) - 0.1).abs() < 1e-6);
-        assert!(at(10).pane_alpha(1.) < 0.2);
-        // 中段：0.5 + 0.5 × 0.5 × 0.5。
-        assert!((at(50).pane_alpha(0.5) - 0.625).abs() < 1e-6);
-        // 权重越界按 0 ~ 1 截断。
-        assert_eq!(at(50).pane_alpha(1.5), at(50).pane_alpha(1.));
-        // 不透明度越低，层越透明。
-        assert!(at(30).pane_alpha(0.55) < at(60).pane_alpha(0.55));
+        assert!(at(70).is_glass());
+        assert_eq!(at(10).pane_alpha(0.55, 0.6), 0.6);
+        assert_eq!(at(100).pane_alpha(0.55, 0.6), 1.);
+        // 每个档位都看得出差别，不会有一段被下限压平。
+        for pair in super::BACKDROP_OPACITY_STEPS.windows(2) {
+            assert!(
+                at(pair[0]).pane_alpha(0.55, 0.6) > at(pair[1]).pane_alpha(0.55, 0.6),
+                "{pair:?}"
+            );
+        }
+        // 有背景图片时沿用窗口不透明度，图片不会被厚底色盖住。
+        let image = BackdropPreferences {
+            image: Some("/tmp/a.png".to_owned()),
+            ..at(10)
+        };
+        assert!(!image.is_glass());
+        assert!((image.pane_alpha(0., 0.) - 0.1).abs() < 1e-6);
     }
 
     #[test]
     fn window_appearance_follows_opacity_image_and_blur() {
         let mut prefs = BackdropPreferences {
             opacity: 70,
+            blur: false,
             ..BackdropPreferences::default()
         };
         assert_eq!(
@@ -507,7 +685,10 @@ mod tests {
     }
 
     fn light_theme() -> crate::ResolvedTheme {
-        let id = crate::BuiltinThemeId::DefaultLight;
+        builtin_theme(crate::BuiltinThemeId::DefaultLight)
+    }
+
+    fn builtin_theme(id: crate::BuiltinThemeId) -> crate::ResolvedTheme {
         let (values, _) = crate::resolve(&crate::ThemeDocument::builtin(id), id.appearance());
         values.to_theme(1.)
     }
@@ -524,22 +705,97 @@ mod tests {
     fn opaque_backdrop_leaves_theme_untouched() {
         let original = light_theme();
         let mut theme = original.clone();
-        super::adapt_for_backdrop(&mut theme, &BackdropPreferences::default(), true);
+        let prefs = BackdropPreferences::default();
+        let floors = super::PaneFloors::resolve(&theme, &prefs);
+        super::adapt_for_backdrop(&mut theme, &prefs, floors, true);
         assert_eq!(theme, original);
     }
 
+    /// 玻璃材质：任何内置主题、任何档位，窗口后方是近黑还是近白，文字都达标。
     #[test]
-    fn translucent_text_meets_contrast_against_effective_ground() {
+    fn glass_text_is_legible_over_dark_and_light_backdrops() {
+        use crate::BuiltinThemeId as Id;
+        for id in [
+            Id::DefaultDark,
+            Id::DefaultLight,
+            Id::MidnightBlue,
+            Id::Nord,
+            Id::WarmLight,
+            Id::Graphite,
+            Id::GraphiteLight,
+        ] {
+            // 100% 是不透明窗口，保持主题原色，不在玻璃材质的保证之内。
+            for opacity in super::BACKDROP_OPACITY_STEPS.into_iter().skip(1) {
+                let prefs = BackdropPreferences {
+                    opacity,
+                    ..BackdropPreferences::default()
+                };
+                let mut theme = builtin_theme(id);
+                let floors = super::PaneFloors::resolve(&theme, &prefs);
+                super::adapt_for_backdrop(&mut theme, &prefs, floors, true);
+                let weights = theme.translucency;
+                let colors = theme.base.colors;
+                let extended = theme.extended.colors;
+                let panes = [
+                    (
+                        colors.surface,
+                        prefs.pane_alpha(weights.surface, floors.surface),
+                    ),
+                    (
+                        extended.chrome,
+                        prefs.pane_alpha(weights.chrome, floors.chrome),
+                    ),
+                ];
+                for (fill, alpha) in panes {
+                    for dark in [true, false] {
+                        let ground = super::composite(fill, alpha, super::backdrop_estimate(dark));
+                        let context = format!("{id:?} {opacity}% dark={dark}");
+                        assert!(ratio(colors.foreground, ground) >= 4.5, "{context}");
+                        assert!(ratio(colors.muted_foreground, ground) >= 3., "{context}");
+                        assert!(ratio(extended.status_failed, ground) >= 3., "{context}");
+                    }
+                }
+                // 导航层比内容层更通透。
+                assert!(panes[1].1 < panes[0].1, "{id:?} {opacity}%");
+            }
+        }
+    }
+
+    #[test]
+    fn veil_reproduces_the_solid_color_over_its_base() {
+        let base = gpui::Hsla::from(gpui::rgb(0x2C2C2E));
+        for solid in [0x3A3A3C, 0x1C1C1E, 0x48484A, 0x2C2C2E, 0xFFFFFF, 0x3B2C20] {
+            let solid = gpui::Hsla::from(gpui::rgb(solid));
+            let veil = super::veil(solid, base);
+            let shown = super::composite(veil, veil.a, base).to_rgb();
+            let wanted = solid.to_rgb();
+            for (shown, wanted) in [
+                (shown.r, wanted.r),
+                (shown.g, wanted.g),
+                (shown.b, wanted.b),
+            ] {
+                assert!((shown - wanted).abs() < 1. / 255., "{shown} {wanted}");
+            }
+        }
+        // 本身半透明的主题色不改。
+        let tint = gpui::Hsla::from(gpui::rgba(0xECEE_F20A));
+        assert_eq!(super::veil(tint, base), tint);
+    }
+
+    #[test]
+    fn clear_text_meets_contrast_against_effective_ground() {
         for (opacity, dark) in [(10, true), (50, true), (50, false), (90, true)] {
             let prefs = BackdropPreferences {
                 opacity,
+                blur: false,
                 ..BackdropPreferences::default()
             };
             let mut theme = light_theme();
-            super::adapt_for_backdrop(&mut theme, &prefs, dark);
+            let floors = super::PaneFloors::resolve(&theme, &prefs);
+            super::adapt_for_backdrop(&mut theme, &prefs, floors, dark);
             let ground = super::composite(
                 theme.base.colors.surface,
-                prefs.pane_alpha(theme.translucency.surface),
+                prefs.pane_alpha(theme.translucency.surface, floors.surface),
                 super::backdrop_estimate(dark),
             );
             let colors = theme.base.colors;
@@ -548,7 +804,6 @@ mod tests {
                 ratio(colors.muted_foreground, ground) >= 3.,
                 "{opacity} {dark}"
             );
-            assert!(colors.accent.a <= f32::from(opacity) / 100. + 1e-6);
         }
     }
 }

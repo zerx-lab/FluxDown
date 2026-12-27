@@ -1,10 +1,12 @@
-//! 扩展分类的两个子页：插件（已安装 / 安装 / 市场）与受管组件（ffmpeg / yt-dlp）。
+//! 插件设置页：首页（入口、待办、已安装、专属、高级）与插件市场、默认插件、组件子页。
 
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{ComponentTokens, ExtendedTokens, SemanticThemeTokens};
 
+pub(crate) mod home;
 pub mod managed_components;
 pub mod market_favorites;
+pub(crate) mod market_page;
 pub mod plugins;
 pub mod private_plugins;
 pub mod resolver_conflicts;

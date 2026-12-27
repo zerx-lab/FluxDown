@@ -4,14 +4,15 @@
 
 mod net_diag;
 mod task_edit;
-use fluxdown_engine::downloader::CapturedRequestBody;
 use fluxdown_engine::model::{
     BtFileEntry, CdnNodeInfo, GroupInfo, HlsQualityOption, QueueInfo, QueueOrderEntry,
     QueuePosition, ResolveVariantOption, SegmentDetail, SourceBytes, TaskInfo,
 };
-use fluxdown_engine::rss::model::{RssItemInfo, RssSourceInfo};
+use fluxdown_engine::model::{RssItemInfo, RssSourceInfo};
+use fluxdown_engine::model::{TaskNotice, WebhookDelivery};
+use fluxdown_engine::request_spec::CapturedRequestBody;
 use fluxdown_engine::selection::PluginCandidate;
-use fluxdown_engine::webhook::{PresetInfo, TaskNotice, WebhookDelivery};
+use fluxdown_engine::webhook::PresetInfo;
 use fluxdown_protocol::daemon::{
     BtFileDto, CdnNodeDto, GroupDto, HlsQualityOptionDto, PluginCandidateDto, QueueDto,
     QueueOrderEntryDto, QueuePositionDto, RequestBody, ResolveVariantOptionDto, RssItemDto,
@@ -136,8 +137,8 @@ pub fn egress_plan_to_dto(
 /// 将站点规则的校验结果与（可选的）路由解释转换为 wire DTO；`index` 从 0 起。
 #[must_use]
 pub fn proxy_route_to_dto(
-    issues: Vec<fluxdown_engine::proxy_rules::RuleIssue>,
-    explanation: Option<fluxdown_engine::proxy_rules::RouteExplanation>,
+    issues: Vec<fluxdown_engine::proxy_config::rules::RuleIssue>,
+    explanation: Option<fluxdown_engine::proxy_config::rules::RouteExplanation>,
 ) -> fluxdown_protocol::ProxyRouteResponse {
     let to_index = |index: usize| u32::try_from(index).unwrap_or(u32::MAX);
     let issues = issues
@@ -174,7 +175,7 @@ pub fn proxy_route_to_dto(
 /// 将引擎实际传输采样转换成 wire DTO，不推测未知并发。
 #[must_use]
 pub fn task_runtime_to_dto(
-    runtime: fluxdown_engine::transfer_activity::TaskRuntime,
+    runtime: fluxdown_engine::model::TaskRuntime,
 ) -> fluxdown_protocol::TaskRuntimeDto {
     fluxdown_protocol::TaskRuntimeDto {
         task_id: runtime.task_id,
@@ -211,7 +212,7 @@ pub fn task_runtime_to_dto(
 /// 将已提交的源端日志转换成 wire DTO。
 #[must_use]
 pub fn task_activity_to_dto(
-    activity: fluxdown_engine::task_activity::TaskActivity,
+    activity: fluxdown_engine::model::TaskActivity,
 ) -> fluxdown_protocol::TaskActivityDto {
     fluxdown_protocol::TaskActivityDto {
         id: activity.id,
@@ -227,7 +228,7 @@ pub fn task_activity_to_dto(
 #[must_use]
 pub fn task_speed_history_to_dto(
     task_id: String,
-    history: fluxdown_engine::speed_history::SpeedHistory,
+    history: fluxdown_engine::model::SpeedHistory,
 ) -> fluxdown_protocol::TaskSpeedHistoryDto {
     fluxdown_protocol::TaskSpeedHistoryDto {
         task_id,
@@ -325,7 +326,7 @@ pub fn group_info_to_dto(group: GroupInfo) -> GroupDto {
 /// 将引擎 RSS 源投影转换为 wire DTO。
 #[must_use]
 pub fn rss_source_info_to_dto(source: RssSourceInfo) -> RssSourceDto {
-    let (last_error, health_code) = if source.provider_id == fluxdown_engine::rss::RSS_PROVIDER_ID
+    let (last_error, health_code) = if source.provider_id == fluxdown_engine::model::RSS_PROVIDER_ID
         && let Some(code) = source.last_error.strip_prefix("rss-health:")
     {
         let message = if let Some(status) = code
@@ -398,7 +399,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
     RssSourceInfo {
         source_id: source.source_id,
         provider_id: if source.provider_id.trim().is_empty() {
-            fluxdown_engine::rss::model::RSS_PROVIDER_ID.to_string()
+            fluxdown_engine::model::RSS_PROVIDER_ID.to_string()
         } else {
             source.provider_id
         },
@@ -414,7 +415,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
         interval_minutes: if source.interval_minutes > 0 {
             source.interval_minutes
         } else {
-            fluxdown_engine::rss::model::DEFAULT_INTERVAL_MINUTES
+            fluxdown_engine::model::DEFAULT_INTERVAL_MINUTES
         },
         include_pattern: source.include_pattern,
         exclude_pattern: source.exclude_pattern,
@@ -427,7 +428,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
         max_per_fetch: if source.max_per_fetch > 0 {
             source.max_per_fetch
         } else {
-            fluxdown_engine::rss::model::DEFAULT_MAX_PER_FETCH
+            fluxdown_engine::model::DEFAULT_MAX_PER_FETCH
         },
         cookies: source.cookies,
         user_agent: source.user_agent,
@@ -610,9 +611,9 @@ pub fn webhook_preset_to_dto(preset: PresetInfo) -> WebhookPresetDto {
 #[cfg(feature = "plugins")]
 #[must_use]
 pub fn setting_field_to_dto(
-    field: fluxdown_engine::plugin::SettingField,
+    field: fluxdown_engine::model::SettingField,
 ) -> fluxdown_protocol::daemon::SettingFieldDto {
-    use fluxdown_engine::plugin::{SettingType, SettingWidget};
+    use fluxdown_engine::model::{SettingType, SettingWidget};
     use fluxdown_protocol::daemon::{SettingFieldDto, SettingOptionDto};
 
     let sync = field.is_synced();
@@ -676,9 +677,9 @@ pub fn setting_field_to_dto(
 #[cfg(feature = "plugins")]
 #[must_use]
 pub fn plugin_failure_detail_to_dto(
-    diagnostic: fluxdown_engine::plugin::PluginFailureDiagnostic,
+    diagnostic: fluxdown_engine::model::PluginFailureDiagnostic,
 ) -> fluxdown_protocol::PluginFailureDetail {
-    use fluxdown_engine::plugin::PluginFailureDiagnostic as Diagnostic;
+    use fluxdown_engine::model::PluginFailureDiagnostic as Diagnostic;
     use fluxdown_protocol::PluginFailureDetail as Detail;
 
     match diagnostic {
@@ -705,7 +706,7 @@ pub fn plugin_failure_detail_to_dto(
 #[cfg(feature = "plugins")]
 #[must_use]
 pub fn plugin_list_to_dtos(
-    plugins: Vec<fluxdown_engine::plugin::PluginInfo>,
+    plugins: Vec<fluxdown_engine::model::PluginInfo>,
 ) -> Vec<fluxdown_protocol::daemon::PluginDto> {
     plugin_conflicts::annotate(plugins.into_iter().map(plugin_info_to_dto).collect())
 }
@@ -715,7 +716,7 @@ mod plugin_conflicts;
 
 #[cfg(feature = "plugins")]
 fn plugin_info_to_dto(
-    plugin: fluxdown_engine::plugin::PluginInfo,
+    plugin: fluxdown_engine::model::PluginInfo,
 ) -> fluxdown_protocol::daemon::PluginDto {
     fluxdown_protocol::daemon::PluginDto {
         identity: plugin.identity,
@@ -758,7 +759,7 @@ fn plugin_info_to_dto(
 
 #[cfg(feature = "plugins")]
 fn plugin_contributions_to_dto(
-    contributes: &fluxdown_engine::plugin::manifest::ContributesDecl,
+    contributes: &fluxdown_engine::model::ContributesDecl,
     mut view_icons: Vec<(String, String)>,
 ) -> fluxdown_protocol::daemon::PluginContributionsDto {
     use fluxdown_protocol::daemon::{
@@ -825,6 +826,19 @@ pub fn market_entry_to_dto(
         min_app_version: entry.min_app_version,
         name: entry.name,
         description: entry.description,
+        localizations: entry
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_protocol::plugin_i18n::MarketLocalizationDto {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: entry.author,
         homepage: entry.homepage,
         mirrors: entry.mirrors,
@@ -853,6 +867,19 @@ pub fn market_entry_from_dto(
         min_app_version: dto.min_app_version,
         name: dto.name,
         description: dto.description,
+        localizations: dto
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_engine::plugin::market::MarketLocalization {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: dto.author,
         homepage: dto.homepage,
         mirrors: Vec::new(),
@@ -979,7 +1006,7 @@ mod tests {
             if let (Some(base), Some(extra)) = (field.as_object_mut(), extra.as_object()) {
                 base.extend(extra.clone());
             }
-            let field: fluxdown_engine::plugin::SettingField = serde_json::from_value(field)?;
+            let field: fluxdown_engine::model::SettingField = serde_json::from_value(field)?;
             Ok(super::setting_field_to_dto(field).sync)
         };
         assert!(sync_of(serde_json::json!({}))?);

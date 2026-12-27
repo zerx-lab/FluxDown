@@ -1,9 +1,10 @@
 //! Ordinary task creation with a permanent, output-scoped import receipt.
 use super::import_receipt::Receipt;
 use super::{CreateRejection, CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome};
-use crate::db::{Db, DbError};
 use crate::drop_input::DropItem;
+use crate::{db::Db, error::DbError};
 use sqlx::{AssertSqlSafe, Row};
+use std::collections::HashSet;
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -61,13 +62,11 @@ impl DownloadManager {
             return Ok(0);
         }
         // Exclude counted IDs, not statuses: workers can move 4 ↔ 5 between reads.
-        let pending: Vec<_> = self
-            .retry_scheduled
-            .keys()
-            .chain(self.active_tasks.iter().filter_map(|(id, entry)| {
-                (entry.is_bt && !self.retry_scheduled.contains_key(id)).then_some(id)
-            }))
-            .filter(|id| !occupied.contains(id))
+        let mut pending: HashSet<&str> = self.retry.scheduled().map(|(id, _)| id).collect();
+        pending.extend(self.runs.active_bt());
+        let pending: Vec<_> = pending
+            .into_iter()
+            .filter(|id| !occupied.iter().any(|task| task == id))
             .collect();
         for ids in pending.chunks(256) {
             let params = (1..=ids.len())
@@ -79,7 +78,7 @@ impl DownloadManager {
             );
             let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
             for id in ids {
-                query = query.bind(id.as_str());
+                query = query.bind(*id);
             }
             let reserved = query.fetch_one(self.db.pool()).await?;
             free = free.saturating_sub(usize::try_from(reserved).unwrap_or(free));
@@ -99,8 +98,8 @@ impl DownloadManager {
         .await?;
         match conflict {
             None => Ok(true),
-            Some(0) => Ok(self.retry_scheduled.contains_key(id)
-                || self.active_tasks.contains_key(id)
+            Some(0) => Ok(self.retry.is_scheduled(id)
+                || self.runs.is_active(id)
                 || self
                     .db
                     .occupied_drop_slots()

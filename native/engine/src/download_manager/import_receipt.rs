@@ -1,6 +1,6 @@
 //! Atomic task admission receipts shared by import sources and BT selection.
-use crate::db::{Db, DbError};
 use crate::drop_input::DropItem;
+use crate::{db::Db, error::DbError};
 #[cfg(feature = "bt")]
 use sqlx::Row;
 use sqlx::{Any, AssertSqlSafe, Transaction};

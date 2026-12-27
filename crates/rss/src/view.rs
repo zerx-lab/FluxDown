@@ -1892,7 +1892,6 @@ impl RssView {
         let caption = theme.extended().caption;
         let icon_sm = theme.extended().icon.sm;
         let nav_hover = theme.extended().colors.nav_hover;
-        let chrome = theme.pane(Pane::Chrome);
         let tertiary = theme.extended().colors.text_tertiary;
         let stale = self.controller.stale;
         let source_query = self.source_search.read(cx).value().to_string();
@@ -1942,7 +1941,6 @@ impl RssView {
         v_flex()
             .size_full()
             .min_h_0()
-            .bg(chrome)
             .child(
                 h_flex()
                     .flex_none()

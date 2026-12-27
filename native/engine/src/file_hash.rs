@@ -4,13 +4,9 @@
 //! 只哈希单个常规文件。读盘和写回在 actor 外进行，以计算开始时的 `completed_at`
 //! 作代际；宿主 actor 只发布仍属于同一完成记录的结果。
 
+use std::fs;
 use std::io::Read;
 use std::path::Path;
-
-mod completion;
-pub(crate) mod digest;
-mod index;
-mod worker;
 
 /// 支持的摘要算法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,75 +88,6 @@ pub enum FileHashError {
     Failed(String),
 }
 
-/// 一次哈希作业的结果，回流宿主 actor 发布任务行。
-#[derive(Debug)]
-pub struct FileHashOutcome {
-    pub(crate) task_id: String,
-    /// 计算开始时任务的 `completed_at`（写回代际）。
-    pub(crate) completed_at: String,
-    pub(crate) save_dir: String,
-    pub(crate) file_name: String,
-    pub(crate) expected_hash: Option<String>,
-    pub(crate) guard: crate::task_jobs::TaskJobGuard,
-    /// The digest (`algo=hex`) already recorded by the worker.
-    pub(crate) result: Result<String, FileHashError>,
-}
-
-impl FileHashOutcome {
-    /// 作业所属任务。
-    #[must_use]
-    pub fn task_id(&self) -> &str {
-        &self.task_id
-    }
-
-    pub(crate) async fn persist(
-        &self,
-        db: &crate::db::Db,
-        path: std::path::PathBuf,
-        spec: &str,
-        verified: VerifiedFile,
-    ) -> Result<(), FileHashError> {
-        let token = self.guard.token();
-        let _publication = tokio::select! {
-            biased;
-            () = token.cancelled() => return Err(FileHashError::Cancelled),
-            guard = db.lock_reuse_publication() => guard,
-        };
-        if db.is_bt_move_path(&path).await {
-            return Err(FileHashError::Stale);
-        }
-        // Keep the original file handle alive through the conditional update.
-        let (_verified, version) = tokio::task::spawn_blocking(move || {
-            verified.recheck(&path)?;
-            let version = match verified.output_version() {
-                Ok(version) => Some(version),
-                Err(FileHashError::NotEligible) => None,
-                Err(error) => return Err(error),
-            };
-            Ok::<_, FileHashError>((verified, version))
-        })
-        .await
-        .map_err(|error| FileHashError::Failed(format!("hash identity check failed: {error}")))??;
-        if token.is_cancelled() {
-            return Err(FileHashError::Cancelled);
-        }
-        let updated = db
-            .commit_task_file_hash(
-                &self.task_id,
-                &self.completed_at,
-                (&self.save_dir, &self.file_name),
-                spec,
-                version.as_ref(),
-            )
-            .await
-            .map_err(|error| FileHashError::Failed(format!("{error:#}")))?;
-        if !updated {
-            return Err(FileHashError::Stale);
-        }
-        Ok(())
-    }
-}
-
 /// 读取缓冲：与校验和路径一致的 1 MiB。
 const READ_CHUNK: usize = 1024 * 1024;
 
@@ -181,124 +108,88 @@ pub(crate) fn hash_file(
 pub(crate) struct VerifiedFile {
     file: std::fs::File,
     version: std::fs::Metadata,
-    // Manual hashing may follow a link, but that digest cannot bind an output.
-    via_link: bool,
+    /// 读完内容后写入的摘要。
+    digest: Option<(HashAlgorithm, String)>,
     // std's Windows Metadata omits ChangeTime. Capture it before reading,
     // not from the still-open handle after the candidate may have changed.
     #[cfg(windows)]
     stamp: PersistentFileVersion,
 }
 
+/// 只有属性变了时最多重读几遍。
+const MAX_REREADS: u32 = 2;
+
 pub(crate) fn hash_verified_file(
     path: &Path,
     algorithm: HashAlgorithm,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<(String, VerifiedFile), FileHashError> {
-    let stat_error = |error: std::io::Error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            FileHashError::NotEligible
-        } else {
-            hash_io_error("stat", path, error)
+    let mut rereads = 0;
+    loop {
+        let before = std::fs::metadata(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                FileHashError::NotEligible
+            } else {
+                hash_io_error("stat", path, error)
+            }
+        })?;
+        if !before.is_file() {
+            return Err(FileHashError::NotEligible);
         }
-    };
-    let mut before = std::fs::symlink_metadata(path).map_err(stat_error)?;
-    let via_link = is_link(&before);
-    if via_link {
-        before = std::fs::metadata(path).map_err(stat_error)?;
+        let mut verified = VerifiedFile::open(path, &before)?;
+        let file = &verified.file;
+        let hash = match algorithm {
+            HashAlgorithm::Md5 => digest_reader::<md5::Md5>(file, &is_cancelled),
+            HashAlgorithm::Sha1 => digest_reader::<sha1::Sha1>(file, &is_cancelled),
+            HashAlgorithm::Sha256 => digest_reader::<sha2::Sha256>(file, &is_cancelled),
+            HashAlgorithm::Sha512 => digest_reader::<sha2::Sha512>(file, &is_cancelled),
+        }?;
+        match verified.recheck(path) {
+            Ok(()) => {
+                verified.digest = Some((algorithm, hash.clone()));
+                return Ok((hash, verified));
+            }
+            // iOS 在创建后几百毫秒内给「文件」应用里可见的文件补文档编号，NAS 索引会写扩展
+            // 属性：只改状态变更时间，内容没动，重读一遍就能核对上。
+            Err(FileHashError::Stale)
+                if rereads < MAX_REREADS && verified.only_attributes_changed(path) =>
+            {
+                rereads += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    let verified = VerifiedFile::open(path, &before, via_link)?;
-    let file = &verified.file;
-    let hash = match algorithm {
-        HashAlgorithm::Md5 => digest_reader::<md5::Md5>(file, &is_cancelled),
-        HashAlgorithm::Sha1 => digest_reader::<sha1::Sha1>(file, &is_cancelled),
-        HashAlgorithm::Sha256 => digest_reader::<sha2::Sha256>(file, &is_cancelled),
-        HashAlgorithm::Sha512 => digest_reader::<sha2::Sha512>(file, &is_cancelled),
-    }?;
-    verified.recheck(path)?;
-    Ok((hash, verified))
-}
-
-/// Capture an output binding without reading the file's contents.
-pub(crate) fn output_version(path: &Path) -> Result<(String, u64), FileHashError> {
-    VerifiedFile::capture(path)?.output_version()
-}
-
-fn is_link(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.is_symlink()
 }
 
 impl VerifiedFile {
-    fn output_sha256(&self, is_cancelled: impl Fn() -> bool) -> Result<String, FileHashError> {
-        digest_reader::<sha2::Sha256>((&self.file).take(self.len()), &is_cancelled)
+    /// 还是同一个文件，长度与修改时间都没变。
+    fn only_attributes_changed(&self, path: &Path) -> bool {
+        let current = std::fs::File::open(path).and_then(|file| PersistentFileVersion::of(&file));
+        match (self.persistent_version(), current) {
+            (Some(version), Ok(current)) => version.same_after_rename(&current),
+            _ => false,
+        }
     }
 
-    /// After publishing a verified staging file, bind the digest to its new
-    /// change time only if the destination still names the pinned object.
-    pub(crate) fn published_version(&self, path: &Path) -> Result<(String, u64), FileHashError> {
-        if self.via_link {
-            return Err(FileHashError::NotEligible);
+    /// 改名或删除之前确认暂存文件还是当初那一份。只有属性变了时重读内容，摘要一致就改认
+    /// 新的版本。
+    fn confirm_stage(&mut self, path: &Path) -> std::io::Result<()> {
+        let Err(stale) = self.recheck_stage(path) else {
+            return Ok(());
+        };
+        if !fs::symlink_metadata(path)?.is_file() || !self.only_attributes_changed(path) {
+            return Err(stale);
         }
-        let published = Self::capture(path)?;
-        let original = self
-            .persistent_version()
-            .ok_or(FileHashError::NotEligible)?;
-        let current = published
-            .persistent_version()
-            .ok_or(FileHashError::NotEligible)?;
-        if !original.same_after_rename(&current) {
-            return Err(FileHashError::Stale);
+        let Some((algorithm, digest)) = &self.digest else {
+            return Err(stale);
+        };
+        let (current, verified) =
+            hash_verified_file(path, *algorithm, || false).map_err(std::io::Error::other)?;
+        if current != *digest {
+            return Err(stale);
         }
-        published.output_version()
-    }
-
-    /// Bind to the snapshot taken *before* hashing, never to a newly sampled
-    /// version that could have been written after the digest was computed.
-    pub(crate) fn output_version(&self) -> Result<(String, u64), FileHashError> {
-        if self.via_link || !self.version.is_file() {
-            return Err(FileHashError::NotEligible);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if self.version.nlink() != 1 {
-                return Err(FileHashError::NotEligible);
-            }
-        }
-        #[cfg(windows)]
-        {
-            let info = windows_file_info(&self.file)
-                .map_err(|error| FileHashError::Failed(error.to_string()))?;
-            if info.nNumberOfLinks != 1 {
-                return Err(FileHashError::NotEligible);
-            }
-        }
-        let stamp = self
-            .persistent_version()
-            .ok_or(FileHashError::NotEligible)?;
-        match &stamp {
-            PersistentFileVersion::Unix { inode: 0, .. }
-            | PersistentFileVersion::Unix {
-                changed: (0, 0), ..
-            }
-            | PersistentFileVersion::Windows {
-                identity: (_, 0, 0),
-                ..
-            }
-            | PersistentFileVersion::Windows { changed: 0, .. } => {
-                return Err(FileHashError::NotEligible);
-            }
-            _ => {}
-        }
-        let key = serde_json::to_string(&stamp)
-            .map_err(|error| FileHashError::Failed(error.to_string()))?;
-        Ok((key, stamp.len()))
+        *self = verified;
+        Ok(())
     }
 
     #[cfg(feature = "bt")]
@@ -325,36 +216,12 @@ impl VerifiedFile {
         }
     }
 
-    fn open(
-        path: &Path,
-        before: &std::fs::Metadata,
-        via_link: bool,
-    ) -> Result<Self, FileHashError> {
-        if !before.is_file() {
-            return Err(FileHashError::NotEligible);
-        }
-        let mut options = std::fs::File::options();
-        options.read(true);
-        if !via_link {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            }
-        }
-        let file = options
-            .open(path)
-            .map_err(|error| hash_io_error("open", path, error))?;
+    fn open(path: &Path, before: &std::fs::Metadata) -> Result<Self, FileHashError> {
+        let file = std::fs::File::open(path).map_err(|error| hash_io_error("open", path, error))?;
         let version = file
             .metadata()
             .map_err(|error| hash_io_error("stat", path, error))?;
-        if is_link(&version) || !same_file_version(before, &version) {
+        if !same_file_version(before, &version) {
             return Err(FileHashError::Stale);
         }
         Ok(Self {
@@ -363,21 +230,8 @@ impl VerifiedFile {
                 .map_err(|error| hash_io_error("identify", path, error))?,
             file,
             version,
-            via_link,
+            digest: None,
         })
-    }
-
-    pub(crate) fn capture(path: &Path) -> Result<Self, FileHashError> {
-        let before =
-            std::fs::symlink_metadata(path).map_err(|error| hash_io_error("stat", path, error))?;
-        if is_link(&before) {
-            return Err(FileHashError::NotEligible);
-        }
-        let captured = Self::open(path, &before, false)?;
-        captured
-            .recheck_stage(path)
-            .map_err(|error| hash_io_error("identify", path, error))?;
-        Ok(captured)
     }
 
     #[cfg(not(unix))]
@@ -392,7 +246,7 @@ impl VerifiedFile {
     /// happens to resolve to the file we observed.
     pub(crate) fn recheck_stage(&self, path: &Path) -> std::io::Result<()> {
         let current = std::fs::symlink_metadata(path)?;
-        if is_link(&current) || !same_file_version(&self.version, &current) {
+        if !same_file_version(&self.version, &current) {
             return Err(std::io::Error::other(FileHashError::Stale));
         }
         #[cfg(not(unix))]
@@ -403,18 +257,6 @@ impl VerifiedFile {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn same_version(&self, other: &Self) -> std::io::Result<bool> {
-        if !same_file_version(&self.version, &other.version) {
-            return Ok(false);
-        }
-        #[cfg(unix)]
-        return Ok(true);
-        #[cfg(windows)]
-        return Ok(self.stamp == other.stamp);
-        #[cfg(not(any(unix, windows)))]
-        same_file(&self.file, &other.file)
     }
 
     pub(crate) fn recheck(&self, path: &Path) -> Result<(), FileHashError> {
@@ -668,7 +510,7 @@ fn windows_storage_identity(
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_file_info(
+fn windows_file_info(
     file: &std::fs::File,
 ) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle as _;
@@ -765,6 +607,32 @@ pub(crate) fn hash_spec(algorithm: HashAlgorithm, hex: &str) -> String {
     format!("{}={hex}", algorithm.as_str())
 }
 
+/// 在同一次阻塞操作里确认暂存文件仍是当初那一份（没有版本可核对时略过），再执行 `act`。
+pub(crate) async fn act_on_stage(
+    path: &Path,
+    verified: &mut Option<VerifiedFile>,
+    act: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    let mut version = verified.take();
+    let path = path.to_path_buf();
+    let (result, version) = tokio::task::spawn_blocking(move || {
+        let result = version
+            .as_mut()
+            .map_or(Ok(()), |version| version.confirm_stage(&path))
+            .and_then(|()| act(&path));
+        (result, version)
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    *verified = version;
+    result
+}
+
+/// Check the version and remove it in the same blocking operation.
+pub(crate) async fn remove_staged_file(path: &Path, claimed: VerifiedFile) -> std::io::Result<()> {
+    act_on_stage(path, &mut Some(claimed), |path| fs::remove_file(path)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FileHashError, HashAlgorithm, hash_file};
@@ -788,117 +656,10 @@ mod tests {
         (TempDir(dir), path)
     }
 
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn output_binding_rejects_same_name_same_size_replacement_with_restored_mtime() {
-        let (dir, path) = temp_file(b"abc");
-        let (_, original) =
-            super::hash_verified_file(&path, HashAlgorithm::Sha256, || false).unwrap();
-        let binding = original.output_version().unwrap();
-        assert_eq!(binding.1, 3);
-        assert_eq!(super::output_version(&path).unwrap(), binding);
-
-        let modified = original.version.modified().unwrap();
-        std::fs::rename(&path, dir.0.join("old.bin")).unwrap();
-        std::fs::write(&path, b"xyz").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(modified)
-            .unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().modified().unwrap(),
-            modified
-        );
-        assert_ne!(super::output_version(&path).unwrap(), binding);
-        assert_eq!(original.output_version().unwrap(), binding);
-    }
-
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn published_version_follows_only_the_pinned_rename() {
-        fn change_time(file: &std::fs::File) -> (i64, i64) {
-            match super::PersistentFileVersion::of(file).unwrap() {
-                super::PersistentFileVersion::Unix { changed, .. } => changed,
-                super::PersistentFileVersion::Windows { changed, .. } => (changed, 0),
-            }
-        }
-
-        let (dir, path) = temp_file(b"abc");
-        let (_, verified) =
-            super::hash_verified_file(&path, HashAlgorithm::Sha256, || false).unwrap();
-        let published = dir.0.join("published");
-        std::fs::rename(&path, &published).unwrap();
-        let bound = verified.published_version(&published).unwrap();
-        assert_eq!(bound, super::output_version(&published).unwrap());
-        let old = std::fs::metadata(&published).unwrap().modified().unwrap();
-
-        // Linux can give several writes the same ctime even with nanosecond fields.
-        // Observe a new filesystem tick on a sibling before the single in-place edit.
-        let published_at = change_time(&verified.file);
-        let probe = std::fs::File::create(dir.0.join("clock")).unwrap();
-        let start = std::time::Instant::now();
-        while change_time(&probe) == published_at {
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
-                "filesystem change time did not advance"
-            );
-            std::thread::yield_now();
-            probe.set_modified(std::time::SystemTime::now()).unwrap();
-        }
-        std::fs::write(&published, b"xyz").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&published)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        let edited = std::fs::metadata(&published).unwrap();
-        assert_eq!(edited.modified().unwrap(), old);
-        assert_eq!(edited.len(), bound.1);
-        assert_ne!(change_time(&verified.file), published_at);
-        assert_ne!(super::output_version(&published).unwrap(), bound);
-        std::fs::write(&path, b"abc").unwrap();
-        assert_eq!(verified.published_version(&path), Err(FileHashError::Stale));
-    }
-
-    #[test]
-    fn index_read_checks_cancellation_between_chunks() {
-        let (_dir, path) = temp_file(&vec![0; super::READ_CHUNK + 1]);
-        let file = super::VerifiedFile::capture(&path).unwrap();
-        let first_chunk = std::cell::Cell::new(true);
-        let digest = file.output_sha256(|| !first_chunk.replace(false));
-        assert_eq!(digest, Err(FileHashError::Cancelled));
-        use std::io::Seek;
-        assert_eq!(
-            (&file.file).stream_position().unwrap(),
-            super::READ_CHUNK as u64
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_binding_excludes_links_and_non_files() {
-        let (dir, path) = temp_file(b"abc");
-        let alias = dir.0.join("alias");
-        std::os::unix::fs::symlink(&path, &alias).unwrap();
-        let (_, linked) =
-            super::hash_verified_file(&alias, HashAlgorithm::Sha256, || false).unwrap();
-        assert_eq!(linked.output_version(), Err(FileHashError::NotEligible));
-        std::fs::hard_link(&path, dir.0.join("other")).unwrap();
-        for excluded in [&alias, &path, &dir.0] {
-            assert_eq!(
-                super::output_version(excluded),
-                Err(FileHashError::NotEligible)
-            );
-        }
-    }
-
     #[cfg(windows)]
     #[test]
     fn restored_mtime_does_not_hide_an_in_place_rewrite_during_or_after_hashing() {
-        use super::{VerifiedFile, hash_verified_file};
+        use super::hash_verified_file;
         use std::io::Write as _;
 
         let (_dir, path) = temp_file(b"abc");
@@ -932,16 +693,81 @@ mod tests {
             }
             false
         });
-        assert!(matches!(result, Err(FileHashError::Stale)));
+        // 重读得到改写后的摘要，不会留下旧的。
+        assert_eq!(
+            result.map(|(digest, _)| digest),
+            hash_file(&path, HashAlgorithm::Sha256, || false)
+        );
         assert_eq!(original.recheck(&path), Err(FileHashError::Stale));
         assert!(original.recheck_stage(&path).is_err());
-        let rewritten = VerifiedFile::capture(&path).unwrap();
+        let (_, rewritten) = hash_verified_file(&path, HashAlgorithm::Sha256, || false).unwrap();
         assert!(super::same_file(&original.file, &rewritten.file).unwrap());
         assert!(super::same_file_version(
             &original.version,
             &rewritten.version
         ));
-        assert!(!original.same_version(&rewritten).unwrap());
+    }
+
+    /// 哈希期间只改属性（iOS 分配文档编号、索引服务写扩展属性）不算改动，改内容仍算。
+    #[cfg(unix)]
+    #[test]
+    fn attribute_changes_while_hashing_are_tolerated_but_edits_are_not() {
+        use super::hash_verified_file;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_dir, path) = temp_file(b"abc");
+        let expected = hash_file(&path, HashAlgorithm::Sha256, || false);
+        let during = |change: &dyn Fn() -> std::io::Result<()>| {
+            let reads = std::cell::Cell::new(0);
+            hash_verified_file(&path, HashAlgorithm::Sha256, || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 2 {
+                    assert!(change().is_ok());
+                }
+                false
+            })
+            .map(|(digest, _)| digest)
+        };
+        let chmod = || std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        assert_eq!(during(&chmod), expected);
+        let edit = || std::fs::write(&path, b"abcd");
+        assert_eq!(during(&edit), Err(FileHashError::Stale));
+    }
+
+    /// 改名前：只改属性可以继续；改了内容（长度与修改时间都改回原样）或换成链接都要拒绝。
+    #[cfg(unix)]
+    #[test]
+    fn a_stage_is_confirmed_by_content_after_an_attribute_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::hash_verified_file;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 部分文件系统的时间戳粒度是几毫秒，隔开才看得出变化。
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(32));
+        let (dir, path) = temp_file(b"abc");
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let (_, mut read) = hash_verified_file(&path, HashAlgorithm::Sha256, || false)?;
+
+        tick();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert!(read.recheck_stage(&path).is_err());
+        read.confirm_stage(&path)?;
+        read.recheck_stage(&path)?;
+
+        let moved = dir.0.join("moved.bin");
+        std::fs::rename(&path, &moved)?;
+        std::os::unix::fs::symlink(&moved, &path)?;
+        assert!(read.confirm_stage(&path).is_err());
+        std::fs::rename(&moved, &path)?;
+
+        tick();
+        std::fs::write(&path, b"xyz")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        assert!(read.confirm_stage(&path).is_err());
+        Ok(())
     }
 
     /// 已知测试向量：四种算法对 "abc" 的摘要。

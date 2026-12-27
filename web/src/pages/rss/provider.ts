@@ -1,7 +1,7 @@
 // 订阅来源（provider）纯模型：GPUI `crates/rss/src/provider.rs` 的镜像，
 // 同一组用例见 `provider.test.ts`，改动必须两端同步。
 
-import type { PluginDto } from '../../lib/rpc'
+import type { PluginDto } from '../../lib/rpc/protocol'
 
 /** 内置 RSS / Atom / JSON Feed provider 的稳定 ID（与引擎 `RSS_PROVIDER_ID` 一致）。 */
 export const BUILTIN_PROVIDER_ID = 'rss'

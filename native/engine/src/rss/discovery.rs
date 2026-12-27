@@ -6,11 +6,12 @@ use reqwest::{StatusCode, header, redirect::Policy};
 use url::Url;
 
 use super::{
-    FEED_PARSERS, FETCH_TIMEOUT, FeedCandidate, FetchRequest, MAX_FEED_BYTES, ParsedFeed,
+    FEED_PARSERS, FETCH_TIMEOUT, FeedCandidate, FetchRequest, MAX_FEED_BYTES,
     PreviewFailure as Failure, ProxyConfig, ProxyMode, discovery_html, parse_feed_at, preview,
 };
 use crate::net_failure::{self, NetFailure};
 use crate::proxy_config::{host_matches_no_proxy, proxy_bypass_list};
+use crate::subscription::ParsedFeed;
 use crate::{auto_proxy, egress};
 
 type Outcome = (String, Option<ParsedFeed>, Vec<FeedCandidate>);
@@ -437,13 +438,13 @@ async fn attempt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy_rules::ProxyRuleSet;
+    use crate::proxy_config::rules::ProxyRuleSet;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn request(url: String) -> FetchRequest {
         FetchRequest {
             source_id: String::new(),
-            provider_id: super::super::RSS_PROVIDER_ID.into(),
+            provider_id: crate::model::RSS_PROVIDER_ID.into(),
             provider_config: String::new(),
             url,
             proxy_url: String::new(),

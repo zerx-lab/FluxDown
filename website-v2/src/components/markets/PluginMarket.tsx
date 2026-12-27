@@ -84,7 +84,7 @@ export default function PluginMarket({ lang }: { lang: Lang }) {
         {groups && filtered.length > 0 && (
           <div className="cells grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
             {filtered.map((g, i) => (
-              <PluginCard key={g.pluginId} group={g} index={i} onOpen={() => setSelected(g)} t={t.plugins} />
+              <PluginCard key={g.pluginId} group={g} index={i} onOpen={() => setSelected(g)} t={t.plugins} lang={lang} />
             ))}
             <GridFill count={filtered.length} />
           </div>
@@ -92,7 +92,7 @@ export default function PluginMarket({ lang }: { lang: Lang }) {
       </div>
 
       {selected && (
-        <PluginDetail group={selected} onClose={() => setSelected(null)} t={t.plugins} closeLabel={t.common.close} />
+        <PluginDetail group={selected} onClose={() => setSelected(null)} t={t.plugins} closeLabel={t.common.close} lang={lang} />
       )}
     </div>
   );

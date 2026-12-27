@@ -24,12 +24,10 @@ import { runPluginCommand } from '../../plugins/commands'
 import type { PluginCommandRef } from '../../plugins/contributions'
 import type { MenuEntry } from '../../../ui'
 import {
-  canCopyUrls,
   canOpenGroupFolder,
   canOpenTaskFile,
   canRedownload,
   canRevealTaskFile,
-  canShareTorrent,
   confirmDeleteGroupWithFiles,
   confirmDeleteWithFiles,
   confirmIgnorePluginRetry,
@@ -54,6 +52,7 @@ import {
   retryFailedInGroup,
   revealTaskFile,
 } from '../model/actions'
+import { canCopyUrls, canShareTorrent } from '../model/share'
 import { remoteCan } from '../model/batchPlan'
 import { canPause, canResumeSeeding, isBrowserOnlyUrl, isSeeding } from '../model/task'
 import type { DownloadTaskView } from '../model/task'

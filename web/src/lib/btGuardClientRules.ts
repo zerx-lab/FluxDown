@@ -3,7 +3,8 @@
 // 匹配只在 engine 里做。
 
 import { createConfigListPatcher } from './configList'
-import type { BtGuardClientRuleDto } from './rpc'
+import type { ConfigListDeps } from './configList'
+import type { BtGuardClientRuleDto } from './rpc/protocol'
 
 export const CLIENT_RULES_KEY = 'bt_guard_client_rules'
 
@@ -177,21 +178,18 @@ export function appendedBanClient(list: readonly ClientRule[], client: string): 
   return upsertedClientRule(list, draft)
 }
 
-export const patchClientRules = createConfigListPatcher(
-  CLIENT_RULES_KEY,
-  parseClientRules,
-  encodeClientRules,
-  'bt.guard.client_rules',
-)
-
-/** 编辑保存：新增时 id 若已被并发占用则改用最新列表的空位；新增且已有同 field / op / value 时不写（首条命中，重复无效）。 */
-export const upsertClientRule = (draft: ClientRule, isNew: boolean) =>
-  patchClientRules((list) => {
-    if (!isNew) return upsertedClientRule(list, draft)
-    if (hasSameMatcher(list, draft.field, draft.op, draft.value)) return null
-    return upsertedClientRule(list, list.some((r) => r.id === draft.id) ? { ...draft, id: nextClientRuleId(list) } : draft)
-  })
-
-export const removeClientRule = (id: string) => patchClientRules((list) => removedClientRule(list, id))
-
-export const moveClientRule = (id: string, delta: -1 | 1) => patchClientRules((list) => movedClientRule(list, id, delta))
+/** 规则列表写入器；一个宿主只创建一个（写入串行化）。 */
+export function createClientRulesWriter(deps: ConfigListDeps) {
+  const patch = createConfigListPatcher(deps, CLIENT_RULES_KEY, parseClientRules, encodeClientRules, 'bt.guard.client_rules')
+  return {
+    /** 编辑保存：新增时 id 若已被并发占用则改用最新列表的空位；新增且已有同 field / op / value 时不写（首条命中，重复无效）。 */
+    upsertClientRule: (draft: ClientRule, isNew: boolean) =>
+      patch((list) => {
+        if (!isNew) return upsertedClientRule(list, draft)
+        if (hasSameMatcher(list, draft.field, draft.op, draft.value)) return null
+        return upsertedClientRule(list, list.some((r) => r.id === draft.id) ? { ...draft, id: nextClientRuleId(list) } : draft)
+      }),
+    removeClientRule: (id: string) => patch((list) => removedClientRule(list, id)),
+    moveClientRule: (id: string, delta: -1 | 1) => patch((list) => movedClientRule(list, id, delta)),
+  }
+}

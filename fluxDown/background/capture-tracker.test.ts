@@ -12,7 +12,7 @@ const settings: CaptureSettings = {
 };
 
 function capture(id: string, overrides: Partial<PendingCapture> = {}): PendingCapture {
-  return { id, url: `https://example.com/${id}.zip`, host: "example.com", createdAt: NOW - 1000, requiresReplay: false, ...overrides };
+  return { id, url: `https://example.com/${id}.zip`, host: "example.com", createdAt: NOW - 1000, ...overrides };
 }
 
 describe("nextCaptureActions", () => {
@@ -66,25 +66,6 @@ describe("nextCaptureActions", () => {
     const done = nextCaptureActions([capture("a")], { a: "accepted" }, settings, {}, NOW);
     expect(done.actions).toEqual([]);
     expect(done.keep).toEqual([]);
-  });
-
-  test("delayed cancellation or failure of a POST never starts a browser GET", () => {
-    const cancelled = capture("cancelled", { requiresReplay: true });
-    const failed = capture("failed", { requiresReplay: true });
-    const { actions, keep } = nextCaptureActions([cancelled, failed], { cancelled: "rejected", failed: "failed" },
-      { ...settings, fallbackOnCancel: true }, {}, NOW);
-    expect(actions).toEqual([
-      { kind: "recordReject", host: cancelled.host },
-      { kind: "notifyCannotReplay", url: cancelled.url },
-      { kind: "notifyCannotReplay", url: failed.url },
-    ]);
-    expect(keep).toEqual([]);
-  });
-
-  test("a legacy receipt without the original method cannot safely fall back", () => {
-    const legacy = capture("legacy", { requiresReplay: undefined });
-    expect(nextCaptureActions([legacy], { legacy: "failed" }, settings, {}, NOW).actions)
-      .toEqual([{ kind: "notifyCannotReplay", url: legacy.url }]);
   });
 
   test.each(["uncertain", "unknown"] as const)("%s delivery warns once without replay or rejection statistics", (state) => {

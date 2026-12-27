@@ -1,4 +1,4 @@
-import type { RssFeedCandidate, RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SubscriptionFolder } from '../../lib/rpc'
+import type { RssFeedCandidate, RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse, SubscriptionFolder } from '../../lib/rpc/protocol'
 import { BUILTIN_PROVIDER_ID, FOLDER_PROVIDER_ID, FTP_PROVIDER_ID, SFTP_PROVIDER_ID, isDirectoryProvider, isRemoteProvider, normalizeProviderId, remoteLabel, remoteProvider } from './provider'
 
 export interface AddressForm {

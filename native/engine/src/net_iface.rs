@@ -6,7 +6,10 @@
 //! `ifconfig -v` 与 `route -n get`；Windows 调一次 PowerShell 的 `Get-NetAdapter` / `Get-NetRoute`
 //! / `Get-DnsClientServerAddress`。都是固定命令、不拼接外部输入；拿不到的事实记进 `notes`。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
+use std::net::IpAddr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
 /// 地址范围分类。
@@ -60,6 +63,7 @@ pub struct NetInterfaces {
     pub notes: Vec<String>,
 }
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// IPv4 地址范围。
@@ -107,6 +111,7 @@ pub fn scope_v6(ip: Ipv6Addr) -> AddressScope {
     }
 }
 
+#[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
 fn scope_of(ip: IpAddr) -> AddressScope {
     match ip {
         IpAddr::V4(ip) => scope_v4(ip),
@@ -142,6 +147,7 @@ fn kind_from_name(name: &str) -> InterfaceKind {
     }
 }
 
+#[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
 fn dns_server(ip: IpAddr) -> DnsServer {
     let scope = scope_of(ip);
     DnsServer {

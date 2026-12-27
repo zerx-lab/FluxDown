@@ -226,6 +226,14 @@ export default defineConfig({
         optional: true,
       }),
 
+      // 大陆访客优先从 CNB Release 下载（src/lib/cnb.ts，附件由 .github/actions/cnb-mirror 同步）。
+      // CNB 故障或限速时设为 false 并重启容器，即刻改回 dl-cn / GitHub。
+      CNB_DOWNLOAD_ENABLED: envField.boolean({
+        context: "server",
+        access: "secret",
+        default: true,
+      }),
+
       // ── 可选：阿里云 OSS 发布资产 + dl-cn 下载镜像（/api/download，见 src/lib/oss.ts）──
       // 对象布局 `<OSS_RELEASE_PREFIX>/<tag>/<file>`，与 .github/actions/oss-upload 一致。
       // bucket 私有：官网用 AK/SK 只做 HEAD 存在性探测；中国大陆访客（ESA 国家码，client-ip.ts）与 source=oss

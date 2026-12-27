@@ -1,9 +1,9 @@
-// 对话框内部共用的小工具（格式化、队列显示名、错误码映射、时间戳 hook）。
+// 对话框内部共用的小工具（格式化、队列显示名、错误码映射）。
 
-import { useEffect, useState } from 'react'
-import { LATER_QUEUE_ID, MAIN_QUEUE_ID, RpcError, errorMessage } from '../../../lib/rpc'
-import type { QueueDto } from '../../../lib/rpc'
-import type { TFunction } from '../../../i18n'
+import { RpcError, errorMessage } from '../../../lib/rpc/error'
+import { LATER_QUEUE_ID, MAIN_QUEUE_ID } from '../../../lib/rpc/protocol'
+import type { QueueDto } from '../../../lib/rpc/protocol'
+import type { TFunction } from '../../../i18n/types'
 import { byteUnit, type FileSizeUnits } from '../../../lib/fileSizeUnits'
 
 /** 字节数 → `1.5 MB`；0 或负值显示 `0 B`。 */
@@ -39,17 +39,6 @@ export function mapEngineError(error: unknown, table: Readonly<Record<string, st
     if (message.includes(code)) return key
   }
   return null
-}
-
-/** 每 `intervalMs` 刷新一次的当前时间戳（ms）；`null` = 不需要走字（不启动定时器）。 */
-export function useNow(intervalMs: number | null = 1000): number {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (intervalMs === null) return
-    const timer = setInterval(() => setNow(Date.now()), intervalMs)
-    return () => clearInterval(timer)
-  }, [intervalMs])
-  return now
 }
 
 /** 文件名（路径末段）。 */

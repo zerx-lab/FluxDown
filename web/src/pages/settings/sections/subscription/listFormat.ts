@@ -8,11 +8,16 @@ export function listEntries(format: ListFormat, stored: string): string[] {
   return parts.map((part) => part.trim()).filter((part) => part !== '')
 }
 
-/** 条目 → 存储值；comma 大小写不敏感去重，lines 原样按行拼接。 */
-export function listToStored(format: ListFormat, entries: readonly string[]): string {
-  if (format === 'lines') return entries.join('\n')
+/** 存储值 → 编辑区文本（每行一个条目）。 */
+export function listToText(format: ListFormat, stored: string): string {
+  return format === 'lines' ? stored : listEntries(format, stored).join('\n')
+}
+
+/** 编辑区文本 → 存储值：lines 只去首尾空白（保留 `#` 注释等自由文本）；comma 大小写不敏感去重。 */
+export function listToStored(format: ListFormat, text: string): string {
+  if (format === 'lines') return text.trim()
   const seen = new Set<string>()
-  return entries
+  return listEntries(format, text)
     .filter((entry) => {
       const key = entry.toLowerCase()
       if (seen.has(key)) return false

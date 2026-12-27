@@ -36,7 +36,7 @@ use std::time::Duration;
 use reqwest::Client;
 
 use crate::db::Db;
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::log_info;
 pub use node_pool::{ClientTemplate, NodeLease, NodePool};
@@ -185,7 +185,7 @@ fn aggregation_gates_open(
     }
     let port = parsed.port_or_known_default()?;
     // 已学习为单连接的域名（FnOS/网盘类）不聚合。
-    if crate::segment_coordinator::domain_conn_cap(url) == Some(1) {
+    if crate::conn_policy::domain_conn_cap(url) == Some(1) {
         return None;
     }
     // 聚合熔断反例记忆（24h TTL）。
@@ -507,7 +507,7 @@ mod tests {
         CdnTaskInput, MAX_NODES_LIMIT, aggregation_gates_open, auto_max_nodes,
         is_node_attributable, probe_alive,
     };
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
     use std::net::{IpAddr, Ipv4Addr};
 
     fn enabled_input() -> CdnTaskInput {

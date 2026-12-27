@@ -1,4 +1,4 @@
-import type { BtFileDto, CustomCategoryDto } from '../../../lib/rpc'
+import type { BtFileDto, CustomCategoryDto } from '../../../lib/rpc/protocol'
 import { BUILTIN_OTHER_ID, CategoryIndex } from '../model/categories'
 
 export function btCategoryClassifier(rules: readonly CustomCategoryDto[]) {

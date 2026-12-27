@@ -1,1 +1,1 @@
-export { EnvironmentDiagnostics } from './EnvironmentDiagnostics'
+export { DoctorSettings } from './DoctorSettings'

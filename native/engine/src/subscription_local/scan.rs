@@ -1,10 +1,8 @@
 use super::{Config, DENIED, Db, FOLDER, SubscriptionFetchRequest, digest, folder_id};
 use crate::{
     drop_input::DropItem,
-    rss::{
-        model::RssSourceInfo,
-        parser::{ParsedFeed, ParsedItem},
-    },
+    model::RssSourceInfo,
+    subscription::{ParsedFeed, ParsedItem},
 };
 use std::time::Duration;
 

@@ -1,258 +1,134 @@
-// 插件市场：`daemon.plugin.marketList` 拉取索引，前端关键字过滤 + 分页展开，`marketInstall` 安装。
+// 「插件市场」子页（对应 GPUI `pages/market_page.rs`）：搜索 / 排序 / 收藏工具栏 + 双列卡片（窄宽度单列）。
 
-import { CircleAlert, Package, Search, Star } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useT } from '../../../../i18n'
-import { RpcError, rpc, useAgent } from '../../../../lib/rpc'
-import type { InstalledPlugin, MarketEntryDto, PluginDto } from '../../../../lib/rpc'
-import { Button, EmptyState, Icon, Select, Spinner } from '../../../../ui'
-import { BlockTitle, ListCard, MarketSearchInput } from './common'
-import type { PluginDetail } from './detail'
-import { extensionErrorText } from './errors'
-import {
-  MARKET_PAGE_SIZE,
-  arrangeMarket,
-  filterMarket,
-  installedVersionYanked,
-  latestPerPlugin,
-  marketAction,
-  marketNeedsLoad,
-  pageOf,
-  yankedLabelKey,
-} from './logic'
-import type { ConsentSet, MarketLoadState, MarketSort } from './logic'
-import { MarketEntryRow } from './MarketEntryRow'
-import { useMarketInstall } from './useMarketInstall'
+import { Info, Package, RotateCw, Search, Star } from 'lucide-react'
+import { useMemo } from 'react'
+import { useI18n } from '../../../../i18n'
+import { cn } from '../../../../lib/cn'
+import type { MarketEntryDto, PluginDto } from '../../../../lib/rpc'
+import { Badge, Button, Card, EmptyState, Icon, Select, Spinner, Tooltip } from '../../../../ui'
+import { ExtLink, IconButton, InstallFailure, MarketActionButton, MarketSearchInput, RiskBadge, StatusLine, Tile } from './common'
+import { pluginGlyph } from './glyph'
+import { installedVersionYanked, localizedMarketEntry, marketAction, riskOf, yankedLabelKey } from './logic'
+import type { MarketSort } from './logic'
+import type { FavoriteControl, MarketCatalog } from './useMarketCatalog'
+import type { MarketInstall } from './useMarketInstall'
 
-interface MarketState {
-  loading: boolean
-  error: string | null
-  entries: MarketEntryDto[]
+function FavoriteButton({ favorite }: { favorite: FavoriteControl }) {
+  return (
+    <Tooltip content={favorite.title}>
+      <Button
+        variant="ghost"
+        aria-label={favorite.title}
+        aria-pressed={favorite.pressed}
+        disabled={favorite.disabled || favorite.loading}
+        loading={favorite.loading}
+        onClick={favorite.onToggle}
+        className={cn('gap-1 px-2 tabular', favorite.pressed ? 'text-accent-text' : 'text-muted-foreground hover:text-foreground')}
+      >
+        {favorite.loading ? null : <Icon icon={Star} size="md" className={favorite.pressed ? 'fill-current' : undefined} />}
+        {favorite.count > 0 ? <span className="text-xs">{favorite.count}</span> : null}
+      </Button>
+    </Tooltip>
+  )
 }
 
 export function MarketSection({
-  stale,
-  active,
+  market,
+  installs,
   plugins,
-  onInstalled,
-  onInstallFailed,
-  onShowDetail,
+  stale,
+  installError,
+  onDismissError,
   onRefresh,
+  onShowDetail,
 }: {
-  stale: boolean
-  /** 插件页当前可见（组件页隐藏时为 false）；进入时检查目录是否过期。 */
-  active: boolean
+  market: MarketCatalog
+  installs: MarketInstall
   plugins: readonly PluginDto[]
-  onInstalled: (result: InstalledPlugin, confirmed: ConsentSet | null, updating: boolean) => void | Promise<void>
-  onInstallFailed: (error: unknown) => void
-  onShowDetail: (detail: PluginDetail) => void
-  /** 点「刷新」时同步通知外层（触发专属插件目录一起重拉）。 */
+  stale: boolean
+  installError: string | undefined
+  onDismissError: () => void
+  /** 「刷新」= 公开市场 + 专属目录一起重拉。 */
   onRefresh: () => void
+  onShowDetail: (entry: MarketEntryDto) => void
 }) {
-  const t = useT()
-  const [market, setMarket] = useState<MarketState>({ loading: false, error: null, entries: [] })
-  const [query, setQuery] = useState('')
-  const [limit, setLimit] = useState(MARKET_PAGE_SIZE)
-  const loadState = useRef<MarketLoadState>({ requested: false, retryOnReconnect: false, failed: false, loadedAt: null })
-  const inflight = useRef<Promise<void> | null>(null)
-  const signedIn = useAgent((snapshot) => snapshot.session !== null && snapshot.session !== undefined, false)
-  const [sort, setSort] = useState<MarketSort>('default')
-  const [favoritesOnlyRaw, setFavoritesOnly] = useState(false)
-  const [counts, setCounts] = useState<Record<string, number>>({})
-  const [mine, setMine] = useState<string[]>([])
-  const [favorites, setFavorites] = useState({ failed: false })
-  const [favPending, setFavPending] = useState<ReadonlySet<string>>(new Set())
-  const loadFavorites = async () => {
-    try {
-      const result = await rpc.agent.pluginFavorite.list()
-      setCounts(result.counts)
-      setMine(result.mine)
-      setFavorites({ failed: false })
-    } catch {
-      // 收藏失败不影响市场列表：计数清空、星标禁用并给出内联提示。
-      setCounts({})
-      setMine([])
-      setFavorites({ failed: true })
-    }
-  }
-
-  const fetchCatalog = async () => {
-    loadState.current = { ...loadState.current, requested: true, retryOnReconnect: false, failed: false }
-    setMarket((current) => ({ ...current, loading: true, error: null }))
-    void loadFavorites()
-    try {
-      const entries = await rpc.daemon.plugin.marketList()
-      loadState.current = { ...loadState.current, failed: false, loadedAt: Date.now() }
-      setMarket({ loading: false, error: null, entries })
-    } catch (error) {
-      // 断连 / 超时类失败：连接恢复后自动重试一次；其他失败保持手动刷新。
-      const transport = error instanceof RpcError && (error.appCode === 'unavailable' || error.appCode === 'timeout')
-      loadState.current = { ...loadState.current, failed: true, retryOnReconnect: transport }
-      setMarket((current) => ({ ...current, loading: false, error: extensionErrorText(t, error) }))
-    }
-  }
-  /** 同一时刻只有一个目录请求：在途时复用其 Promise。 */
-  const load = (): Promise<void> => {
-    inflight.current ??= fetchCatalog().finally(() => {
-      inflight.current = null
-    })
-    return inflight.current
-  }
-  const loadRef = useRef(load)
-  loadRef.current = load
-  const loadFavoritesRef = useRef(loadFavorites)
-  loadFavoritesRef.current = loadFavorites
-
-  // 登录态变化（登录 / 登出）且市场已请求过时重新拉收藏。
-  const lastSignedIn = useRef(signedIn)
-  useEffect(() => {
-    if (lastSignedIn.current === signedIn) return
-    lastSignedIn.current = signedIn
-    if (loadState.current.requested) void loadFavoritesRef.current()
-  }, [signedIn])
-
-  // 进入插件页（含从组件页切回）且连接就绪时按需拉取：从未请求、断连失败待重试、或目录已超过
-  // `MARKET_MAX_AGE_MS`（与 GPUI `ensure_market_loaded` 一致）；在途请求不重复发起。
-  useEffect(() => {
-    if (!active || stale || inflight.current !== null) return
-    if (marketNeedsLoad(loadState.current, Date.now())) void loadRef.current()
-  }, [active, stale])
-
-  // 用户确认的版本已不是最新：刷新目录，让下一次点击按新版本重新确认权限。
-  const { pending, install, dialog } = useMarketInstall({
-    run: (entry) => rpc.daemon.plugin.marketInstall({ pluginId: entry.pluginId, version: entry.version }),
-    onInstalled,
-    onInstallFailed,
-    reloadCatalog: load,
-  })
-
+  const { t, locale } = useI18n()
   const installedById = useMemo(() => new Map(plugins.map((plugin) => [plugin.identity, plugin])), [plugins])
-  const mineSet = useMemo(() => new Set(mine), [mine])
-  const favoriteDisabled = !signedIn || favorites.failed
-  const favoriteTitle = (pluginId: string) =>
-    t(!signedIn ? 'marketFavoriteLoginRequired' : mineSet.has(pluginId) ? 'marketFavoriteRemove' : 'marketFavoriteAdd')
-
-  const toggleFavorite = async (pluginId: string) => {
-    if (favPending.has(pluginId)) return
-    const target = !mineSet.has(pluginId)
-    setFavPending((current) => new Set(current).add(pluginId))
-    try {
-      const result = await rpc.agent.pluginFavorite.set({ pluginId, favorited: target })
-      setMine((current) => {
-        const rest = current.filter((id) => id !== pluginId)
-        return result.favorited ? [pluginId, ...rest] : rest
-      })
-      setCounts((current) => ({ ...current, [pluginId]: result.count }))
-    } catch (error) {
-      onInstallFailed(error)
-    } finally {
-      setFavPending((current) => {
-        const next = new Set(current)
-        next.delete(pluginId)
-        return next
-      })
-    }
-  }
-
-  const favoritesOnly = favoritesOnlyRaw && signedIn && !favorites.failed
-  const filtered = useMemo(
-    () => arrangeMarket(filterMarket(latestPerPlugin(market.entries), query), sort, counts, mineSet, favoritesOnly),
-    [market.entries, query, sort, counts, mineSet, favoritesOnly],
-  )
-  const { visible, remaining } = pageOf(filtered, limit)
+  const emptyFavorites = market.favoritesOnly && market.query.trim() === ''
 
   let body
   if (market.loading && market.entries.length === 0) {
     body = (
-      <div className="flex items-center gap-2 py-3 text-xs text-muted-foreground">
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <Spinner size="md" />
         {t('pluginCommonLoading')}
       </div>
     )
   } else if (market.error) {
-    body = (
-      <div className="flex items-start gap-2 text-xs text-muted-foreground">
-        <Icon icon={CircleAlert} size="md" className="mt-0.5 text-destructive" />
-        <span className="min-w-0 flex-1 break-words">{t('marketLoadFailed', { message: market.error })}</span>
-      </div>
-    )
-  } else if (market.entries.length === 0) {
+    body = <StatusLine>{t('marketLoadFailed', { message: market.error })}</StatusLine>
+  } else if (market.catalog.length === 0) {
     body = <EmptyState icon={Package} title={t('marketEmpty')} />
+  } else if (market.filtered.length === 0) {
+    body = <EmptyState icon={emptyFavorites ? Star : Search} title={t(emptyFavorites ? 'marketFavoritesEmpty' : 'marketSearchNoResult')} />
   } else {
     body = (
       <>
-        <MarketSearchInput
-          value={query}
-          onChange={(next) => {
-            setQuery(next)
-            setLimit(MARKET_PAGE_SIZE)
-          }}
-        />
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="w-44">
-            <Select<MarketSort>
-              value={sort}
-              aria-label={t('marketSortLabel')}
-              options={[
-                { value: 'default', label: t('marketSortDefault') },
-                { value: 'newest', label: t('marketSortNewest') },
-                { value: 'favorites', label: t('marketSortFavorites') },
-              ]}
-              onValueChange={(next) => {
-                setSort(next)
-                setLimit(MARKET_PAGE_SIZE)
-              }}
-            />
-          </div>
-          <Button
-            variant={favoritesOnly ? 'primary' : 'outline'}
-            icon={Star}
-            aria-pressed={favoritesOnly}
-            disabled={!signedIn || favorites.failed}
-            title={signedIn ? undefined : t('marketFavoriteLoginRequired')}
-            onClick={() => {
-              setFavoritesOnly((current) => !current)
-              setLimit(MARKET_PAGE_SIZE)
-            }}
-          >
-            {t('marketFavoritesOnly')}
-          </Button>
-          {favorites.failed ? <span className="text-xs text-muted-foreground">{t('marketFavoritesLoadFailed')}</span> : null}
+        <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(min(260px,100%),1fr))] gap-3">
+          {market.page.visible.map((entry) => {
+            const installed = installedById.get(entry.pluginId)
+            const installedYanked = installed ? installedVersionYanked(market.entries, installed) : null
+            const installedYankedKey = installedYanked ? yankedLabelKey(installedYanked) : null
+            const yankedKey = yankedLabelKey(entry.yanked)
+            const display = localizedMarketEntry(entry, locale)
+            const name = display.name || entry.pluginId
+            return (
+              <Card key={entry.pluginId} className="flex min-w-0 flex-col gap-2 p-3">
+                <div className="flex w-full items-center gap-2">
+                  <Tile icon={pluginGlyph(name, display.description, entry.tags, entry.permissions, false)} className="size-10" />
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <button
+                      type="button"
+                      title={name}
+                      className="truncate text-left text-sm font-medium text-foreground hover:text-accent-text"
+                      onClick={() => onShowDetail(entry)}
+                    >
+                      {name}
+                    </button>
+                    <span className="truncate text-xs text-muted-foreground">{entry.author ? `v${entry.version} · ${entry.author}` : `v${entry.version}`}</span>
+                  </div>
+                  <IconButton icon={Info} label={t('pluginViewDetail')} onClick={() => onShowDetail(entry)} />
+                </div>
+                {/* 长简介收成三行，全文在详情面板。 */}
+                <div className="flex-1">
+                  <div className="line-clamp-3 break-words text-xs text-muted-foreground">{display.description}</div>
+                </div>
+                {entry.homepage ? (
+                  <div className="flex min-w-0">
+                    <ExtLink href={entry.homepage} short />
+                  </div>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-1">
+                  <RiskBadge risk={riskOf(entry.permissions)} />
+                  {yankedKey ? <Badge tone="destructive">{t(yankedKey)}</Badge> : null}
+                  {installedYankedKey ? <Badge tone="destructive">{t('pluginInstalledVersionYanked', { label: t(installedYankedKey) })}</Badge> : null}
+                  <div className="ml-auto flex items-center gap-1">
+                    <FavoriteButton favorite={market.favorite(entry.pluginId)} />
+                    <MarketActionButton
+                      action={marketAction(entry, installed)}
+                      pending={installs.pending.has(entry.pluginId)}
+                      disabled={stale}
+                      onClick={() => void installs.install(entry, installed)}
+                    />
+                  </div>
+                </div>
+              </Card>
+            )
+          })}
         </div>
-        {filtered.length === 0 ? (
-          <EmptyState icon={favoritesOnly && query.trim() === '' ? Star : Search} title={t(favoritesOnly && query.trim() === '' ? 'marketFavoritesEmpty' : 'marketSearchNoResult')} />
-        ) : (
-          <ListCard>
-            {visible.map((entry) => {
-              const installedPlugin = installedById.get(entry.pluginId)
-              const installedYanked = installedPlugin ? installedVersionYanked(market.entries, installedPlugin) : null
-              return (
-                <MarketEntryRow
-                  key={entry.pluginId}
-                  entry={entry}
-                  action={marketAction(entry, installedPlugin)}
-                  pending={pending.has(entry.pluginId)}
-                  installDisabled={stale}
-                  installedYankedKey={installedYanked ? yankedLabelKey(installedYanked) : null}
-                  favorite={{
-                    title: favoriteTitle(entry.pluginId),
-                    pressed: mineSet.has(entry.pluginId),
-                    disabled: favoriteDisabled,
-                    loading: favPending.has(entry.pluginId),
-                    count: counts[entry.pluginId] ?? 0,
-                    onToggle: () => void toggleFavorite(entry.pluginId),
-                  }}
-                  onInstall={() => void install(entry, installedPlugin)}
-                  onShowDetail={onShowDetail}
-                />
-              )
-            })}
-          </ListCard>
-        )}
-        {remaining > 0 ? (
+        {market.page.remaining > 0 ? (
           <div className="flex justify-center">
-            <Button variant="ghost" onClick={() => setLimit((current) => current + MARKET_PAGE_SIZE)}>
-              {t('marketShowMore', { count: remaining })}
+            <Button variant="outline" onClick={market.showMore}>
+              {t('marketShowMore', { count: market.page.remaining })}
             </Button>
           </div>
         ) : null}
@@ -261,27 +137,37 @@ export function MarketSection({
   }
 
   return (
-    <section className="flex w-full flex-col gap-2 pt-4">
-      <BlockTitle
-        title={t('marketSectionTitle')}
-        description={t('marketSectionDesc')}
-        trailing={
-          <Button
-            variant="ghost"
-            loading={market.loading}
-            disabled={stale}
-            onClick={() => {
-              void load()
-              // 刷新 = 公开市场 + 专属目录一起重拉（与 GPUI 一致）。
-              onRefresh()
-            }}
-          >
-            {t('marketRefreshTooltip')}
-          </Button>
-        }
-      />
+    <div className="flex w-full flex-col gap-3">
+      <div className="flex w-full flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-[1_1_12rem]">
+          <MarketSearchInput value={market.query} onChange={market.setQuery} />
+        </div>
+        <Select<MarketSort>
+          className="w-40"
+          value={market.sort}
+          aria-label={t('marketSortLabel')}
+          options={[
+            { value: 'default', label: t('marketSortDefault') },
+            { value: 'newest', label: t('marketSortNewest') },
+            { value: 'favorites', label: t('marketSortFavorites') },
+          ]}
+          onValueChange={market.setSort}
+        />
+        <Button
+          variant={market.favoritesOnly ? 'primary' : 'outline'}
+          icon={Star}
+          aria-pressed={market.favoritesOnly}
+          disabled={!market.favoritesUsable}
+          title={market.signedIn ? undefined : t('marketFavoriteLoginRequired')}
+          onClick={market.toggleFavoritesOnly}
+        >
+          {t('marketFavoritesOnly')}
+        </Button>
+        <IconButton icon={RotateCw} label={t('marketRefreshTooltip')} loading={market.loading} disabled={market.loading || stale} onClick={onRefresh} />
+      </div>
+      {market.favoritesFailed ? <p className="text-xs text-muted-foreground">{t('marketFavoritesLoadFailed')}</p> : null}
+      {installError ? <InstallFailure message={installError} onClose={onDismissError} /> : null}
       {body}
-      {dialog}
-    </section>
+    </div>
   )
 }

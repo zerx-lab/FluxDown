@@ -1,14 +1,13 @@
 //! Commit provenance, permanent item receipt and FTP login binding before the scheduler sees a task.
+use super::create::CreateBatchContext;
 use super::{
-    CreateBatchContext, CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome,
-    import_receipt::Receipt,
+    CreationAnnounce, DownloadManager, NewTaskSpec, PrepareOutcome, import_receipt::Receipt,
 };
-use crate::{db::DbError, drop_input::DropItem};
 use crate::{
-    rss::{
-        RssDownloadPlan,
-        model::{RssItemStatus, RssSourceInfo},
-    },
+    drop_input::DropItem,
+    error::DbError,
+    model::{RssItemStatus, RssSourceInfo},
+    rss::RssDownloadPlan,
     subscription_local::{Config, FOLDER, FolderBatch},
 };
 
@@ -195,7 +194,7 @@ impl DownloadManager {
 
     async fn can_replace_subscription_task(&self, task: &str) -> Result<bool, DbError> {
         if self.redownload_worker_generation(task).is_some()
-            || self.retry_scheduled.contains_key(task)
+            || self.retry.is_scheduled(task)
             || self.edit_jobs.is_running(task)
             || self.bt_move_running(task)
         {
@@ -368,9 +367,10 @@ mod tests {
     use crate::{
         db::Db,
         download_manager::{
-            DownloadManagerConfig, EngineEvent, META_PROBE_WINDOW, tests::RecordingSink,
+            DownloadManagerConfig, meta_probe::META_PROBE_WINDOW, tests::RecordingSink,
         },
-        rss::model::RssItemInfo,
+        events::EngineEvent,
+        model::RssItemInfo,
         subscription_local::FTP,
     };
     use std::sync::{Arc, atomic::Ordering};
@@ -437,7 +437,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        manager.create_rss_tasks(plans, false).await;
+        manager.create_rss_tasks(plans).await;
         let events = sink.events();
         assert!(
             !events
@@ -553,7 +553,7 @@ mod tests {
             3
         );
         db.update_task_status(&second, 4, "timeout").await?;
-        manager.retry_schedule(&second, String::new());
+        manager.retry_schedule(&second, String::new(), std::time::Duration::from_secs(60));
         assert_eq!(submit(&mut manager, &source, url, true).await?, 0);
         manager.retry_unschedule(&second);
 
@@ -637,7 +637,7 @@ mod tests {
             db.rss_item("folder", &alias).await?.expect("alias").reason,
             "duplicate"
         );
-        manager.retry_schedule(&old, String::new());
+        manager.retry_schedule(&old, String::new(), std::time::Duration::from_secs(60));
         assert_eq!(manager.available_drop_slots().await?, 0);
         manager.retry_unschedule(&old);
         db.update_task_status(&old, 2, "").await?;

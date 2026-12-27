@@ -47,7 +47,7 @@ impl DiagnosticWindows {
     pub fn observe_progress(
         &mut self,
         now: Instant,
-        runtime: &crate::transfer_activity::TaskRuntime,
+        runtime: &crate::model::TaskRuntime,
         received: Option<i64>,
         progress: i64,
         generation: u64,

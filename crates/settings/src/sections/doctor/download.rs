@@ -605,7 +605,7 @@ fn actions(store: &Entity<SettingsStore>, tr: &Translator, report: &Report, cx: 
 pub(super) fn panel(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let tr = ctx.translator.clone();
-    SettingsRow::custom(move |_, _, window, cx| {
+    let mut row = SettingsRow::custom(move |_, _, window, cx| {
         let picker = store
             .read(cx)
             .download_diag
@@ -716,14 +716,16 @@ pub(super) fn panel(ctx: &SectionContext) -> SettingsRow {
         column.child(actions(&store, &tr, report, cx))
     })
     .keywords([
-        ctx.t("downloadDiagTitle"),
         ctx.t("doctorTitle"),
         ctx.t("settingsCatDoctor"),
         ctx.t("diagPcDesc"),
         ctx.t("downloadDiagQuick"),
         ctx.t("downloadDiagDeep"),
         ctx.t("doctorCopyReport"),
-    ])
+    ]);
+    // 整行自渲染，标题只供搜索与直达定位。
+    row.title = ctx.t("downloadDiagTitle");
+    row
 }
 
 #[cfg(test)]

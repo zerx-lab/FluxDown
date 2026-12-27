@@ -1,4 +1,4 @@
-use super::super::tests::{RecordingSink, bt_test_config, bt_test_manager};
+use super::super::tests::{RecordingSink, bt_test_config, bt_test_manager, settle_bt_rebuild};
 use super::super::{DownloadManager, NewTaskSpec, TaskDone, TaskDonePhase};
 use super::{Db, KEY, admission};
 use crate::events::EngineEvent;
@@ -10,6 +10,20 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Decision,
+    Finished,
+}
+
+fn step(done: &TaskDone) -> Step {
+    match done.phase {
+        TaskDonePhase::BtRuleDecision(_) => Step::Decision,
+        TaskDonePhase::Finished(_) => Step::Finished,
+        _ => panic!("unexpected task event"),
+    }
+}
 
 struct Dialog {
     rules: bool,
@@ -171,18 +185,21 @@ impl Fixture {
             .expect("BT dialog withdrawn before answer");
     }
 
-    async fn dispatch(&mut self) -> TaskDone {
+    async fn dispatch(&mut self) -> Step {
         let event = timeout(DEADLINE, self.events.recv())
             .await
             .expect("BT worker did not report back")
             .expect("task event channel closed");
         assert_eq!(event.task_id, self.id);
-        self.manager.on_task_done(&event).await;
-        event
+        let step = step(&event);
+        self.manager.on_task_done(event).await;
+        step
     }
 
     async fn finish(&mut self) {
-        while !self.dispatch().await.is_terminal() {}
+        while self.dispatch().await != Step::Finished {}
+        // 空闲会话在后台退出，期间的恢复请求只排队；这里代替事件循环等它退出。
+        settle_bt_rebuild(&mut self.manager).await;
     }
 
     async fn assert_unconfirmed(&self, status: i32, pending: bool) {
@@ -198,31 +215,22 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn resume_between_cancelled_decision_and_finished_reopens_the_picker() {
+async fn cancelled_selection_pauses_and_resume_reopens_the_picker() {
     let mut f = Fixture::start(true).await;
-    f.answer(BtFileChoice::default()).await;
-    assert!(matches!(
-        f.dispatch().await.phase,
-        TaskDonePhase::BtRuleDecision(_)
-    ));
-    f.assert_unconfirmed(2, true).await;
-    f.manager.resume_task(&f.id).await;
-    f.assert_unconfirmed(2, true).await;
-    assert!(matches!(f.dispatch().await.phase, TaskDonePhase::Finished));
-
-    f.answer(BtFileChoice::default()).await;
-    f.finish().await;
-    f.assert_unconfirmed(2, true).await;
+    for _ in 0..2 {
+        f.answer(BtFileChoice::default()).await;
+        assert_eq!(f.dispatch().await, Step::Decision);
+        f.finish().await;
+        f.assert_unconfirmed(2, true).await;
+        f.manager.resume_task(&f.id).await;
+    }
     f.manager.shutdown().await;
 }
 
 #[tokio::test]
 async fn rejection_can_be_retried_before_finished_is_consumed() {
     let mut f = Fixture::create(true, true).await;
-    assert!(matches!(
-        f.dispatch().await.phase,
-        TaskDonePhase::BtRuleDecision(_)
-    ));
+    assert_eq!(f.dispatch().await, Step::Decision);
     let receipt = f.manager.bt_rule_rejection(&f.id).await.unwrap();
     assert_eq!(receipt, Some((1, "bt_rule_no_match")));
     let guard = f.manager.bt_moves.begin(&f.id).unwrap();
@@ -240,7 +248,7 @@ async fn rejection_can_be_retried_before_finished_is_consumed() {
     assert!(f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
     assert!(!f.manager.retry_bt_rule_import(&f.id, 1).await.unwrap());
     f.assert_unconfirmed(2, true).await;
-    assert!(matches!(f.dispatch().await.phase, TaskDonePhase::Finished));
+    assert_eq!(f.dispatch().await, Step::Finished);
     f.finish().await;
     assert_eq!(
         f.manager.bt_rule_rejection(&f.id).await.unwrap(),
@@ -263,11 +271,11 @@ async fn pause_and_resume_win_over_an_unconsumed_directory_failure() {
     // Hold the result at the actor boundary: the mkdir error is already
     // in flight, so even a final worker-side token check cannot prevent it.
     let failure = timeout(DEADLINE, f.events.recv()).await.unwrap().unwrap();
-    assert!(matches!(&failure.phase, TaskDonePhase::BtFailed(_)));
+    assert_eq!(step(&failure), Step::Finished);
     f.manager.pause_task(&f.id).await;
     f.manager.resume_task(&f.id).await;
     f.assert_unconfirmed(2, true).await;
-    f.manager.on_task_done(&failure).await;
+    f.manager.on_task_done(failure).await;
     f.answer(BtFileChoice::default()).await;
     f.finish().await;
     f.assert_unconfirmed(2, true).await;
@@ -284,10 +292,10 @@ async fn priorities_cannot_overwrite_a_choice_during_worker_handoff() {
     .await;
     // Hold the worker at its preparing progress send after the actor commits the choice.
     let event = timeout(DEADLINE, f.events.recv()).await.unwrap().unwrap();
-    assert!(matches!(&event.phase, TaskDonePhase::BtRuleDecision(_)));
-    let progress = f.manager.progress_tx.clone();
+    assert_eq!(step(&event), Step::Decision);
+    let progress = f.manager.progress_tx.channel().clone();
     let permits = progress.try_reserve_many(progress.capacity()).unwrap();
-    f.manager.on_task_done(&event).await;
+    f.manager.on_task_done(event).await;
     assert!(!f.manager.bt_task_files(&f.id).await.unwrap().editable);
     assert!(matches!(
         f.manager.set_task_file_priorities(&f.id, &[(0, 1)]).await,
@@ -319,10 +327,7 @@ async fn zero_matches_cancel_and_empty_answer_pause_until_manual_subset() {
         ..Default::default()
     })
     .await;
-    assert!(matches!(
-        f.dispatch().await.phase,
-        TaskDonePhase::BtRuleDecision(_)
-    ));
+    assert_eq!(f.dispatch().await, Step::Decision);
     f.manager.pause_task(&f.id).await;
     f.finish().await;
     let saved = admission(&f.manager.db, &f.id).await.unwrap();
@@ -343,10 +348,7 @@ async fn directory_change_publishes_committed_location_before_staging() {
         ..Default::default()
     })
     .await;
-    assert!(matches!(
-        f.dispatch().await.phase,
-        TaskDonePhase::BtRuleDecision(_)
-    ));
+    assert_eq!(f.dispatch().await, Step::Decision);
     let task = f.manager.db.load_task_by_id(&f.id).await.unwrap().unwrap();
     assert_eq!(task.save_dir, new_dir);
     assert!(f.sink.events().iter().any(|event| matches!(event,
@@ -377,10 +379,7 @@ async fn future_snapshot_never_unpauses_a_cached_handle_for_seeding() {
         ..Default::default()
     })
     .await;
-    assert!(matches!(
-        f.dispatch().await.phase,
-        TaskDonePhase::BtRuleDecision(_)
-    ));
+    assert_eq!(f.dispatch().await, Step::Decision);
     let bt = f.manager.bt_session.clone().unwrap();
     timeout(DEADLINE, async {
         while bt.cached_handle(&f.id).await.is_none() {
@@ -474,4 +473,32 @@ async fn legacy_host_keeps_original_dialog_without_pending_rule() {
     f.finish().await;
     f.assert_unconfirmed(2, false).await;
     f.manager.shutdown().await;
+}
+
+/// 决定还没被 actor 处理时删除或关停：不得等待自己的答复，迟到的决定也不得复活任务。
+#[tokio::test]
+async fn unacknowledged_decision_never_blocks_delete_or_shutdown() {
+    for delete in [true, false] {
+        let mut f = Fixture::create(true, true).await;
+        let decision = timeout(DEADLINE, f.events.recv()).await.unwrap().unwrap();
+        assert_eq!(step(&decision), Step::Decision);
+        timeout(Duration::from_secs(4), async {
+            if delete {
+                f.manager.delete_task(&f.id, true).await.unwrap();
+            } else {
+                f.manager.shutdown().await;
+            }
+        })
+        .await
+        .expect("blocked on its own actor acknowledgement");
+        f.manager.on_task_done(decision).await;
+        let task = f.manager.db.load_task_by_id(&f.id).await.unwrap();
+        assert_eq!(task.is_none(), delete);
+        if let Some(task) = task {
+            assert_eq!(task.downloaded_bytes, 0);
+            assert_eq!(f.manager.bt_rule_rejection(&f.id).await.unwrap(), None);
+        }
+        assert!(!f.manager.runs.is_active(&f.id));
+        f.manager.shutdown().await;
+    }
 }

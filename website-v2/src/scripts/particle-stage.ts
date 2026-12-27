@@ -117,7 +117,7 @@ function resolveColor(token: string, fallback: Rgb): Rgb {
   return r === 1 && g === 2 && b === 3 ? fallback : [r, g, b];
 }
 
-function resolvePalette(): Palette {
+export function resolvePalette(): Palette {
   const dark = document.documentElement.dataset.theme !== "light";
   return {
     accent: resolveColor("--accent", dark ? [72, 139, 247] : [37, 111, 238]),

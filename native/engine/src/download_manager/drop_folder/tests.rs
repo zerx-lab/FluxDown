@@ -52,7 +52,7 @@ async fn insert(
     key: &str,
     task: &str,
     replacing: Option<&str>,
-) -> Result<(), crate::db::DbError> {
+) -> Result<(), crate::error::DbError> {
     let row = NewTaskRow {
         id: task,
         url: "https://example.test/a",
@@ -86,7 +86,7 @@ async fn insert(
 }
 
 #[tokio::test]
-async fn http_receipt_rejects_cross_directory_reuse() -> Result<(), crate::db::DbError> {
+async fn http_receipt_rejects_cross_directory_reuse() -> Result<(), crate::error::DbError> {
     let db = Db::connect("sqlite::memory:").await?;
     let row = NewTaskRow {
         id: "http",
@@ -113,13 +113,12 @@ async fn http_receipt_rejects_cross_directory_reuse() -> Result<(), crate::db::D
         None,
     )
     .await?;
-    assert!(!db.can_search_reuse("http").await?);
     assert!(
         !db.complete_reused_file(
             "http",
             ("/elsewhere", "a"),
             1,
-            ("", None),
+            "",
             crate::file_exists::ExistsDecision::None,
             &tokio_util::sync::CancellationToken::new()
         )
@@ -187,19 +186,23 @@ async fn rescan_keeps_the_fourth_slot_during_retry_backoff() {
             .unwrap();
     }
     db.update_task_status("d", 4, "timeout").await.unwrap();
-    manager.retry_schedule("d", String::new());
+    manager.retry_schedule("d", String::new(), std::time::Duration::from_secs(60));
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
     manager.pause_task("d").await;
     assert_eq!(db.load_task_by_id("d").await.unwrap().unwrap().status, 2);
-    assert!(!manager.retry_scheduled.contains_key("d"));
+    assert!(!manager.retry.is_scheduled("d"));
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
-    manager.retry_schedule("d", String::new());
+    manager.retry_schedule("d", String::new(), std::time::Duration::from_secs(60));
     db.update_task_status("d", 5, "").await.unwrap();
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
     manager.retry_unschedule("d");
     assert_eq!(manager.available_drop_slots().await.unwrap(), 0);
     db.update_task_status("d", 4, "terminal").await.unwrap();
-    manager.retry_schedule("unrelated", String::new());
+    manager.retry_schedule(
+        "unrelated",
+        String::new(),
+        std::time::Duration::from_secs(60),
+    );
     assert_eq!(manager.available_drop_slots().await.unwrap(), 1);
     insert(&db, "out", &digest(b"e"), "e", None).await.unwrap();
     assert!(!manager.may_resume_drop("d").await.unwrap());

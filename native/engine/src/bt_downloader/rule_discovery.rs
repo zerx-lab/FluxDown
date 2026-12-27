@@ -1,10 +1,11 @@
 //! Resolve a magnet without allocating live torrent storage or requesting pieces.
 use super::{
-    BtDownloadParams, DUPLICATE_TORRENT_MSG_PREFIX, DownloadError, STATUS_PREPARING, TorrentSource,
+    BtDownloadParams, DUPLICATE_TORRENT_MSG_PREFIX, STATUS_PREPARING, TorrentSource,
     normalize_magnet,
 };
 use crate::bt_rule_metadata::{Metadata, inspect, restore_magnet};
-use crate::downloader::ProgressUpdate;
+use crate::error::DownloadError;
+use crate::job::ProgressUpdate;
 use librqbit::{AddTorrentOptions, AddTorrentResponse, Magnet, api::TorrentIdOrHash};
 use std::{net::SocketAddr, time::Duration};
 
@@ -61,7 +62,7 @@ fn expired_probe() -> DownloadError {
 
 #[test]
 fn expired_rule_probe_requires_manual_retry() {
-    assert!(!crate::download_manager::is_retriable_error(
+    assert!(!crate::net_failure::is_retriable_error(
         &expired_probe().to_string()
     ));
 }

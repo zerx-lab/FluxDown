@@ -3,6 +3,7 @@
 //! gpui-base 提供交互、键盘与无障碍语义；本 crate 只负责从完整主题 token
 //! 组装稳定的 shadcn 风格。业务组件依赖这里，不直接散落颜色和尺寸字面量。
 
+mod branch;
 mod busy;
 mod callout;
 mod fill_dialog;
@@ -10,11 +11,13 @@ mod icons;
 mod kit;
 mod motion;
 mod qr;
+mod rng;
 mod sidebar;
 pub mod size_units;
 pub mod toast;
 mod tooltip;
 
+pub use branch::{Branch, BranchStyle, BranchTips, Reveal};
 pub use busy::{BusyHold, MIN_BUSY_VISIBLE};
 pub use callout::{CalloutTone, RevealCallout};
 pub use fill_dialog::{
@@ -28,12 +31,16 @@ pub use kit::{
     field_label, form, form_field, form_gap, form_row, input_with_action, option_group, option_row,
     segmented_tabs,
 };
-pub use motion::{SlidingHighlight, StateLayer, color_transition};
+pub use motion::{
+    SlideFrom, SlidingHighlight, StateLayer, color_transition, level_transition, slide_in,
+    spring_settle,
+};
 pub use qr::{MAX_QR_TEXT_LENGTH, QrPalette, qr_image};
+pub use rng::Rng;
 pub use sidebar::{SidebarChange, SidebarPanel, SidebarState, sidebar_toggle_button};
 pub use tooltip::{tooltip_view, truncated_text};
 
-use fluxdown_ui_theme::active_theme;
+use fluxdown_ui_theme::{FluxThemeState, active_theme, shift_toward_contrast};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Div, ElementId, FontFeatureTag, FontFeatures, FontWeight, Hsla, InteractiveElement,
@@ -74,6 +81,27 @@ pub fn button(
         .child(label)
 }
 
+/// 给下拉触发按钮加文字与箭头。`Button::label` 的字号跟随 `Size`，只有约 11px，
+/// 与同排的输入框和按钮差一号，因此文字按正文字号自绘。
+#[must_use]
+pub fn dropdown_trigger(
+    button: gpui_component::button::Button,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> gpui_component::button::Button {
+    let label = label.into();
+    button
+        .accessibility_label(label.clone())
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(active_theme(cx).tokens().typography.sm.size)
+                .child(label),
+        )
+        .dropdown_caret(true)
+}
+
 /// 触发异步动作（刷新、检测、测试等）的文字按钮：`loading` 时标签前显示旋转图标并置为不可点击，
 /// 视觉只轻微淡出（0.8）而不是禁用态的 0.5，表达「进行中」而非「不可用」。
 ///
@@ -100,7 +128,7 @@ pub fn loading_button(
 fn text_button_frame(id: impl Into<ElementId>, variant: ButtonVariant, cx: &App) -> Button {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
-    let palette = ButtonPalette::for_variant(variant, tokens.colors, theme.extended().colors);
+    let palette = ButtonPalette::for_variant(variant, theme);
     let stroke = theme.extended().stroke.thin;
 
     Button::new(id)
@@ -184,7 +212,7 @@ pub fn choice_chip(
         .rounded(radius)
         .border(stroke)
         .border_color(border)
-        .bg(colors.surface)
+        .bg(theme.raised(colors.surface))
         .text_color(foreground)
         .text_size(tokens.typography.sm.size)
         .font_weight(if selected {
@@ -239,7 +267,7 @@ fn icon_button_frame(
 ) -> Button {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
-    let palette = ButtonPalette::for_variant(variant, tokens.colors, theme.extended().colors);
+    let palette = ButtonPalette::for_variant(variant, theme);
     let radius = theme.components().button_radius;
     let stroke = theme.extended().stroke.thin;
 
@@ -270,11 +298,7 @@ pub fn primary_icon_button(
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     let label = label.into();
-    let palette = ButtonPalette::for_variant(
-        ButtonVariant::Primary,
-        tokens.colors,
-        theme.extended().colors,
-    );
+    let palette = ButtonPalette::for_variant(ButtonVariant::Primary, theme);
     let radius = theme.components().button_radius;
     let stroke = theme.extended().stroke.thin;
 
@@ -392,6 +416,36 @@ pub fn sidebar_navigation_button(
     selected: bool,
     cx: &App,
 ) -> Button {
+    let radius = active_theme(cx).components().nav_item_radius;
+    let layer = nav_state_layer(radius, selected, active_theme(cx).extended().colors);
+    sidebar_row_button(id, label, icon, trailing, selected, Some(layer), cx)
+}
+
+/// [`sidebar_navigation_button`] 的滑动底块版本：选中底由调用方在按钮之下用
+/// [`SlidingHighlight`] 绘制，按钮自己只画未选中时的悬停 / 按下底色。
+pub fn sliding_navigation_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: impl IntoElement,
+    trailing: impl IntoElement,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let radius = active_theme(cx).components().nav_item_radius;
+    let extended = active_theme(cx).extended().colors;
+    let layer = (!selected).then(|| nav_state_layer(radius, false, extended));
+    sidebar_row_button(id, label, icon, trailing, selected, layer, cx)
+}
+
+fn sidebar_row_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: impl IntoElement,
+    trailing: impl IntoElement,
+    selected: bool,
+    layer: Option<StateLayer>,
+    cx: &App,
+) -> Button {
     let theme = active_theme(cx);
     let tokens = theme.tokens();
     let extended = theme.extended().colors;
@@ -428,9 +482,10 @@ pub fn sidebar_navigation_button(
         .focus_visible(move |style| style.bg(hover_background))
         .selected(selected)
         .accessibility_label(label.clone())
-        .child(nav_state_layer(radius, selected, extended))
+        .children(layer)
         .child(
             div()
+                .relative()
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -550,7 +605,7 @@ pub fn check_mark(state: CheckState, cx: &App) -> Div {
     match glyph {
         None => base
             .border_color(colors.muted_foreground.opacity(0.55))
-            .bg(colors.surface),
+            .bg(theme.raised(colors.surface)),
         Some(glyph) => base.border_color(colors.primary).bg(colors.primary).child(
             gpui_component::Icon::new(glyph)
                 .size(px(11.))
@@ -581,11 +636,8 @@ struct ButtonPalette {
 }
 
 impl ButtonPalette {
-    fn for_variant(
-        variant: ButtonVariant,
-        colors: fluxdown_ui_theme::ColorTokens,
-        extended: fluxdown_ui_theme::ExtendedColors,
-    ) -> Self {
+    fn for_variant(variant: ButtonVariant, theme: &FluxThemeState) -> Self {
+        let colors = theme.tokens().colors;
         let ghost = Self {
             background: transparent(colors.background),
             foreground: colors.foreground,
@@ -597,7 +649,7 @@ impl ButtonPalette {
             ButtonVariant::Primary => Self::filled(colors.primary, colors.primary_foreground),
             // 次要按钮：内容底色 + 描边（outline），悬停只做中性加深，不泛强调色。
             ButtonVariant::Secondary => Self {
-                background: colors.surface,
+                background: theme.raised(colors.surface),
                 foreground: colors.foreground,
                 border: colors.border,
                 hover: colors.muted,
@@ -605,7 +657,7 @@ impl ButtonPalette {
             },
             ButtonVariant::Ghost => ghost,
             ButtonVariant::Link => Self {
-                foreground: extended.accent_text,
+                foreground: theme.extended().colors.accent_text,
                 ..ghost
             },
             ButtonVariant::Destructive => {
@@ -646,17 +698,5 @@ fn inner_radius(radius: Pixels, stroke: Pixels) -> Pixels {
         radius - stroke
     } else {
         px(0.)
-    }
-}
-
-fn shift_toward_contrast(color: Hsla, amount: f32) -> Hsla {
-    let delta = if color.l >= 0.5 { -amount } else { amount };
-    shift_lightness(color, delta)
-}
-
-fn shift_lightness(color: Hsla, delta: f32) -> Hsla {
-    Hsla {
-        l: (color.l + delta).clamp(0., 1.),
-        ..color
     }
 }

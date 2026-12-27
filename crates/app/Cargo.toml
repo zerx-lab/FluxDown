@@ -51,6 +51,7 @@ fluxdown_logfile = { version = "0.1.0", path = "../../native/logfile" }
 base64 = "0.22"
 fluxdown_ui_plugin_ui = { version = "0.1.0", path = "../plugin_ui" }
 fluxdown_ui_assistant = { version = "0.1.0", path = "../assistant" }
+fluxdown_ui_onboarding = { version = "0.1.0", path = "../onboarding" }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

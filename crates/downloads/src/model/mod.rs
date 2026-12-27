@@ -664,11 +664,21 @@ impl DownloadTaskView {
     }
 }
 
-/// URL host（不含端口 / 凭据）；非 URL 返回空串。
+/// 指向站点的协议。`torrent-file`、`ed2k`、`thunder` 的 `://` 之后是文件名、校验值或编码内容，
+/// 不是主机。
+const SITE_SCHEMES: [&str; 5] = ["http", "https", "ftp", "ftps", "sftp"];
+
+/// URL host（不含端口 / 凭据）；不指向站点的链接返回空串。
 pub(crate) fn url_host(url: &str) -> &str {
-    let Some((_, rest)) = url.split_once("://") else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return "";
     };
+    if !SITE_SCHEMES
+        .iter()
+        .any(|site| scheme.eq_ignore_ascii_case(site))
+    {
+        return "";
+    }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority
         .rsplit_once('@')
@@ -906,7 +916,16 @@ mod tests {
     fn url_host_strips_credentials_port_and_path() {
         assert_eq!(url_host("https://u:p@host.example:443/x"), "host.example");
         assert_eq!(url_host("http://[::1]:80/"), "::1");
-        assert_eq!(url_host("magnet:?xt=abc"), "");
+        assert_eq!(url_host("FTP://files.example/a"), "files.example");
+        for link in [
+            "magnet:?xt=abc",
+            "torrent-file://a.torrent",
+            "ed2k://|file|a.bin|1|ff|/",
+            "thunder://QUFodHRwWlo=",
+            "",
+        ] {
+            assert_eq!(url_host(link), "", "{link}");
+        }
     }
 
     #[test]

@@ -2,10 +2,13 @@ import { describe, expect, test } from 'bun:test'
 import type { MarketEntryDto, PluginDto } from '../../../../lib/rpc/protocol'
 import {
   MARKET_MAX_AGE_MS,
+  availableUpdate,
   beginPrivateLoad,
   failedPrivateLoad,
+  filterMarket,
   installedVersionYanked,
   latestPerPlugin,
+  localizedMarketEntry,
   marketAction,
   marketNeedsLoad,
   permissionsToConfirm,
@@ -33,6 +36,20 @@ function pluginFrom(identity: string, version: string, source: string): PluginDt
 }
 
 describe('market logic', () => {
+  test('市场按字段回退，保留与原名相同的译名，跨语言搜索不改变安装身份', () => {
+    const item = {
+      ...entry('author@plugin', '1.0.0', 1), name: 'Original', description: '', author: '',
+      localizations: {
+        'zh-TW': { name: 'Original', description: '  ' },
+        zh: { name: '中文', description: '说明' },
+        ru: { name: 'Название' },
+      },
+    }
+    expect(localizedMarketEntry(item, 'zh_Hant_HK')).toMatchObject({ name: 'Original', description: '说明' })
+    expect(localizedMarketEntry({ ...item, name: '' }, 'ru-RU').name).toBe('Название')
+    expect(filterMarket([item], 'НАЗВАНИЕ')[0]).toBe(item)
+  })
+
   test('latestPerPlugin：取最新可安装版本，撤回版本让位，保持首次出现顺序', () => {
     const list = latestPerPlugin([
       entry('a', '1.0.0', 1),
@@ -52,6 +69,15 @@ describe('market logic', () => {
     expect(versionNewer('v1.10.0', '1.9.9')).toBe(true)
     expect(versionNewer('1.0.0-rc.1', '1.0.0')).toBe(false)
     expect(versionNewer('abc', '1.0.0')).toBe(false)
+  })
+
+  test('availableUpdate：专属插件只看专属目录，公开安装只看公开目录', () => {
+    const publicNewer = entry('a', '2.0.0', 2)
+    const privateNewer = privateEntry('a', '1.5.0', 3)
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, undefined)).toBeUndefined()
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, privateNewer)).toBe(privateNewer)
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), undefined, privateNewer)).toBeUndefined()
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), publicNewer, privateNewer)).toBe(publicNewer)
   })
 
   test('marketAction', () => {

@@ -5276,6 +5276,13 @@
           "lastSeenAt"
         ],
         "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "与该设备通信的首选地址（`ip:port` 或完整 `http(s)://` URL）：配对时连上的，或之后经\n已认证链路确认的。局域网里发现、还没验证的地址不会出现在这里。"
+          },
           "appVersion": {
             "type": [
               "string",
@@ -5789,6 +5796,15 @@
           "homepage": {
             "type": "string"
           },
+          "localizations": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MarketLocalizationDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "minAppVersion": {
             "type": "string"
           },
@@ -5856,6 +5872,24 @@
               "null"
             ],
             "description": "用户确认权限时看到的版本；最新可装版本与之不一致时拒绝安装（`Conflict`），\n由客户端刷新目录后重新确认。缺省 = 不钉版本。"
+          }
+        }
+      },
+      "MarketLocalizationDto": {
+        "type": "object",
+        "description": "Optional translated marketplace card text for one locale.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

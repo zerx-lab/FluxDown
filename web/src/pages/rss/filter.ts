@@ -13,27 +13,31 @@
 // 引擎只产出稳定原因码，面向用户的文案一律经 reasonKey() 映射到 i18n 键——原码永不上屏
 // （与 GPUI `crates/rss/src/view.rs` 一致：未知码与首轮播种跳过不显示原因行）。
 
-import type { RssItemDto, RssSourceDto } from '../../lib/rpc'
+import type { RssItemDto, RssSourceDto } from '../../lib/rpc/protocol'
 
 /** 条目被过滤掉的原因（引擎 RejectReason::code 的完整值域）。 */
 export type RssRejectReason = 'not_included' | 'excluded' | 'too_small' | 'too_large' | 'dup_episode'
 
-/** 条目上可展示的原因码：过滤原因 + 引擎写入的种子抓取失败码。 */
-export type RssReason = RssRejectReason | 'torrent_fetch_failed'
-
-const REASON_KEYS: Record<RssReason, string> = {
+const REJECT_KEYS: Record<RssRejectReason, string> = {
   not_included: 'rssReasonNotIncluded',
   excluded: 'rssReasonExcluded',
   too_small: 'rssReasonTooSmall',
   too_large: 'rssReasonTooLarge',
   dup_episode: 'rssReasonDupEpisode',
-  torrent_fetch_failed: 'rssReasonTorrentFetchFailed',
 }
 
-/** 原因码 → i18n 键；空码 / 未知码 / `seed_skipped` 返回 null（不显示原因行）。 */
+/** 过滤原因 → i18n 键；其他原因码返回 null。移动端的商店版不提种子，用这一个。 */
+export function rejectReasonKey(code: string): string | null {
+  return Object.hasOwn(REJECT_KEYS, code) ? REJECT_KEYS[code as RssRejectReason] : null
+}
+
+/**
+ * 过滤原因或引擎写入的种子抓取失败码 → i18n 键；空码 / 未知码 / `seed_skipped` 返回 null（不显示原因行）。
+ * `directory`：目录订阅源的同一失败码指建任务失败，不提种子。
+ */
 export function reasonKey(code: string, directory = false): string | null {
-  if (directory && code === 'torrent_fetch_failed') return 'rssDirectoryTaskFailed'
-  return Object.hasOwn(REASON_KEYS, code) ? REASON_KEYS[code as RssReason] : null
+  if (code !== 'torrent_fetch_failed') return rejectReasonKey(code)
+  return directory ? 'rssDirectoryTaskFailed' : 'rssReasonTorrentFetchFailed'
 }
 
 // ---------------------------------------------------------------------------

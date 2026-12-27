@@ -242,6 +242,41 @@ struct PluginsProtocolTests {
         #expect(PluginMarket.installedVersionYanked(yankedEntries, plugin: dev) == nil)
     }
 
+    @Test func marketLocalizationUsesParentsAndChineseAliasesPerField() throws {
+        let market = try decode(MarketEntry.self, """
+        {"pluginId":"author@plugin","version":"1.0.0","sequence":7,"contentHash":"h",
+         "name":"Original","description":"Original description","permissions":["auth"],
+         "localizations":{
+           "ZH-Hans-CN":{"name":"  ","description":"简体地区说明"},
+           "zh-Hans":{"name":"简体脚本名"},
+           "zh-CN":{"name":"简体别名","description":"简体别名说明"},
+           "zh-Hant":{"name":" ","description":"繁體腳本說明"},
+           "zh-TW":{"name":"繁體別名","description":"繁體別名說明"},
+           "zh":{"name":"中文通用","description":"中文通用说明"},
+           "sr-Latn":{"name":"Latinično ime"},
+           "sr":{"name":"Ime","description":"Opis"},
+           "en":{"name":"English","description":" "}
+         }}
+        """)
+        var expected = market
+        expected.name = "简体脚本名"
+        expected.description = "简体地区说明"
+        #expect(market.localized("zh-Hans-CN") == expected)
+        #expect(market.localized(" ZH_hans_cn ") == expected)
+        #expect(market.localized("zh-SG").description == "简体别名说明")
+        expected.name = "繁體別名"
+        expected.description = "繁體腳本說明"
+        #expect(market.localized("zh-Hant-HK") == expected)
+        #expect(market.localized("zh-Hant-CN") == expected)
+        #expect(market.localized("zh").name == "中文通用")
+        expected.name = "Latinično ime"
+        expected.description = "Opis"
+        #expect(market.localized("sr-Latn-RS") == expected)
+        expected.name = "English"
+        expected.description = "Original description"
+        #expect(market.localized("fr-FR") == expected)
+    }
+
     @Test func marketFilterMatchesNameIdDescriptionAuthorAndTags() {
         let list = [
             MarketEntry(pluginId: "dev.x.alpha", version: "1.0.0", name: "Alpha", description: "Video grabber", author: "Zed", tags: ["media"]),
@@ -252,6 +287,25 @@ struct PluginsProtocolTests {
         #expect(PluginMarket.filter(list, query: "zed").count == 1)
         #expect(PluginMarket.filter(list, query: "MEDIA").count == 1)
         #expect(PluginMarket.filter(list, query: "dev.x.beta").map(\.name) == ["Beta"])
+    }
+
+    @Test func marketFilterMatchesTranslationsButNotLocaleOrInstallMetadata() throws {
+        let market = try decode(MarketEntry.self, """
+        {"pluginId":"author@plugin","version":"1.0.0","name":"Original","description":"Original description",
+         "contentHash":"sha256:test","permissions":["network"],"localizations":{
+           "fr-FR":{"name":"Téléchargeur"},
+           "zh-CN":{"description":"视频下载器"},
+           "de":{"name":" "}
+         }}
+        """)
+        let list = [market, entry("other", "1.0.0", seq: 1)]
+        #expect(PluginMarket.filter(list, query: " TÉLÉCHARGEUR ") == [market])
+        #expect(PluginMarket.filter(list, query: "视频下载器") == [market])
+        #expect(PluginMarket.filter(list, query: "Original description") == [market])
+        #expect(PluginMarket.filter(list, query: "fr-FR").isEmpty)
+        #expect(PluginMarket.filter(list, query: "network").isEmpty)
+        #expect(PluginMarket.filter(list, query: "sha256:test").isEmpty)
+        #expect(PluginMarket.filter(list, query: "  \n") == list)
     }
 
     // MARK: 登录挑战

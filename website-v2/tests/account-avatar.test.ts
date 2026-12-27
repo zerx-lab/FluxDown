@@ -8,7 +8,7 @@ import type { CookieJar, CookieOptions } from "../src/lib/account/session";
 process.env.BASE_URL = "/";
 mock.module("astro:env/server", () => ({
   GITHUB_TOKEN: "", GITHUB_REPO: "owner/repo", FLUXCLOUD_API_BASE: "http://cloud.test/", DOWNLOAD_PASS_SECRET: undefined,
-  CN_CDN_DAILY_BUDGET_GB: 0,
+  CN_CDN_DAILY_BUDGET_GB: 0, CNB_DOWNLOAD_ENABLED: false,
 }));
 const { handleAccountRequest } = await import("../src/lib/account/routes");
 const { resetRefreshCache, ACCESS_COOKIE, REFRESH_COOKIE } = await import("../src/lib/account/session");

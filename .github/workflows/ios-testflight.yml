@@ -26,6 +26,12 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      project:
+        description: "工程：mobile = 现役原生版，app = NSH 重写版（同一 Bundle ID，会成为测试者的新版本）"
+        required: false
+        default: mobile
+        type: choice
+        options: [mobile, app]
       version:
         description: "CFBundleShortVersionString（X.Y.Z）"
         required: true
@@ -51,6 +57,10 @@ on:
         description: "构建的 git ref（留空 = 调用方的提交）"
         required: false
         default: ""
+        type: string
+      project:
+        required: false
+        default: mobile
         type: string
       version:
         required: true
@@ -84,6 +94,8 @@ jobs:
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
+      # tag 推送没有输入，构建现役工程。
+      PROJECT_DIR: ${{ inputs.project == 'app' && 'app/ios' || 'mobile/FluxDown' }}
 
     steps:
       - name: Checkout repository
@@ -166,6 +178,12 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref_type != 'tag' }}
 
+      # NSH 重写版在 Xcode 构建阶段打界面包。
+      - if: inputs.project == 'app'
+        uses: oven-sh/setup-bun@v2
+      - if: inputs.project == 'app'
+        uses: ./.github/actions/setup-nsh
+
       - name: Decode signing credentials
         env:
           IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
@@ -204,7 +222,7 @@ jobs:
               if [ -n "$group" ]; then ARGS+=(--group "$group"); fi
             done
           fi
-          APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8" mobile/FluxDown/scripts/testflight.sh "${ARGS[@]}"
+          APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8" "$PROJECT_DIR/scripts/testflight.sh" "${ARGS[@]}"
           echo "### iOS ${VERSION} (${BUILD}) — $([ "$UPLOAD" = true ] && echo '已上传 TestFlight' || echo '仅校验')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove credentials
@@ -217,7 +235,7 @@ jobs:
         with:
           name: ios-testflight-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.build }}
           path: |
-            mobile/FluxDown/build/testflight/FluxDown.ipa
-            mobile/FluxDown/build/testflight/FluxDown.xcarchive/dSYMs
+            ${{ env.PROJECT_DIR }}/build/testflight/FluxDown.ipa
+            ${{ env.PROJECT_DIR }}/build/testflight/FluxDown.xcarchive/dSYMs
           if-no-files-found: error
           retention-days: 30

@@ -1,7 +1,7 @@
 //! A rule is captured once at admission. Only the actor may turn a pending
 //! snapshot into a durable choice; the worker cannot start a live torrent first.
 use crate::bt_file_rule::{KEY, Policy};
-use crate::db::{Db, DbError};
+use crate::{db::Db, error::DbError};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -96,17 +96,13 @@ pub(super) fn new_state(
     }
 }
 
-#[cfg(all(test, feature = "bt"))]
-pub(super) use runtime::test_decision;
 #[cfg(feature = "bt")]
 pub(super) use runtime::{Admission, Decision, admission, run};
 
 #[cfg(feature = "bt")]
 mod runtime {
     use super::super::import_receipt::{RuleConflict, set_rule_conflict};
-    use super::super::{
-        DownloadManager, PendingPause, PendingStop, TaskDone, TaskDonePhase, publish_task_failure,
-    };
+    use super::super::{DownloadManager, TaskDone, TaskDonePhase};
     use super::{
         Db, DbError, Identity, KEY, Outcome, Policy, Snapshot, Source, current_policy,
         select_policy, snapshot_version,
@@ -114,7 +110,7 @@ mod runtime {
     use crate::bt_downloader::rule_discovery::{self, Discovery, Resolved};
     use crate::bt_downloader::{self, BtDownloadParams, TorrentSource};
     use crate::bt_rule_metadata::{Metadata, inspect, validate_magnet};
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
     use crate::selection::{BtFileChoice, SelectionOutcome};
     use std::sync::Mutex;
     use tokio::sync::{mpsc, oneshot};
@@ -243,19 +239,24 @@ mod runtime {
         submission: Mutex<Option<Submission>>,
     }
 
-    #[cfg(test)]
-    pub(in crate::download_manager) fn test_decision() -> Box<Decision> {
-        Box::new(Decision {
-            before: String::new(),
-            submission: Mutex::new(None),
-        })
-    }
-
     #[derive(Debug)]
     struct Submission {
         identity: Identity,
         choice: Option<BtFileChoice>,
-        reply: oneshot::Sender<Result<Option<BtFileChoice>, DbError>>,
+        reply: oneshot::Sender<Result<Verdict, DbError>>,
+    }
+
+    /// actor 对一次选择的答复。终态仍由 worker 的结束回执经 `settle` 提交。
+    #[derive(Debug)]
+    pub(super) enum Verdict {
+        /// 选择已落库，可以开始写数据。
+        Proceed(BtFileChoice),
+        /// 用户没有选任何文件：任务转为暂停。
+        SelectionCancelled,
+        /// 规则拒绝，附稳定错误码；回执已落库。
+        Refused(&'static str),
+        /// 这一轮已被停止或换代。
+        Stale,
     }
 
     impl DownloadManager {
@@ -277,22 +278,15 @@ mod runtime {
             }
         }
 
+        /// 起跑前读取已确认的选择；失败原因交给 `fail_start` 统一收尾。
         pub(in crate::download_manager) async fn bt_admission(
             &self,
             id: &str,
-        ) -> Option<Admission> {
-            match admission(&self.db, id).await {
-                Ok(a) => Some(a),
-                Err(error) => {
-                    let message = match &error {
-                        DbError::InvalidConfig(reason) => reason.clone(),
-                        _ => format!("read BT selection: {error:#}"),
-                    };
-                    super::super::persist_task_failure(id, message, &self.db, &self.progress_tx)
-                        .await;
-                    None
-                }
-            }
+        ) -> Result<Admission, String> {
+            admission(&self.db, id).await.map_err(|error| match error {
+                DbError::InvalidConfig(reason) => reason,
+                error => format!("read BT selection: {error:#}"),
+            })
         }
 
         /// Return the decision revision and stable rejection code for a folder import.
@@ -342,11 +336,11 @@ mod runtime {
                     .get_config(&crate::task_edit::storage::MovePlan::journal_key(id))
                     .await?
                     .is_some()
-                || self.pending_pauses.contains_key(id)
+                || self.runs.is_stopping(id)
                 || self
-                    .active_tasks
-                    .get(id)
-                    .is_some_and(|entry| !entry.is_bt || entry.token.is_cancelled())
+                    .runs
+                    .active(id)
+                    .is_some_and(|run| !run.is_bt || run.token.is_cancelled())
             {
                 return Ok(false);
             }
@@ -371,7 +365,7 @@ mod runtime {
                 .ok_or_else(|| invalid("BT decision revision overflow"))?;
             s.result = Outcome::Pending;
             let mut tx = self.db.begin_write().await?;
-            let changed = sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=2,error_message='' WHERE id=$2 AND bt_rule_state=$3 AND bt_selected_files='' AND status IN (2,4) AND save_dir=COALESCE($4,save_dir) AND NOT EXISTS(SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=$2 AND NOT EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.receipt=r.seq AND k.target=r.target AND k.item=r.item))")
+            let changed = sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=2,error_message='' WHERE id=$2 AND bt_rule_state=$3 AND bt_selected_files='' AND status IN (1,2,4,5) AND save_dir=COALESCE($4,save_dir) AND NOT EXISTS(SELECT 1 FROM drop_folder_receipts r WHERE r.task_id=$2 AND NOT EXISTS(SELECT 1 FROM drop_folder_keys k WHERE k.receipt=r.seq AND k.target=r.target AND k.item=r.item))")
                 .bind(serde_json::to_string(&s).map_err(invalid)?).bind(id).bind(raw).bind(directory)
                 .execute(&mut *tx).await?.rows_affected();
             if changed != 1 {
@@ -379,31 +373,17 @@ mod runtime {
             }
             set_rule_conflict(&mut tx, id, RuleConflict::None).await?;
             tx.commit().await?;
-            // A rejected decision is durable before Finished reaches the actor.
-            // Only the winner of the receipt CAS can park that worker and queue
-            // a resume; without a retry, normal failure notifications still run.
-            self.park_bt_decision(id).await;
+            // 拒绝回执先于 worker 的结束回执可见：只有赢得上面 CAS 的重试才停下旧 worker，
+            // 恢复请求由登记表挂起，等旧一轮退出后执行。
+            self.stop_refused_run(id).await;
             self.resume_task(id).await;
             Ok(true)
         }
 
-        async fn park_bt_decision(&mut self, id: &str) {
-            let Some((key, entry)) = self.active_tasks.remove_entry(id) else {
+        async fn stop_refused_run(&mut self, id: &str) {
+            if self.runs.stop(id, false, false).is_none() {
                 return;
-            };
-            self.pending_pauses.insert(
-                key,
-                PendingPause {
-                    stop: PendingStop::Paused,
-                    generation: entry.generation,
-                    handle: entry.handle,
-                    hls_discard: entry.hls_discard,
-                    notify: false,
-                    resume_requested: false,
-                    queue_id: entry.queue_id,
-                    is_bt: entry.is_bt,
-                },
-            );
+            }
             if self.priority_task_id.as_deref() == Some(id) {
                 self.clear_priority().await;
             }
@@ -425,27 +405,14 @@ mod runtime {
                 return;
             };
             let live = self
-                .active_tasks
-                .get(id)
-                .is_some_and(|entry| entry.generation == generation && !entry.token.is_cancelled());
+                .runs
+                .active(id)
+                .is_some_and(|run| run.generation == generation && !run.token.is_cancelled());
             let result = if live {
-                let stored = self
-                    .store_bt_rule(
-                        id,
-                        &decision.before,
-                        submission.identity,
-                        submission.choice.as_ref(),
-                    )
-                    .await;
-                // The worker is waiting for this acknowledgement and cannot
-                // write payload data. Transfer its join handle before replying;
-                // Finished publishes the pause and replays any intervening resume.
-                if stored.is_ok() && submission.choice.is_none() {
-                    self.park_bt_decision(id).await;
-                }
-                stored.map(|accepted| if accepted { submission.choice } else { None })
+                self.store_bt_rule(id, &decision.before, submission.identity, submission.choice)
+                    .await
             } else {
-                Ok(None)
+                Ok(Verdict::Stale)
             };
             if submission.reply.send(result).is_err() {
                 tracing::debug!("BT decision worker exited");
@@ -457,8 +424,8 @@ mod runtime {
             id: &str,
             before: &str,
             identity: Identity,
-            choice: Option<&BtFileChoice>,
-        ) -> Result<bool, DbError> {
+            choice: Option<BtFileChoice>,
+        ) -> Result<Verdict, DbError> {
             let mut state = decode(before)?;
             if state
                 .verified
@@ -469,8 +436,7 @@ mod runtime {
             }
             state.verified = Some(identity);
             let Some(choice) = choice else {
-                self.db.update_task_status(id, 2, "").await?;
-                return Ok(false);
+                return Ok(Verdict::SelectionCancelled);
             };
             // Reserve the SQLite writer before reading the current rule. A
             // deferred read cannot upgrade if another writer commits meanwhile.
@@ -512,9 +478,9 @@ mod runtime {
                 Outcome::Selected
             };
             let encoded = serde_json::to_string(&state).map_err(invalid)?;
-            let changed = if let Some(code) = state.result.rejection() {
-                sqlx::query("UPDATE tasks SET bt_rule_state=$1,status=4,error_message=$2 WHERE id=$3 AND bt_rule_state=$4 AND bt_selected_files='' AND status IN (0,1,5)")
-                    .bind(encoded).bind(code).bind(id).bind(before).execute(&mut *tx).await?
+            let changed = if state.result.rejection().is_some() {
+                sqlx::query("UPDATE tasks SET bt_rule_state=$1 WHERE id=$2 AND bt_rule_state=$3 AND bt_selected_files='' AND status IN (0,1,5)")
+                    .bind(encoded).bind(id).bind(before).execute(&mut *tx).await?
             } else {
                 let indices = choice
                     .indices
@@ -539,14 +505,13 @@ mod runtime {
                 set_rule_conflict(&mut tx, id, conflict).await?;
             }
             tx.commit().await?;
-            if let Some(reason) = state.result.rejection() {
-                publish_task_failure(id, reason.to_owned(), &self.progress_tx).await;
-                return Ok(false);
+            if let Some(code) = state.result.rejection() {
+                return Ok(Verdict::Refused(code));
             }
             if choice.save_dir.is_some() {
                 bt_downloader::publish_bt_location(&self.db, self.sink.as_ref(), id).await;
             }
-            Ok(true)
+            Ok(Verdict::Proceed(choice))
         }
     }
 
@@ -641,7 +606,7 @@ mod runtime {
         done: &mpsc::Sender<TaskDone>,
         generation: u64,
         ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<crate::downloader::outcome::Completion, DownloadError> {
         let Some((mut before, mut snapshot)) = admission.pending else {
             return bt_downloader::run_with_discovery(p, Default::default(), Some(ready)).await;
         };
@@ -734,14 +699,19 @@ mod runtime {
         };
         // Delete and shutdown join the worker on the actor itself. Neither a
         // full mailbox nor an outstanding acknowledgement may block that join.
-        let choice = tokio::select! {
+        let verdict = tokio::select! {
             biased;
             () = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
             result = async {
                 done.send(message).await.map_err(|_| DownloadError::Cancelled)?;
-                rx.await.map_err(|_| DownloadError::Cancelled)??
-                    .ok_or(DownloadError::Cancelled)
+                rx.await.map_err(|_| DownloadError::Cancelled)?.map_err(DownloadError::from)
             } => result?,
+        };
+        let choice = match verdict {
+            Verdict::Proceed(choice) => choice,
+            Verdict::SelectionCancelled => return Err(DownloadError::SelectionCancelled),
+            Verdict::Refused(code) => return Err(DownloadError::Other(code.to_owned())),
+            Verdict::Stale => return Err(DownloadError::Cancelled),
         };
         if p.cancel_token.is_cancelled() {
             return Err(DownloadError::Cancelled);

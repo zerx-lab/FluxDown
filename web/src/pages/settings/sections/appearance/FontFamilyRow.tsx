@@ -46,30 +46,34 @@ export function FontFamilyRow() {
     }
   }
 
-  return (
-    <SettingsRow title={t('fontFamily')} description={t('fontFamilyHint')} vertical>
-      <div className="flex w-full flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <DropdownField
-            value={family ? `family:${family}` : 'default'}
-            options={options}
-            aria-label={t('fontFamily')}
-            onValueChange={(value) => select(value === 'default' ? '' : value.slice('family:'.length))}
-          />
-          <Button disabled={!available} loading={loading} onClick={refresh}>
-            {t(loading ? 'fontFamilyLoading' : 'fontFamilyRefresh')}
-          </Button>
-          <Button disabled={!family} onClick={() => select('')}>{t('fontFamilyDefault')}</Button>
-        </div>
-        <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-          <span>{t('fontFamilyManual')}</span>
-          <TextField value={family} onCommit={select} aria-label={t('fontFamilyManual')} placeholder={t('fontFamilyDefault')} />
-        </label>
-        <div role="status" aria-live="polite" className="text-xs text-muted-foreground">
-          {statusKey ? t(statusKey) : null}
-        </div>
-        {saveFailed ? <p role="alert" className="text-xs text-destructive">{t('fontFamilySaveFailed')}</p> : null}
+  // 主控件与 GPUI 一样是行右侧的下拉；浏览器端的读取本机字体 / 手动输入放在同一格下方。
+  const extras = (
+    <div className="flex flex-col gap-2 pb-3">
+      <label className="flex flex-col gap-1 text-xs text-muted-foreground desktop:flex-row desktop:items-center desktop:justify-between desktop:gap-6">
+        <span className="min-w-0">{t('fontFamilyManual')}</span>
+        <TextField value={family} onCommit={select} aria-label={t('fontFamilyManual')} placeholder={t('fontFamilyDefault')} />
+      </label>
+      <div className="flex flex-wrap gap-2 desktop:justify-end">
+        <Button disabled={!available} loading={loading} onClick={refresh}>
+          {t(loading ? 'fontFamilyLoading' : 'fontFamilyRefresh')}
+        </Button>
+        <Button disabled={!family} onClick={() => select('')}>{t('fontFamilyDefault')}</Button>
       </div>
+      <div role="status" aria-live="polite" className="text-xs text-muted-foreground empty:sr-only">
+        {statusKey ? t(statusKey) : null}
+      </div>
+      {saveFailed ? <p role="alert" className="text-xs text-destructive">{t('fontFamilySaveFailed')}</p> : null}
+    </div>
+  )
+
+  return (
+    <SettingsRow title={t('setFontFamily')} description={t('fontFamilyHint')} footer={extras}>
+      <DropdownField
+        value={family ? `family:${family}` : 'default'}
+        options={options}
+        aria-label={t('setFontFamily')}
+        onValueChange={(value) => select(value === 'default' ? '' : value.slice('family:'.length))}
+      />
     </SettingsRow>
   )
 }

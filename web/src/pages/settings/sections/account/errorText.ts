@@ -2,8 +2,8 @@
 // （通用映射与 GPUI `crates/account/src/lib.rs::error_text` 一致）。登录/注册/验证码场景不再猜测语义：
 // agent 已把云端错误码归一化为 reason，`unauthorized` / `unsupported` 等不再承载特定含义。
 
-import { RpcError } from '../../../../lib/rpc'
-import type { ErrorReason } from '../../../../lib/rpc'
+import { RpcError } from '../../../../lib/rpc/error'
+import type { ErrorReason } from '../../../../lib/rpc/protocol'
 
 export type AccountErrorContext = 'generic' | 'login' | 'register' | 'code' | 'pairing'
 
