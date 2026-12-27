@@ -332,6 +332,30 @@ class HostStoreTest {
     }
 
     @Test
+    fun fullTaskEventRetiresReviewEvenWhenOnlyAgentVisibleFactsChanged() = runTest {
+        val s = store()
+        val original = task("a", TaskStatus.Downloading)
+        val other = task("b", TaskStatus.Downloading)
+        s.apply(snapshot(original, other))
+        val target = DiagnosticQueueWatch("a")
+        val environment = DiagnosticQueueWatch(null)
+        s.watchDiagnosticQueues(target)
+        s.watchDiagnosticQueues(environment)
+        target.beginReport()
+        val issued = target.revision.value
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(other.copy(saveDir = "/other"))))
+        s.apply(progress("a", TaskStatus.Downloading, 99))
+        advanceUntilIdle()
+        assertEquals(issued, target.revision.value)
+
+        // A hash-only update maps to the same mobile DTO as the latest progress sample.
+        val current = requireNotNull(s.state.value.task("a"))
+        s.apply(HostSignal.Event(HostEvent.TaskChanged(current.copy())))
+        assertEquals(issued + 1, target.revision.value)
+        assertEquals(0L, environment.revision.value)
+    }
+
+    @Test
     fun progressKeepsDirectoryAndOnlyTheChangedTargetRetiresDiagnostics() = runTest {
         val s = store()
         val original = task("a", TaskStatus.Downloading)

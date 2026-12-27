@@ -221,10 +221,9 @@ class HostStore(
     private fun applyEvent(e: HostEvent): Boolean {
         when (e) {
             is HostEvent.TaskChanged -> {
-                val previous = w.tasks.put(e.task.taskId, e.task)
-                if (previous == null || previous.queueId != e.task.queueId || previous.status != e.task.status) {
-                    invalidateTaskReview(e.task.taskId)
-                }
+                w.tasks[e.task.taskId] = e.task
+                // A full event can change agent-only facts (e.g. expected hash) absent from Task.
+                invalidateTaskReview(e.task.taskId)
                 settleRuntime(e.task.taskId, e.task.status)
                 return true
             }

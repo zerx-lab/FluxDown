@@ -128,20 +128,24 @@ public final class HostStore {
     private func updateDiagnosticQueues(for event: HostEvent, structural: Bool) {
         guard !diagnosticQueues.isEmpty else { return }
         let target: String?
+        var taskChanged = false
         switch event {
         case .queuesChanged:
             for entry in diagnosticQueues { entry.watch?.update(&w) }
             return
         case .queuePositionsChanged, .queueOrderChanged, .selectionPending, .selectionResolved, .daemonConnectionChanged(false):
             target = nil
-        case let .taskChanged(task): target = task.taskId
+        case let .taskChanged(task):
+            // Agent 对每次目标任务全量更新撤销报告，即使变化的字段（如哈希）未映射到移动端。
+            target = task.taskId
+            taskChanged = true
         case let .taskDeleted(id): target = id
         case let .taskProgress(progress) where structural: target = progress.taskId
         default: return
         }
         for entry in diagnosticQueues {
             guard let watch = entry.watch, let id = watch.taskID, target == nil || id == target else { continue }
-            watch.update(&w)
+            watch.update(&w, taskChanged: taskChanged)
         }
     }
 
@@ -468,10 +472,10 @@ public final class DiagnosticQueueWatch: Equatable {
         rank = initial.rank(for: taskID, in: &working)
     }
 
-    fileprivate func update(_ working: inout Working) {
+    fileprivate func update(_ working: inout Working, taskChanged: Bool = false) {
         let next = Projection(taskID, &working)
         let nextRank = next.rank(for: taskID, in: &working)
-        if next != projection || (!scheduled && rank != nextRank) { generation &+= 1 }
+        if taskChanged || next != projection || (!scheduled && rank != nextRank) { generation &+= 1 }
         projection = next
         rank = nextRank
     }

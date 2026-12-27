@@ -79,14 +79,15 @@ fn http_status(message: &str) -> Option<u16> {
 // a transport error can itself contain a URL, a port, or a fake probe suffix.
 fn final_probe_status(probes: &str) -> Option<u16> {
     fn response(desc: &str) -> Option<u16> {
-        let digits = desc.strip_suffix(" bot-challenge").unwrap_or(desc);
         if desc == "405 post-only" {
             return Some(405);
         }
-        if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        // A challenge can mask the resource's real status (including a synthetic
+        // 404). Keep the generic failure rather than advising a link replacement.
+        if desc.len() != 3 || !desc.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        digits.parse().ok().filter(|n| (100..600).contains(n))
+        desc.parse().ok().filter(|n| (100..600).contains(n))
     }
 
     let (method, desc) = probes.split_once('=')?;
