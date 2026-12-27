@@ -88,7 +88,12 @@ impl FluxCore {
         let workers = std::thread::available_parallelism()
             .map_or(2, std::num::NonZero::get)
             .clamp(2, 4);
-        let runtime = Builder::new_multi_thread()
+        let mut builder = Builder::new_multi_thread();
+        // JVM 和原生外壳不经 Cargo 启动，无法继承 .cargo/config.toml 的栈设置。
+        // 调试版 daemon actor 的嵌套 poll 会超过默认 2 MiB，发布版保留默认值。
+        #[cfg(debug_assertions)]
+        builder.thread_stack_size(8 * 1024 * 1024);
+        let runtime = builder
             .worker_threads(workers)
             .thread_name("fluxdown-core")
             .enable_all()

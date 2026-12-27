@@ -406,6 +406,8 @@
 
 ## Android
 
+- **JVM 加载调试版核心时不继承 Cargo 的 `RUST_MIN_STACK`**：Linux x86-64 上 `LocalHostSmokeTest` 实际下载时，daemon actor 的嵌套 poll 可耗尽默认线程栈，Gradle 只报测试进程退出 139。`native/mobile/src/flux_core.rs::FluxCore::new` 在调试构建为内嵌 Tokio 运行时显式设置 8 MiB 栈；验证时不要给 JVM 额外设置 `RUST_MIN_STACK`，也不要用 Java `-Xss` 替代。
+
 - **HLS 分片进度不是字节进度**：Android 列表、详情、前台通知有点播分片计数时用同一分片比例；字节 ETA 只留在详情「常规」的字节统计中，不与分片百分比同组显示。多任务通知只汇总同口径的进度，混合口径时用不确定态。直播、旧主机或尚未收到分片运行时状态时沿用字节口径 → `DownloadsDerive.kt::itemFor`、`TaskDetailModel.kt`、`TransferSummary.kt`。
 - **`repeatOnLifecycle` 的轮询块正常返回后不会在同一次 `STARTED` 内重启**：BT 监听状态遇到一次 RPC 超时不能退出轮询；保留旧快照，按原间隔重试，仅 `Unsupported` 停止，连接失效或换主机则清掉旧快照 → `mobile/Android/app/src/main/java/com/fluxdown/app/feature/settings/bt/BtPage.kt::BtPage`。
 - **Android 请用户授权固定文件夹，要先建好它再打开系统选择器**：初始位置指向不存在的目录时，选择器会停在「最近」等别处，用户只能自己逐级新建。核对选中的是不是它要按路径比，不能比文档 id：Android 8 把 `Documents` 下的目录写成 `home:…`，选对了也会被判错 → `DiagnosticsDomain::pickSharedLogs`、`SharedDiagnosticLogs::isLogTree`。
