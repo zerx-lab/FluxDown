@@ -11,6 +11,9 @@ import com.fluxdown.core.model.RuntimeStats
 import com.fluxdown.core.model.Segment
 import com.fluxdown.core.model.Queue
 import com.fluxdown.core.model.QueueOrderEntry
+import com.fluxdown.core.model.SelectionKind
+import com.fluxdown.core.model.SelectionOutcome
+import com.fluxdown.core.model.SelectionRequest
 import com.fluxdown.core.model.Task
 import com.fluxdown.core.model.TaskRuntime
 import com.fluxdown.core.model.TaskStatus
@@ -329,6 +332,39 @@ class HostStoreTest {
         assertEquals(running, target.revision.value)
         stopTarget()
         stopEnvironment()
+    }
+
+    @Test
+    fun secondarySelectionsRetireOnlyTheirOwnersReview() = runTest {
+        val s = store()
+        s.apply(snapshot(task("a", TaskStatus.Pending), task("b", TaskStatus.Pending)))
+        fun pending(id: String, owner: String) {
+            val request = SelectionRequest(id, owner, SelectionKind.Bt(emptyList()), SelectionOutcome.Cancelled, 0)
+            s.apply(HostSignal.Event(HostEvent.SelectionPending(request)))
+        }
+        fun resolve(id: String) = s.apply(HostSignal.Event(HostEvent.SelectionResolved(id)))
+
+        pending("a1", "a")
+        val target = DiagnosticQueueWatch("a")
+        val environment = DiagnosticQueueWatch(null)
+        s.watchDiagnosticQueues(target)
+        s.watchDiagnosticQueues(environment)
+        val initial = target.revision.value
+        pending("b1", "b")
+        assertEquals(initial, target.revision.value)
+        pending("a2", "a")
+        val both = target.revision.value
+        assertTrue(both > initial)
+        resolve("b1")
+        assertEquals(both, target.revision.value)
+        resolve("a2")
+        val remaining = target.revision.value
+        assertTrue(remaining > both)
+        resolve("a2")
+        assertEquals(remaining, target.revision.value)
+        resolve("a1")
+        assertTrue(target.revision.value > remaining)
+        assertEquals(0L, environment.revision.value)
     }
 
     @Test

@@ -33,6 +33,36 @@ struct HostStoreTests {
     /// 合帧间隔设为一小时：非结构性事件只能经 `flush()` 发布，测试不依赖时序。
     private func store() -> HostStore { HostStore(clock: { 1_000_000 }, publishInterval: .seconds(3600)) }
 
+    @Test func secondarySelectionsRetireOnlyTheirOwnersReview() {
+        let s = store()
+        s.apply(snapshot([task("a", .pending), task("b", .pending)]))
+        func pending(_ id: String, _ owner: String) {
+            s.apply(.event(.selectionPending(SelectionRequest(requestId: id, taskId: owner, kind: .hls([]),
+                                                             defaultChoice: .cancelled, deadlineUnixMs: 0))))
+        }
+        func resolve(_ id: String) { s.apply(.event(.selectionResolved(requestId: id))) }
+
+        pending("a1", "a")
+        let target = s.watchDiagnosticQueue(taskID: "a")
+        let environment = s.watchDiagnosticQueue(taskID: nil)
+        let initial = target.generation
+        pending("b1", "b")
+        #expect(target.generation == initial)
+        pending("a2", "a")
+        let both = target.generation
+        #expect(both > initial)
+        resolve("b1")
+        #expect(target.generation == both)
+        resolve("a2")
+        let remaining = target.generation
+        #expect(remaining > both)
+        resolve("a2")
+        #expect(target.generation == remaining)
+        resolve("a1")
+        #expect(target.generation > remaining)
+        #expect(environment.generation == 0)
+    }
+
     @Test func diagnosticReportExpiresOnTargetFullUpdateEvenWhenMobileFieldsAreIdentical() throws {
         let s = store()
         let other = task("b", .pending)

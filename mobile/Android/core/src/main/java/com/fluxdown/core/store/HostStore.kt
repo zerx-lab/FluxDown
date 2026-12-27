@@ -272,10 +272,12 @@ class HostStore(
             is HostEvent.SelectionPending -> {
                 w.selections.removeAll { it.requestId == e.request.requestId }
                 w.selections.add(e.request)
+                invalidateTaskReview(e.request.taskId)
                 return true
             }
             is HostEvent.SelectionResolved -> {
-                w.selections.removeAll { it.requestId == e.requestId }
+                val index = w.selections.indexOfFirst { it.requestId == e.requestId }
+                if (index >= 0) invalidateTaskReview(w.selections.removeAt(index).taskId)
                 return true
             }
             is HostEvent.ConfigChanged -> {

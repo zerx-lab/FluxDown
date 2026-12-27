@@ -127,25 +127,24 @@ public final class HostStore {
 
     private func updateDiagnosticQueues(for event: HostEvent, structural: Bool) {
         guard !diagnosticQueues.isEmpty else { return }
-        let target: String?
-        var taskChanged = false
         switch event {
         case .queuesChanged:
             for entry in diagnosticQueues { entry.watch?.update(&w) }
-            return
-        case .queuePositionsChanged, .queueOrderChanged, .selectionPending, .selectionResolved, .daemonConnectionChanged(false):
-            target = nil
+        case .queuePositionsChanged, .queueOrderChanged, .daemonConnectionChanged(false):
+            updateTaskWatches(nil)
         case let .taskChanged(task):
             // Agent 对每次目标任务全量更新撤销报告，即使变化的字段（如哈希）未映射到移动端。
-            target = task.taskId
-            taskChanged = true
-        case let .taskDeleted(id): target = id
-        case let .taskProgress(progress) where structural: target = progress.taskId
+            updateTaskWatches(task.taskId, invalidate: true)
+        case let .taskDeleted(id): updateTaskWatches(id)
+        case let .taskProgress(progress) where structural: updateTaskWatches(progress.taskId)
         default: return
         }
+    }
+
+    private func updateTaskWatches(_ target: String?, invalidate: Bool = false) {
         for entry in diagnosticQueues {
             guard let watch = entry.watch, let id = watch.taskID, target == nil || id == target else { continue }
-            watch.update(&w, taskChanged: taskChanged)
+            watch.update(&w, invalidate: invalidate)
         }
     }
 
@@ -275,9 +274,13 @@ public final class HostStore {
         case let .selectionPending(request):
             w.selections.removeAll { $0.requestId == request.requestId }
             w.selections.append(request)
+            updateTaskWatches(request.taskId, invalidate: true)
             return true
         case let .selectionResolved(requestId):
-            w.selections.removeAll { $0.requestId == requestId }
+            if let index = w.selections.firstIndex(where: { $0.requestId == requestId }) {
+                let owner = w.selections.remove(at: index).taskId
+                updateTaskWatches(owner, invalidate: true)
+            }
             return true
         case let .configChanged(values, revision):
             w.config = values
@@ -472,10 +475,10 @@ public final class DiagnosticQueueWatch: Equatable {
         rank = initial.rank(for: taskID, in: &working)
     }
 
-    fileprivate func update(_ working: inout Working, taskChanged: Bool = false) {
+    fileprivate func update(_ working: inout Working, invalidate: Bool = false) {
         let next = Projection(taskID, &working)
         let nextRank = next.rank(for: taskID, in: &working)
-        if taskChanged || next != projection || (!scheduled && rank != nextRank) { generation &+= 1 }
+        if invalidate || next != projection || (!scheduled && rank != nextRank) { generation &+= 1 }
         projection = next
         rank = nextRank
     }
