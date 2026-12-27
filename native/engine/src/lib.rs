@@ -4,6 +4,12 @@
 //! 与 [`selection::HostSelection`] 两个 trait 与宿主（daemon / CLI / 原生移动端）
 //! 解耦,不绑定具体的 FFI/信号/传输协议。
 
+/// 驱动引擎的 tokio 运行时应设的线程栈大小（`thread_stack_size`）。
+///
+/// 建任务到起跑是一条很深的 async 调用链，未优化构建里要用掉约 2 MiB，正好是 tokio 的默认值；
+/// 溢出时整个进程被信号终止，没有 panic 也没有日志。栈按页提交，没用到的部分只占地址空间。
+pub const WORKER_STACK_SIZE: usize = 4 * 1024 * 1024;
+
 /// 插件通用认证凭据存储与请求注入。
 pub mod auth;
 /// `ProxyMode::Auto` 探测阶段的多路径竞速（Happy Eyeballs 式错峰并行探测）。

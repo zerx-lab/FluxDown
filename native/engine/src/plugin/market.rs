@@ -29,6 +29,15 @@ use super::manager::PluginManager;
 use super::manifest::PluginManifest;
 use super::runtime::PluginError;
 
+/// Optional display text supplied by a market index.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MarketLocalization {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
 /// 内置官方索引候选源（不同法域/托管，共享同一 index_id；任一存活即可用）。
 /// 首个成功者胜出；用户可经配置覆盖/追加。
 pub const DEFAULT_INDEX_SOURCES: &[&str] = &[
@@ -81,6 +90,8 @@ pub struct MarketEntry {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub localizations: std::collections::BTreeMap<String, MarketLocalization>,
     #[serde(default)]
     pub author: String,
     #[serde(default)]

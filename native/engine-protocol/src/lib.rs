@@ -787,6 +787,19 @@ pub fn market_entry_to_dto(
         min_app_version: entry.min_app_version,
         name: entry.name,
         description: entry.description,
+        localizations: entry
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_protocol::plugin_i18n::MarketLocalizationDto {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: entry.author,
         homepage: entry.homepage,
         mirrors: entry.mirrors,
@@ -815,6 +828,19 @@ pub fn market_entry_from_dto(
         min_app_version: dto.min_app_version,
         name: dto.name,
         description: dto.description,
+        localizations: dto
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_engine::plugin::market::MarketLocalization {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: dto.author,
         homepage: dto.homepage,
         mirrors: Vec::new(),

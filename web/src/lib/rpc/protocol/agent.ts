@@ -848,6 +848,8 @@ export interface UpdateStatusDto {
   downloadedBytes: number;
   /** 下载完成后立即安装（用户已点「更新并重启」，包仍在下载）。 */
   installPending: boolean;
+  /** 最近一次自动检查因网络按流量计费而没有自动下载；仅 `available` 阶段有意义。旧 agent 不带该字段。 */
+  autoDownloadPaused?: boolean;
   /** 手动升级用的资产直链；无可用资产时为空串。 */
   downloadUrl: string;
   releasePageUrl: string;
