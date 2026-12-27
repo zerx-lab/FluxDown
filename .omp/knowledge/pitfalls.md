@@ -303,6 +303,7 @@
 - **删除队列后 `default_queue_id` 不能留着已删队列的 id**：任务会在同一事务里迁回主队列，但配置键没人清，设置页「默认下载队列」只能显示裸 id（#1393）。删除队列后、以及启动时（旧版本留下的悬空值）都把它改回主队列，并推进配置 revision、广播 `ConfigChanged` → `native/engine/src/db/queues.rs::repair_default_queue`、`native/daemon/src/actor.rs::repair_default_queue`、`runtime.rs::bootstrap_database`。
 - **agent 后台循环不得 `tokio::spawn` 游离子任务**：任何持有 `Arc<StateStore>`（含经 `CloudClient` / `CloudApi` 间接持有）的任务都会把 `agent.lock` 拖到关停之后；嵌入式 `EmbeddedAgent::shutdown` 只等 `tasks` 里的句柄，移动端随即重启同一目录得 `DataDirLocked`（CI 4 核 runner 上 `shutdown_closes_event_streams_and_releases_the_agent_data_directory` 高频偶发，本机难复现）。子循环用 `tokio::join!` 并入父任务或挂在 `JoinSet` 上、父循环返回前收回 → `native/agent/src/sync/mod.rs::run`（`observe_daemon` / `watch_peer_versions`）、`cdn_worker.rs::run`、`cloud_notify/mod.rs::run`。
 - **远程任务不能按 URL / 文件名相似度认领本机任务**：绑定丢失时，用户自己建的同 URL 任务会被认领，云端「删除并删文件」就删掉用户的文件。绑定只来自接单，落盘成功后才向云端上报 `accepted`；没有绑定的已接单任务过宽限后上报 `failed`（FluxCloud 现有状态机已允许 `accepted → failed`，无需改云端）→ `native/agent/src/remote.rs::save_unsaved_bindings`。
+- **aria2 GID 不能取 `task_id` 的前 16 位**：任务 ID 是 UUID v7（毫秒时间戳 + 计数器高位在前），同一毫秒批量创建的任务前 16 位相同，aria2 客户端按 GID 暂停 / 恢复 / 删除 / 查询都报 `is not unique`；改取后 16 位，反查仍兼容未重复的旧 GID → `native/api/src/aria2.rs::{task_id_to_gid,resolve_gid}`，回归 `tasks_created_in_the_same_millisecond_have_distinct_gids`。
 
 ## GPUI（gpui-fast 保留模式）
 
