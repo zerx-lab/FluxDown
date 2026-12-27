@@ -57,6 +57,7 @@ pub(super) fn game_limit(mode: &fluxdown_protocol::GameModeStatusDto) -> u64 {
 #[derive(Default)]
 pub(super) struct QueueOrder {
     download_policy_epoch: u64,
+    default_save_dir: String,
     keys: HashMap<String, i64>,
     loading: bool,
     // task.get only returns scheduling metadata. Track active tasks even while
@@ -69,6 +70,8 @@ pub(super) struct QueueOrder {
 impl QueueOrder {
     pub(super) fn replace(&mut self, snapshot: &DaemonSnapshot) {
         self.download_policy_epoch = snapshot.runtime_stats.download_policy_epoch;
+        self.default_save_dir
+            .clone_from(&snapshot.runtime_stats.save_dir);
         self.load(&snapshot.queue_positions);
         self.loading = snapshot.queue_total.is_some();
         self.selections.clear();
@@ -118,9 +121,13 @@ impl QueueOrder {
     fn update(&mut self, event: &DaemonEvent, diagnostics: &Diagnostics) -> bool {
         match event {
             DaemonEvent::RuntimeStatsChanged(stats) => {
-                let previous = self.download_policy_epoch;
+                let policy_changed = self.download_policy_epoch != stats.download_policy_epoch;
                 self.download_policy_epoch = stats.download_policy_epoch;
-                previous != self.download_policy_epoch
+                let directory_changed = self.default_save_dir != stats.save_dir;
+                if directory_changed {
+                    self.default_save_dir.clone_from(&stats.save_dir);
+                }
+                policy_changed || (directory_changed && diagnostics.task_id.is_none())
             }
             DaemonEvent::SelectionPending(request) => {
                 self.selections
@@ -1459,7 +1466,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn remote_throttle_round_trip_revokes_confirmations(cx: &mut gpui::TestAppContext) {
+    fn runtime_changes_revoke_only_affected_confirmations(cx: &mut gpui::TestAppContext) {
         use fluxdown_protocol::{DaemonRuntimeStatsDto, ServiceEvent};
         use gpui::AppContext as _;
 
@@ -1467,17 +1474,19 @@ mod tests {
         store.update(cx, |store, cx| {
             let mut snapshot = DaemonSnapshot::default();
             snapshot.runtime_stats.download_policy_epoch = 7;
+            snapshot.runtime_stats.save_dir = "/a".into();
             store.diagnostic_order.replace(&snapshot);
             store.download_diag.visible = true;
-            let mut send = |store: &mut SettingsStore, epoch| {
-                let event = DaemonEvent::RuntimeStatsChanged(DaemonRuntimeStatsDto {
-                    total_download_bps: 512,
-                    download_policy_epoch: epoch,
-                    ..Default::default()
-                });
-                store.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(event)), cx);
-            };
-            for epoch in [7, 8] {
+            for (task, epoch, directory, revoked) in [
+                (None, 7, "/a", false),
+                (None, 7, "/b", true),
+                (None, 7, "/a", true),
+                (Some("task"), 7, "/b", false),
+                (None, 7, "/b", false),
+                (None, 8, "/b", true),
+                (Some("task"), 9, "/b", true),
+            ] {
+                store.download_diag.task_id = task.map(String::from);
                 store.download_diag.report = Some(Report {
                     report_id: "r".into(),
                     ..Default::default()
@@ -1486,11 +1495,15 @@ mod tests {
                     ticket: "t".into(),
                     ..Default::default()
                 });
-                send(store, epoch);
-                assert!(store.download_diag.plan.is_some());
-                send(store, epoch + 1);
-                assert!(store.download_diag.report.is_none());
-                assert!(store.download_diag.plan.is_none());
+                let event = DaemonEvent::RuntimeStatsChanged(DaemonRuntimeStatsDto {
+                    total_download_bps: 512,
+                    download_policy_epoch: epoch,
+                    save_dir: directory.into(),
+                    ..Default::default()
+                });
+                store.apply_event(&ServiceEvent::Agent(AgentEvent::Daemon(event)), cx);
+                assert_eq!(store.download_diag.report.is_none(), revoked);
+                assert_eq!(store.download_diag.plan.is_none(), revoked);
             }
         });
     }

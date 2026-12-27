@@ -3527,7 +3527,7 @@
   "downloadDiag_seedQueued": "The download has finished and is waiting for a seeding slot.",
   "downloadDiag_btLimit": "BitTorrent download limit for this task: {value} B/s.",
   "downloadDiag_connectedPeers": "Connected peers at the last sample: {value}. This does not establish piece availability.",
-  "downloadDiag_btTrackerProxy": "Last recorded route: proxy for trackers only.",
+  "downloadDiag_btTrackerProxy": "Last recorded route: trackers and HTTP sources used the proxy.",
   "downloadDiagTitle": "Download diagnostics",
   "androidDiagStartQueuePrompt": "Start queue “{queue}” on {host}? All eligible tasks in this queue can start using network data and writing to disk.",
   "downloadDiagQuick": "Quick check",
