@@ -1,12 +1,27 @@
 // 契约里的 `HostCalls` / `HostPosts`。参数来自插件代码所在的 iframe，一律按不可信输入处理。
 // 权限与目标检查与 `crates/plugin_ui/src/desktop.rs` 同规则。
 
-import { pluginRouteId } from '../contributions'
-import type { ViewEvent } from '../../../../../packages/plugin-ui/src/protocol'
-import type { ToastLevel } from '../../../../../packages/plugin-ui/src/protocol'
+import { RpcError, errorMessage } from '../../../lib/rpc/error'
+import { pluginRouteId } from '../contributionsCore'
+import type { HostPosts, ToastLevel, ViewEvent } from '../../../../../packages/plugin-ui/src/protocol'
 
 const TOAST_LEVELS: readonly ToastLevel[] = ['info', 'success', 'warning', 'error']
 const EXTERNAL_PROTOCOLS: Record<string, true> = { 'http:': true, 'https:': true, 'mailto:': true }
+
+/** `host.post` 的调用名；只有一个入口的宿主（移动端组件事件）据此与 `host.call` 区分。 */
+export const HOST_POSTS: Record<keyof HostPosts, true> = {
+  'fluxdown.toast': true,
+  'fluxdown.close': true,
+  'fluxdown.navigate': true,
+  'fluxdown.copy': true,
+  'fluxdown.openUrl': true,
+  'fluxdown.contentWidth': true,
+}
+
+/** 调用失败回给插件的文字。与 GPUI 一致：RPC 失败以错误详情 JSON reject。 */
+export function callErrorText(failure: unknown): string {
+  return failure instanceof RpcError && failure.data ? JSON.stringify(failure.data) : errorMessage(failure)
+}
 
 export interface BridgeHost {
   identity: string
@@ -21,6 +36,8 @@ export interface BridgeHost {
   navigate(routeId: string): void
   openUrl(url: string): void
   copy(text: string): void
+  /** 画面跟着旧桌面脚本需要的宽度加宽；宽度固定的宿主不给。 */
+  widen?(width: number): void
   /** 插件代码触发的特权动作审计；可移植视图不记。 */
   audit?(action: string, target: string, outcome: 'ok' | 'denied'): void
   portable?: {
@@ -85,5 +102,8 @@ export function handlePost(host: BridgeHost, name: string, args: unknown): void 
   } else if (name === 'fluxdown.openUrl') host.openUrl(externalUrl(input.url))
   // 只写不读：读剪贴板须走应用自身的 `clipboard` 能力（仅 `desktop` 权限插件）。
   else if (name === 'fluxdown.copy') host.copy(text(input.text, 'fluxdown.copy: text'))
+  else if (name === 'fluxdown.contentWidth') {
+    if (typeof input.width === 'number' && Number.isFinite(input.width)) host.widen?.(input.width)
+  }
   else throw new Error(`unknown host post \`${name}\``)
 }

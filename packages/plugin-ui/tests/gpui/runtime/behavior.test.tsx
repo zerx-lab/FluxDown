@@ -13,6 +13,49 @@ const scenario = (view: string) =>
 
 const line = (app: App, prefix: string) => app.texts().find((text) => text.startsWith(prefix)) ?? "";
 
+const framed = (view: string, platform: "android" | "macos", width = 720) =>
+  open("./app.tsx", {
+    width,
+    height: 900,
+    platform,
+    host: {
+      params: { mode: "gpui", identity: "t@t", view, taskId: null, locale: "en", theme: { revision: 1, dark: false, tokens: {} }, closable: false, routes: [], privileged: false },
+      handlers: { "fluxdown.contentWidth": null },
+    },
+  });
+
+test("on a phone, content wider than the frame reports the width that fits it", async () => {
+  const app = await framed("wide", "android");
+  await app.waitFor("text:Button number 0");
+  expect(app.shows("text:Button number 7")).toBe(false);
+  await app.waitUntil(() => app.host!.posts().length > 0);
+  const posts = app.host!.posts();
+  expect(posts.length).toBe(1);
+  expect(posts[0]!.name).toBe("fluxdown.contentWidth");
+  const { width } = posts[0]!.data as { width: number };
+  // 整段文字不折行时远超这个宽度。
+  expect(width).toBeLessThan(2000);
+  const widened = await framed("wide", "android", width);
+  await widened.waitFor("text:Button number 7");
+  expect(widened.host!.posts()).toEqual([]);
+});
+
+test("a narrower frame after a rotation does not report the old width", async () => {
+  const app = await framed("narrow", "android", 1148);
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("words")));
+  await app.setViewport(788, 900);
+  expect(app.host!.posts()).toEqual([]);
+});
+
+test("wrapping text and other hosts report no width", async () => {
+  const narrow = await framed("narrow", "android");
+  await narrow.waitUntil(() => narrow.texts().some((text) => text.startsWith("words")));
+  expect(narrow.host!.posts()).toEqual([]);
+  const desktop = await framed("wide", "macos");
+  await desktop.waitFor("text:Button number 0");
+  expect(desktop.host!.posts()).toEqual([]);
+});
+
 test("cx.spawn runs its body before returning, also around a closing dialog", async () => {
   const app = await scenario("spawn");
   await app.waitFor("text:items=1");

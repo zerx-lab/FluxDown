@@ -1,7 +1,8 @@
 // 应用根：加载插件根视图，画视图与浮层。
-import { computed, effect, signal, Text, View, type ViewStyle } from "nsh";
+import { computed, effect, host, signal, Text, View, type ViewStyle } from "nsh";
 import { applyTheme } from "../ui";
 import { prefetchClipboard } from "./clipboard";
+import { phone } from "./phone";
 import { Overlays } from "./render/overlays";
 import { textStyle } from "./render/text";
 import { ViewRoot } from "./render/view_root";
@@ -38,13 +39,48 @@ export function App(props: { load: () => Promise<unknown> }) {
       ...(sans !== "system-ui" && !sans.startsWith(".") ? { fontFamily: sans } : null),
     };
   });
+  // 手机宿主按电脑窗口给宽度并可横向滚动。内容压缩到最小仍放不下时报出需要的宽度，由宿主加宽，否则右侧的控件够不到。
+  // 只增不减：加宽后内容重新排版，跟着缩小会来回跳。
+  const given = signal(0);
+  const needed = signal(0);
+  let reported = 0;
+  effect(() => {
+    const width = Math.ceil(needed());
+    if (given() === 0 || width <= Math.max(given(), reported) + 1) return;
+    reported = width;
+    host.post("fluxdown.contentWidth", { width });
+  });
   // 根不画底色：同桌面端嵌入的脚本视图，露出宿主页面或弹窗的底色。
   return (
-    <View style={{ flexDirection: "column", width: "100%", height: "100%" }}>
+    <View
+      style={{ flexDirection: "column", width: "100%", height: "100%" }}
+      onLayout={
+        phone
+          ? ({ bounds }) => {
+              // 外层先于内层报告：转屏变窄时，内层的旧宽度不能拿来和新的可用宽度比。
+              needed.set(0);
+              given.set(bounds.size.width);
+            }
+          : undefined
+      }
+    >
       <If when={failure()}>
         {(message) => <Text style={textStyle({ ...ink(), color: colors().destructive }) as ViewStyle}>{message()}</Text>}
       </If>
-      <Each of={entity() ? [entity()!] : []}>{(current: () => ViewEntity) => <ViewRoot entity={current()} ink={ink} fill />}</Each>
+      <Each of={entity() ? [entity()!] : []}>
+        {(current: () => ViewEntity) =>
+          phone ? (
+            <View
+              style={{ flexDirection: "column", flexGrow: 1, flexShrink: 1, minHeight: 0, alignSelf: "flex-start", width: "min-content", minWidth: "100%" }}
+              onLayout={({ bounds }) => needed.set(bounds.size.width)}
+            >
+              <ViewRoot entity={current()} ink={ink} fill />
+            </View>
+          ) : (
+            <ViewRoot entity={current()} ink={ink} fill />
+          )
+        }
+      </Each>
       <Overlays ink={ink} />
     </View>
   );

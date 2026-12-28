@@ -107,7 +107,7 @@ function PluginRow({
             <button type="button" className="min-w-0 break-words text-left text-sm font-medium text-foreground hover:underline" onClick={() => onOpen('overview')}>
               {plugin.name}
             </button>
-            <span className="tabular text-xs text-muted-foreground">v{plugin.version}</span>
+            {plugin.version ? <span className="tabular text-xs text-muted-foreground">v{plugin.version}</span> : null}
             {plugin.source === 'private' ? <span className="rounded-full bg-muted px-2 py-0.5 text-caption font-medium text-muted-foreground">{t('privatePluginBadge')}</span> : null}
             {plugin.devMode ? <span className="rounded-full bg-muted px-2 py-0.5 text-caption font-medium text-muted-foreground">{t('pluginDevModeBadge')}</span> : null}
           </div>

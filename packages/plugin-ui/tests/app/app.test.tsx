@@ -35,6 +35,29 @@ test("invoke 与 call 传递参数并返回结果", async () => {
   ]);
 });
 
+test("invoke 失败时给出脚本抛出的原文；没有原文时原样抛出", async () => {
+  const reasons = [
+    JSON.stringify({ code: "invalidArgument", retryable: false, pluginDetail: { kind: "scriptError", message: "链接已过期" } }),
+    JSON.stringify({ code: "unavailable", retryable: true }),
+    // 超时等被主机中止的，不冒充插件自己抛的错。
+    JSON.stringify({ code: "internal", retryable: false, pluginDetail: { kind: "scriptError", message: "脚本执行超时" } }),
+    "fluxdown.invoke: offline",
+  ];
+  const app = await open("./app.tsx", {
+    host: {
+      params: {
+        mode: "app", identity: "a@b", view: "home", taskId: null, locale: "zh", theme: { revision: 1, dark: false, tokens: {} },
+        closable: false, routes: [], privileged: false,
+      },
+      handlers: { "fluxdown.invoke": () => { throw new Error(reasons.shift()); } },
+    },
+  });
+  for (const shown of ["链接已过期", reasons[1]!, reasons[2]!, reasons[3]!]) {
+    await app.press("invoke-failing");
+    await app.waitFor(JSON.stringify(shown));
+  }
+});
+
 test("内嵌页不能关闭，窗口可以", async () => {
   const embedded = await start(false);
   await embedded.press("close");

@@ -1,7 +1,8 @@
-// 按钮：primary / outline / ghost / danger 四种变体，两档高度。
+// 按钮：primary / outline / ghost / danger 四种变体，两档高度；触屏上两档都不低于 44。
 import type { ViewStyle } from "nsh";
 import { Text } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { controlHeight, TOUCH_TARGET, touch } from "./responsive";
 import { Spinner } from "./Spinner";
 import { theme, withAlpha } from "./theme";
 
@@ -48,10 +49,13 @@ export function Button(props: {
       style={{
         flexDirection: "row",
         flexShrink: 0,
+        // 文字再长也不超出所在的一行，放不下时省略。
+        ...(touch() ? { maxWidth: "100%" } : {}),
         alignItems: "center",
         justifyContent: "center",
         gap: 6,
-        height: small() ? 24 : theme().control,
+        height: small() && !touch() ? 24 : controlHeight(),
+        ...(touch() ? { minWidth: TOUCH_TARGET } : {}),
         paddingLeft: small() ? 8 : 10,
         paddingRight: small() ? 8 : 10,
         borderRadius: theme().radius.md,
@@ -68,7 +72,7 @@ export function Button(props: {
       <If when={props.loading}>
         <Spinner size={12} color={look().fg} />
       </If>
-      <Text style={{ ...theme().text.sm, numberOfLines: 1, color: props.color ?? look().fg, fontWeight: "500" }}>
+      <Text style={{ ...theme().text.sm, numberOfLines: 1, flexShrink: 1, color: props.color ?? look().fg, fontWeight: "500" }}>
         {props.label}
       </Text>
     </BaseButton>

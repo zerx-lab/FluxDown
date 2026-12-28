@@ -34,9 +34,33 @@ export const locale = (): string => currentLocale();
 /** FluxDown's raw theme tokens. Reactive. For ready-to-use colors and sizes see `theme` in `fluxdown-plugin-sdk/nsh/ui`. */
 export const themeTokens = (): ThemeSnapshot => currentTheme();
 
-/** Calls a handler the plugin's `main` script registered with `flux.rpc.handle(name, fn)`. */
-export const invoke = <T = unknown>(name: string, args: unknown = null): Promise<T> =>
-  host.call("fluxdown.invoke", { name, args: args as never }) as Promise<T>;
+/**
+ * Calls a handler the plugin's `main` script registered with `flux.rpc.handle(name, fn)`.
+ * When the handler throws, rejects with an `Error` that has the same message.
+ */
+export async function invoke<T = unknown>(name: string, args: unknown = null): Promise<T> {
+  try {
+    return (await host.call("fluxdown.invoke", { name, args: args as never })) as T;
+  } catch (error) {
+    throw scriptError(error) ?? error;
+  }
+}
+
+/**
+ * The host rejects with the error details as JSON; `null` when the handler did not throw. A handler that was stopped
+ * (time or memory limit) has code `internal`: its error stays as it is, so the interface can tell the two apart.
+ */
+function scriptError(error: unknown): Error | null {
+  try {
+    const { code, pluginDetail } = JSON.parse((error as Error).message) as {
+      code?: string;
+      pluginDetail?: { kind: string; message: string };
+    };
+    return code === "invalidArgument" && pluginDetail?.kind === "scriptError" ? new Error(pluginDetail.message, { cause: error }) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Calls a FluxDown method (`daemon.*` or `agent.*`). Needs the `desktop` permission. */
 export const call = <T = unknown>(method: string, args: unknown = null): Promise<T> =>

@@ -1,5 +1,6 @@
 // 单行与多行输入。值受控，焦点与回车事件交给调用方。
 import { Input as BaseInput } from "nsh/base";
+import { controlHeight } from "./responsive";
 import { theme, withAlpha } from "./theme";
 
 export function Input(props: {
@@ -19,7 +20,7 @@ export function Input(props: {
   testID?: string;
 }) {
   const height = () =>
-    props.rows === undefined ? theme().control : props.rows * theme().text.sm.lineHeight + theme().space.sm * 2 + 2;
+    props.rows === undefined ? controlHeight() : props.rows * theme().text.sm.lineHeight + theme().space.sm * 2 + 2;
   return (
     <BaseInput
       testID={props.testID}

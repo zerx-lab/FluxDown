@@ -1,19 +1,20 @@
-// 源码不改地链接并运行真实插件脚本：为每个插件生成临时 NSH 应用，像网页宿主那样把兼容层模块名
-// 链接到兼容层导出（只改临时副本里的 import 路径），再跑 `nsh test`。用法：`bun scripts/run-plugins.ts`。
-// NSH 只打包应用目录内的文件，所以兼容层与脚本复制进临时目录。
+// 按手机上的办法运行随包运行时：真实插件脚本经 `linkLegacy` 改写、接在 gpui 运行时之前成一个 JS 源文件，
+// 作为 NSH 应用入口跑 `nsh test`，脚本源码不改；可移植视图渲染器单独起一次。用法：`bun scripts/run-plugins.ts`。
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { linkLegacy } from "../../../app/src/features/plugins/legacy/link";
+import { buildRuntime, RUNTIMES, type Runtime } from "./build-runtime";
+import { EXPECTED, FIXTURE } from "./link-cases";
 
-const root = join(import.meta.dir, "..");
-const demo = join(root, "../plugin-sdk/examples/feature-demo/ui");
-const musicdl = join(homedir(), "Library/Application Support/fluxdown/plugins/musicdl@musicdl/ui/home.js");
-/** 兼容层提供的模块（与网页宿主的覆盖范围一致）；其余（path、buffer …）用 NSH 同名模块。 */
-const PROVIDED = ["gpui-kit", "gpui", "gpui-base", "gpui-component", "gpui-shell", "gpui-fps", "fluxdown", "os", "fs/promises"];
+const demo = join(import.meta.dir, "../../plugin-sdk/examples/feature-demo");
+const musicdl = join(homedir(), "Library/Application Support/fluxdown/plugins/musicdl@musicdl");
 
 interface Case {
   name: string;
-  script: string;
+  /** 插件包目录，或直接给出包内文件。 */
+  source: string | Record<string, string>;
+  entry: string;
   handlers: Record<string, unknown>;
   steps: string;
 }
@@ -30,8 +31,19 @@ const SONGS = {
 
 const CASES: Case[] = [
   {
+    name: "每种导入导出写法",
+    source: FIXTURE,
+    entry: "ui/home.js",
+    handlers: {},
+    steps: `
+  await app.waitFor('text:def="default expression"');
+  const results = Object.fromEntries(app.texts().map((line) => line.split(/=(.*)/s)).map(([name, value]) => [name, JSON.parse(value!)]));
+  expect(results).toEqual(${JSON.stringify(EXPECTED)});`,
+  },
+  {
     name: "feature-demo window",
-    script: join(demo, "window.js"),
+    source: demo,
+    entry: "ui/window.js",
     handlers: { "fluxdown.invoke": { total: 7 } },
     steps: `
   await app.waitFor("text:独立窗口：可使用 window.push_toast / open_dialog");
@@ -42,11 +54,13 @@ const CASES: Case[] = [
   await app.keyboard.press("escape");
   await app.waitFor("text:这是 gpui-shell 对话框，按 Esc 关闭", { state: "gone" });
   await app.press("text:invoke stats");
-  await app.waitFor('text:stats：{"total":7}');`,
+  await app.waitFor('text:stats：{"total":7}');
+  expect(app.host!.calls().some((c) => c.name === "fluxdown.invoke" && (c.data as { name: string }).name === "stats")).toBe(true);`,
   },
   {
     name: "feature-demo panel",
-    script: join(demo, "panel.js"),
+    source: demo,
+    entry: "ui/panel.js",
     handlers: { "fluxdown.invoke": { total: 3 } },
     steps: `
   await app.waitFor("text:点击按钮测试 fluxdown 模块");
@@ -58,7 +72,8 @@ const CASES: Case[] = [
 if (existsSync(musicdl)) {
   CASES.push({
     name: "musicdl home",
-    script: musicdl,
+    source: musicdl,
+    entry: "ui/home.js",
     handlers: {
       "fluxdown.invoke": `(data) => data.name === "search" ? ${JSON.stringify(SONGS)} : { ok: true, value: { source: "netease" } }`,
     },
@@ -72,82 +87,73 @@ if (existsSync(musicdl)) {
   });
 } else console.log("跳过 musicdl：本机未安装");
 
-/** 按脚本的 import 语句生成转发模块，并写出链接后的脚本副本。 */
-function link(script: string, dir: string): void {
-  const names = new Map<string, Set<string>>();
-  const file = (module: string) => `shim-${module.replace("/", "-")}`;
-  const source = readFileSync(script, "utf8").replace(
-    /import\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']/g,
-    (statement, list: string, from: string) => {
-      if (!PROVIDED.includes(from)) return statement;
-      const set = names.get(from) ?? new Set<string>();
-      names.set(from, set);
-      for (const part of list.split(",")) {
-        const name = part.trim().split(/\s+as\s+/)[0];
-        if (name) set.add(name);
-      }
-      return `import {${list}} from "./${file(from)}"`;
-    },
-  );
-  writeFileSync(join(dir, "plugin.js"), source);
-  for (const [module, set] of names) {
-    const lines = [...set].map((name) => `export const ${name}: any = provided(${JSON.stringify(name)});`);
-    writeFileSync(
-      join(dir, `${file(module)}.ts`),
-      `import { namespaces } from "./src/gpui/modules";
-function provided(name: string): any {
-  const value = namespaces[${JSON.stringify(module)}]![name];
-  if (value === undefined) throw new Error("module ${module} does not provide " + name);
-  return value;
-}
-${lines.join("\n")}
-`,
-    );
-  }
-}
-
+const work = mkdtempSync(join(tmpdir(), "gpui-plugin-"));
+for (const name of RUNTIMES) await buildRuntime("nsh", name, join(work, name));
+const bundleOf = (name: Runtime) => readFileSync(join(work, name, "bundle.js"), "utf8");
 let failed = 0;
-for (const entry of CASES) {
-  const dir = mkdtempSync(join(tmpdir(), "gpui-plugin-"));
-  // Bun 的 cpSync 在 ovnfs（NFS）挂载上返回 ENOTSUP。
-  for (const name of ["src", "gpui.tsx"])
-    if (Bun.spawnSync(["cp", "-R", join(root, name), join(dir, name)]).exitCode !== 0) throw new Error(`复制失败：${name}`);
-  link(entry.script, dir);
+
+/** 把 `code` 当作 NSH 应用入口跑一个用例。 */
+async function run(name: string, code: string, params: object, handlers: Record<string, unknown>, steps: string): Promise<void> {
+  const dir = mkdtempSync(join(work, "case-"));
+  await Bun.write(join(dir, "app.js"), code);
   writeFileSync(
     join(dir, "nsh.json"),
-    JSON.stringify({ name: "gpui plugin", id: "com.fluxdown.gpui-plugin-test", entry: "App.tsx", capabilities: { host: ["fluxdown.*"] } }),
+    JSON.stringify({ name: "plugin runtime", id: "com.fluxdown.plugin-runtime-test", entry: "app.js", capabilities: { host: ["fluxdown.*", "portable.*"] } }),
   );
-  writeFileSync(
-    join(dir, "App.tsx"),
-    `import { boot } from "./gpui";
-import Plugin from "./plugin.js";
-boot({}, Plugin);
-`,
-  );
-  const handlers = Object.entries({ "fluxdown.toast": null, "fluxdown.copy": null, "fluxdown.openUrl": null, ...entry.handlers })
-    .map(([name, value]) => `${JSON.stringify(name)}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
+  const shared = { identity: "t@t", view: "main", taskId: null, locale: "zh-CN", theme: { revision: 1, dark: false, tokens: {} }, closable: false, routes: [], privileged: false };
+  const answers = Object.entries(handlers)
+    .map(([call, value]) => `${JSON.stringify(call)}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
     .join(", ");
   writeFileSync(
     join(dir, "App.test.tsx"),
     `import { expect, open, test } from "nsh/test";
 
-test(${JSON.stringify(entry.name)}, async () => {
-  const app = await open("./App.tsx", {
+test(${JSON.stringify(name)}, async () => {
+  const app = await open("./app.js", {
     width: 900,
     height: 800,
-    host: {
-      params: { mode: "gpui", identity: "t@t", view: "main", taskId: null, locale: "zh-CN", theme: { revision: 1, dark: false, tokens: {} }, closable: false, routes: [], privileged: false },
-      handlers: { ${handlers} },
-    },
-  });${entry.steps}
+    host: { params: ${JSON.stringify({ ...shared, ...params })}, handlers: { ${answers} } },
+  });${steps}
 });
 `,
   );
-  const run = Bun.spawnSync(["nsh", "test"], { cwd: dir, stdout: "inherit", stderr: "inherit" });
-  if (run.exitCode === 0) rmSync(dir, { recursive: true, force: true });
-  else {
+  if (Bun.spawnSync(["nsh", "test"], { cwd: dir, stdout: "inherit", stderr: "inherit" }).exitCode !== 0) {
     failed++;
     console.error(`保留现场：${dir}`);
   }
 }
+
+await run(
+  "可移植视图渲染器",
+  bundleOf("portable"),
+  {
+    mode: "portable",
+    portable: {
+      revision: 1,
+      tree: { id: "root", k: "stack", p: {}, c: [{ id: "go", k: "button", p: { text: "开始" } }] },
+      banner: null,
+      fileSizeUnits: "legacy",
+    },
+  },
+  { "portable.event": null },
+  `
+  await app.press("开始");
+  expect(app.host!.calls().map((c) => c.name)).toContain("portable.event");`,
+);
+
+const gpui = bundleOf("gpui");
+for (const entry of CASES) {
+  const { source } = entry;
+  const files = typeof source === "string"
+    ? [...new Bun.Glob("**/*.{js,mjs,json}").scanSync({ cwd: source })].map((path) => ({ path, text: readFileSync(join(source, path), "utf8") }))
+    : Object.entries(source).map(([path, text]) => ({ path, text }));
+  await run(
+    entry.name,
+    `${linkLegacy(files, entry.entry)}\n${gpui}`,
+    { mode: "gpui" },
+    { "fluxdown.toast": null, "fluxdown.copy": null, "fluxdown.openUrl": null, ...entry.handlers },
+    entry.steps,
+  );
+}
+if (!failed) rmSync(work, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

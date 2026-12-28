@@ -63,7 +63,7 @@ function PanelSheet({
           <span className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="truncate text-sm font-medium">{detail.name}</span>
             <span className="flex flex-wrap items-center gap-2 text-xs font-normal text-muted-foreground">
-              <span className="tabular">v{detail.version}</span>
+              {detail.version ? <span className="tabular">v{detail.version}</span> : null}
               <RiskBadge risk={detail.risk} />
               {yankedKey ? <Badge tone="destructive">{t(yankedKey)}</Badge> : null}
             </span>

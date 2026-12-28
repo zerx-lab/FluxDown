@@ -14,6 +14,7 @@ import { loadPluginPackage } from '../nsh/packageCache'
 import { Loading, Notice, PluginFrame } from '../nsh/PluginFrame'
 import type { FramePlan, PluginFrameProps, PortableBinding } from '../nsh/PluginFrame'
 import { usePlugins } from '../usePluginContributions'
+import { frameRevisions } from './viewSession'
 import { ViewSession, useViewSession, viewError } from './viewStore'
 
 export interface PluginViewHostProps {
@@ -56,13 +57,11 @@ function PortableView({ session, frameProps }: { session: ViewSession; frameProp
   const error = viewError(state.tree)
   const banner = error === null ? null : t('pluginViewError', { message: error })
   const fileSizeUnits = useFileSizeUnits()
-  // 帧号只跟树走：渲染端按它判断插件是否回应了输入。
-  const shown = useRef<{ tree: typeof state.tree; revision: number }>({ tree: null, revision: 0 })
+  const [revisionOf] = useState(frameRevisions)
   const binding = useMemo((): PortableBinding | null => {
     if (state.tree === null) return null
-    if (shown.current.tree !== state.tree) shown.current = { tree: state.tree, revision: shown.current.revision + 1 }
     return {
-      frame: { revision: shown.current.revision, tree: state.tree, banner, fileSizeUnits },
+      frame: { revision: revisionOf(state.tree), tree: state.tree, banner, fileSizeUnits },
       event: (node, event) => session.send(node, event as Parameters<ViewSession['send']>[1]),
       image: async (id) => {
         const current = session.sessionId
@@ -70,7 +69,7 @@ function PortableView({ session, frameProps }: { session: ViewSession; frameProp
         return imageDataUrl(current, id, images.current.signal)
       },
     }
-  }, [state.tree, banner, fileSizeUnits, session])
+  }, [state.tree, banner, fileSizeUnits, session, revisionOf])
 
   const reopen = { label: t('pluginViewReopen'), run: () => void session.open() }
   if (state.phase === 'failed') return <Notice text={t('pluginViewError', { message: state.error ?? '' })} action={reopen} />

@@ -18,6 +18,7 @@ mountView(() => (
     <Text testID="who">{`${identity()} ${view()} ${taskId()} ${locale()} ${themeTokens().revision}`}</Text>
     <Text testID="log">{log()}</Text>
     <Button label="invoke" onPress={async () => show(await invoke("sum", { a: 1 }))} />
+    <Button label="invoke-failing" onPress={() => invoke("refuse").catch((error: unknown) => show((error as Error).message))} />
     <Button label="call" onPress={async () => show(await call("daemon.task.list"))} />
     <Button label="close" onPress={() => attempt(close)} />
     <Button label="navigate" onPress={() => attempt(() => navigate({ view: "home" }))} />

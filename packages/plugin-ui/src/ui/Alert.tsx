@@ -1,6 +1,7 @@
 // 提示条：图标 + 可选标题 + 正文，整条按色调着色。
 import { Text, View } from "nsh";
 import { Icon, type ICONS } from "./Icon";
+import { touch } from "./responsive";
 import { theme, withAlpha } from "./theme";
 
 export type AlertTone = "info" | "success" | "warning" | "danger";
@@ -39,7 +40,7 @@ export function Alert(props: { tone: AlertTone; text: string; title?: string; te
       <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, gap: theme().space.xxs }}>
         <If when={props.title}>
           {(title) => (
-            <Text style={{ ...theme().text.sm, numberOfLines: 1, fontWeight: "600", color: color() }}>
+            <Text style={{ ...theme().text.sm, ...(touch() ? {} : { numberOfLines: 1 }), fontWeight: "600", color: color() }}>
               {title()}
             </Text>
           )}

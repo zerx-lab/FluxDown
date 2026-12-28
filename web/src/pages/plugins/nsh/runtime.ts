@@ -3,6 +3,8 @@
 import type { AppConfig, RuntimeFiles, SideModule } from './frameProtocol'
 import { scanImports } from './linker'
 
+export { pluginCapabilities } from './capabilities'
+
 /** 模块 → 导出名 → 提供它的按需 wasm；键 `*` 表示引用模块即需要。 */
 export type ImportSides = Record<string, Record<string, string[]>>
 
@@ -116,21 +118,4 @@ export function frameDocument(runtime: Pick<LoadedRuntime, 'base' | 'frame'>, ne
     `<script type="module" crossorigin src="${runtime.frame}"></script>`,
     '</head><body><div id="app"></div></body></html>',
   ].join('')
-}
-
-/**
- * nsh 能力声明：插件界面只有声明过的联网主机与 `fluxdown.*` 通道。
- * `clipboard` 同时放开读取，只给有 `desktop` 权限的插件；写入一律可经 `fluxdown.copy`。
- */
-export function pluginCapabilities(networkHosts: readonly string[], privileged: boolean): string {
-  return JSON.stringify({
-    network: { hosts: networkHosts, http: networkHosts },
-    process: { execute: [], exit: false, env: [] },
-    fs: { read: [], write: [] },
-    statusBar: false,
-    clipboard: privileged,
-    picker: true,
-    host: ['fluxdown.*'],
-    openUrl: false,
-  })
 }

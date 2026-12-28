@@ -61,7 +61,13 @@ if (native) {
 
 const out = resolve(option("--out") ?? join(tmpdir(), "plugin-ui-story"));
 mkdirSync(out, { recursive: true });
-const dir = mkdtempSync(join(tmpdir(), "plugin-ui-story-"));
+const work = mkdtempSync(join(tmpdir(), "plugin-ui-story-"));
+// `gpui.tsx` 按相对路径引用网页端的扫描器，临时目录里保持同样的层次。
+const dir = join(work, "packages/plugin-ui");
+const scan = "web/src/pages/plugins/nsh/scan.ts";
+mkdirSync(dir, { recursive: true });
+mkdirSync(dirname(join(work, scan)), { recursive: true });
+copy(join(root, "../..", scan), join(work, scan));
 copy(join(root, "src"), join(dir, "src"));
 copy(join(root, "gpui.tsx"), join(dir, "gpui.tsx"));
 copy(story, join(dir, "story"));
@@ -152,7 +158,7 @@ const errors = [...new Set(output.match(/gpui: [^\n]*/g) ?? [])];
 if (errors.length) console.log(errors.join("\n"));
 console.log(output.split("\n").filter((line) => /✗|tests?:/.test(line)).join("\n"));
 console.log(`截图 → ${out}`);
-if (run.exitCode === 0 && errors.length === 0) rmSync(dir, { recursive: true, force: true });
+if (run.exitCode === 0 && errors.length === 0) rmSync(work, { recursive: true, force: true });
 else {
   writeFileSync(join(dir, "output.log"), output);
   console.error(`保留现场：${dir}`);

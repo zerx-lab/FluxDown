@@ -1,14 +1,16 @@
 // `Button`：gpui-base（无样式，脚本自己排版）与 gpui-component（带外观）两种。
 // 不用 `nsh/base` 的 Button：它的 `onPress` 不带指针信息，拼不出 `ClickEvent`。
-import { computed, Image, Text, View, type ViewStyle } from "nsh";
+import { computed, Image, signal, Text, View, type ViewStyle } from "nsh";
 import { theme as uiTheme, withAlpha } from "../../ui";
 import { resolveAsset } from "../assets";
 import type { Element } from "../element";
+import { phone } from "../phone";
 import type { JSX } from "nsh";
 import { Kids } from "../render/draw";
 import { bubble, pointer, signatureOf } from "../render/events";
 import { PressLayer } from "../render/press";
 import { textStyle } from "../render/text";
+import type { Style } from "../style";
 import { colors, hosted } from "../theme";
 import { component, type DrawProps, elementId, type Method, provide, record } from "./registry";
 
@@ -136,6 +138,22 @@ export function LoaderIcon(props: { size: number; color: string; icon?: string; 
   );
 }
 
+/**
+ * 单行标签。NSH 按可折行算它的最小宽度，手机上求内容需要多宽时按钮会被算窄，
+ * 所以把实际排出的宽度记成最小宽度；换了文字就重新量。
+ */
+function ButtonLabel(props: { text: string; ink: Style }) {
+  const width = signal(0);
+  return (
+    <Text
+      style={{ ...(textStyle({ ...props.ink, numberOfLines: 1 }) as ViewStyle), minWidth: width() }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}
+    >
+      {props.text}
+    </Text>
+  );
+}
+
 /** 带外观按钮的共同实现；`InputGroupButton` 也用它。 */
 export function StyledButton(props: DrawProps & { icon?: () => string | undefined; iconView?: (color: () => string) => unknown }) {
   const p = () => props.node().props;
@@ -197,7 +215,11 @@ export function StyledButton(props: DrawProps & { icon?: () => string | undefine
         <LoaderIcon size={size().icon} color={ink().color as string} />
       </If>
       <If when={label() !== undefined}>
-        <Text style={textStyle({ ...ink(), numberOfLines: 1 }) as ViewStyle}>{label()}</Text>
+        <If when={phone} else={<Text style={textStyle({ ...ink(), numberOfLines: 1 }) as ViewStyle}>{label()}</Text>}>
+          <Each of={[label()!]} key={(text) => text}>
+            {(text) => <ButtonLabel text={text()} ink={ink()} />}
+          </Each>
+        </If>
       </If>
       <Kids of={() => props.node().kids} ink={ink} />
       {/* 原生带外观按钮按下时 `prevent_default`；禁用与加载中吞掉按下。 */}

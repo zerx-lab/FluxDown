@@ -2,6 +2,16 @@
 import { expect, test } from "nsh/test";
 import { column, node, openPortable } from "./harness";
 
+test("手机上可伸展的一栏不被同行的按钮挤没", async () => {
+  const buttons = ["暂停任务", "重新下载", "删除任务"].map((label, i) => node(`b${i}`, "button", { label }));
+  const title = node("title", "stack", { grow: true }, [node("name", "text", { text: "一个比较长的任务名称" })]);
+  const app = await openPortable(column([node("row", "stack", { direction: "row", gap: "sm" }, [title, ...buttons])]), {
+    open: { width: 320, platform: "android" },
+  });
+  await app.waitFor("一个比较长的任务名称");
+  expect(app.layout("id:title")!.width).toBeGreaterThanOrEqual(160);
+});
+
 test("主题事件原地换色，节点与输入内容保留", async () => {
   const tree = column([
     node("t", "text", { text: "着色文字" }),

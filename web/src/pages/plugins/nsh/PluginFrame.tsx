@@ -4,12 +4,12 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useI18n } from '../../../i18n'
 import { cn } from '../../../lib/cn'
 import { copyText } from '../../../lib/copy'
-import { RpcError, call, errorMessage, rpc } from '../../../lib/rpc'
+import { call, errorMessage, rpc } from '../../../lib/rpc'
 import { useTheme } from '../../../theme'
 import { Button, Spinner, toast } from '../../../ui'
 import { pluginNavigate } from '../view/viewStore'
 import { recordPluginAudit } from './audit'
-import { handleCall, handlePost } from './bridge'
+import { callErrorText, handleCall, handlePost } from './bridge'
 import type { BridgeHost } from './bridge'
 import { createFrameCoalescer, openFrameChannel } from './channel'
 import type { FrameChannel } from './channel'
@@ -171,11 +171,7 @@ function FrameAttempt(props: PluginFrameProps & { onRetry(): void }) {
             const { id } = message
             handleCall(host, message.name, message.args).then(
               (value) => opened?.send({ type: 'reply', id, ok: true, value }),
-              (failure: unknown) => {
-                // 与 GPUI 一致：RPC 失败以错误详情 JSON reject。
-                const text = failure instanceof RpcError && failure.data ? JSON.stringify(failure.data) : errorMessage(failure)
-                opened?.send({ type: 'reply', id, ok: false, error: text })
-              },
+              (failure: unknown) => opened?.send({ type: 'reply', id, ok: false, error: callErrorText(failure) }),
             )
           }
         }

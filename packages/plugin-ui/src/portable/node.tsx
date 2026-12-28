@@ -16,8 +16,8 @@ import {
 } from "./controls";
 import { ListNode, TableNode } from "./data";
 import { BadgeNode, CalloutNode, EmptyNode, KvNode, ProgressNode, SpinnerNode } from "./display";
-import { CardNode, DividerNode, ScrollNode, SectionNode, StackNode } from "./layout";
-import { bool, num, str } from "./props";
+import { CardNode, DividerNode, isRow, narrow, ScrollNode, SectionNode, StackNode } from "./layout";
+import { bool, num } from "./props";
 
 type Props = { node: () => ViewNode };
 
@@ -35,7 +35,7 @@ const container = (Body: Component<Props & { children?: import("nsh").JSX.Elemen
 const column = () => false;
 
 const KINDS: Record<string, Component<Props>> = {
-  stack: container(StackNode, (node) => str(node.p, "direction") === "row"),
+  stack: container(StackNode, isRow),
   scroll: container(ScrollNode, column),
   card: container(CardNode, column),
   section: container(SectionNode, column),
@@ -100,10 +100,12 @@ export function NodeView(props: Props) {
     const node = props.node();
     const grow =
       (kind === "stack" && bool(node, "grow")) || (kind === "scroll" && fill() && num(node, "maxHeight") === undefined);
-    if (grow) return { flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0, ...(fill() ? { minHeight: 0 } : {}) };
+    // 手机竖屏上留出起码的宽度，让同行的按钮换到下一行而不是把它挤没。
+    const basis = inRow() && narrow() ? 160 : 0;
+    if (grow) return { flexGrow: 1, flexShrink: 1, flexBasis: basis, minWidth: 0, ...(fill() ? { minHeight: 0 } : {}) };
     if (!inRow()) return { minWidth: 0, ...(FULL_WIDTH.has(kind) ? { alignSelf: "stretch" } : {}) };
     return FULL_WIDTH.has(kind)
-      ? { flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 }
+      ? { flexGrow: 1, flexShrink: 1, flexBasis: basis, minWidth: 0 }
       : { flexShrink: 1, minWidth: 0 };
   };
   return (

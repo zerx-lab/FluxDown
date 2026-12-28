@@ -3,6 +3,7 @@ import type { JSX, ViewStyle } from "nsh";
 import { Scroll, Text, View } from "nsh";
 import type { ViewNode } from "../protocol";
 import { theme } from "../ui";
+import { compact, touch } from "../ui/responsive";
 import { usePortable } from "./context";
 import { bool, num, optStr, str } from "./props";
 
@@ -16,6 +17,19 @@ const JUSTIFY: Record<string, ViewStyle["justifyContent"]> = {
 };
 const GAPS = ["none", "xs", "sm", "md", "lg", "xl"] as const;
 
+/** 手机竖屏上并排放不下的节点。 */
+const BLOCKS: Record<string, true> = { card: true, section: true, table: true, list: true };
+
+/** 手机竖屏（触屏且窄）：横向排布按需换行或改为纵向。 */
+export const narrow = (): boolean => touch() && compact();
+
+/** 这个 stack 实际是否横向：手机竖屏上含卡片、分区、表格或列表的一行改为纵向。 */
+export function isRow(node: ViewNode): boolean {
+  if (str(node.p, "direction") !== "row") return false;
+  // `k` 是插件给的字符串，只认自有键。
+  return !(narrow() && node.c?.some((child) => Object.hasOwn(BLOCKS, child.k)));
+}
+
 /** 间距档位；未知值按 `fallback`。 */
 function spacing(name: string, fallback: (typeof GAPS)[number]): number {
   const step = GAPS.find((gap) => gap === name) ?? fallback;
@@ -28,12 +42,13 @@ export function StackNode(props: ContainerProps) {
       style={{
         flexGrow: 1,
         minWidth: 0,
-        flexDirection: str(props.node().p, "direction") === "row" ? "row" : "column",
+        flexDirection: isRow(props.node()) ? "row" : "column",
         gap: spacing(str(props.node().p, "gap"), "sm"),
         padding: spacing(str(props.node().p, "padding"), "none"),
         alignItems: ALIGN[str(props.node().p, "align")] ?? "stretch",
         justifyContent: JUSTIFY[str(props.node().p, "justify")] ?? "flex-start",
-        flexWrap: bool(props.node(), "wrap") ? "wrap" : "nowrap",
+        // 手机竖屏上一行放不下就换行，不横向溢出。
+        flexWrap: bool(props.node(), "wrap") || (narrow() && isRow(props.node())) ? "wrap" : "nowrap",
         ...(bool(props.node(), "grow") ? { flexBasis: 0, minHeight: 0 } : {}),
       }}
     >
@@ -48,6 +63,8 @@ export function ScrollNode(props: ContainerProps) {
   return (
     <Scroll
       testID={`${props.node().id}:scroll`}
+      // 软键盘弹出时点按钮直接生效，不只是收起键盘。
+      keyboardShouldPersistTaps="handled"
       style={
         maxHeight() !== undefined
           ? { flexGrow: 0, maxHeight: maxHeight() }

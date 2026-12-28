@@ -4,6 +4,7 @@ import { computed, Image, signal, Text, View } from "nsh";
 import { Link, TextView } from "nsh/base";
 import type { ViewNode } from "../protocol";
 import { theme } from "../ui";
+import { TOUCH_TARGET, touch } from "../ui/responsive";
 import { usePortable } from "./context";
 import { isImageDataUrl, resourceId } from "./images";
 import { bool, num, str } from "./props";
@@ -107,7 +108,7 @@ export function LinkNode(props: Props) {
         href={href()}
         openWith="app"
         onOpen={() => bridge.post("fluxdown.openUrl", { url: href() })}
-        style={{ alignSelf: "flex-start" }}
+        style={{ alignSelf: "flex-start", ...(touch() ? { minHeight: TOUCH_TARGET, justifyContent: "center" } : {}) }}
         focusVisibleStyle={{ boxShadow: `0 0 0 2px ${theme().color.ring}` }}
       >
         <Text style={look()}>{str(props.node().p, "text")}</Text>
@@ -147,7 +148,7 @@ function Picture(props: { src: string; alt: string; width?: number; height?: num
     // 宽高都定下来后只给宽和比例，超宽收窄时高度跟着缩。
     if (width && ratio) return { width, maxWidth: "100%" as const, aspectRatio: width / (props.height ?? width / ratio) };
     // 像素尺寸未知时不写 0：零尺寸的图片有的平台不会去解码。
-    return { ...(width ? { width } : {}), ...(props.height ? { height: props.height } : {}) };
+    return { maxWidth: "100%" as const, ...(width ? { width } : {}), ...(props.height ? { height: props.height } : {}) };
   };
   return (
     <If

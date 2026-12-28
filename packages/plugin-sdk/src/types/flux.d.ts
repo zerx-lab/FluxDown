@@ -102,8 +102,12 @@ export interface FluxLogger {
 export interface FluxTask {
   /** Synchronous; only effective inside `onError` (ignored with a warning elsewhere). */
   requestRetry(opts?: { delayMs?: number }): void;
-  /** Registers a file already in the task's download directory, not the private remux workspace. */
-  recordArtifact(name: string): Promise<void>;
+  /**
+   * Registers a file already in the task's download directory, not the private remux workspace.
+   * It is then deleted together with the task's files. Works in `onDone`, `remux` and, with
+   * `taskId` and the `ffmpeg` and `tasks` permissions, in `main`.
+   */
+  recordArtifact(name: string, opts?: { taskId?: string }): Promise<void>;
 }
 
 export interface FluxInfo {
@@ -137,14 +141,28 @@ export interface ToolAvailability {
   source: string;
 }
 
-/** `flux.ffmpeg` — only present when `permissions` contains `ffmpeg`. */
+export interface MediaToolSpec extends ToolSpec {
+  /**
+   * `main` only, where it is required: runs in the download directory of this completed task.
+   * Needs the `tasks` permission as well.
+   */
+  taskId?: string;
+}
+
+/**
+ * `flux.ffmpeg` — only present when `permissions` contains `ffmpeg`.
+ *
+ * Handlers in `main` have 30 seconds: start longer work without awaiting it, return, and report
+ * the result later (for example with `flux.ui.toast`). iPhone and iPad cannot run external
+ * programs: `available()` resolves with `available: false` there and `run` rejects.
+ */
 export interface FluxFfmpeg {
   available(): Promise<ToolAvailability>;
-  run(spec: ToolSpec): Promise<ToolOutcome>;
+  run(spec: MediaToolSpec): Promise<ToolOutcome>;
 }
 /** `flux.ffprobe` — present together with `flux.ffmpeg`. */
 export interface FluxFfprobe {
-  run(spec: ToolSpec): Promise<ToolOutcome>;
+  run(spec: MediaToolSpec): Promise<ToolOutcome>;
 }
 /** `flux.ytdlp` — only present when `permissions` contains `ytdlp`. */
 export interface FluxYtdlp {

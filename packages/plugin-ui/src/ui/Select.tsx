@@ -1,6 +1,7 @@
 import { Text, View } from "nsh";
 import { Select as BaseSelect } from "nsh/base";
 import { Icon } from "./Icon";
+import { controlHeight, touch } from "./responsive";
 import { theme, withAlpha } from "./theme";
 
 export interface Option {
@@ -37,7 +38,7 @@ export function Select(props: {
             alignItems: "center",
             justifyContent: "space-between",
             gap: theme().space.sm,
-            height: theme().control,
+            height: controlHeight(),
             paddingLeft: theme().space.sm,
             paddingRight: theme().space.sm,
             borderWidth: 1,
@@ -61,16 +62,24 @@ export function Select(props: {
           <Icon name="chevronDown" size={14} color={theme().color.mutedForeground} />
         </View>
       }
+      // 手机与平板上 NSH 把列表放进底部面板：贴边、顶部圆角，让开系统手势条。
       popupStyle={{
         padding: theme().space.xs,
-        borderWidth: 1,
         borderColor: theme().color.border,
-        borderRadius: theme().radius.md,
         backgroundColor: theme().color.surface,
         boxShadow: "0 4px 12px #00000033",
+        ...(touch()
+          ? {
+              borderTopLeftRadius: theme().radius.lg * 2,
+              borderTopRightRadius: theme().radius.lg * 2,
+              paddingTop: theme().space.sm,
+              paddingBottom: "calc(env(safe-area-inset-bottom) + 8px)",
+            }
+          : { borderWidth: 1, borderRadius: theme().radius.md }),
       }}
-      itemClass="justify-center rounded-sm px-2 py-1 focus:bg-muted selected:bg-muted"
-      itemStyle={{ ...theme().text.sm, minHeight: theme().control, color: theme().color.foreground }}
+      {...(touch() ? { backdropStyle: { backgroundColor: "#00000066" } } : {})}
+      itemClass={touch() ? "justify-center rounded-md px-4 py-2 focus:bg-muted selected:bg-muted" : "justify-center rounded-sm px-2 py-1 focus:bg-muted selected:bg-muted"}
+      itemStyle={{ ...theme().text.sm, minHeight: controlHeight(), color: theme().color.foreground }}
     />
   );
 }

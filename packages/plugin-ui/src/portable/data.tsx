@@ -2,6 +2,7 @@
 import { computed, List, Text, View } from "nsh";
 import type { ViewNode } from "../protocol";
 import { Badge, Button, DataTable, Progress, type TableColumn, theme } from "../ui";
+import { controlHeight, TOUCH_TARGET, touch } from "../ui/responsive";
 import { usePortable } from "./context";
 import { cellText } from "./format";
 import { optStr, type Record_, records, str } from "./props";
@@ -21,12 +22,13 @@ function actionsWidth(actions: readonly Record_[]): number {
   for (const action of actions) {
     let text = 0;
     for (const char of str(action, "label")) text += char.codePointAt(0)! >= 0x2e80 ? 13 : 7.5;
-    width += Math.ceil(text) + 18 + 4;
+    const button = Math.ceil(text) + 18;
+    width += (touch() ? Math.max(TOUCH_TARGET, button) : button) + 4;
   }
   return width;
 }
 
-function Cell(props: { column: () => Column; row: () => Record_ }) {
+function Cell(props: { column: () => Column; row: () => Record_; stacked: boolean }) {
   const { session } = usePortable();
   const kind = computed(() => props.column().kind);
   const value = () => props.row()[props.column().key];
@@ -37,7 +39,14 @@ function Cell(props: { column: () => Column; row: () => Record_ }) {
       ) : kind() === "badge" ? (
         <BadgeCell value={value()} />
       ) : (
-        <Text style={{ ...theme().text.sm, numberOfLines: 1, color: theme().color.foreground }}>
+        <Text
+          style={{
+            ...theme().text.sm,
+            // 卡片里长文件名换行显示全；表格行定高，省略。
+            ...(props.stacked ? {} : { numberOfLines: 1 }),
+            color: theme().color.foreground,
+          }}
+        >
           {cellText(kind(), value(), session.frame()?.fileSizeUnits ?? "legacy")}
         </Text>
       )}
@@ -87,7 +96,7 @@ export function TableNode(props: Props) {
       maxVisibleRows={MAX_VISIBLE_ROWS}
       accessibilityLabel={label("table")}
       onRowPress={(key) => session.send(props.node().id, { type: "select", key })}
-      cell={(row, column) => <Cell row={row} column={column} />}
+      cell={(row, column, stacked) => <Cell row={row} column={column} stacked={stacked} />}
       actions={
         actions().length === 0
           ? undefined
@@ -120,7 +129,7 @@ export function TableNode(props: Props) {
 export function ListNode(props: Props) {
   const { session, label } = usePortable();
   const items = computed(() => records(props.node(), "items"));
-  const rowHeight = () => Math.round((theme().control + theme().space.xs) * 1.5);
+  const rowHeight = () => Math.round((controlHeight() + theme().space.xs) * 1.5);
   return (
     <If when={items().length > 0}>
       <List
@@ -151,7 +160,8 @@ export function ListNode(props: Props) {
             focusVisibleStyle={{ backgroundColor: theme().color.rowHover }}
           >
             <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
-              <Text style={{ ...theme().text.sm, numberOfLines: 1, color: theme().color.foreground }}>
+              {/* 触屏上没有悬停提示可看全标题，允许两行。 */}
+              <Text style={{ ...theme().text.sm, numberOfLines: touch() ? 2 : 1, color: theme().color.foreground }}>
                 {str(item(), "title")}
               </Text>
               <If when={str(item(), "description")}>

@@ -90,4 +90,6 @@ export interface HostPosts {
   "fluxdown.copy": { text: string };
   /** 打开外部链接（只允许 http / https / mailto）。 */
   "fluxdown.openUrl": { url: string };
+  /** 旧桌面脚本压缩到最小仍需要的宽度。只由手机上的兼容层发出，宿主据此加宽画面。 */
+  "fluxdown.contentWidth": { width: number };
 }

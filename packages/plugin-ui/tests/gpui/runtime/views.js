@@ -421,4 +421,27 @@ function scroll(m) {
   };
 }
 
-export const VIEWS = { spawn, order, entities, callbacks, clicks, depth, combobox, caret, scroll };
+/** 一排按钮比窗口宽；段落能折行，不该撑宽。 */
+function wide(m) {
+  const { View, div, v_flex } = kit(m);
+  const { h_flex } = m["gpui-base"];
+  const { Button } = m["gpui-component"];
+  return class extends View {
+    render() {
+      const row = h_flex();
+      for (let i = 0; i < 8; i++) row.child(Button.new(`b${i}`).label(`Button number ${i}`));
+      return v_flex().child(row).child(div().child("words ".repeat(200)));
+    }
+  };
+}
+
+function narrow(m) {
+  const { View, div, v_flex } = kit(m);
+  return class extends View {
+    render() {
+      return v_flex().child(div().child("words ".repeat(200)));
+    }
+  };
+}
+
+export const VIEWS = { spawn, order, entities, callbacks, clicks, depth, combobox, caret, scroll, wide, narrow };

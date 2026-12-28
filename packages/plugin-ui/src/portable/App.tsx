@@ -1,6 +1,7 @@
 // 可移植视图应用：接收宿主帧与主题，渲染整棵树。
 import { cleanup, computed, Scroll, View } from "nsh";
 import { Alert, applyTheme, theme } from "../ui";
+import { touch } from "../ui/responsive";
 import type { PortableBridge } from "./bridge";
 import { Portable, type PortableContext } from "./context";
 import { NodeView } from "./node";
@@ -41,7 +42,14 @@ export function PortableApp(props: { bridge: PortableBridge }) {
         <Scroll
           testID="portable-root"
           style={{ flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 0 }}
-          contentStyle={{ gap: theme().space.sm, ...(fill() ? { height: "100%" } : {}) }}
+          contentStyle={{
+            gap: theme().space.sm,
+            ...(fill() ? { height: "100%" } : {}),
+            // 页面延伸到屏幕底部时，最后一行不压在系统手势条下。
+            ...(touch() ? { paddingBottom: "env(safe-area-inset-bottom)" } : {}),
+          }}
+          // 软键盘弹出时点按钮直接生效；被键盘挡住的输入框由系统滚进可视区。
+          keyboardShouldPersistTaps="handled"
         >
           <If when={session.banner()}>
             {(message) => <Alert testID="portable-banner" tone="danger" text={message()} />}

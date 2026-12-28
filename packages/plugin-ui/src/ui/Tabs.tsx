@@ -1,6 +1,7 @@
 // 分段标签条；内容由调用方按选中值渲染。
 import { Text } from "nsh";
 import { Tab, Tabs as BaseTabs } from "nsh/base";
+import { TOUCH_TARGET, touch } from "./responsive";
 import type { Option } from "./Select";
 import { theme, withAlpha } from "./theme";
 
@@ -14,6 +15,10 @@ export function Tabs(props: {
 }) {
   const selected = () =>
     props.items.some((item) => item.value === props.value) ? props.value : props.items[0]?.value;
+  const tabHeight = () => {
+    const height = theme().control - theme().space.xxs * 2;
+    return touch() ? Math.max(TOUCH_TARGET, height) : height;
+  };
   return (
     <BaseTabs
       testID={props.testID}
@@ -37,7 +42,10 @@ export function Tabs(props: {
             style={{
               alignItems: "center",
               justifyContent: "center",
-              height: theme().control - theme().space.xxs * 2,
+              height: tabHeight(),
+              // 单个标签比整行还宽时省略，而不是撑出屏幕。
+              flexShrink: 1,
+              maxWidth: "100%",
               paddingLeft: theme().space.md,
               paddingRight: theme().space.md,
               borderRadius: theme().radius.sm,
@@ -51,6 +59,7 @@ export function Tabs(props: {
               style={{
                 ...theme().text.sm,
                 numberOfLines: 1,
+                flexShrink: 1,
                 fontWeight: item().value === selected() ? "500" : "400",
                 color: item().value === selected() ? theme().color.foreground : theme().color.mutedForeground,
               }}

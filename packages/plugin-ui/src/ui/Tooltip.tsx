@@ -3,7 +3,7 @@ import { Text } from "nsh";
 import { Tooltip as BaseTooltip } from "nsh/base";
 import { theme } from "./theme";
 
-/** 用作任意元素的 `tooltip` 属性：`<View tooltip={tooltip(text)}>`。 */
+/** 用作任意元素的 `tooltip` 属性：`<View tooltip={tooltip(text)}>`。触屏上不显示，只放看不到也不影响操作的补充说明。 */
 export function tooltip(text: string): JSX.Element {
   return (
     <BaseTooltip

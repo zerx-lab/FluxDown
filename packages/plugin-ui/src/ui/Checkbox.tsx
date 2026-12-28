@@ -1,6 +1,7 @@
 import { Text } from "nsh";
 import { Checkbox as BaseCheckbox } from "nsh/base";
 import { Icon } from "./Icon";
+import { controlHeight, TOUCH_TARGET, touch } from "./responsive";
 import { theme, withAlpha } from "./theme";
 
 export function Checkbox(props: {
@@ -18,7 +19,14 @@ export function Checkbox(props: {
       disabled={props.disabled}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       onChange={({ checked }) => props.onChange(checked)}
-      style={{ flexDirection: "row", alignItems: "center", gap: theme().space.sm, opacity: props.disabled ? 0.5 : 1 }}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: theme().space.sm,
+        opacity: props.disabled ? 0.5 : 1,
+        // 触屏上整行可点，不只是方框本身。
+        ...(touch() ? { minHeight: controlHeight(), minWidth: TOUCH_TARGET, ...(props.label ? {} : { justifyContent: "center" }) } : {}),
+      }}
       focusVisibleStyle={{ borderRadius: theme().radius.sm, boxShadow: `0 0 0 2px ${withAlpha(theme().color.ring, 0.55)}` }}
       indicatorStyle={{
         width: theme().check,

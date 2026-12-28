@@ -3,6 +3,7 @@ import { Text, View } from "nsh";
 import type { ViewNode } from "../protocol";
 import { Alert, type AlertTone, Badge, Progress, Spinner, theme } from "../ui";
 import { usePortable } from "./context";
+import { narrow } from "./layout";
 import { num, optStr, records, str } from "./props";
 import { toneColor } from "./tones";
 
@@ -45,18 +46,24 @@ export function KvNode(props: Props) {
     <View style={{ minWidth: 0, gap: theme().space.xs }}>
       <Each of={records(props.node(), "items").map((item, index) => ({ item, index }))} key={(entry) => entry.index}>
         {(entry) => (
-          <View style={{ flexDirection: "row", gap: theme().space.md }}>
+          // 手机竖屏上键在上、值在下，值能用整行宽度。
+          <View style={{ flexDirection: narrow() ? "column" : "row", gap: narrow() ? 0 : theme().space.md }}>
             <Text
               style={{
-                ...theme().text.sm,
-                width: (theme().control + theme().space.xs) * 4,
-                flexShrink: 0,
+                ...(narrow() ? theme().text.xs : theme().text.sm),
+                ...(narrow() ? {} : { width: (theme().control + theme().space.xs) * 4, flexShrink: 0 }),
                 color: theme().color.mutedForeground,
               }}
             >
               {str(entry().item, "key")}
             </Text>
-            <Text style={{ ...theme().text.sm, flexGrow: 1, flexShrink: 1, color: theme().color.foreground }}>
+            <Text
+              style={{
+                ...theme().text.sm,
+                ...(narrow() ? {} : { flexGrow: 1, flexShrink: 1 }),
+                color: theme().color.foreground,
+              }}
+            >
               {str(entry().item, "value")}
             </Text>
           </View>

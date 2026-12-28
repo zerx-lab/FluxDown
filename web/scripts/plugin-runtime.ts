@@ -68,7 +68,7 @@ async function inputStamp(): Promise<string> {
   hash.update(await Bun.$`${nsh} --version`.text())
   const inputs = [
     import.meta.path,
-    ...['frame.ts', 'frameProtocol.ts', 'frameStorage.ts', 'linker.ts', 'storageLimits.ts'].map((name) => join(nshSources, name)),
+    ...['frame.ts', 'frameProtocol.ts', 'frameStorage.ts', 'linker.ts', 'scan.ts', 'storageLimits.ts'].map((name) => join(nshSources, name)),
     join(nshSources, '../../../lib/copy.ts'),
     // 点目录（`.nsh/` 生成物）默认不扫。
     ...(await files(pluginUi)).filter((path) => !/^(node_modules|tests)\//.test(path)).map((path) => join(pluginUi, path)),
