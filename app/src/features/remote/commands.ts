@@ -57,10 +57,12 @@ export function commandText(task: RemoteTaskDto, device: string): string | null 
   return entry.action === "pause" ? t("appRemotePauseSent", { device }) : t("appRemoteResumeSent", { device });
 }
 
-/** 请求发出后断了线或超时：不知道有没有送达。 */
+/** 请求发出后断了线或超时：不知道有没有送达。断在引擎与账号服务之间时，引擎会给出 `dispatchDeliveryUncertain`。 */
 const uncertain = (error: unknown): boolean =>
   error instanceof BridgeError ||
-  (error instanceof RpcError && error.reason === undefined && (error.appCode === "unavailable" || error.appCode === "timeout"));
+  (error instanceof RpcError &&
+    (error.reason === "dispatchDeliveryUncertain" ||
+      (error.reason === undefined && (error.appCode === "unavailable" || error.appCode === "timeout"))));
 
 /** 怎样告诉用户命令失败。 */
 export type ReportFailure = (text: string) => void;

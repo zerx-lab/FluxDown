@@ -51,13 +51,15 @@ public enum RemoteTaskStatus: WireStringEnum {
         action == .pause || action == .resume
     }
 
-    /// 云端命令是否适用于该状态：未知一律不可控制（含删除）；暂停 / 取消只对进行中，继续只对已暂停（取消也适用），
-    /// 删除对任何已知状态成立。
+    /// 云端命令是否适用于该状态：未知一律不可控制（含删除）；暂停只对已接单且进行中（待接单时目标设备上还没有
+    /// 可暂停的任务），继续只对已暂停，取消对未结束的都适用，删除对任何已知状态成立。
     public func allows(_ action: RemoteCommandAction) -> Bool {
         switch self {
         case .unknown:
             false
-        case .pending, .accepted, .downloading:
+        case .pending:
+            action == .cancel || action == .delete
+        case .accepted, .downloading:
             action == .pause || action == .cancel || action == .delete
         case .paused:
             action == .resume || action == .cancel || action == .delete

@@ -5,7 +5,7 @@
 
 import { RpcError } from '../../../lib/rpc/error'
 import { APPLICATION_ERROR_CODE, METHOD, REMOTE_COMMAND_MANY_MAX } from '../../../lib/rpc/protocol'
-import type { RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams } from '../../../lib/rpc/protocol'
+import type { CloudDevice, RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams } from '../../../lib/rpc/protocol'
 import { rpcErrorText } from '../../../lib/rpcErrorText'
 import type { TFunction } from '../../../i18n/types'
 import { canResumeSeeding, isBrowserOnlyUrl } from './task'
@@ -15,7 +15,8 @@ export type LocalTaskAction = 'pause' | 'resume' | 'delete'
 
 /**
  * 远程任务的云端命令是否适用（镜像 crates/downloads/src/model/dispatch.rs
- * `remote_action_applies`）：状态未知一律不控制；Pause 只对进行中，Resume 只对已暂停；
+ * `remote_action_applies`）：状态未知一律不控制；Pause 只对已接单且进行中（待接单时目标设备上
+ * 还没有可暂停的任务，指令会丢失），Resume 只对已暂停；
  * Delete 对任何已知状态成立。本地任务恒为 true。
  */
 export function remoteCan(view: DownloadTaskView, action: RemoteCommandParams['action']): boolean {
@@ -25,6 +26,7 @@ export function remoteCan(view: DownloadTaskView, action: RemoteCommandParams['a
     case 'unknown':
       return false
     case 'pending':
+      return action === 'cancel' || action === 'delete'
     case 'accepted':
     case 'downloading':
       return action === 'pause' || action === 'cancel' || action === 'delete'
@@ -33,6 +35,23 @@ export function remoteCan(view: DownloadTaskView, action: RemoteCommandParams['a
     default:
       return action === 'delete'
   }
+}
+
+const REMOTE_ENDED: Readonly<Record<string, true>> = { completed: true, failed: true, canceled: true }
+
+/**
+ * 所选远程任务里，「连文件一起删」送不到目标设备的个数：任务已结束，或设备没连上账号
+ * （镜像 crates/downloads/src/controller.rs `remote_files_kept`）。在线与否未知时不计入。
+ */
+export function remoteFilesKept(
+  views: readonly DownloadTaskView[],
+  cloudDevices: readonly Pick<CloudDevice, 'deviceId' | 'isOnline'>[],
+  presenceKnown: boolean,
+): number {
+  const offline = new Set(presenceKnown ? cloudDevices.filter((device) => !device.isOnline).map((device) => device.deviceId) : [])
+  return views.filter(
+    (view) => view.source === 'remote' && (REMOTE_ENDED[view.remoteStatus ?? ''] || offline.has(view.toDevice)),
+  ).length
 }
 
 export interface TaskCommandPlan {

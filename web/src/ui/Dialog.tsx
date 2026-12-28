@@ -97,7 +97,7 @@ export function Dialog({ open, onOpenChange, title, description, footer, size = 
             <div className="min-w-0 flex-1">
               <RadixDialog.Title className="text-title font-semibold text-foreground">{title}</RadixDialog.Title>
               {description ? (
-                <RadixDialog.Description className="mt-0.5 text-xs text-muted-foreground">{description}</RadixDialog.Description>
+                <RadixDialog.Description className="mt-0.5 text-xs whitespace-pre-line text-muted-foreground">{description}</RadixDialog.Description>
               ) : null}
             </div>
             {!modalLocked ? (

@@ -3681,6 +3681,7 @@
   "errReasonRemoteTaskGone": "该远程任务已不存在（已在其他设备删除或过期清理），已从列表移除",
   "remoteBatchPartial": "{done} 个已完成，{failed} 个失败：{reason}",
   "remoteBatchDone": "已处理 {n} 个远程任务",
+  "remoteDeleteKeepsFiles": "其中 {n} 个远程任务已结束或设备离线，只会删除记录，已下载完的文件会留在那台设备上。",
   "errReasonSaveDirUnavailable": "该目录在目标设备上不可用；请填写符合其路径格式的绝对路径，或留空使用默认目录",
   "errReasonTaskFilesInUse": "文件正被其他程序占用，无法删除；任务已保留，关闭占用它的程序后重试",
   "errReasonTaskFilesNotDeleted": "无法删除任务文件（请检查权限及磁盘是否可用）；任务已保留，可稍后重试",
