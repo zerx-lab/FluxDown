@@ -211,7 +211,7 @@ pub use event::{
 };
 pub use plugin_view::{
     NAV_BUILTIN_TARGETS, PluginCommandParams, PluginInvokeParams, PluginPageInvokeParams,
-    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewFrameDto,
+    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewFrameDto, PluginViewImageParams,
     PluginViewKeepaliveParams, PluginViewLocaleParams, PluginViewOpenParams, PluginViewOpenedDto,
     PluginViewSessionParams, PluginViewSnapshotDto, VIEW_CLOSE_REASON_REQUESTED, VIEW_ERROR_PROP,
     VIEW_ROOT_ID, VIEW_SCHEMA_JSON, VIEW_TONES_JSON, ViewEffect, ViewError, ViewEventDto,

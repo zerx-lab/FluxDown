@@ -148,6 +148,7 @@ public enum HostMethod {
     public static let daemonPluginViewEvent = "daemon.plugin.view.event"
     public static let daemonPluginViewClose = "daemon.plugin.view.close"
     public static let daemonPluginViewSnapshot = "daemon.plugin.view.snapshot"
+    public static let daemonPluginViewImage = "daemon.plugin.view.image"
     public static let daemonPluginViewKeepalive = "daemon.plugin.view.keepalive"
     public static let daemonPluginCommand = "daemon.plugin.command"
     public static let daemonPluginInvoke = "daemon.plugin.invoke"

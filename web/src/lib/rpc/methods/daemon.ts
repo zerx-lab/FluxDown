@@ -407,6 +407,9 @@ const plugin = (call: RpcCall) => ({
   /** 取会话当前 `{seq, tree}`（序号断档 / 重连后重新同步）。 */
   viewSnapshot: (params: PluginViewSessionParams) =>
     call<PluginViewSnapshotDto>(METHOD.DAEMON_PLUGIN_VIEW_SNAPSHOT, params),
+  /** 取会话内 `flux-image:<id>` 的图片。Web 走 HTTP（可缓存、不占 RPC 通道），没有 HTTP 通道的移动端用它。 */
+  viewImage: (params: { session: string; id: string }) =>
+    call<{ pngBase64: string }>(METHOD.DAEMON_PLUGIN_VIEW_IMAGE, params),
   /** 会话续期；90 s 无续期的会话会被关闭。 */
   viewKeepalive: (params: PluginViewKeepaliveParams) =>
     call<OkResult>(METHOD.DAEMON_PLUGIN_VIEW_KEEPALIVE, params),

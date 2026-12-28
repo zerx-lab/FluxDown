@@ -232,7 +232,9 @@ impl PluginPanel {
                             .flex_wrap()
                             .items_center()
                             .gap(tokens.spacing.sm)
-                            .child(ui::meta_text(format!("v{}", detail.version), frame))
+                            .when(!detail.version.is_empty(), |this| {
+                                this.child(ui::meta_text(format!("v{}", detail.version), frame))
+                            })
                             .child(ui::risk_chip("plugin-panel-risk", &detail.risk, frame))
                             .children(detail.yanked_label.clone().map(|label| {
                                 ui::tone_pill(label, tokens.colors.destructive, frame)

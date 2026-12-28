@@ -396,10 +396,12 @@ impl ExtensionsView {
                         this.show_plugin(name_target.clone(), PanelTab::Overview, window, cx);
                     })),
             )
-            .child(
-                ui::meta_text(format!("v{}", plugin.version), frame)
-                    .font_features(fluxdown_ui_components::tabular_numbers()),
-            )
+            .when(!plugin.version.is_empty(), |this| {
+                this.child(
+                    ui::meta_text(format!("v{}", plugin.version), frame)
+                        .font_features(fluxdown_ui_components::tabular_numbers()),
+                )
+            })
             .when(is_private_install(plugin), |this| {
                 this.child(ui::neutral_pill(
                     translator.text("privatePluginBadge").to_owned(),

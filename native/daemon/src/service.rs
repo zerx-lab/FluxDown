@@ -1619,7 +1619,7 @@ impl DaemonService {
                         },
                     )
                     .await
-                    .map_err(|error| invalid_argument("auth", &error.to_string()))?;
+                    .map_err(|error| plugin_host_rpc::host_error("auth", &error))?;
                 to_value(fluxdown_protocol::PluginAuthResponse {
                     status: result.status,
                     session_id: result.session_id,
@@ -1968,6 +1968,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_VIEW_EVENT
             | method::DAEMON_PLUGIN_VIEW_CLOSE
             | method::DAEMON_PLUGIN_VIEW_SNAPSHOT
+            | method::DAEMON_PLUGIN_VIEW_IMAGE
             | method::DAEMON_PLUGIN_VIEW_SET_LOCALE
             | method::DAEMON_PLUGIN_VIEW_KEEPALIVE
             | method::DAEMON_PLUGIN_COMMAND
@@ -1978,6 +1979,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_VIEW_EVENT
             | method::DAEMON_PLUGIN_VIEW_CLOSE
             | method::DAEMON_PLUGIN_VIEW_SNAPSHOT
+            | method::DAEMON_PLUGIN_VIEW_IMAGE
             | method::DAEMON_PLUGIN_VIEW_SET_LOCALE
             | method::DAEMON_PLUGIN_VIEW_KEEPALIVE
             | method::DAEMON_PLUGIN_COMMAND
@@ -2965,7 +2967,10 @@ impl DaemonService {
         if flag.swap(true, Ordering::SeqCst) {
             return Err(conflict_error("component install already in progress"));
         }
-        let _guard = ComponentInstallGuard(flag);
+        let _guard = ComponentInstallGuard::new(
+            flag,
+            crate::event_hub::DaemonEngineEventSink(self.events.clone()),
+        );
         let component_name = component_name(component);
         let progress_events = self.events.clone();
         let progress = move |downloaded: u64, total: u64| {
@@ -3068,12 +3073,28 @@ impl DaemonService {
 }
 
 #[cfg(feature = "components")]
-struct ComponentInstallGuard<'a>(&'a AtomicBool);
+struct ComponentInstallGuard<'a> {
+    flag: &'a AtomicBool,
+    sink: crate::event_hub::DaemonEngineEventSink,
+}
+
+/// 安装期间计为本机仍在工作：完成后关机会等它，手机据此保活。
+#[cfg(feature = "components")]
+impl<'a> ComponentInstallGuard<'a> {
+    fn new(flag: &'a AtomicBool, sink: crate::event_hub::DaemonEngineEventSink) -> Self {
+        use fluxdown_engine::events::{EngineEvent, EventSink as _};
+        sink.emit(EngineEvent::LocalWorkChanged { active: true });
+        Self { flag, sink }
+    }
+}
 
 #[cfg(feature = "components")]
 impl Drop for ComponentInstallGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        use fluxdown_engine::events::{EngineEvent, EventSink as _};
+        self.sink
+            .emit(EngineEvent::LocalWorkChanged { active: false });
+        self.flag.store(false, Ordering::SeqCst);
     }
 }
 

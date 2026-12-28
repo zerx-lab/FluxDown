@@ -146,6 +146,7 @@ object HostMethod {
     const val daemonPluginViewEvent = "daemon.plugin.view.event"
     const val daemonPluginViewClose = "daemon.plugin.view.close"
     const val daemonPluginViewSnapshot = "daemon.plugin.view.snapshot"
+    const val daemonPluginViewImage = "daemon.plugin.view.image"
     const val daemonPluginViewKeepalive = "daemon.plugin.view.keepalive"
     const val daemonPluginCommand = "daemon.plugin.command"
     const val daemonPluginInvoke = "daemon.plugin.invoke"

@@ -7,9 +7,9 @@ use std::{rc::Rc, sync::Arc};
 
 use base64::Engine as _;
 use fluxdown_protocol::{
-    PluginViewEventParams, PluginViewFrameDto, PluginViewOpenParams, PluginViewOpenedDto,
-    PluginViewSnapshotDto, VIEW_CLOSE_REASON_REQUESTED, ViewEffect, ViewEventDto, ViewNode,
-    apply_view_ops,
+    PluginFailureDetail, PluginViewEventParams, PluginViewFrameDto, PluginViewOpenParams,
+    PluginViewOpenedDto, PluginViewSnapshotDto, VIEW_CLOSE_REASON_REQUESTED, ViewEffect,
+    ViewEventDto, ViewNode, apply_view_ops,
 };
 use fluxdown_ui_i18n::Translator;
 use gpui::{
@@ -373,7 +373,10 @@ impl PluginViewHost {
 
     /// 会话仍在、只是某次操作失败：在内容上方显示横幅，下一次树变化时消失。
     fn show_error(&mut self, error: &fluxdown_protocol::RpcErrorData, cx: &mut App) {
-        self.error = Some(error_text(error));
+        self.error = Some(match &error.plugin_detail {
+            Some(PluginFailureDetail::ScriptError { message }) => message.clone(),
+            _ => error_text(error),
+        });
         self.publish(cx);
     }
 
