@@ -20,6 +20,7 @@ export class Hosts {
   /** 不含本机；还没取到时为 `null`。 */
   private readonly saved = signal<readonly SavedHost[] | null>(null);
   private readonly failures = signal<ReadonlyMap<string, BridgeError>>(new Map());
+  private readonly removals: ((hostId: string) => void)[] = [];
 
   constructor(source: Bridge, options: HostsOptions) {
     this.source = source;
@@ -89,6 +90,12 @@ export class Hosts {
     await this.source.native.hosts.remove({ id: hostId });
     this.setFailure(hostId, null);
     this.saved.set((untracked(() => this.saved()) ?? []).filter((host) => host.id !== hostId));
+    for (const listener of this.removals) listener(hostId);
+  }
+
+  /** 主机移除之后调用，供各域清理这台设备上归它的数据。 */
+  onRemoved(listener: (hostId: string) => void): void {
+    this.removals.push(listener);
   }
 
   /** 记住当前主机：下次启动直接打开，通知与后台下载也跟着它。 */

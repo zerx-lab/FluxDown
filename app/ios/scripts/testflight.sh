@@ -130,11 +130,12 @@ if plutil -p "$APP/Info.plist" | grep -qiE 'magnet|ed2k|torrent'; then
   echo "store archive Info.plist still declares P2P entries (FLUX_FLAVOR_CONDITIONS not empty?)" >&2
   exit 1
 fi
-# 可执行文件不得编入 P2P 功能代码（App Review 5.6：审核所见即全部功能）：按 full 专属类型名抽查。
+# 可执行文件不得编入 P2P 与插件功能代码（App Review 5.6：审核所见即全部功能）：按 full 专属类型名抽查。
 # 界面包由 app/scripts/build-ui.ts 在构建时核对。先存文件再查：grep 提前退出会让管道报错，把命中当成没命中。
 strings -a "$APP/FluxDown" > "$WORK/strings.txt"
-if grep -q 'TorrentInbox' "$WORK/strings.txt"; then
-  echo "store executable still contains full-flavor P2P code (FLUX_FLAVOR_CONDITIONS not empty?)" >&2
+# 不查 PluginPackage：核心共用的错误码 PluginPackageTooLarge 等也以它开头。
+if grep -qE 'TorrentInbox|Plugin(Layout|Capabilities|Domain|Store|Surface)|fluxdown\.plugin' "$WORK/strings.txt"; then
+  echo "store executable still contains full-flavor code (FLUX_FLAVOR_CONDITIONS not empty?)" >&2
   exit 1
 fi
 

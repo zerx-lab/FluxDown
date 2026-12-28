@@ -146,6 +146,10 @@ internal class ProgressNotices(private val host: HostContext, private val notice
                 builder.describe(summary.export)
                 null
             }
+            ProgressPlan.Summary.Working -> {
+                builder.setContentTitle(app.str(R.string.appNotifWorking)).setProgress(0, 0, true)
+                null
+            }
         }
         if (plan.promote) {
             builder.setRequestPromotedOngoing(true)

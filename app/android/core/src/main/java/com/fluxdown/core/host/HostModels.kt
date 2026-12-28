@@ -51,6 +51,8 @@ data class RuntimeStats(
     val activeTasks: Int = 0,
     val pendingTasks: Int = 0,
     val retryPendingTasks: Int = 0,
+    /** 正在进行的本机校验、收尾、插件工具与组件安装。 */
+    val localWork: Int = 0,
     val totalDownloadBps: Long = 0,
     val totalUploadBps: Long = 0,
 )
@@ -60,7 +62,7 @@ data class SelectionRequest(val requestId: String, val taskId: String, val kind:
     enum class Kind {
         FileExists,
 
-        /** 选插件或插件给出的变体：没有界面可答，由主机按默认处理（契约 §3.7）。 */
+        /** 选插件或插件给出的变体：只在界面里选，外壳不发通知也不代答；没人答时由主机按默认处理（契约 §3.7）。 */
         Plugin,
         Other,
     }

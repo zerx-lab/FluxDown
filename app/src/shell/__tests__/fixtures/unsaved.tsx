@@ -61,6 +61,13 @@ registerTab("downloads", {
     </Page>
   ),
 });
+registerTab("rss", {
+  page: () => (
+    <Page title="订阅页">
+      <Button label="过滤规则" onPress={() => router.open({ name: "queues" })} />
+    </Page>
+  ),
+});
 registerTab("settings", {
   page: () => (
     <Page title="设置页">
@@ -89,6 +96,7 @@ registerRoute("group", () => (
 registerSheet("addRssSource", (props) => <Panel sheet={props.sheet} />, { hostScoped: true });
 
 host.on("test.saved", () => onSaved());
+host.on("test.showFeeds", () => router.showFeeds());
 host.on("test.switchHost", (hostId) => void session.switchTo(String(hostId)));
 host.on("test.removeHost", (hostId) => void hosts.remove(String(hostId)));
 void boot();

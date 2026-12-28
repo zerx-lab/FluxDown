@@ -34,6 +34,8 @@ export interface ActionNotesProps {
   overdue: boolean;
   /** 正在提交，但还没有连上，什么也没有发出。 */
   unsent: boolean;
+  /** 提交前正在查链接时写的话；没有在查时为 null。 */
+  checking: string | null;
   /** 去另一个面板处理主机的问题，处理完回来；缺省时离不开这个面板，只写原因。 */
   onLeave?: (sheet: Sheet) => void;
   /** 去目标主机的设置里打开；缺省时同上。 */
@@ -50,6 +52,10 @@ export interface ActionBarProps {
   onPasteAndStart: () => void;
   /** 停下逐条发送，没有发出的留在表单里。 */
   onStop: () => void;
+  /** 提交前正在查链接。 */
+  checking: boolean;
+  /** 不查了，回到表单。 */
+  onCancelCheck: () => void;
 }
 
 interface Notice {
@@ -75,6 +81,7 @@ export function ActionNotes(props: ActionNotesProps): JSX.Element {
   /** 一次只说一件：正在等什么，没有成功的原因，不能提交的原因，链接重复。没填内容时也说目标的问题，免得填完才发现发不出去。 */
   const notice = (): Notice | null => {
     const { form, duplicates } = props;
+    if (props.checking !== null) return { tone: "waiting", text: props.checking };
     const waiting = form.busy() ? waitingNotice(form, props) : null;
     if (waiting !== null) return waiting;
     // 因为目录写不进去而换目录时，上一次的原因还在，先说正在检查。
@@ -126,7 +133,7 @@ export function LaterButton(props: { form: NewTaskForm; onLater: () => void }): 
 }
 
 export function ActionBar(props: ActionBarProps): JSX.Element {
-  const busy = () => props.form.busy();
+  const busy = () => props.form.busy() || props.checking;
   const blocked = computed(() => isBlocked(props.form));
   /** 并排放不下。主按钮在最上面：底部区放不下时从顶部显示。 */
   const stacked = () => isLargeText() || isLandscape();
@@ -137,11 +144,14 @@ export function ActionBar(props: ActionBarProps): JSX.Element {
   };
   const secondary = () => (
     <>
-      <If when={!movesLater()}>
+      <If when={!movesLater() && !props.checking}>
         <LaterButton form={props.form} onLater={props.onLater} />
       </If>
       <If when={props.form.sending() !== null}>
         <Button variant="secondary" label={t("progressWindowStop")} onPress={props.onStop} testID="new-stop" />
+      </If>
+      <If when={props.checking}>
+        <Button variant="secondary" label={t("cancel")} onPress={props.onCancelCheck} testID="new-check-cancel" />
       </If>
     </>
   );

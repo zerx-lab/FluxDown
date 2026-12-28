@@ -1,7 +1,7 @@
 // P2P 设置测试的公共部分：能应答防吸血方法的假主机。
 import { createFakeHost, type FakeHost } from "../../../../bridge/fake/host";
 import type { BtGuardEntryDto, BtGuardStateDto, PreferencesPatchParams } from "../../../../shared/protocol";
-import { openFixture, type ScreenOptions } from "../../../../shell/__tests__/harness";
+import { openFixture, pressScrolling, type ScreenOptions } from "../../../../shell/__tests__/harness";
 import { DAEMON_SYNC_KEYS } from "../../../../shared/settings";
 import { setConfig } from "../../../settings/host/__tests__/harness";
 
@@ -62,7 +62,7 @@ export async function openP2p({ page, config, entries = [], before, screen }: P2
   if (config) setConfig(fake, "local", config);
   before?.(fake);
   const shell = await openFixture(fake, "./fixtures/p2p.tsx", { height: 5000, ...screen });
-  await shell.app.press(`打开 ${page}`);
+  await pressScrolling(shell.app, `打开 ${page}`);
   return { ...shell, core, config: () => core.snapshot.daemon.config.values };
 }
 

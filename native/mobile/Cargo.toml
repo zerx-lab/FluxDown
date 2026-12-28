@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 async-trait = "0.1.89"
 fluxdown_agent = { version = "0.1.0", path = "../agent", default-features = false }
-fluxdown_daemon = { version = "0.1.0", path = "../daemon", default-features = false, features = ["components"] }
+fluxdown_daemon = { version = "0.1.0", path = "../daemon", default-features = false }
 fluxdown_protocol = { version = "0.1.0", path = "../protocol" }
 futures-util = "0.3.34"
 rand = "0.10.1"
@@ -32,8 +32,12 @@ webpki-roots = "0.26"
 # 默认完整 P2P（Android / 侧载 iOS / 开发）。iOS 商店 flavor：在 cargo 命令上追加
 # `--no-default-features`，本机引擎编译期剔除 BitTorrent 与 eD2K（不链接 librqbit）。
 # UniFFI 导出面与此 feature 无关，两种构建一致。
-default = ["p2p"]
+default = ["p2p", "components"]
 p2p = ["fluxdown_daemon/bt", "fluxdown_daemon/ed2k"]
+# 外部组件（FFmpeg / yt-dlp）的管理；商店版同样不带。
+components = ["fluxdown_daemon/components"]
+# 插件运行时（QuickJS）。不进默认 feature：只有 `app/` 的完整版构建显式开启，商店版与旧工程不带。
+plugins = ["fluxdown_daemon/plugins"]
 # `uniffi-bindgen` 二进制（生成 Kotlin / Swift 绑定）；产物库本身不需要 CLI 依赖。
 bindgen = ["uniffi/cli"]
 
