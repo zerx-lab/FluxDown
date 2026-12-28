@@ -1,11 +1,12 @@
-// 任务详情的头部：没走完的任务是进度，已完成的是三个数字。卡片底部总是速度曲线，暂停前后高度不变。
+// 任务详情的头部：没走完的任务是进度，已完成的是三个数字。卡片底部是速度曲线；失败时先说原因，曲线移到「速度」一节。
 import type { JSX } from "nsh";
-import { computed, View } from "nsh";
+import { computed, effect, untracked } from "nsh";
 import { fmt, t } from "../../i18n";
 import type { DownloadTaskView } from "../../shared/downloads";
 import type { TaskSpeedHistoryDto } from "../../shared/protocol";
-import { type PageHost, taskNotes, usePageHost } from "../../shell";
-import { SpeedStrip, Stats, Text } from "../../ui";
+import { type PageHost, taskNotes, usePageActive, usePageHost } from "../../shell";
+import { animateNextUpdate } from "../../theme";
+import { Stats, Text } from "../../ui";
 import { blockedReason } from "./ActionBar";
 import { HeroCard, ProgressBlock } from "./HeroCard";
 import {
@@ -20,8 +21,9 @@ import {
   statusTone,
   tileBadge,
 } from "./model";
-import { downloadLimitOf, startsAt } from "./rules";
-import { recordStats, useLiveSpeed, wholeCurve } from "./useSpeed";
+import { startsAt } from "./rules";
+import { LiveCurve, RecordCurve } from "./SpeedCurve";
+import { recordStats } from "./useSpeed";
 
 export interface HeroProps {
   taskId: string;
@@ -36,9 +38,22 @@ function queueAhead({ data }: PageHost, view: DownloadTaskView): number | null {
   return position > 0 ? position - 1 : null;
 }
 
+/** 状态一变，卡片换掉的内容带过渡，下面的跟着滑到新位置；同一状态里的数据刷新不动。 */
+function useStateMotion(state: () => string | undefined): void {
+  const active = usePageActive();
+  let before = untracked(state);
+  effect(() => {
+    const now = state();
+    if (now !== before && untracked(active)) animateNextUpdate();
+    before = now;
+  });
+}
+
 export function Hero(props: HeroProps): JSX.Element {
   const host = usePageHost();
   const view = () => host.data.taskView(props.taskId);
+  const state = computed(() => view()?.state);
+  useStateMotion(state);
   const note = computed(() => {
     const current = view();
     const dto = host.data.task(props.taskId);
@@ -65,7 +80,18 @@ export function Hero(props: HeroProps): JSX.Element {
           status={statusText(current())}
           tone={statusTone(current())}
           note={note()}
-          bottom={<Curve taskId={props.taskId} record={props.record} />}
+          bottom={
+            <If
+              when={state() === "downloading"}
+              else={
+                <If when={state() === "failed" ? null : props.record}>
+                  {(record) => <RecordCurve record={record()} plain={state() === "completed"} />}
+                </If>
+              }
+            >
+              <LiveCurve taskId={props.taskId} />
+            </If>
+          }
           testID="task"
         >
           <If when={hasProgress(current(), host.data.taskRuntime(props.taskId))}>
@@ -107,33 +133,3 @@ function Progress(props: { view: DownloadTaskView }): JSX.Element {
   );
 }
 
-/** 下载中是最近一分钟，停下后是整个下载过程；已完成时峰值写在上面的数字里，不再配文字。 */
-function Curve(props: HeroProps): JSX.Element {
-  const { data } = usePageHost();
-  const state = computed(() => data.taskView(props.taskId)?.state);
-  const running = () => state() === "downloading";
-  const live = useLiveSpeed(() => props.taskId, running);
-  const whole = computed(() => wholeCurve(props.record?.samples ?? []));
-  const limit = () => {
-    const dto = data.task(props.taskId);
-    return running() && dto !== undefined ? downloadLimitOf(dto) || null : null;
-  };
-  const label = () =>
-    running()
-      ? t("appTaskSpeedLabel", { peak: fmt.speed(Math.max(0, ...live())) })
-      : t("appTaskCurveLabel", { peak: fmt.speed(props.record?.peakBps ?? 0) });
-  return (
-    <If when={running() || whole().length > 1}>
-      <View class="gap-1 self-stretch">
-        <If when={state() !== "completed"}>
-          <View class="px-4" accessibilityElementsHidden>
-            <Text variant="caption" tone="muted" numeric>
-              {label()}
-            </Text>
-          </View>
-        </If>
-        <SpeedStrip samples={running() ? live() : whole()} tone={running() ? "primary" : "muted"} limit={limit()} accessibilityLabel={label()} />
-      </View>
-    </If>
-  );
-}

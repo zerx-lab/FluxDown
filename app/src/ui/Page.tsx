@@ -77,6 +77,7 @@ function PageBody(props: { page: PageProps }): JSX.Element {
   const typing = computed<boolean>((was = false) => focused() || (was && keyboardHeight() > 0));
   // 矮窗口里给输入框让位：标题栏随内容滚动，底部操作区先收起。
   const cramped = () => typing() && isCramped();
+  const footerHidden = () => cramped() || (props.page.footerYields === true && typing() && keyboardHeight() > 0);
   const barFixed = () => !cramped() || Boolean(props.page.selection);
   const actionsWidth = signal(0);
   const instead = slot(() => host?.instead?.());
@@ -224,7 +225,7 @@ function PageBody(props: { page: PageProps }): JSX.Element {
           </If>
         </View>
         <If when={footer.filled()}>
-          <Footer hidden={cramped()} height={footerHeight} floats={floats()}>
+          <Footer hidden={footerHidden()} height={footerHeight} floats={floats()}>
             {footer.view()}
           </Footer>
         </If>
