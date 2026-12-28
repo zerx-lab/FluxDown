@@ -40,6 +40,10 @@ mountView(() => <App />);
 
 `invoke` calls a function `main` registered with `flux.rpc.handle`. Without the `desktop` permission an interface can only do that and reach the `networkHosts` it declares.
 
+Interfaces run as NSH apps, so the themed controls mix with NSH's own components: `nsh/base` (dialogs, menus, pickers; unstyled), `nsh/base/plot` (charts) and `nsh` (lists, canvas, gestures). DOM libraries such as React do not run. See [Building complex interfaces](https://fluxdown.com/docs/en/plugins/interface/#building-complex-interfaces).
+
+Scripts written for older SDKs keep working: plugins with `desktop` or portable views need no change and no rebuild.
+
 ## CLI
 
 | Command | |

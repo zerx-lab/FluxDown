@@ -3,7 +3,7 @@ title: 插件界面
 description: 用 TSX（NSH）写一份插件界面，桌面端与 Web 端通用：从创建项目到打包，以及应用接口、控件、主题、权限与调试。
 section: plugins
 order: 3.5
-sourceHash: "6880cb0cac9d"
+sourceHash: "3c54bd585095"
 ---
 
 新插件的界面用 **NSH** 编写：一份 TSX 源码编译成一个 `bundle.js`，桌面端和 Web 端运行同一个文件。界面里的逻辑用 `fluxdown-plugin-sdk/nsh` 和 FluxDown 交互，用 `fluxdown-plugin-sdk/nsh/ui` 里跟随主题的控件搭界面。
@@ -317,7 +317,7 @@ npm run pack         # 生成 me@link-shelf-0.1.0.fxplug
 
 - **组件函数只运行一次。** 会变的值放进 `signal()`，在 JSX 里读（`{count()}`、`rows={links()}`）才会更新。在函数体里读出来的是当时的快照。
 - **`theme()`、`locale()` 是响应式的。** 在 JSX 或函数里调用，主题和语言切换时界面原地更新。
-- **元素来自 `nsh`。** `View`、`Text`、`Image`、`Scroll`、`List` 等；长列表用 `List`。弹窗、菜单等无样式组件在 `nsh/base`。没有 DOM、`localStorage` 和 npm UI 库。
+- **元素来自 `nsh`。** `View`、`Text`、`Image`、`Scroll`、`List` 等；长列表用 `List`。弹窗、菜单等无样式组件在 `nsh/base`，见[做复杂界面](#做复杂界面)。没有 DOM、`localStorage` 和 npm UI 库。
 - **持久数据放在 `main`。** 界面关掉后状态就没了；用 `invoke` 读写 `flux.storage`。
 - **`main` 不能主动推数据给界面。** 需要实时内容时用 `setInterval` 定时 `invoke`。
 
@@ -366,6 +366,122 @@ npm run pack         # 生成 me@link-shelf-0.1.0.fxplug
 | `tooltip(text)` | 生成任意元素的 `tooltip` 属性：`<View tooltip={tooltip("说明")}>` |
 
 控件都是受控的：`value`、`checked` 由你的 signal 决定，在 `onChange` 里更新它。多数控件还接受 `testID`，供测试定位。
+
+## 做复杂界面
+
+插件界面就是普通的 NSH 应用：FluxDown 在桌面端和 Web 端直接运行你写的组件，布局不受固定节点集合限制。组件分三层，可以混用：
+
+| 导入 | 提供什么 | 样式 |
+|---|---|---|
+| `fluxdown-plugin-sdk/nsh/ui` | FluxDown 的常用[控件](#控件)，同样用 NSH 编写 | 跟随主题 |
+| `nsh/base` | NSH 的 `Dialog`、`Sheet`、`Popover`、`Menu`、`Select`、`Combobox`、`DatePicker`、`Command` 等，焦点、键盘和关闭行为已处理好；图表零件在 `nsh/base/plot` | 没有外观，每个部分都要传 `style` 或 `class` |
+| `nsh` | `View`、`Text`、`Image`、`Scroll`、`List`、`Canvas`、手势与动画 | 没有外观 |
+
+先用第一层，缺什么再往下一层找。界面大了就照常拆成多个文件，构建会跟着相对路径的 `import` 把它们打进同一个入口。
+
+用 `nsh/base/plot` 的零件拼一个图表：
+
+```tsx
+// src/ui/WeekChart.tsx
+import { View } from "nsh";
+import { Bar, Plot, PlotAxis } from "nsh/base/plot";
+import { theme } from "fluxdown-plugin-sdk/nsh/ui";
+
+export interface Day {
+  label: string;
+  value: number;
+}
+
+export function WeekChart(props: { days: Day[] }) {
+  return (
+    <View style={{ height: 180, paddingBottom: 20, alignSelf: "stretch" }}>
+      <Plot
+        data={props.days}
+        y="value"
+        xScale={{ type: "band", paddingInner: 0.4, paddingOuter: 0.2 }}
+        accessibilityLabel={props.days.map((day) => `${day.label}: ${day.value}`).join(", ")}
+        style={{ flexGrow: 1, alignSelf: "stretch" }}
+      >
+        <Bar value="value" style={{ fill: theme().color.primary }} />
+        <PlotAxis
+          placement="bottom"
+          tickValues={props.days.map((_, index) => index)}
+          format={(index) => props.days[index]?.label ?? null}
+          labelStyle={{ ...theme().text.xs, color: theme().color.mutedForeground }}
+        />
+      </Plot>
+    </View>
+  );
+}
+```
+
+做一个对话框，行为来自 `nsh/base`，外观来自 `theme()`：
+
+```tsx
+// src/ui/RenameDialog.tsx
+import { signal, Text, View } from "nsh";
+import { Dialog } from "nsh/base";
+import { Button, Input, theme } from "fluxdown-plugin-sdk/nsh/ui";
+
+export function RenameDialog(props: {
+  open: boolean;
+  name: string;
+  onClose: () => void;
+  onRename: (name: string) => void;
+}) {
+  const draft = signal(props.name);
+  const save = () => {
+    const name = draft().trim();
+    if (!name) return;
+    props.onRename(name);
+    props.onClose();
+  };
+  return (
+    <Dialog
+      open={props.open}
+      onOpenChange={(event) => {
+        if (!event.open) props.onClose();
+      }}
+      accessibilityLabel="Rename"
+      style={{
+        margin: "auto",
+        width: 360,
+        maxWidth: "100%",
+        gap: theme().space.md,
+        padding: theme().space.lg,
+        borderRadius: theme().radius.lg,
+        borderWidth: 1,
+        borderColor: theme().color.border,
+        backgroundColor: theme().color.surface,
+      }}
+    >
+      <Text style={{ ...theme().text.lg, color: theme().color.foreground }}>Rename</Text>
+      <Input value={draft()} onChange={draft.set} onSubmit={save} accessibilityLabel="Name" />
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: theme().space.sm }}>
+        <Button label="Cancel" onPress={props.onClose} />
+        <Button label="Save" variant="primary" disabled={!draft().trim()} onPress={save} />
+      </View>
+    </Dialog>
+  );
+}
+```
+
+用法和普通组件一样。`<If>` 让对话框每次打开时重新创建，草稿就从当前名称开始：
+
+```tsx
+<WeekChart days={days()} />
+<If when={renaming()}>
+  <RenameDialog open name={name()} onClose={() => renaming.set(false)} onRename={name.set} />
+</If>
+```
+
+设计之前先了解限制：
+
+- **不能用网页 UI 库。** React、Ant Design、ECharts 等依赖 DOM 的库都不能运行，用上面三层来画。
+- **不能内嵌网页。** `WebView` 不可用，用 `openUrl` 打开页面。
+- **`main` 不能主动推数据。** 实时数据用 `invoke` 定时获取，组件消失时用 `cleanup` 停掉定时器。
+- **长列表用 `List`。** 它只创建看得见的行，把几千个子元素放进 `Scroll` 则会全部创建。
+- **每个入口都有体积上限。** 见[视图位置、多个界面与资源](#视图位置多个界面与资源)。
 
 ## 主题与语言
 

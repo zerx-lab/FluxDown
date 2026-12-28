@@ -316,7 +316,7 @@ npm run pack         # writes me@link-shelf-0.1.0.fxplug
 
 - **A component function runs once.** Keep changing values in `signal()` and read them in JSX (`{count()}`, `rows={links()}`) so the screen updates. A value read in the function body is a snapshot.
 - **`theme()` and `locale()` are reactive.** Call them in JSX or in a function and the interface updates in place when the theme or language changes.
-- **Elements come from `nsh`.** `View`, `Text`, `Image`, `Scroll`, `List` and more; use `List` for long lists. Unstyled dialogs, menus and the like are in `nsh/base`. There is no DOM, no `localStorage` and no npm UI library.
+- **Elements come from `nsh`.** `View`, `Text`, `Image`, `Scroll`, `List` and more; use `List` for long lists. Unstyled dialogs, menus and the like are in `nsh/base`; see [Building complex interfaces](#building-complex-interfaces). There is no DOM, no `localStorage` and no npm UI library.
 - **Keep persistent data in `main`.** Interface state is gone when the view closes; read and write `flux.storage` through `invoke`.
 - **`main` cannot push data to the interface.** For live content, call `invoke` on a `setInterval` timer.
 
@@ -365,6 +365,122 @@ Import from `fluxdown-plugin-sdk/nsh/ui`. They follow the FluxDown theme. Props 
 | `tooltip(text)` | Builds the `tooltip` prop of any element: `<View tooltip={tooltip("Help")}>` |
 
 Controls are controlled: your signal decides `value` or `checked`, so update it in `onChange`. Most controls also take `testID` for tests.
+
+## Building complex interfaces
+
+A plugin interface is an ordinary NSH app: FluxDown runs your components directly, on the desktop and on the web, and no fixed set of nodes limits the layout. Three layers of components mix freely:
+
+| Import | What it gives you | Styling |
+|---|---|---|
+| `fluxdown-plugin-sdk/nsh/ui` | FluxDown's everyday [controls](#controls), written in NSH | Follows the theme |
+| `nsh/base` | NSH's `Dialog`, `Sheet`, `Popover`, `Menu`, `Select`, `Combobox`, `DatePicker`, `Command` and more, with focus, keyboard and dismissal handled; chart parts in `nsh/base/plot` | None; pass `style` or `class` to every part |
+| `nsh` | `View`, `Text`, `Image`, `Scroll`, `List`, `Canvas`, gestures and animation | None |
+
+Start with the first layer and go down a layer only for what it lacks. Split a large interface into files as usual; the build follows relative imports and bundles them into the one entry.
+
+A chart, from the parts in `nsh/base/plot`:
+
+```tsx
+// src/ui/WeekChart.tsx
+import { View } from "nsh";
+import { Bar, Plot, PlotAxis } from "nsh/base/plot";
+import { theme } from "fluxdown-plugin-sdk/nsh/ui";
+
+export interface Day {
+  label: string;
+  value: number;
+}
+
+export function WeekChart(props: { days: Day[] }) {
+  return (
+    <View style={{ height: 180, paddingBottom: 20, alignSelf: "stretch" }}>
+      <Plot
+        data={props.days}
+        y="value"
+        xScale={{ type: "band", paddingInner: 0.4, paddingOuter: 0.2 }}
+        accessibilityLabel={props.days.map((day) => `${day.label}: ${day.value}`).join(", ")}
+        style={{ flexGrow: 1, alignSelf: "stretch" }}
+      >
+        <Bar value="value" style={{ fill: theme().color.primary }} />
+        <PlotAxis
+          placement="bottom"
+          tickValues={props.days.map((_, index) => index)}
+          format={(index) => props.days[index]?.label ?? null}
+          labelStyle={{ ...theme().text.xs, color: theme().color.mutedForeground }}
+        />
+      </Plot>
+    </View>
+  );
+}
+```
+
+A dialog, with the behavior from `nsh/base` and the look from `theme()`:
+
+```tsx
+// src/ui/RenameDialog.tsx
+import { signal, Text, View } from "nsh";
+import { Dialog } from "nsh/base";
+import { Button, Input, theme } from "fluxdown-plugin-sdk/nsh/ui";
+
+export function RenameDialog(props: {
+  open: boolean;
+  name: string;
+  onClose: () => void;
+  onRename: (name: string) => void;
+}) {
+  const draft = signal(props.name);
+  const save = () => {
+    const name = draft().trim();
+    if (!name) return;
+    props.onRename(name);
+    props.onClose();
+  };
+  return (
+    <Dialog
+      open={props.open}
+      onOpenChange={(event) => {
+        if (!event.open) props.onClose();
+      }}
+      accessibilityLabel="Rename"
+      style={{
+        margin: "auto",
+        width: 360,
+        maxWidth: "100%",
+        gap: theme().space.md,
+        padding: theme().space.lg,
+        borderRadius: theme().radius.lg,
+        borderWidth: 1,
+        borderColor: theme().color.border,
+        backgroundColor: theme().color.surface,
+      }}
+    >
+      <Text style={{ ...theme().text.lg, color: theme().color.foreground }}>Rename</Text>
+      <Input value={draft()} onChange={draft.set} onSubmit={save} accessibilityLabel="Name" />
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: theme().space.sm }}>
+        <Button label="Cancel" onPress={props.onClose} />
+        <Button label="Save" variant="primary" disabled={!draft().trim()} onPress={save} />
+      </View>
+    </Dialog>
+  );
+}
+```
+
+Use them like any component. `<If>` creates the dialog each time it opens, so its draft starts from the current name:
+
+```tsx
+<WeekChart days={days()} />
+<If when={renaming()}>
+  <RenameDialog open name={name()} onClose={() => renaming.set(false)} onRename={name.set} />
+</If>
+```
+
+Know the limits before you design:
+
+- **No web libraries.** React, Ant Design, ECharts and anything else that needs a DOM do not run. Draw with the layers above.
+- **No embedded web pages.** `WebView` is not available; open pages with `openUrl`.
+- **No push from `main`.** Poll with `invoke` for live data, and stop the timer with `cleanup` when the component goes away.
+- **Long lists need `List`.** It creates only the visible rows; `Scroll` with thousands of children does not.
+- **Every entry has a size limit.** See [Locations, more views and assets](#locations-more-views-and-assets).
 
 ## Theme and language
 
