@@ -155,6 +155,7 @@
 - **BT 磁盘续种不经过普通下载登记**：新会话从本地已完成数据恢复时，`DownloadManager::spawn_reseed_from_disk` 必须在挂载前复用 `register_bt_web_seeds`；否则详情会将未加载的已保存来源误报为拒绝。已有来源的重复添加也必须补回会话登记。
 
 - **随机默认监听端口只能在配置缺失时生成，并原子保存 BT 两个边界**：每次启动重随机会破坏手动 NAT / 防火墙规则；无差别迁移旧值会覆盖用户自选范围与 eD2K 的显式 `0`。只缺一个 BT 边界时沿用另一个，不能拼接随机值 → `native/engine/src/db/schema.rs::init_default_config`、回归 `default_listen_ports_*`（#872）。
+- **配置的 BT 监听端口全部不可用时要退到系统分配的端口**：默认范围只有一个随机端口，落在动态端口段；被别的程序占用，或被 Windows 保留（Hyper-V 等，绑定报 10013）时，会话建不起来，所有 BT 任务都失败。退让只对本次会话有效，不写回配置，实际端口看 `daemon.bt.portStatus`；与端口无关的错误不换端口重试 → `native/engine/src/bt_downloader/session.rs::system_listener_port`、回归 `shared_bt_session_falls_back_to_a_system_port_when_the_range_is_unavailable`（#1491）。
 
 - **Windows 子路径 NotFound 不保证父路径是目录**：BT 完成命名先检查目标目录本身，普通文件返回 NotADirectory，避免把其下的候选名误判为空闲 → `native/engine/src/bt_downloader.rs::dedup_name_in_dir`；回归 `completion_layout_propagates_destination_scan_error`。
 - **路径安全测试的 `Path` 解析跟随宿主平台**：Windows 上 `Path::new("a:b")` 会成为盘符前缀，即使传给校验函数的 `windows_rules` 为 false 也不是 `Normal` 组件；「非 Windows 可使用冒号」断言只在非 Windows 执行 → `native/engine/src/bt_downloader/tests.rs::torrent_path_guard_windows_rules_reject_drive_and_reserved`、`native/engine/src/bt_task_files.rs::rename_applies_windows_rules_only_when_asked`。
