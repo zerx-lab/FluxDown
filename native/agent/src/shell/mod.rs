@@ -493,12 +493,8 @@ impl ShellState {
         events: AgentEventHub,
     ) -> Arc<Self> {
         let status = events.inspect(|snapshot| snapshot.shell.clone());
-        let quiet_batches = (cfg!(feature = "desktop")
-            && (availability == TrayAvailability::Available
-                || (cfg!(target_os = "linux")
-                    && availability
-                        == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost))))
-        .then(|| Arc::new(quiet_batches::QuietBatches::default()));
+        let quiet_batches =
+            cfg!(feature = "desktop").then(|| Arc::new(quiet_batches::QuietBatches::default()));
         Arc::new(Self {
             availability: Mutex::new(availability),
             ui_clients: AtomicUsize::new(0),
