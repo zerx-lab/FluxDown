@@ -532,6 +532,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn unavailable_tray_skips_updates_and_recovery_delivers_latest_model() {
         use fluxdown_protocol::{AgentEvent, AgentPreferencesDto, TrayUnavailableReason};
