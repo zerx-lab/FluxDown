@@ -89,6 +89,8 @@ jobs:
             app:
               - 'app/**'
               - 'web/src/**'
+              # 完整版界面包内置插件界面的运行时（app/scripts/build-ui.ts），契约类型也取自这里。
+              - 'packages/plugin-ui/**'
               # 内置浏览器的资源评分直接引用扩展的纯模块（app/src/shared/sniffing.ts）。
               - 'fluxDown/background/resource-policy.ts'
               - 'fluxDown/utils/**'
@@ -104,6 +106,7 @@ jobs:
               - 'fluxDown/page/**'
               - 'fluxDown/rules/**'
               - 'fluxDown/utils/**'
+              - 'packages/plugin-ui/**'
               - 'native/**'
               - 'crates/i18n/**'
               - 'crates/downloads/tests/fixtures/bt_selection_cases.json'
@@ -650,6 +653,12 @@ jobs:
           cache-on-failure: true
       - name: full flavor (sideload)
         run: cargo check --locked -p fluxdown_mobile --lib --target aarch64-apple-ios
+      # `app/ios` 的完整版另带插件运行时；QuickJS 绑定由 bindgen 生成，环境与 app/ios/scripts/build-core.sh 相同。
+      - name: full flavor with plugins (app sideload)
+        run: |
+          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot \"$(xcrun --sdk iphoneos --show-sdk-path)\""
+          cargo check --locked -p fluxdown_mobile --lib --target aarch64-apple-ios --features plugins
       - name: store flavor (TestFlight)
         run: cargo check --locked -p fluxdown_mobile --lib --target aarch64-apple-ios --no-default-features
 
