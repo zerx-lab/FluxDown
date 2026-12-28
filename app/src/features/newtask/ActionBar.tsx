@@ -1,12 +1,23 @@
 // 固定在底部的操作区：提交之前要知道的事，主按钮与「稍后」。键盘弹出时停在键盘上方，说明移进滚动区，不和输入框抢位置。
 import type { JSX } from "nsh";
-import { computed, View } from "nsh";
+import { computed, platform, View } from "nsh";
 import { launch } from "../../bridge";
 import { t, translate } from "../../i18n";
 import { statusCodeLabel } from "../../shared/downloads";
 import type { Sheet } from "../../shell";
 import { hosts, task } from "../../store";
-import { Button, type ButtonAction, Icon, type IconName, isCramped, isLandscape, isLargeText, Text, type TextTone } from "../../ui";
+import {
+  Button,
+  type ButtonAction,
+  FloatingActions,
+  Icon,
+  type IconName,
+  isCramped,
+  isLandscape,
+  isLargeText,
+  Text,
+  type TextTone,
+} from "../../ui";
 import type { NewTaskForm } from "./form";
 import { optionNames } from "./options/model";
 import { isAwaited } from "./pending";
@@ -209,8 +220,13 @@ const LOOKS: Record<Notice["tone"], { icon: IconName; iconTone: TextTone; tone: 
 
 function NoticeRow(props: { notice: Notice; testID: string }): JSX.Element {
   const look = () => LOOKS[props.notice.tone];
+  // iOS 的操作区浮在内容上，滚动边缘的渐隐遮不住下面的字，文字要有自己的底；与提示条同一种玻璃。
+  const floats = platform.os === "ios" && FloatingActions();
   return (
-    <View class="flex-row flex-wrap items-center justify-between gap-x-2">
+    <View
+      class={`flex-row flex-wrap items-center justify-between gap-x-2 ${floats ? "rounded-[24px] px-4 py-2.5" : ""}`}
+      style={floats ? { glassEffect: "regular" } : undefined}
+    >
       <View
         class="min-w-0 shrink grow basis-40 flex-row gap-2"
         accessible
