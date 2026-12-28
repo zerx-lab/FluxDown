@@ -2346,6 +2346,7 @@
   "marketUpdateButton": "更新",
   "marketUpdatingButton": "更新中…",
   "marketUnavailableButton": "不可安装",
+  "marketNeedsAppUpdate": "需要升级 FluxDown 到 {version}",
   "pluginUpdateAvailable": "可更新至 v{version}",
   "pluginInstalledVersionYanked": "当前版本{label}",
   "pluginOpUpdateSuccess": "插件已更新",

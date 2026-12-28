@@ -470,12 +470,8 @@ impl Engine {
             let bridge: Arc<dyn plugin::PluginBridge> = Arc::new(
                 plugin::audit::AuditingBridge::new(engine_bridge.clone(), audit.clone()),
             );
-            let app_version = db
-                .get_config("app_version")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            // 编译期产品版本：`minAppVersion` 门槛、市场选版与脚本的 `flux.info.appVersion` 都用它。
+            let app_version = env!("FLUXDOWN_APP_VERSION").to_owned();
             let plugins_root = data_dir_p.join("plugins");
             tokio::fs::create_dir_all(&plugins_root)
                 .await

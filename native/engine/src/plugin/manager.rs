@@ -735,10 +735,7 @@ impl PluginManager {
         };
 
         // minAppVersion 门槛（app_version 未知或 manifest 未声明时从宽放行）。
-        if !manifest.min_app_version.is_empty()
-            && !self.app_version.is_empty()
-            && !super::semver::satisfies_min(&self.app_version, &manifest.min_app_version)
-        {
+        if !super::semver::supports_min_app_version(&self.app_version, &manifest.min_app_version) {
             let required_version = manifest.min_app_version.clone();
             log_info!(
                 "[plugin] 跳过 {}: 需 App ≥ {}，当前 {}",
@@ -2511,8 +2508,13 @@ impl PluginManager {
         Ok(())
     }
 
+    /// 宿主 App 版本（市场选版与加载门槛同一来源）；未知为空串。
+    pub(crate) fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
     /// 当前已装版本：已加载插件优先，其次是带 manifest 的失败插件。
-    async fn installed_version(&self, identity: &str) -> Option<String> {
+    pub(crate) async fn installed_version(&self, identity: &str) -> Option<String> {
         let loaded = self.plugins.read().await.clone();
         if let Some(p) = loaded.iter().find(|p| p.manifest.identity == identity) {
             return Some(p.manifest.version.clone());

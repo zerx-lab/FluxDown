@@ -2346,6 +2346,7 @@
   "marketUpdateButton": "Update",
   "marketUpdatingButton": "Updating…",
   "marketUnavailableButton": "Unavailable",
+  "marketNeedsAppUpdate": "Update FluxDown to {version}",
   "pluginUpdateAvailable": "Update available: v{version}",
   "pluginInstalledVersionYanked": "Installed version: {label}",
   "pluginOpUpdateSuccess": "Plugin updated",

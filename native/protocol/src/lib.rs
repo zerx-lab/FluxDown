@@ -39,6 +39,7 @@ pub mod task_edit;
 pub use task_edit::{EditTaskParams, TaskEditCapabilities, TaskEditSnapshot, TaskPropertiesDto};
 pub mod update_prompt;
 pub mod user_agent_presets;
+pub mod version;
 pub use assistant::{
     ASSISTANT_CLIENT_TOOL_PROTOCOL, ASSISTANT_MAX_RUNS, ASSISTANT_MAX_TITLE_CHARS,
     ASSISTANT_PREVIEW_MAX_ITEMS, AssistantAskParams, AssistantAskResult, AssistantAttachmentParams,

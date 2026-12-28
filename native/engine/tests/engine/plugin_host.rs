@@ -77,6 +77,7 @@ flux.commands.register("spam", async () => {
 flux.rpc.handle("ran", async () => ran);
 flux.rpc.handle("spam", async () => spamResults);
 flux.rpc.handle("echo", async (args) => ({ got: args }));
+flux.rpc.handle("appVersion", async () => flux.info.appVersion);
 "#;
 
 /// 记录全部事件的 sink。
@@ -252,6 +253,14 @@ async fn plugin_host_runs_registered_command_and_rpc() {
         .await
         .expect("invoke echo");
     assert_eq!(echoed, json!({ "got": { "x": 1 } }));
+
+    // 引擎自带编译期产品版本（`minAppVersion` 门槛与市场选版同源），不依赖任何宿主写配置。
+    let app_version = fx
+        .pm
+        .invoke(IDENTITY, "appVersion", Value::Null)
+        .await
+        .expect("invoke appVersion");
+    assert_eq!(app_version, json!(env!("FLUXDOWN_APP_VERSION")));
 
     // 未声明的命令被拒绝，未注册的 RPC 报错。
     assert!(fx.pm.run_command(IDENTITY, "nope", vec![]).await.is_err());

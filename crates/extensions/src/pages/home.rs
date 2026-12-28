@@ -128,6 +128,7 @@ impl ExtensionsView {
                         plugin,
                         catalog_by_id.get(id).copied(),
                         private_by_id.get(id).copied(),
+                        self.controller.host_version(),
                     ),
                     yanked: installed_version_yanked(yanked_source, plugin),
                 }

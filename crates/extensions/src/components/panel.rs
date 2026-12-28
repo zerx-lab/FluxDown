@@ -395,7 +395,11 @@ impl PluginPanel {
         let identity = self.parts.identity.clone();
         let shell = self.shell.clone();
         if let Some(entry) = &self.parts.market {
-            let action = market_action(entry, page.controller.plugin(&identity));
+            let action = market_action(
+                entry,
+                page.controller.plugin(&identity),
+                page.controller.host_version(),
+            );
             let pending = page.plugins.market.pending.contains(&entry.plugin_id);
             let expiry = expiry_date(entry.expires_at.as_deref()).map(|date| {
                 frame
@@ -407,7 +411,7 @@ impl PluginPanel {
             return footer
                 .children(expiry.map(|expiry| ui::meta_text(expiry, frame).mr_auto()))
                 .child(
-                    market_action_button("plugin-panel-install", action, pending, frame, cx)
+                    market_action_button("plugin-panel-install", entry, action, pending, frame, cx)
                         .on_click(move |_, window, cx| {
                             dismiss(&shell, window, cx);
                             let Ok(()) = view.update(cx, |view, cx| {

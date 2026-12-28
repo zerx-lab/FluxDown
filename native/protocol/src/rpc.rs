@@ -73,7 +73,7 @@ pub const MAX_INBOUND_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// 各 crate 自己的 `Cargo.toml` 版本不代表产品版本。
 pub const APP_VERSION: &str = match option_env!("FLUXDOWN_APP_VERSION") {
     Some(version) if !version.is_empty() => version,
-    _ => env!("CARGO_PKG_VERSION"),
+    _ => crate::version::UNRELEASED_APP_VERSION,
 };
 
 /// 握手对端自报的产品版本 `running` 是否**确定**旧于本进程的 `own`（`主.次.修[-预发布]`，

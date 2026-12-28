@@ -211,20 +211,35 @@ function parseSemver(version: string): [number, number, number] | null {
   return [Number(parts[0]), Number(parts[1]), Number(parts[2])]
 }
 
+/** 三段版本逐位比较：正数表示 `a` 更新。 */
+function compareSemver(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+}
+
 /** `candidate` 严格新于 `current` 时为真；任一侧无法解析视为不可比较。 */
 export function versionNewer(candidate: string, current: string): boolean {
   const a = parseSemver(candidate)
   const b = parseSemver(current)
-  if (a === null || b === null) return false
-  for (let i = 0; i < 3; i += 1) {
-    const x = a[i] as number
-    const y = b[i] as number
-    if (x !== y) return x > y
-  }
-  return false
+  return a !== null && b !== null && compareSemver(a, b) > 0
 }
 
-export type MarketAction = 'install' | 'update' | 'installed' | 'unavailable'
+/** 镜像 `fluxdown_protocol::version::UNRELEASED_APP_VERSION`（本地构建所报版本），缘由见该处。 */
+const UNRELEASED_APP_VERSION = '0.1.0'
+
+/**
+ * 版本为 `hostVersion` 的宿主能否运行要求 `minAppVersion` 的插件版本（镜像
+ * `fluxdown_protocol::version::supports_min_app_version`）：插件未声明或宿主版本未知时放行，
+ * 预发布版按同号正式版计。
+ */
+export function supportsMinAppVersion(hostVersion: string, minAppVersion: string): boolean {
+  if (minAppVersion === '' || hostVersion === '' || hostVersion === UNRELEASED_APP_VERSION) return true
+  const host = parseSemver(hostVersion)
+  const min = parseSemver(minAppVersion)
+  return host !== null && min !== null && compareSemver(host, min) >= 0
+}
+
+/** `needsAppUpdate`：没有宿主装得上的版本（目录来源已把可装版本排在唯一可选位置）。 */
+export type MarketAction = 'install' | 'update' | 'installed' | 'unavailable' | 'needsAppUpdate'
 
 /** 私有商店条目（`agent.privatePlugin.list`）；公开市场条目无 `channel`。 */
 export function isPrivateEntry(entry: MarketEntryDto): boolean {
@@ -243,11 +258,16 @@ export function replacesLocalPlugin(entry: MarketEntryDto, installed: PluginDto 
  * 市场条目相对本机安装状态的动作；开发模式插件不被市场覆盖。
  * 私有隔离（镜像 crates/extensions/src/market.rs `market_action`）：`source === 'private'` 的已装插件
  * 只受私有条目更新，公开条目对它一律按「已安装」处理（不给公开 Update / Install）。
+ * 宿主装不上的版本（`minAppVersion`）：未装提示升级，已装按「已安装」处理。
  */
-export function marketAction(entry: MarketEntryDto, installed: PluginDto | undefined): MarketAction {
-  if (installed === undefined) return installable(entry) ? 'install' : 'unavailable'
+export function marketAction(entry: MarketEntryDto, installed: PluginDto | undefined, hostVersion: string): MarketAction {
+  const supported = supportsMinAppVersion(hostVersion, entry.minAppVersion)
+  if (installed === undefined) {
+    if (!installable(entry)) return 'unavailable'
+    return supported ? 'install' : 'needsAppUpdate'
+  }
   if (installed.source === 'private' && !isPrivateEntry(entry)) return 'installed'
-  if (!installed.devMode && installable(entry) && versionNewer(entry.version, installed.version)) return 'update'
+  if (!installed.devMode && installable(entry) && supported && versionNewer(entry.version, installed.version)) return 'update'
   return 'installed'
 }
 
@@ -256,9 +276,10 @@ export function availableUpdate(
   plugin: PluginDto,
   publicEntry: MarketEntryDto | undefined,
   privateEntry: MarketEntryDto | undefined,
+  hostVersion: string,
 ): MarketEntryDto | undefined {
   const candidate = plugin.source === 'private' ? privateEntry : publicEntry
-  return candidate !== undefined && marketAction(candidate, plugin) === 'update' ? candidate : undefined
+  return candidate !== undefined && marketAction(candidate, plugin, hostVersion) === 'update' ? candidate : undefined
 }
 
 /** 本地化短日期；locale 不被 Intl 接受时退回浏览器默认。 */
