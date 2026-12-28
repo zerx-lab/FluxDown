@@ -5984,7 +5984,7 @@
   "appQueueStopsAt": "{time} 停止",
   "appQueueUnfinished": "{n} 个未完成",
   "appQueueWeekday": "周{day}",
-  "appCloudDeleteMessage": "「{device}」会退出登录，再次登录要重新验证邮箱。它自己的任务和文件不受影响。",
+  "appCloudDeleteMessage": "「{device}」会退出登录，再次登录要重新验证邮箱。它自己的任务和文件不受影响，发给它但还没完成的任务会在这里显示为失败。",
   "appCloudDeletePaired": "局域网配对会保留，在同一网络里仍可以向它发送下载。",
   "appCloudDeleteTitle": "从账号里删除「{device}」？",
   "appDeviceAddHostHint": "它已允许这台设备管理，不用再输配对码",

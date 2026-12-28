@@ -5984,7 +5984,7 @@
   "appQueueStopsAt": "stops {time}",
   "appQueueUnfinished": "{n} unfinished",
   "appQueueWeekday": "{day}",
-  "appCloudDeleteMessage": "{device} is signed out and must verify by email to sign in again. Its own downloads and files stay.",
+  "appCloudDeleteMessage": "{device} is signed out and must verify by email to sign in again. Its own downloads and files stay. Unfinished tasks you sent to it will show as failed here.",
   "appCloudDeletePaired": "Local pairing is kept, so you can still send downloads on the same network.",
   "appCloudDeleteTitle": "Remove {device} from your account?",
   "appDeviceAddHostHint": "It lets this device manage it, so no code is needed",
