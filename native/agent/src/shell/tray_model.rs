@@ -129,6 +129,12 @@ impl TrayPresenter {
         let (Some(port), Some(translator)) = (port.as_ref(), translator.as_mut()) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        if !events.inspect(|snapshot| snapshot.shell.tray_available)
+            && last.as_ref().is_none_or(|old| !old.visible)
+        {
+            return;
+        }
         let quiet_batch = quiet_batches.and_then(QuietBatches::latest);
         let inputs = events.inspect(|snapshot| Inputs::read(snapshot, quiet_batch));
         #[cfg(windows)]
@@ -294,6 +300,8 @@ fn format_remaining(total_secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn translator(locale: &str) -> Translator {
@@ -502,6 +510,130 @@ mod tests {
         assert_ne!(bolt, custom);
         assert_ne!(bolt, TrayIconSource::Default);
         assert_eq!(TrayIconSource::Default, TrayIconSource::Default);
+    }
+
+    struct RecordingPort(Mutex<Vec<TrayModel>>);
+
+    impl TrayPort for RecordingPort {
+        fn apply(&self, model: &TrayModel) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(model.clone());
+        }
+    }
+
+    impl RecordingPort {
+        fn models(&self) -> Vec<TrayModel> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    #[test]
+    fn unavailable_tray_skips_updates_and_recovery_delivers_latest_model() {
+        use fluxdown_protocol::{AgentEvent, AgentPreferencesDto, TrayUnavailableReason};
+
+        use crate::shell::{TrayAvailability, shell_status};
+
+        let preferences = |locale: &str, close_to_tray: bool| AgentPreferencesDto {
+            revision: 1,
+            values: [
+                ("general.locale".to_owned(), Value::from(locale)),
+                ("close_to_tray".to_owned(), Value::from(close_to_tray)),
+            ]
+            .into(),
+        };
+        let snapshot = |availability, prefs: &AgentPreferencesDto, down_bps: i64| AgentSnapshot {
+            daemon_connected: true,
+            preferences: prefs.clone(),
+            shell: shell_status(availability, prefs),
+            daemon: fluxdown_protocol::DaemonSnapshot {
+                runtime_stats: fluxdown_protocol::DaemonRuntimeStatsDto {
+                    total_download_bps: down_bps,
+                    disk_free_bytes: Some(5 << 30),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let available = TrayAvailability::Available;
+        let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        let prefs = preferences("en", true);
+        let events = AgentEventHub::new(snapshot(available, &prefs, 1024));
+        let port = Arc::new(RecordingPort(Mutex::new(Vec::new())));
+        let mut presenter = TrayPresenter::new(Some(port.clone()), std::env::temp_dir());
+
+        presenter.update(&events, None);
+        assert_eq!(port.models().len(), 1);
+        let first = port.models()[0].clone();
+        assert!(first.visible);
+        assert_eq!(first.show_window, "Show Window");
+        assert!(
+            first.transfers.down.starts_with("1.0 KB/s"),
+            "{}",
+            first.transfers.down
+        );
+
+        // 宿主消失：旧模型可见时投递一次隐藏模型，之后隐藏期不再重复投递。
+        events.publish(AgentEvent::ShellChanged(shell_status(no_host, &prefs)));
+        presenter.update(&events, None);
+        assert_eq!(port.models().len(), 2);
+        assert!(!port.models()[1].visible);
+
+        // 缺失期间改语言、速率与 close_to_tray：跳过读取和投递。
+        let during = preferences("zh", false);
+        events.publish(AgentEvent::PreferencesChanged(during.clone()));
+        events.publish(AgentEvent::ShellChanged(shell_status(no_host, &during)));
+        events.publish(AgentEvent::Daemon(
+            fluxdown_protocol::DaemonEvent::RuntimeStatsChanged(
+                fluxdown_protocol::DaemonRuntimeStatsDto {
+                    total_download_bps: 12 * 1024 * 1024,
+                    disk_free_bytes: Some(5 << 30),
+                    ..Default::default()
+                },
+            ),
+        ));
+        presenter.update(&events, None);
+        assert_eq!(port.models().len(), 2);
+
+        // 恢复：首帧即最新语言、速率与显式关闭 close_to_tray 后的可见性；未变化不重复发送。
+        events.publish(AgentEvent::ShellChanged(shell_status(available, &during)));
+        presenter.update(&events, None);
+        let models = port.models();
+        assert_eq!(models.len(), 3);
+        let recovered = models.last().cloned().expect("recovered model");
+        assert!(!recovered.visible);
+        assert_eq!(recovered.show_window, "显示主窗口");
+        assert!(
+            recovered.transfers.down.starts_with("12.0 MB/s"),
+            "{}",
+            recovered.transfers.down
+        );
+        presenter.update(&events, None);
+        assert_eq!(port.models().len(), 3);
+
+        // 再丢失并恢复时回到最新 open 偏好：显示可见与最新文案。
+        events.publish(AgentEvent::ShellChanged(shell_status(no_host, &during)));
+        presenter.update(&events, None);
+        assert_eq!(
+            port.models().len(),
+            3,
+            "hidden model does not resend visibility"
+        );
+        let reopened = preferences("zh", true);
+        events.publish(AgentEvent::PreferencesChanged(reopened.clone()));
+        events.publish(AgentEvent::ShellChanged(shell_status(available, &reopened)));
+        presenter.update(&events, None);
+        let models = port.models();
+        assert_eq!(models.len(), 4);
+        let recovered = models.last().cloned().expect("reopened model");
+        assert!(recovered.visible);
+        assert_eq!(recovered.show_window, "显示主窗口");
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub(crate) mod quiet_batches;
 mod show_window;
 #[cfg(feature = "desktop")]
 mod tray_model;
+mod tray_startup;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -47,7 +48,7 @@ const CLOSE_TO_TRAY_KEY: &str = "close_to_tray";
 const PROGRESS_WINDOW_PREF: &str = "desktop.progress_window";
 const COMPLETION_WINDOW_PREF: &str = "desktop.completion_window";
 
-/// 托盘可用性，在 runtime 启动前由宿主确定，进程生命周期内不变。
+/// 托盘可用性：固定宿主在启动时确定；Linux 桌面宿主随会话总线 watcher 动态变化。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAvailability {
     Available,
@@ -152,6 +153,9 @@ pub struct ShellHost {
     /// 宿主主线程上的全局热键后端承载（仅 macOS 事件循环提供；其它平台后端自带线程）。
     #[cfg(feature = "desktop")]
     pub(crate) hotkey_host: Option<Arc<dyn crate::hotkey::MainThreadHost>>,
+    /// Linux 会话总线 watcher 的可用性变化；关闭后宿主回落到 `Unavailable(NoHost)`。
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    pub(crate) tray_changes: Option<tokio::sync::watch::Receiver<TrayAvailability>>,
 }
 
 impl ShellHost {
@@ -165,7 +169,72 @@ impl ShellHost {
             autostart,
             #[cfg(feature = "desktop")]
             hotkey_host: None,
+            #[cfg(all(feature = "desktop", target_os = "linux"))]
+            tray_changes: None,
         }
+    }
+
+    /// 当前最新的托盘可用性：Linux 动态宿主读通道最新值，其余宿主用固定值。
+    #[must_use]
+    pub(crate) fn current_availability(&self) -> TrayAvailability {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if let Some(receiver) = &self.tray_changes {
+            return *receiver.borrow();
+        }
+        self.availability
+    }
+
+    /// 是否仍有动态托盘监听接收端（仅 Linux 桌面宿主提供）。
+    fn watching_tray_changes(&self) -> bool {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            self.tray_changes.is_some()
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    /// 取通道最新值并标记已读；非动态平台只返回固定值。
+    fn latest_availability(&mut self) -> TrayAvailability {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        if let Some(receiver) = self.tray_changes.as_mut() {
+            let latest = *receiver.borrow_and_update();
+            self.availability = latest;
+            return latest;
+        }
+        self.availability
+    }
+
+    /// 控制器进入完全退出时释放观察端，宿主据此禁止再新建托盘。
+    fn stop_tray_observation(&mut self) {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            self.tray_changes = None;
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        let _ = &mut *self;
+    }
+
+    /// 等待 Linux 托盘可用性变化；通道关闭时停止监听并回落 `Unavailable(NoHost)`。
+    /// 其他平台永不就绪。
+    async fn wait_tray_change(&mut self) {
+        #[cfg(all(feature = "desktop", target_os = "linux"))]
+        {
+            if let Some(receiver) = self.tray_changes.as_mut() {
+                if receiver.changed().await.is_err() {
+                    self.tray_changes = None;
+                    self.availability =
+                        TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+                }
+                return;
+            }
+        }
+        #[cfg(not(all(feature = "desktop", target_os = "linux")))]
+        let _ = &mut *self;
+        std::future::pending::<()>().await;
     }
 }
 
@@ -395,10 +464,12 @@ fn lock_launches(launches: &Mutex<UiLaunches>) -> MutexGuard<'_, UiLaunches> {
 
 /// gateway / capture / 控制器共享的外壳状态。
 pub struct ShellState {
-    availability: TrayAvailability,
+    availability: Mutex<TrayAvailability>,
     ui_clients: AtomicUsize,
     resident: AtomicBool,
     tray_visible: AtomicBool,
+    /// 登录宽限期间是否已有用户可见界面接管（握手 / 显示窗口 / 设置 / 新建下载 / 确认拉起）。
+    login_ui_claimed: AtomicBool,
     /// 为待确认交互 / 下载提示窗口拉起的桌面进程及待交付意图；回收线程在进程退出时更新。
     launches: Arc<Mutex<UiLaunches>>,
     /// 托盘「显示窗口」的单飞拉起；双击 / 成批点击只拉起一个桌面进程。
@@ -422,22 +493,54 @@ impl ShellState {
         events: AgentEventHub,
     ) -> Arc<Self> {
         let status = events.inspect(|snapshot| snapshot.shell.clone());
+        let quiet_batches = (cfg!(feature = "desktop")
+            && (availability == TrayAvailability::Available
+                || (cfg!(target_os = "linux")
+                    && availability
+                        == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost))))
+        .then(|| Arc::new(quiet_batches::QuietBatches::default()));
         Arc::new(Self {
-            availability,
+            availability: Mutex::new(availability),
             ui_clients: AtomicUsize::new(0),
             resident: AtomicBool::new(status.resident),
             tray_visible: AtomicBool::new(status.tray_available && status.resident),
+            login_ui_claimed: AtomicBool::new(false),
             launches: Arc::new(Mutex::new(UiLaunches::default())),
             show_window: Arc::new(Mutex::new(ShowWindowGuard::default())),
             selection_subscribed: tokio::sync::Mutex::new(false),
             daemon,
             events,
             changed: Arc::new(Notify::new()),
-            quiet_batches: (cfg!(feature = "desktop")
-                && availability == TrayAvailability::Available)
-                .then(|| Arc::new(quiet_batches::QuietBatches::default())),
+            quiet_batches,
             ui_left: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    fn availability(&self) -> TrayAvailability {
+        *self
+            .availability
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_availability(&self, availability: TrayAvailability) {
+        *self
+            .availability
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = availability;
+    }
+
+    fn claim_login_ui(&self) {
+        self.login_ui_claimed.store(true, Ordering::Release);
+    }
+
+    fn login_ui_claimed(&self) -> bool {
+        self.login_ui_claimed.load(Ordering::Acquire)
+    }
+
+    fn close_to_tray(&self) -> bool {
+        self.events
+            .inspect(|snapshot| preference_bool(&snapshot.preferences, CLOSE_TO_TRAY_KEY, true))
     }
 
     /// Claim the intake receipt only when we can show it in the tray. System
@@ -447,6 +550,7 @@ impl ShellState {
             return false;
         };
         if requested == 0
+            || self.availability() != TrayAvailability::Available
             || !self
                 .events
                 .inspect(|snapshot| preference_bool(&snapshot.preferences, CLOSE_TO_TRAY_KEY, true))
@@ -473,11 +577,12 @@ impl ShellState {
 
     /// A system open must leave a way to reach the downloads on a desktop.
     fn needs_window_for_system_open(&self) -> bool {
-        has_desktop_session(self.availability)
+        let availability = self.availability();
+        has_desktop_session(availability)
             && self.ui_clients() == 0
             && !self
                 .events
-                .inspect(|snapshot| shell_status(self.availability, &snapshot.preferences).resident)
+                .inspect(|snapshot| shell_status(availability, &snapshot.preferences).resident)
     }
 
     /// 当前「最后一个官方 UI 已断开」的代数。
@@ -503,6 +608,7 @@ impl ShellState {
     /// 官方 UI（声明 `client.selections`）完成握手。
     pub async fn ui_connected(&self) {
         self.ui_clients.fetch_add(1, Ordering::AcqRel);
+        self.claim_login_ui();
         self.show_window_guard().settled();
         self.reconcile_selection(false).await;
         self.changed.notify_one();
@@ -699,8 +805,9 @@ impl ShellState {
         resumed: bool,
         resume_after: Option<u64>,
     ) {
+        let availability = self.availability();
         let mut launches = self.launches();
-        let enabled = has_desktop_session(self.availability)
+        let enabled = has_desktop_session(availability)
             && self
                 .events
                 .inspect(|snapshot| task_windows_enabled(&snapshot.preferences));
@@ -744,7 +851,7 @@ impl ShellState {
 
     /// 与确认窗口共享单飞进程、退出回调和静默期；剩余重试由已有控制循环节拍触发。
     fn reconcile_task_windows(&self, now: Instant) {
-        if self.ui_clients() > 0 || !has_desktop_session(self.availability) {
+        if self.ui_clients() > 0 || !has_desktop_session(self.availability()) {
             return;
         }
         let task_id = {
@@ -788,6 +895,8 @@ impl ShellState {
         });
         if launched.is_err() {
             self.launches().finished();
+        } else {
+            self.claim_login_ui();
         }
         launched
     }
@@ -799,6 +908,7 @@ impl ShellState {
             tracing::debug!("desktop launch for show-window already in flight; coalesced");
             return;
         }
+        self.claim_login_ui();
         let guard = Arc::clone(&self.show_window);
         let launched = crate::platform::launch_desktop_observed(&[], move || {
             guard
@@ -820,8 +930,9 @@ impl ShellState {
         {
             self.launches().clear_tasks();
         }
+        let availability = self.availability();
         let (current, next) = self.events.inspect(|snapshot| {
-            let mut next = shell_status(self.availability, &snapshot.preferences);
+            let mut next = shell_status(availability, &snapshot.preferences);
             // 全局快捷键状态由热键控制器发布，这里只推导托盘 / 驻留，不得覆盖它。
             next.global_shortcuts = snapshot.shell.global_shortcuts.clone();
             (snapshot.shell.clone(), next)
@@ -872,19 +983,47 @@ pub async fn run_controller(
     #[cfg(not(feature = "desktop"))]
     let _ = (host.port.take(), agent_data_dir);
     let mut actions = host.actions.take();
+    let availability = host.latest_availability();
+    state.set_availability(availability);
+    let mut applied_availability = availability;
     #[cfg(feature = "desktop")]
     let mut hotkeys = crate::hotkey::HotkeyController::start(
-        has_desktop_session(host.availability),
+        has_desktop_session(availability),
         host.hotkey_host.take(),
     );
     #[cfg(not(feature = "desktop"))]
     let mut hotkeys = NoHotkeys;
+    let dynamic_tray = host.watching_tray_changes();
+    let mut startup = dynamic_tray.then(|| tray_startup::TrayStartup::new(host.autostart));
     let (mut receiver, _) = events.subscribe_and_snapshot();
 
     state.refresh().await;
     state.reconcile_selection(true).await;
-    if host.autostart {
-        start_from_autostart(&state);
+    let initial_now = Instant::now();
+    if !lifecycle.quit_requested() && !cancel.is_cancelled() {
+        state.reconcile_prompt(initial_now);
+        state.reconcile_task_windows(initial_now);
+    }
+    if let Some(startup) = startup.as_mut() {
+        let quitting = lifecycle.quit_requested() || cancel.is_cancelled();
+        let ui_claimed = state.ui_clients() > 0 || state.login_ui_claimed();
+        if let Some(action) = startup.advance(
+            initial_now,
+            host.watching_tray_changes(),
+            availability,
+            state.close_to_tray(),
+            ui_claimed,
+            quitting,
+        ) {
+            apply_login_for_state(action, &state, &lifecycle, &cancel);
+        }
+    } else if host.autostart {
+        let action = if state.tray_visible.load(Ordering::Acquire) {
+            tray_startup::LoginAction::StayInTray
+        } else {
+            tray_startup::LoginAction::LaunchMinimized
+        };
+        apply_login_action(action);
     }
     #[cfg(feature = "desktop")]
     {
@@ -896,8 +1035,14 @@ pub async fn run_controller(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let startup_deadline = startup
+            .as_ref()
+            .and_then(tray_startup::TrayStartup::deadline);
+        let mut ticked = false;
         tokio::select! {
             _ = cancel.cancelled() => break,
+            () = host.wait_tray_change() => {}
+            () = wait_startup_deadline(startup_deadline) => {}
             frame = receiver.recv() => match frame {
                 Ok(frame) => handle_frame(&state, &frame.event).await,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -919,18 +1064,42 @@ pub async fn run_controller(
                     handle_action(action, &state, &lifecycle, &power, &game_mode, &daemon, &gateway).await;
                 }
             }
-            _ = tick.tick() => {
-                if should_idle_exit(&state, &events, &mut idle_since, Instant::now()) {
-                    tracing::info!("no UI and no pending work outside tray residency: quitting");
-                    lifecycle.request_quit();
-                }
-            }
+            _ = tick.tick() => { ticked = true; }
+        }
+        let availability = host.latest_availability();
+        if dynamic_tray && availability != applied_availability {
+            state.set_availability(availability);
+            applied_availability = availability;
         }
         state.refresh().await;
+        let now = Instant::now();
+        let quitting = lifecycle.quit_requested() || cancel.is_cancelled();
         // 完全退出流程中不再拉起界面：桌面进程会把刚关停的后台重新拉起来。
-        if !lifecycle.quit_requested() {
-            state.reconcile_prompt(Instant::now());
-            state.reconcile_task_windows(Instant::now());
+        if !quitting {
+            state.reconcile_prompt(now);
+            state.reconcile_task_windows(now);
+        }
+        if let Some(startup) = startup.as_mut() {
+            let ui_claimed = state.ui_clients() > 0 || state.login_ui_claimed();
+            if let Some(action) = startup.advance(
+                now,
+                host.watching_tray_changes(),
+                availability,
+                state.close_to_tray(),
+                ui_claimed,
+                quitting,
+            ) {
+                apply_login_for_state(action, &state, &lifecycle, &cancel);
+            }
+        }
+        let waiting_tray = startup
+            .as_ref()
+            .is_some_and(|startup| startup.deadline().is_some());
+        if waiting_tray || state.resident() {
+            idle_since = None;
+        } else if ticked && !quitting && should_idle_exit(&state, &events, &mut idle_since, now) {
+            tracing::info!("no UI and no pending work outside tray residency: quitting");
+            lifecycle.request_quit();
         }
         #[cfg(feature = "desktop")]
         {
@@ -938,7 +1107,34 @@ pub async fn run_controller(
             hotkeys.sync(&events);
         }
     }
+    host.stop_tray_observation();
     state.launches().clear_tasks();
+}
+
+/// 等待登录 / 恢复宽限到期；没有等待时永不就绪，不阻塞其它分支。
+async fn wait_startup_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 登录回退在实际拉起前再核对一次最新状态；退出或已有界面接管时不再补窗。
+fn apply_login_for_state(
+    action: tray_startup::LoginAction,
+    state: &ShellState,
+    lifecycle: &Arc<Lifecycle>,
+    cancel: &CancellationToken,
+) {
+    if action == tray_startup::LoginAction::LaunchMinimized
+        && (state.ui_clients() > 0
+            || state.login_ui_claimed()
+            || lifecycle.quit_requested()
+            || cancel.is_cancelled())
+    {
+        return;
+    }
+    apply_login_action(action);
 }
 
 async fn receive_action(
@@ -1001,11 +1197,13 @@ async fn handle_action(
     match action {
         TrayAction::ShowWindow => state.show_window(),
         TrayAction::ShowSettings => {
+            state.claim_login_ui();
             if let Err(error) = crate::platform::launch_desktop(&["--settings"]) {
                 tracing::warn!(error = %error, "could not launch desktop settings");
             }
         }
         TrayAction::NewDownload => {
+            state.claim_login_ui();
             if let Err(error) = crate::platform::launch_desktop(&["--new-download"]) {
                 tracing::warn!(error = %error, "could not launch desktop new-download window");
             }
@@ -1024,7 +1222,7 @@ async fn handle_action(
                     gateway.dispatch_local(method, params)
                 })
                 .await;
-            if has_desktop_session(state.availability) {
+            if has_desktop_session(state.availability()) {
                 if let Some(key) = delivery_notice {
                     gateway.notify_system_open_issue(key);
                 } else if not_added != 0 || unknown {
@@ -1122,15 +1320,17 @@ fn opened_capture_item(url: String) -> Option<fluxdown_protocol::capture_link::S
     }
 }
 
-/// 开机自启：托盘可见（可用且驻留）时只驻留托盘，用户随时可从托盘打开窗口；托盘不可见时
-/// 没有其它入口，拉起最小化的主窗口。`start_minimized_to_tray` 只决定手动冷启动是否开窗。
-fn start_from_autostart(state: &ShellState) {
-    if state.tray_visible.load(Ordering::Acquire) {
-        tracing::info!("started at login; staying in the tray");
-        return;
-    }
-    if let Err(error) = crate::platform::launch_desktop(&["--minimized"]) {
-        tracing::warn!(error = %error, "could not launch desktop at login");
+/// 执行登录阶段的一次性决策：托盘可见只驻留托盘；不可见时拉起最小化的主窗口。
+fn apply_login_action(action: tray_startup::LoginAction) {
+    match action {
+        tray_startup::LoginAction::StayInTray => {
+            tracing::info!("started at login; staying in the tray");
+        }
+        tray_startup::LoginAction::LaunchMinimized => {
+            if let Err(error) = crate::platform::launch_desktop(&["--minimized"]) {
+                tracing::warn!(error = %error, "could not launch desktop at login");
+            }
+        }
     }
 }
 
@@ -1142,7 +1342,7 @@ fn should_idle_exit(
     idle_since: &mut Option<Instant>,
     now: Instant,
 ) -> bool {
-    let eligible = state.availability
+    let eligible = state.availability()
         != TrayAvailability::Unavailable(TrayUnavailableReason::NotBuilt)
         && !state.resident()
         && state.ui_clients() == 0
@@ -1716,6 +1916,221 @@ mod tests {
             &events,
             &mut idle_since,
             after_capture + IDLE_EXIT_GRACE
+        ));
+    }
+
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    #[tokio::test]
+    async fn tray_changes_wake_controller_once_and_closed_channel_does_not_spin() {
+        let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        let (tx, rx) = tokio::sync::watch::channel(no_host);
+        let mut host = ShellHost {
+            availability: no_host,
+            port: None,
+            actions: None,
+            autostart: false,
+            hotkey_host: None,
+            tray_changes: Some(rx),
+        };
+        assert!(host.watching_tray_changes());
+        tx.send(TrayAvailability::Available)
+            .expect("watch receiver alive");
+        assert_eq!(host.current_availability(), TrayAvailability::Available);
+        assert_eq!(host.latest_availability(), TrayAvailability::Available);
+        tx.send(no_host).expect("watch receiver alive");
+        assert_eq!(host.current_availability(), no_host);
+        assert_eq!(host.latest_availability(), no_host);
+        assert_eq!(host.latest_availability(), no_host);
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(1), host.wait_tray_change())
+            .await
+            .expect("closed sender wakes wait");
+        assert!(!host.watching_tray_changes());
+        assert_eq!(host.availability, no_host);
+        // 已无接收端：后续等待不再就绪，避免控制器空转。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), host.wait_tray_change())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn availability_transitions_publish_once_and_gate_receipts_and_window_fallback() {
+        use fluxdown_protocol::shortcuts::{GlobalShortcutBackend, GlobalShortcutsStatusDto};
+
+        let preferences = preferences(&[
+            (crate::capture::SILENT_DOWNLOAD_PREF, Value::Bool(true)),
+            (CLOSE_TO_TRAY_KEY, Value::Bool(true)),
+        ]);
+        let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        let available = TrayAvailability::Available;
+        let mut initial_shell = shell_status(no_host, &preferences);
+        initial_shell.global_shortcuts = GlobalShortcutsStatusDto {
+            backend: GlobalShortcutBackend::X11,
+            entries: Vec::new(),
+        };
+        let events = AgentEventHub::new(AgentSnapshot {
+            shell: initial_shell,
+            preferences,
+            ..AgentSnapshot::default()
+        });
+        let state = ShellState::new(
+            no_host,
+            Arc::new(DaemonClient::disconnected()),
+            events.clone(),
+        );
+        assert!(!state.refresh().await, "initial shell already matches");
+        let mut frames = events.subscribe();
+        assert!(!state.record_quiet_batch(1, 0));
+        assert!(state.needs_window_for_system_open());
+
+        state.set_availability(available);
+        assert!(state.refresh().await);
+        let frame = frames.try_recv().expect("available shell change");
+        let ServiceEvent::Agent(AgentEvent::ShellChanged(status)) = &frame.event else {
+            panic!("expected shell change");
+        };
+        assert!(status.tray_available && status.resident);
+        assert_eq!(status.global_shortcuts.backend, GlobalShortcutBackend::X11);
+        assert!(!state.needs_window_for_system_open());
+        assert_eq!(state.record_quiet_batch(1, 0), cfg!(feature = "desktop"));
+        assert!(
+            !state.refresh().await,
+            "same availability must not republish"
+        );
+        assert!(matches!(
+            frames.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        state.set_availability(no_host);
+        assert!(state.refresh().await);
+        let frame = frames.try_recv().expect("unavailable shell change");
+        let ServiceEvent::Agent(AgentEvent::ShellChanged(status)) = &frame.event else {
+            panic!("expected shell change");
+        };
+        assert!(!status.tray_available && !status.resident);
+        assert_eq!(
+            status.tray_unavailable_reason,
+            Some(TrayUnavailableReason::NoHost)
+        );
+        assert_eq!(status.global_shortcuts.backend, GlobalShortcutBackend::X11);
+        assert!(!state.record_quiet_batch(1, 0));
+        assert!(state.needs_window_for_system_open());
+        assert!(!state.refresh().await);
+        assert!(matches!(
+            frames.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        state.set_availability(available);
+        assert!(state.refresh().await);
+        let frame = frames.try_recv().expect("second availability change");
+        let ServiceEvent::Agent(AgentEvent::ShellChanged(status)) = &frame.event else {
+            panic!("expected shell change");
+        };
+        assert!(status.tray_available && status.resident);
+        assert_eq!(status.global_shortcuts.backend, GlobalShortcutBackend::X11);
+        assert_eq!(state.record_quiet_batch(1, 0), cfg!(feature = "desktop"));
+        assert!(!state.needs_window_for_system_open());
+    }
+
+    #[tokio::test]
+    async fn tray_grace_pauses_idle_until_deadline_then_requires_full_idle_window() {
+        let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        let events = AgentEventHub::new(AgentSnapshot {
+            shell: shell_status(no_host, &AgentPreferencesDto::default()),
+            ..AgentSnapshot::default()
+        });
+        let state = ShellState::new(
+            no_host,
+            Arc::new(DaemonClient::disconnected()),
+            events.clone(),
+        );
+        let mut startup = tray_startup::TrayStartup::new(true);
+        let start = Instant::now();
+        assert_eq!(
+            startup.advance(start, true, no_host, true, false, false),
+            None
+        );
+        let deadline = startup.deadline().expect("login wait has a deadline");
+        assert_eq!(deadline, start + tray_startup::TRAY_GRACE);
+
+        let mut idle_since = None;
+        // 宽限期间即使跨过空闲窗口也不退出。
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            start + IDLE_EXIT_GRACE
+        ));
+        if startup.deadline().is_some() {
+            idle_since = None;
+        }
+        assert_eq!(
+            startup.advance(deadline, true, no_host, true, false, false),
+            Some(tray_startup::LoginAction::LaunchMinimized)
+        );
+        assert!(startup.deadline().is_none());
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline
+        ));
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline + IDLE_EXIT_GRACE - Duration::from_secs(1)
+        ));
+        assert!(should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline + IDLE_EXIT_GRACE
+        ));
+
+        // 任务与 UI 仍在时不允许空闲退出。
+        let mut idle_since = None;
+        let working = events.inspect(|snapshot| {
+            let mut next = snapshot.clone();
+            next.daemon.runtime_stats.active_tasks = 1;
+            next
+        });
+        assert!(!snapshot_is_idle(&working));
+        events.publish(AgentEvent::Daemon(DaemonEvent::RuntimeStatsChanged(
+            working.daemon.runtime_stats,
+        )));
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline + IDLE_EXIT_GRACE
+        ));
+        events.publish(AgentEvent::Daemon(DaemonEvent::RuntimeStatsChanged(
+            fluxdown_protocol::DaemonRuntimeStatsDto::default(),
+        )));
+        state.ui_connected().await;
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline + IDLE_EXIT_GRACE
+        ));
+        state.ui_disconnected().await;
+        assert!(!should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline + IDLE_EXIT_GRACE
+        ));
+        assert!(should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            deadline + IDLE_EXIT_GRACE * 2
         ));
     }
 

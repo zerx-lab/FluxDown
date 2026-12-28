@@ -243,6 +243,7 @@ async fn run_agent(
     // daemon 快照并发布 `DaemonConnectionChanged(true)`，与运行期断线重连同一路径。
     let update_target = crate::update::install::detect(server.is_some());
     crate::logging::seed_level_preference(&mut state, &paths.daemon_data_dir);
+    let availability = host.current_availability();
     let initial = AgentSnapshot {
         daemon_connected: false,
         session: state
@@ -254,7 +255,7 @@ async fn run_agent(
         gateway: state.gateway.clone(),
         linked_devices: crate::link::public_devices(&state),
         remote_tasks: state.remote_tasks.clone(),
-        shell: crate::shell::shell_status(host.availability, &state.preferences),
+        shell: crate::shell::shell_status(availability, &state.preferences),
         update: crate::update::initial_status(&update_target),
         cloud_notify: crate::cloud_notify::initial_state(state.cloud_notify),
         ..AgentSnapshot::default()
@@ -300,7 +301,7 @@ async fn run_agent(
     let bundle_watch_task = server
         .is_none()
         .then(|| crate::bundle_watch::spawn(lifecycle.clone(), cancel.clone()));
-    let shell = ShellState::new(host.availability, daemon.clone(), events.clone());
+    let shell = ShellState::new(availability, daemon.clone(), events.clone());
     let power = PowerService::new(events.clone());
     let power = Arc::new(if server.is_none() {
         power.with_quit(lifecycle.clone())

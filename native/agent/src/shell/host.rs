@@ -6,7 +6,8 @@
 //!   把展示状态投递回事件循环。
 //! - 系统注销 / 关机（Windows `WM_ENDSESSION`、macOS `applicationWillTerminate`）时 tao 发出
 //!   `LoopDestroyed` 后随即结束进程：在这里同步执行有时限的完全退出。
-//! - Linux 需要图形会话与 StatusNotifier 宿主；缺失时不建托盘，后台随界面退出。
+//! - Linux 需要图形会话；通过会话总线名称变化跟随 StatusNotifier 宿主出现 / 重启，缺失时
+//!   不建托盘，后台按非驻留规则退出（登录阶段有短暂宽限，见 `tray_startup`）。
 
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc as std_mpsc;
@@ -59,6 +60,12 @@ const THEME_POLL_INTERVAL: Duration = Duration::from_secs(5);
 enum HostEvent {
     Apply(Box<TrayModel>),
     RuntimeFinished,
+    /// Linux 会话总线 watcher 代理异步创建完成。
+    #[cfg(target_os = "linux")]
+    WatcherReady(Result<gtk::gio::DBusProxy, gtk::glib::Error>),
+    /// Linux 会话总线 watcher 名称所有者变化（事件循环重读当前 owner）。
+    #[cfg(target_os = "linux")]
+    WatcherChanged,
     /// 在主线程创建全局热键后端（仅 macOS）。
     #[cfg(target_os = "macos")]
     HotkeySpawn(Arc<dyn HotkeySink>),
@@ -151,6 +158,10 @@ where
     let (actions_tx, actions_rx) = mpsc::unbounded_channel();
     let mut pending = Some((run_runtime, actions_rx));
     let mut ui: Option<TrayUi> = None;
+    #[cfg(target_os = "linux")]
+    let mut watcher: Option<linux::Watcher> = None;
+    #[cfg(not(target_os = "linux"))]
+    let mut watcher = ();
     let mut runtime: Option<std::thread::JoinHandle<AgentResult>> = None;
     let mut done_rx: Option<std_mpsc::Receiver<()>> = None;
     let mut finished = false;
@@ -180,15 +191,64 @@ where
                 let Some((run_runtime, actions_rx)) = pending.take() else {
                     return;
                 };
-                let availability = match TrayUi::create(&actions_tx, &proxy) {
-                    Ok(created) => {
-                        ui = Some(created);
-                        TrayAvailability::Available
+                #[cfg(target_os = "linux")]
+                let (availability, port, tray_changes) = {
+                    let (changes_tx, changes_rx) = tokio::sync::watch::channel(
+                        TrayAvailability::Unavailable(TrayUnavailableReason::NoHost),
+                    );
+                    let events = Arc::new(Mutex::new(proxy.clone()));
+                    let mut started = linux::Watcher::new(events, changes_tx);
+                    let watched = gtk::glib::MainContext::default().with_thread_default(|| {
+                        if autostart {
+                            started.start_async();
+                            Ok(())
+                        } else {
+                            match linux::watch_proxy_sync(&started.cancellable()) {
+                                Ok(dbus_proxy) => {
+                                    started.attach(dbus_proxy);
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                    });
+                    match watched {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "could not watch StatusNotifier watcher; tray disabled");
+                            started.publish(TrayAvailability::Unavailable(
+                                TrayUnavailableReason::InitFailed,
+                            ));
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "GLib main context unavailable for tray watcher");
+                            started.publish(TrayAvailability::Unavailable(
+                                TrayUnavailableReason::InitFailed,
+                            ));
+                        }
                     }
-                    Err(reason) => TrayAvailability::Unavailable(reason),
+                    started.process_owner(&mut ui, &actions_tx, &proxy, false);
+                    let availability = *changes_rx.borrow();
+                    let port = Some(
+                        Arc::new(ProxyPort(Mutex::new(proxy.clone()))) as Arc<dyn TrayPort>,
+                    );
+                    watcher = Some(started);
+                    (availability, port, Some(changes_rx))
                 };
-                let port = (availability == TrayAvailability::Available)
-                    .then(|| Arc::new(ProxyPort(Mutex::new(proxy.clone()))) as Arc<dyn TrayPort>);
+                #[cfg(not(target_os = "linux"))]
+                let (availability, port) = {
+                    let availability = match TrayUi::create(&actions_tx, &proxy) {
+                        Ok(created) => {
+                            ui = Some(created);
+                            TrayAvailability::Available
+                        }
+                        Err(reason) => TrayAvailability::Unavailable(reason),
+                    };
+                    let port = (availability == TrayAvailability::Available).then(|| {
+                        Arc::new(ProxyPort(Mutex::new(proxy.clone()))) as Arc<dyn TrayPort>
+                    });
+                    (availability, port)
+                };
                 #[cfg(target_os = "macos")]
                 let hotkey_host: Option<Arc<dyn MainThreadHost>> =
                     Some(Arc::new(HotkeyLink(Arc::new(Mutex::new(proxy.clone())))));
@@ -200,6 +260,8 @@ where
                     actions: Some(actions_rx),
                     autostart,
                     hotkey_host,
+                    #[cfg(all(feature = "desktop", target_os = "linux"))]
+                    tray_changes,
                 };
                 let (done_tx, rx) = std_mpsc::channel();
                 let finished_proxy = proxy.clone();
@@ -223,7 +285,8 @@ where
                     Err(error) => {
                         spawn_error = Some(error);
                         finished = true;
-                        ui = None;
+                        stop_watcher(&mut watcher);
+                        release_tray(&mut ui);
                         *control_flow = ControlFlow::Exit;
                     }
                 }
@@ -277,9 +340,25 @@ where
                     ui.apply(model);
                 }
             }
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(HostEvent::WatcherReady(result)) => {
+                if let Some(watcher) = watcher.as_mut()
+                    && !finished
+                    && watcher.install(result)
+                {
+                    watcher.process_owner(&mut ui, &actions_tx, &proxy, finished);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(HostEvent::WatcherChanged) => {
+                if let Some(watcher) = watcher.as_mut() {
+                    watcher.process_owner(&mut ui, &actions_tx, &proxy, finished);
+                }
+            }
             Event::UserEvent(HostEvent::RuntimeFinished) => {
                 finished = true;
-                // 先销毁托盘图标（Windows 需要 NIM_DELETE，否则任务栏残留幽灵图标）再结束循环。
+                // 先停止总线监听再销毁托盘图标（Windows 需要 NIM_DELETE，否则任务栏残留幽灵图标）再结束循环。
+                stop_watcher(&mut watcher);
                 release_tray(&mut ui);
                 *control_flow = ControlFlow::Exit;
             }
@@ -295,6 +374,7 @@ where
                 }
             }
             Event::LoopDestroyed => {
+                stop_watcher(&mut watcher);
                 if !finished {
                     // 系统结束会话：tao 在本回调返回后即结束进程，这里同步等完全退出。
                     if actions_tx.send(TrayAction::SessionEnd).is_err() {
@@ -330,6 +410,7 @@ where
         }
     });
 
+    stop_watcher(&mut watcher);
     if let Some(error) = spawn_error {
         return Err(Box::new(error));
     }
@@ -389,6 +470,17 @@ impl MenuIds {
     }
 }
 
+/// 先停止 Linux 会话总线监听，再允许释放托盘。
+#[cfg(target_os = "linux")]
+fn stop_watcher(watcher: &mut Option<linux::Watcher>) {
+    if let Some(mut active) = watcher.take() {
+        active.stop();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stop_watcher(_watcher: &mut ()) {}
+
 /// 退出时释放托盘。
 ///
 /// macOS：`TrayIcon::drop` 调用 `NSStatusBar.removeStatusItem`，与 `set_visible(false)` 同一操作，
@@ -428,11 +520,6 @@ impl TrayUi {
         actions: &mpsc::UnboundedSender<TrayAction>,
         proxy: &EventLoopProxy<HostEvent>,
     ) -> Result<Self, TrayUnavailableReason> {
-        #[cfg(target_os = "linux")]
-        if !linux::status_notifier_host_present() {
-            tracing::info!("no StatusNotifier host on the session bus; tray disabled");
-            return Err(TrayUnavailableReason::NoHost);
-        }
         // Linux 缺少 (ayatana-)appindicator 运行库时 tray-icon 直接 panic。
         let created = std::panic::catch_unwind(AssertUnwindSafe(Self::build));
         let ui = match created {
@@ -845,10 +932,255 @@ mod windows_theme {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     use gtk::gio;
     use gtk::glib;
-    use gtk::glib::prelude::ToVariant;
+    use gtk::prelude::{CancellableExt, DBusProxyExt, ObjectExt};
+
+    use super::{EventLoopProxy, HostEvent, TrayAction, TrayUi, TrayUnavailableReason};
+    use crate::shell::TrayAvailability;
+
+    const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+    const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+    const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
+    const PROXY_FLAGS: gio::DBusProxyFlags = gio::DBusProxyFlags::DO_NOT_AUTO_START
+        .union(gio::DBusProxyFlags::DO_NOT_LOAD_PROPERTIES)
+        .union(gio::DBusProxyFlags::DO_NOT_CONNECT_SIGNALS);
+
+    /// 托盘图标宿主名称在会话总线上的出现 / 消失 / 重新出现。
+    pub(super) struct Watcher {
+        cancellable: gio::Cancellable,
+        proxy: Option<(gio::DBusProxy, glib::SignalHandlerId)>,
+        last_owner: Option<glib::GString>,
+        sender: tokio::sync::watch::Sender<TrayAvailability>,
+        events: Arc<Mutex<EventLoopProxy<HostEvent>>>,
+        stopped: bool,
+    }
+
+    impl Watcher {
+        pub(super) fn new(
+            events: Arc<Mutex<EventLoopProxy<HostEvent>>>,
+            sender: tokio::sync::watch::Sender<TrayAvailability>,
+        ) -> Self {
+            Self {
+                cancellable: gio::Cancellable::new(),
+                proxy: None,
+                last_owner: None,
+                sender,
+                events,
+                stopped: false,
+            }
+        }
+
+        pub(super) fn cancellable(&self) -> gio::Cancellable {
+            self.cancellable.clone()
+        }
+
+        /// 自启动：异步创建代理，不等待 watcher 出现，也不阻塞 runtime 线程启动。
+        pub(super) fn start_async(&self) {
+            let cancelled = self.cancellable.clone();
+            let events = Arc::clone(&self.events);
+            watch_proxy_async(&self.cancellable, move |result| {
+                if cancelled.is_cancelled() {
+                    return;
+                }
+                send_event(&events, HostEvent::WatcherReady(result));
+            });
+        }
+
+        /// 安装事件循环通知与当前 owner 读取；调用方随后立即 `process_owner` 应用初值。
+        pub(super) fn attach(&mut self, proxy: gio::DBusProxy) {
+            let events = Arc::clone(&self.events);
+            let handler = observe_owner(&proxy, move || {
+                send_event(&events, HostEvent::WatcherChanged);
+            });
+            self.proxy = Some((proxy, handler));
+            self.last_owner = None;
+        }
+
+        /// 应用异步代理创建结果；失败时告警并发布 `InitFailed`，不等待。
+        pub(super) fn install(&mut self, result: Result<gio::DBusProxy, glib::Error>) -> bool {
+            if self.stopped {
+                return false;
+            }
+            match result {
+                Ok(proxy) => {
+                    self.attach(proxy);
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not watch StatusNotifier watcher; tray disabled");
+                    self.publish(TrayAvailability::Unavailable(
+                        TrayUnavailableReason::InitFailed,
+                    ));
+                    false
+                }
+            }
+        }
+
+        /// 事件循环处理名称变化通知时重读当前 owner，避免执行陈旧的出现事件。
+        pub(super) fn process_owner(
+            &mut self,
+            ui: &mut Option<TrayUi>,
+            actions: &tokio::sync::mpsc::UnboundedSender<TrayAction>,
+            events: &EventLoopProxy<HostEvent>,
+            finished: bool,
+        ) {
+            if self.stopped || finished {
+                return;
+            }
+            let current = {
+                let Some((proxy, _)) = self.proxy.as_ref() else {
+                    return;
+                };
+                current_owner(proxy)
+            };
+            let transition = owner_transition(
+                self.stopped,
+                self.last_owner.as_deref(),
+                current.as_deref(),
+                ui.is_some(),
+            );
+            self.last_owner = current;
+            match transition {
+                OwnerTransition::Ignore => {}
+                OwnerTransition::Gone => {
+                    self.publish(TrayAvailability::Unavailable(TrayUnavailableReason::NoHost));
+                }
+                OwnerTransition::KeepUi => {
+                    self.publish(TrayAvailability::Available);
+                }
+                OwnerTransition::CreateUi => {
+                    if self.sender.is_closed() {
+                        return;
+                    }
+                    match TrayUi::create(actions, events) {
+                        Ok(created) => {
+                            *ui = Some(created);
+                            self.publish(TrayAvailability::Available);
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                ?reason,
+                                "tray host present but tray icon could not be created"
+                            );
+                            self.publish(TrayAvailability::Unavailable(
+                                TrayUnavailableReason::InitFailed,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        pub(super) fn publish(&self, next: TrayAvailability) {
+            if self.sender.is_closed() {
+                return;
+            }
+            self.sender.send_if_modified(|current| {
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
+        }
+
+        pub(super) fn stop(&mut self) {
+            if self.stopped {
+                return;
+            }
+            self.stopped = true;
+            self.cancellable.cancel();
+            if let Some((proxy, handler)) = self.proxy.take() {
+                proxy.disconnect(handler);
+                drop(proxy);
+            }
+            self.last_owner = None;
+        }
+    }
+
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum OwnerTransition {
+        Ignore,
+        Gone,
+        KeepUi,
+        CreateUi,
+    }
+
+    fn owner_transition(
+        stopped: bool,
+        previous: Option<&str>,
+        current: Option<&str>,
+        ui_present: bool,
+    ) -> OwnerTransition {
+        if stopped || previous == current {
+            return OwnerTransition::Ignore;
+        }
+        match current {
+            None => OwnerTransition::Gone,
+            Some(_) if ui_present => OwnerTransition::KeepUi,
+            Some(_) => OwnerTransition::CreateUi,
+        }
+    }
+
+    fn send_event(events: &Arc<Mutex<EventLoopProxy<HostEvent>>>, event: HostEvent) {
+        let proxy = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if proxy.send_event(event).is_err() {
+            tracing::trace!("tray event loop closed before watcher notification");
+        }
+    }
+
+    pub(super) fn watch_proxy_async(
+        cancellable: &gio::Cancellable,
+        callback: impl FnOnce(Result<gio::DBusProxy, glib::Error>) + 'static,
+    ) {
+        gio::DBusProxy::for_bus(
+            gio::BusType::Session,
+            PROXY_FLAGS,
+            None,
+            WATCHER_NAME,
+            WATCHER_PATH,
+            WATCHER_INTERFACE,
+            Some(cancellable),
+            callback,
+        );
+    }
+
+    pub(super) fn watch_proxy_sync(
+        cancellable: &gio::Cancellable,
+    ) -> Result<gio::DBusProxy, glib::Error> {
+        gio::DBusProxy::for_bus_sync(
+            gio::BusType::Session,
+            PROXY_FLAGS,
+            None,
+            WATCHER_NAME,
+            WATCHER_PATH,
+            WATCHER_INTERFACE,
+            Some(cancellable),
+        )
+    }
+
+    pub(super) fn observe_owner(
+        proxy: &gio::DBusProxy,
+        changed: impl Fn() + Send + Sync + 'static,
+    ) -> glib::SignalHandlerId {
+        proxy.connect_g_name_owner_notify(move |_| changed())
+    }
+
+    pub(super) fn current_owner(proxy: &gio::DBusProxy) -> Option<glib::GString> {
+        proxy.name_owner()
+    }
 
     /// 本进程托盘图标的临时目录，随托盘释放删除。
     ///
@@ -885,30 +1217,179 @@ mod linux {
         }
     }
 
-    /// 会话总线上是否有 StatusNotifier 宿主（KDE、带 AppIndicator 扩展的 GNOME 等）；
-    /// 没有时 appindicator 图标不可见，关闭窗口会让应用「消失」。
-    pub fn status_notifier_host_present() -> bool {
-        let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
-        else {
-            return false;
-        };
-        let Ok(reply_type) = glib::VariantTy::new("(b)") else {
-            return false;
-        };
-        connection
-            .call_sync(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "NameHasOwner",
-                Some(&("org.kde.StatusNotifierWatcher",).to_variant()),
-                Some(reply_type),
-                gio::DBusCallFlags::NONE,
-                1000,
-                gio::Cancellable::NONE,
-            )
-            .ok()
-            .and_then(|reply| reply.get::<(bool,)>())
-            .is_some_and(|(present,)| present)
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn owner_changes_reacquire_without_recreating_ui() {
+            // 重复出现（包括创建失败后的同 owner 通知）不会再次创建。
+            assert_eq!(
+                owner_transition(false, Some(":1.1"), Some(":1.1"), false),
+                OwnerTransition::Ignore
+            );
+            assert_eq!(
+                owner_transition(false, None, Some(":1.1"), false),
+                OwnerTransition::CreateUi
+            );
+            // 直接换 owner 且已有托盘：只恢复可用，不重建图标。
+            assert_eq!(
+                owner_transition(false, Some(":1.1"), Some(":1.2"), true),
+                OwnerTransition::KeepUi
+            );
+            // 创建失败后换到新 owner 可重试。
+            assert_eq!(
+                owner_transition(false, Some(":1.1"), Some(":1.2"), false),
+                OwnerTransition::CreateUi
+            );
+            // 消失后保留托盘，重新出现不重建。
+            assert_eq!(
+                owner_transition(false, Some(":1.1"), None, true),
+                OwnerTransition::Gone
+            );
+            assert_eq!(
+                owner_transition(false, None, Some(":1.1"), true),
+                OwnerTransition::KeepUi
+            );
+            // 停止监听后的迟到事件一律忽略。
+            assert_eq!(
+                owner_transition(true, None, Some(":1.1"), false),
+                OwnerTransition::Ignore
+            );
+        }
+
+        fn wait_channel(
+            context: &glib::MainContext,
+            receiver: &std::sync::mpsc::Receiver<()>,
+            timeout: std::time::Duration,
+        ) -> bool {
+            let deadline = std::time::Instant::now() + timeout;
+            while std::time::Instant::now() < deadline {
+                while context.pending() {
+                    let _ = context.iteration(false);
+                }
+                if receiver.try_recv().is_ok() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        }
+
+        fn pump_for(context: &glib::MainContext, duration: std::time::Duration) {
+            let deadline = std::time::Instant::now() + duration;
+            while std::time::Instant::now() < deadline {
+                while context.pending() {
+                    let _ = context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        #[ignore = "requires private dbus-run-session"]
+        fn linux_tray_watcher_reacquires_name() {
+            let context = glib::MainContext::new();
+            let result = context.with_thread_default(|| {
+                let cancellable = gio::Cancellable::new();
+                let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
+                watch_proxy_async(&cancellable, move |result| {
+                    proxy_tx.send(result).unwrap_or_default();
+                });
+                let proxy = {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        while context.pending() {
+                            let _ = context.iteration(false);
+                        }
+                        match proxy_rx.try_recv() {
+                            Ok(result) => break result.expect("watcher proxy"),
+                            Err(_) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            Err(_) => panic!("watcher proxy creation timed out"),
+                        }
+                    }
+                };
+                let (notify_tx, notify_rx) = std::sync::mpsc::channel();
+                let notify = std::sync::Arc::new(std::sync::Mutex::new(notify_tx));
+                let handler = observe_owner(&proxy, move || {
+                    notify
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .send(())
+                        .unwrap_or_default();
+                });
+                assert_eq!(current_owner(&proxy).as_deref(), None);
+
+                let own = |context: &glib::MainContext| {
+                    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+                    let (lost_tx, lost_rx) = std::sync::mpsc::channel();
+                    let id = gio::bus_own_name(
+                        gio::BusType::Session,
+                        WATCHER_NAME,
+                        gio::BusNameOwnerFlags::NONE,
+                        |_connection, _name| {},
+                        move |_connection: gio::DBusConnection, _name: &str| {
+                            acquired_tx.send(()).unwrap_or_default();
+                        },
+                        move |_connection: Option<gio::DBusConnection>, _name: &str| {
+                            lost_tx.send(()).unwrap_or_default();
+                        },
+                    );
+                    if !wait_channel(context, &acquired_rx, std::time::Duration::from_secs(2)) {
+                        assert!(
+                            lost_rx.try_recv().is_ok(),
+                            "owning watcher name neither acquired nor lost"
+                        );
+                    }
+                    id
+                };
+
+                let first = own(&context);
+                assert!(wait_channel(
+                    &context,
+                    &notify_rx,
+                    std::time::Duration::from_secs(2)
+                ));
+                let owner_before = current_owner(&proxy);
+                assert!(owner_before.is_some());
+
+                gio::bus_unown_name(first);
+                assert!(wait_channel(
+                    &context,
+                    &notify_rx,
+                    std::time::Duration::from_secs(2)
+                ));
+                assert_eq!(current_owner(&proxy), None);
+
+                let second = own(&context);
+                assert!(wait_channel(
+                    &context,
+                    &notify_rx,
+                    std::time::Duration::from_secs(2)
+                ));
+                let owner_after = current_owner(&proxy);
+                assert!(owner_after.is_some());
+                assert_eq!(owner_after, owner_before);
+                gio::bus_unown_name(second);
+
+                // 停止监听后不再通知。
+                proxy.disconnect(handler);
+                pump_for(&context, std::time::Duration::from_millis(200));
+                while notify_rx.try_recv().is_ok() {}
+                let third = own(&context);
+                pump_for(&context, std::time::Duration::from_millis(400));
+                assert!(
+                    notify_rx.try_recv().is_err(),
+                    "disconnected observer still notified"
+                );
+                gio::bus_unown_name(third);
+                cancellable.cancel();
+            });
+            if let Err(error) = result {
+                panic!("main context unavailable: {error}");
+            }
+        }
     }
 }
