@@ -179,7 +179,7 @@ The table quotes the engine's original messages, not the desktop or Web text. Ma
 |---|---|
 | `dist/ not found; run \`fluxdown-plugin build\` first` | `validate` without a previous build. |
 | `dist/manifest.json missing` | Build output incomplete. |
-| `package has N files; the limit is 200`, `package is N bytes; the limit is 52428800` | Package limits. |
+| `包内文件数 N 超过上限 200`, `包解压总量 N 字节超过上限 52428800` | Package limits. |
 | `fluxdown-plugin.config.json: unknown key '…'` / `…: entries must be an object of string → string` / `…: entries key '…' is not a safe relative path` | Config file mistakes. |
 | `<path> is not empty` | `create` into a non-empty folder. |
 | `<flag> needs a value` | A `--flag` without its value. |
@@ -302,7 +302,7 @@ Every call writes an audit row `intercept.<stage>` (for example `intercept.prepa
 
 | Symptom | Cause and fix |
 |---|---|
-| The view does not appear in the activity bar / Web UI | The plugin is not loaded or enabled; or it is a `window` view, which has no entry in the Web UI. Mobile apps do not show plugin views yet. |
+| The view does not appear in the activity bar / Web UI | The plugin is not loaded or enabled; or it is a `window` view, which has no entry in the Web UI. The store editions of the mobile apps have no plugins. |
 | An error bar at the top of the view, last content still visible | `render` or `event` threw, or returned an invalid tree. The bar shows the message; the next successful render clears it. Messages from `main`: `render() returned no node` (render returned nothing), `view not registered: <id>` (the id in `flux.ui.view` does not match `contributes.views[].id`), `command not registered: <id>` (no `flux.commands.register` for a manifest command), `unknown session: …`. |
 | `invalid view node root/…: …` | The tree broke a rule; the path is the node id. Typical: `a node must be an object {k, p, c}` (a **string** child — wrap text in `<text text="…"/>`), `<kind> unknown prop "…"; allowed props: …`, `<kind> prop "…": expected string, got a number` (convert numbers with `String()`), `<kind> missing required prop "…"`, `duplicate sibling id: …` (two siblings share a `key`), `the tree has more than 5000 nodes`, `nesting is deeper than the limit of 64 levels`. See [Views](/docs/en/plugins/views/). |
 | The first open fails and the view shows a load failure with **Reopen** | The very first render was invalid or threw. Fix, **Reload**, press **Reopen**. |

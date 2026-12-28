@@ -3,7 +3,7 @@ title: 视图、命令与 UI API
 description: 可移植插件视图、命令与常驻 main 脚本的参考：节点、属性、事件、限制、生命周期与各客户端支持矩阵。
 section: plugins
 order: 12
-sourceHash: "c529a49e4192"
+sourceHash: "c23bf7088937"
 ---
 
 > **节点视图（可移植视图）是旧写法。** 新插件的界面请用[插件界面](/docs/zh/plugins/interface/)（NSH），迁移对照见[构建可移植界面](/docs/zh/plugins/ui-guide/#迁移到-nsh)。本页关于 `main`、命令、`flux.rpc`、事件和定时器的内容对 NSH 界面同样适用。
@@ -14,18 +14,17 @@ sourceHash: "c529a49e4192"
 
 ## 客户端支持
 
-| `location` | 桌面端（GPUI） | Web 端 | 移动端 |
+| `location` | 桌面端（GPUI） | Web 端 | Android 与 iOS（完整版） |
 |---|---|---|---|
-| `activity` | 三种写法均可。活动栏中的一个页面。 | 三种写法均可。页面地址为 `/plugins/<identity>/<viewId>`。 | 不渲染 |
-| `settings` | 三种写法均可。插件设置对话框中的一个标签页。 | 同左（仅当插件已启用、已加载且授权齐全时出现）。 | 不渲染 |
-| `taskDetail` | 三种写法均可。任务详情面板与独立任务详情窗口中的标签页。 | 三种写法均可。 | 不渲染 |
-| `window` | `nsh` 或桌面脚本。从插件行打开。 | 没有入口。 | 不渲染 |
-| `auth` | 三种写法均可。插件**登录**对话框的全部内容（替换默认的站点 / 登录信息表单）；对话框标题仍为「登录 <插件名>」。 | 同左。 | 不渲染，使用默认登录流程 |
+| `activity` | 三种写法均可。活动栏中的一个页面。 | 三种写法均可。页面地址为 `/plugins/<identity>/<viewId>`。 | 三种写法均可。一个页面，列在「插件」页和全局搜索里。 |
+| `settings` | 三种写法均可。插件设置对话框中的一个标签页。 | 同左（仅当插件已启用、已加载且授权齐全时出现）。 | 三种写法均可。插件详情页里的一行。 |
+| `taskDetail` | 三种写法均可。任务详情面板与独立任务详情窗口中的标签页。 | 三种写法均可。 | 三种写法均可。任务详情的一个分段。 |
+| `window` | `nsh` 或桌面脚本。从插件行打开。 | 没有入口。 | 插件详情页的**打开**。 |
+| `auth` | 三种写法均可。插件**登录**对话框的全部内容（替换默认的站点 / 登录信息表单）；对话框标题仍为「登录 <插件名>」。 | 同左。 | 插件详情页里的一行，代替默认登录流程。 |
 
-「三种写法」指 `nsh` 界面、可移植视图和桌面脚本。桌面脚本在 Web 端经兼容层运行，文件与进程等本机接口不可用。
+「三种写法」指 `nsh` 界面、可移植视图和桌面脚本。桌面脚本在 Web 端和移动应用里经兼容层运行，文件与进程等本机接口不可用。
 
 - 只有**已启用、已加载、授权已齐**的插件才会贡献视图和命令。
-- 移动端保留了协议，但会忽略插件视图事件。
 - 选用哪种实现见[回退规则](#回退规则)。
 
 ## 声明视图与命令
@@ -64,7 +63,7 @@ sourceHash: "c529a49e4192"
 
 ## `main` 脚本
 
-`main` 是一个**经典脚本**（不是 ES 模块），在 daemon 内的一个 QuickJS 虚拟机里执行一次，求值期间通过 `flux.*` 注册一切。除下文的 API 外，`main` 与其他入口脚本一样拥有 `flux.fetch`、`flux.storage`、`flux.fs`、`flux.logger`、`flux.info`、`flux.settings`；声明了对应权限时还有 `flux.auth`、`flux.ffmpeg` / `flux.ffprobe` 和 `flux.ytdlp`（见 [API 参考](/docs/zh/plugins/api-reference/)）。
+`main` 是一个**经典脚本**（不是 ES 模块），在 daemon 内的一个 QuickJS 虚拟机里执行一次，求值期间通过 `flux.*` 注册一切。除下文的 API 外，`main` 与其他入口脚本一样拥有 `flux.fetch`、`flux.storage`、`flux.fs`、`flux.logger`、`flux.info`、`flux.settings`；声明了对应权限时还有 `flux.auth`、`flux.ffmpeg` / `flux.ffprobe` 和 `flux.ytdlp`；在这里运行 ffmpeg 或 ffprobe 还需要 `tasks` 权限和一个已完成任务的 `taskId`（见 [API 参考](/docs/zh/plugins/api-reference/#fluxffmpeg)）。
 
 ### 生命周期
 
@@ -263,7 +262,7 @@ flux.ui.view("add", {
 |---|---|
 | `flux.ui.h(kind, props, ...children)` | 构造 `{ k, p, c }`。子节点会被展平；`null`、`undefined`、`true`、`false` 会被丢弃。字符串和数字**不是**合法的子节点。`kind` 是函数时，以 `{ ...props, children }` 调用它（组件）。 |
 | `flux.ui.Fragment` | 不产生节点，只用来分组子节点；不能作为视图根。 |
-| `flux.ui.toast(level, text)` | `info`、`success`、`warning` 或 `error`（其他值按 `info` 显示）。它不属于任何会话，会广播给**所有已连接的客户端**（桌面端与 Web 端都显示，移动端忽略）。 |
+| `flux.ui.toast(level, text)` | `info`、`success`、`warning` 或 `error`（其他值按 `info` 显示）。它不属于任何会话，会广播给**所有已连接的客户端**（桌面端、Web 端与移动应用都显示）。 |
 | `flux.commands.register(id, handler)` | `handler({ taskIds })`。执行未注册的命令会失败：`command not registered: <id>`。 |
 | `flux.rpc.handle(name, handler, opts?)` | 处理函数收到 `(args, ctx)`，可返回任何可 JSON 序列化的值（`undefined` 变成 `null`）。供你自己的插件界面调用：NSH 界面用 `invoke(name, args)`，桌面脚本用 `fluxdown.invoke(name, args)`（两者的 `ctx` 都是 `{ caller: "desktop" }`）。传入 `opts = { page: true }` 后，你的[页面脚本](/docs/zh/plugins/page-scripts-guide/)也能调用它（`ctx = { caller: "page", pageUrl }`，属于不可信输入）。未知名称会失败：`rpc not registered: <name>`；页面调用没有 `page: true` 的处理函数会失败：`rpc not exposed to page: <name>`。 |
 | `flux.events.on(name, handler)` | `name` 是 `main.events` 中的某一项（`onStart`、`onDone`、`onError`、`onCancel`、`onMetaProbed`）。同一个名称可以有多个监听者；某个监听者抛错只记一条警告日志，不影响其他监听者。之后所有打开的会话都会重新渲染。载荷见[钩子指南](/docs/zh/plugins/hooks-guide/)。 |
@@ -393,7 +392,7 @@ Web 端的活动页、任务详情标签页，以及插件的设置和登录对�
 | 标志 | 出现位置 | `taskIds` |
 |---|---|---|
 | `palette: true` | 桌面端：命令面板，标题为 `<插件名>: <命令标题>`。Web 端：插件活动页页头里的一个按钮。 | 桌面端：下载页当前选中的任务 id（没有选中则为空）。Web 端：恒为 `[]`。 |
-| `taskMenu: true` | 下载页的任务右键菜单（桌面端与 Web 端）。 | 选中的任务 id。 |
+| `taskMenu: true` | 下载页的任务右键菜单（移动应用里是任务菜单）。 | 选中的任务 id。 |
 
 处理函数与其他调用一样在 `main` 里执行。抛出异常时客户端会弹出错误通知；成功时不会有任何提示，除非你自己调用 `flux.ui.toast`。
 
@@ -408,7 +407,7 @@ Web 端的活动页、任务详情标签页，以及插件的设置和登录对�
 
 视图可以自带界面代码：
 
-- **`nsh`**（推荐）：见[插件界面](/docs/zh/plugins/interface/)。桌面端和 Web 端运行同一个 bundle，不需要额外权限。
+- **`nsh`**（推荐）：见[插件界面](/docs/zh/plugins/interface/)。桌面端、Web 端和移动应用运行同一个 bundle，不需要额外权限。
 - **`desktop`**（旧写法，权限 `desktop`）：一个由桌面端在自身进程内运行的 ES 模块，以**完全信任**运行。见[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/)和[权限与审计](/docs/zh/plugins/permissions/)。
 
 | 声明 | 桌面端 | Web 端 |

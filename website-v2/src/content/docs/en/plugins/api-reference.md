@@ -192,9 +192,9 @@ Delivery and failure behavior:
 - If the hook pool is saturated the notification is **dropped** with a warning (`钩子并发已满，本次钩子被丢弃`). Hooks with `ffmpeg` / `ytdlp` permission use a separate pool with a bounded queue; see [Concurrency](#concurrency-and-overload).
 - Hook failures never count toward the circuit breaker.
 
-The two exceptions: [`flux.task.requestRetry`](#fluxtaskrequestretryopts) (inside `onError`) and [`flux.task.recordArtifact`](#fluxtaskrecordartifactname) (inside `onDone`).
+The two exceptions: [`flux.task.requestRetry`](#fluxtaskrequestretryopts) (inside `onError`) and [`flux.task.recordArtifact`](#fluxtaskrecordartifactname-opts) (inside `onDone`).
 
-`onDone` is the only hook with a produced file: `flux.ffmpeg` / `flux.ffprobe` can run there, jailed to the folder of the finished file.
+`onDone` is the only hook with a produced file: `flux.ffmpeg` / `flux.ffprobe` can run there, jailed to the folder of the finished file. To process a finished task from a menu command or a button, [call them from `main` with a `taskId`](#fluxffmpeg).
 
 ### `intercept(ctx)`
 
@@ -300,8 +300,8 @@ The injected `flux` object is the same for all entries except where this table s
 | `flux.info` | yes | yes | yes | yes | yes | yes | **`undefined`** |
 | `flux.auth` | perm `auth` | perm `auth` | perm `auth` | always (the entry requires `auth`) | perm `auth` | perm `auth` | **`undefined`** |
 | `flux.task.requestRetry` | no effect (warning) | `onError` only | no effect | no effect | no effect | no effect | **`undefined`** |
-| `flux.task.recordArtifact` | rejects | rejects | yes | rejects | rejects | rejects | **`undefined`** |
-| `flux.ffmpeg`, `flux.ffprobe` | `undefined` | perm `ffmpeg`: object exists, `run` rejects, `ffmpeg.available()` works | perm `ffmpeg`, `run` works | `undefined` | `undefined` | perm `ffmpeg`: object exists, `run` rejects | `undefined` |
+| `flux.task.recordArtifact` | rejects | rejects | yes | rejects | rejects | perms `ffmpeg` and `tasks`, with `taskId` | **`undefined`** |
+| `flux.ffmpeg`, `flux.ffprobe` | `undefined` | perm `ffmpeg`: object exists, `run` rejects, `ffmpeg.available()` works | perm `ffmpeg`, `run` works | `undefined` | `undefined` | perm `ffmpeg`, `available()` works; `run` also needs perm `tasks` and a `taskId` | `undefined` |
 | `flux.ytdlp` | perm `ytdlp` | perm `ytdlp` | perm `ytdlp` | **`undefined`** | perm `ytdlp` | perm `ytdlp` | **`undefined`** |
 | `flux.ui`, `commands`, `rpc`, `events`, `timers`, `settings.update` | — | — | — | — | — | yes | **`undefined`** |
 | `flux.tasks` | — | — | — | — | — | perm `tasks` | **`undefined`** |
@@ -472,9 +472,9 @@ For one-shot entries the object is a snapshot built at call time. In `main` it i
 
 `flux.task.requestRetry({ delayMs: 5000 })` — ask FluxDown to retry the failed task after a delay of `delayMs` milliseconds (a non-negative integer; anything else becomes `0`). The call is synchronous and returns nothing. Only meaningful inside `onError`; called anywhere else it logs `flux.task.requestRetry 仅 onError 钩子可用，已忽略` and does nothing. Retries share the task's automatic-retry budget (`max_auto_retries`), so a plugin cannot retry forever. Because `onError` also fires for failures FluxDown is already going to retry, avoid requesting a retry for errors the app retries by itself.
 
-### `flux.task.recordArtifact(name)`
+### `flux.task.recordArtifact(name, opts?)`
 
-`await flux.task.recordArtifact('video.srt')` registers a file already next to the download as a **derived artifact** of the task. When the user deletes the task **and its files**, the artifact is deleted too. Available in `onDone` and in the `remux` and `finalize` interceptor stages; elsewhere the call rejects with `flux.task.recordArtifact 仅 onDone 钩子可用`.
+`await flux.task.recordArtifact('video.srt')` registers a file already next to the download as a **derived artifact** of the task. When the user deletes the task **and its files**, the artifact is deleted too. Available in `onDone` and in the `remux` and `finalize` interceptor stages. In `main`, name the task: `recordArtifact(name, { taskId })`, which needs the `ffmpeg` and `tasks` permissions. Elsewhere the call rejects with `flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用`.
 
 `name` must be a bare file name in the task's save folder:
 
@@ -496,10 +496,35 @@ Available **only** when the manifest declares `permissions: ["ffmpeg"]` — othe
 | `args` | — | Required, non-empty, at most 512 items, each ≤ 8 KB and without NUL. ffmpeg argument array (no program name; `-nostdin` is prepended for you). |
 | `subdir` | none | Working sub-directory under the jail root; safe relative path, may not escape. Created if missing. |
 | `timeoutMs` | 300000 | Per-call timeout, capped at 1800000 (30 min). |
+| `taskId` | none | `main` only, and required there: the finished task to work on. Needs FluxDown 0.6.15. |
 
 Resolves to `{ code, stdout, stderr, timedOut, truncatedStdout, truncatedStderr }` — `code` is the exit code (`-1` when killed / none), `stdout`/`stderr` are truncated (256 KB / 64 KB), `timedOut` is `true` when the timeout killed the run (then `stdout`/`stderr` are empty). A non-zero exit code **resolves**; check `code`.
 
-**The jail.** `flux.ffmpeg.run` only works inside `onDone` (the one hook with a produced file); in every other context the call rejects with `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用` (`available()` still works). The working directory is the finished file's own folder, and that folder is the jail — reference files by **relative** name (the basename), prefixing with `./` in case a name starts with `-`.
+**The jail.** `flux.ffmpeg.run` works in `onDone`, `remux` and `finalize`, and in `main` with a `taskId`; elsewhere the call rejects (`available()` still works). The working directory is the finished file's own folder, and that folder is the jail — reference files by **relative** name (the basename), prefixing with `./` in case a name starts with `-`.
+
+**Working on finished tasks from `main`.** Declare both `ffmpeg` and `tasks`, and pass the task as `taskId`; the call rejects while the task is unfinished. Each call into `main` has 30 seconds and converting often takes longer, so do not await it: return first and tell the user when it is done. While an external tool runs, the plugin is not stopped for being idle, "shut down when finished" waits for it, and on Android it keeps running in the background and with the screen off.
+
+```js
+flux.commands.register('to-mp3', async ({ taskIds: [taskId] }) => {
+  const { fileName } = await flux.tasks.get(taskId);
+  const out = fileName.replace(/\.[^.]+$/, '') + '.mp3';
+  // No await: the command returns at once and the conversion runs in the background.
+  flux.ffmpeg.run({ taskId, args: ['-n', '-i', './' + fileName, '-vn', './' + out], timeoutMs: 1800000 }).then(
+    (r) => {
+      // Newer FFmpeg also exits with 0 when -n skips an existing file.
+      const ok = r.code === 0 && !r.stderr.includes('already exists');
+      flux.ui.toast(ok ? 'success' : 'error', ok ? out : r.stderr.slice(-200));
+    },
+    (e) => flux.ui.toast('error', e.message),
+  );
+});
+```
+
+A run that fails midway (timeout, full disk) leaves a partial output file, and `-n` makes every retry skip it. Write the retry to a new file name. Avoid `-y`: by then the old name may hold a file of the user's.
+
+See [`media-tools`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/media-tools) for a complete example.
+
+**Phones.** On Android, FFmpeg and yt-dlp are installed under Settings → Plugins → External components; plugin code needs no change. On Android devices with 16 KB memory pages, FFmpeg cannot write WebP. iPhone and iPad do not let an app run external programs: `available()` resolves with `available: false` and `run` rejects. When connected to a computer or NAS, plugins run on that host and are not affected.
 
 Arguments are screened; a spawn is refused (`ffmpeg 参数 '<arg>' 被拒: <reason>`) when any token is:
 
@@ -537,7 +562,7 @@ globalThis.onDone = async (ctx) => {
 
 ### `flux.ffprobe`
 
-Gated by the same `permissions: ["ffmpeg"]` declaration as `flux.ffmpeg` — no separate permission exists. It shares the exact same jail (`run` works **only** inside `onDone`, rejecting elsewhere with `flux.ffprobe.run 仅在有产物文件的钩子（如 onDone）中可用`), the same path-resolution order (user-set → managed install → system `PATH`), and the same argument screening. ffprobe ships alongside the managed ffmpeg install — installing ffmpeg from the Settings → Extensions → Components tab also places ffprobe in `<data_dir>/bin`, so no separate install step is needed. If it is missing, `run` rejects with `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）`.
+Gated by the same `permissions: ["ffmpeg"]` declaration as `flux.ffmpeg` — no separate permission exists. It shares the exact same jail and works in the same places (in `main` it needs a `taskId` too), the same path-resolution order (user-set → managed install → system `PATH`), and the same argument screening. ffprobe ships alongside the managed ffmpeg install — installing ffmpeg from the Settings → Extensions → Components tab also places ffprobe in `<data_dir>/bin`, so no separate install step is needed. If it is missing, `run` rejects with `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）`.
 
 - `flux.ffprobe.run(spec)` → `Promise<outcome>` — run ffprobe. `spec` and the resolved `outcome` are identical in shape to `flux.ffmpeg.run` (`args` / `subdir` / `timeoutMs`, resolving to `{ code, stdout, stderr, timedOut, truncatedStdout, truncatedStderr }`). Unlike ffmpeg, no `-nostdin` is prepended. There is no `available()`.
 
@@ -621,13 +646,13 @@ These exist only in the resident `main` script. Behavior in detail is in [Views]
 | `flux.ui.view(id, { init, render, event, dispose })` | Registers a portable view; `id` must match a declared view. |
 | `flux.ui.h(kind, props, ...children)` / `flux.ui.Fragment` | Build `{k, p, c}` nodes (children flattened, `null` / `false` / `true` dropped). JSX via the [SDK](/docs/en/plugins/sdk/#jsx) produces the same shape. |
 | `flux.ui.toast(level, text)` | `info`, `success`, `warning` or `error` (anything else is shown as `info`). |
-| `flux.commands.register(id, handler)` | Handler receives `{ taskIds }`. |
+| `flux.commands.register(id, handler)` | Handler receives `{ taskIds }`. If it throws, the user sees the error's message. |
 | `flux.rpc.handle(name, handler, opts?)` | `handler(args, ctx)`. Callable from your own plugin interfaces (`invoke(name, args)` in [NSH](/docs/en/plugins/interface/), `fluxdown.invoke(name, args)` in desktop scripts); then `ctx` is `{ caller: "desktop" }`. Pass `{ page: true }` as `opts` to also expose the handler to your [page scripts](/docs/en/plugins/page-scripts-guide/): they call it with `fluxdown.invoke(name, args)` and `ctx` is `{ caller: "page", pageUrl }`. A handler registered without `page: true` is rejected for page calls with `rpc not exposed to page: <name>`. `pageUrl` and `args` come from a web page, so treat them as untrusted. Older handlers that take only `args` keep working. |
 | `flux.events.on(name, handler)` | `name` is a hook name (`onStart`, `onDone`, `onError`, `onMetaProbed`, `onCancel`) listed in `main.events`. These deliveries are **not** filtered by `hooks.match.urls`. A throwing handler is logged and skipped. Open views re-render afterwards. |
 | `flux.timers.setTimeout(fn, ms)` / `setInterval(fn, ms)` / `clear(id)` | At most 64 live timers (`too many timers (max 64)`). While a view session is open an interval is clamped to ≥ 1 s, otherwise ≥ 60 s. These are *not* global `setTimeout`/`setInterval`. |
 | `flux.tasks.list()` / `get(id)` / `create(params)` / `pause(id)` / `resume(id)` / `remove(id, deleteFiles?)` | Needs permission `tasks`. They call the daemon's `daemon.task.list` / `get` / `create` / `pause` / `resume` / `delete` with the same parameters and results as the [RPC API](/docs/en/api/overview/) (`create` takes `{ request: { url, … } }`; `get`/`pause`/`resume`/`remove` take a task id string). `list()` without arguments returns every task but is rejected when there are more than 5000; pass `list({ cursor, limit })` to page in ascending `taskId` order (`cursor` = the last `taskId` of the previous page, `limit` ≤ 5000, a page shorter than `limit` is the last). Only these six methods are reachable. `create` is limited to **20 calls per plugin per 60 s** (`tasks.create rate limited`). Every call is written to the audit log. |
 | `flux.settings.update({ key: "value" })` | Writes your plugin's own settings. **Values must be strings**; they are validated against `manifest.settings` and a bad key or value rejects. |
-| `flux.ffmpeg`, `flux.ffprobe`, `flux.ytdlp`, `flux.auth` | As in the [matrix](#which-flux-apis-exist-where). `flux.ffmpeg.run` always rejects in `main` (no produced file). |
+| `flux.ffmpeg`, `flux.ffprobe`, `flux.ytdlp`, `flux.auth` | As in the [matrix](#which-flux-apis-exist-where). In `main`, `flux.ffmpeg.run` needs the `taskId` of a finished task and the `tasks` permission. |
 
 ## JavaScript environment
 
@@ -740,8 +765,9 @@ For `resolve` the task shows `[插件] <identity>: <message>`.
 | `storage 值超过 65536 字节上限` / `storage 键数超过 100 上限` | `storage.set` | Limits. |
 | `flux.fs 文件名 '<name>' 非法: <reason>` | `fs.*` | Bad file name. |
 | `flux.fs 文件超过 8388608 字节上限` / `工作区总量超过 67108864 字节上限` / `文件数超过 100 上限` | `fs.writeFile` | Limits. |
-| `flux.task.recordArtifact 仅 onDone 钩子可用` / `recordArtifact: …` | `task.recordArtifact` | Wrong hook, bad name, file does not start with the task's file stem, or file does not exist. |
-| `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用` / `flux.ffprobe.run …` | `ffmpeg.run` / `ffprobe.run` | Called outside `onDone`. |
+| `flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用` / `recordArtifact: …` | `task.recordArtifact` | Wrong hook, bad name, file does not start with the task's file stem, or file does not exist. |
+| `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone），或同时有 tasks 权限的 main 中可用` / `flux.ffprobe.run …` | `ffmpeg.run` / `ffprobe.run` | Called where there is no produced file, or from `main` without the `tasks` permission. |
+| `flux.ffmpeg.run 在 main 中需要 taskId（已完成的任务）` / `flux.ffprobe.run …` | `ffmpeg.run` / `ffprobe.run` | Called from `main` without a `taskId`. |
 | `ffmpeg 未安装或不可用` / `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）` / `yt-dlp 未安装或不可用` | `run` | The tool is not installed. |
 | `ffmpeg args 不可为空` / `yt-dlp args 不可为空` | `run` | Empty `args` (also produced when `spec` is malformed). |
 | `ffmpeg 参数过多（>512）` / `ffmpeg 参数过长` / `ffmpeg 参数含 NUL` (same for `yt-dlp`) | `run` | Argument count / size limits. |
@@ -770,4 +796,4 @@ For `resolve` the task shows `[插件] <identity>: <message>`.
 - Views and node vocabulary: [Views](/docs/en/plugins/views/).
 - Tooling and typed entry points: [SDK](/docs/en/plugins/sdk/).
 - Diagnosing failures: [Debugging](/docs/en/plugins/debugging/).
-- Working examples: the [feature-demo](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo) and [youtube-down](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down) plugins.
+- Working examples: the [feature-demo](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo), [media-tools](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/media-tools) and [youtube-down](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down) plugins.

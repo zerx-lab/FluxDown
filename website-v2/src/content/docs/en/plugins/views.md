@@ -13,18 +13,17 @@ Portable views let a plugin show UI without shipping any UI code. The `main` scr
 
 ## Client support
 
-| `location` | Desktop (GPUI) | Web UI | Mobile |
+| `location` | Desktop (GPUI) | Web UI | Android and iOS (full edition) |
 |---|---|---|---|
-| `activity` | Any of the three kinds. A page in the activity bar. | Any of the three kinds. Page at `/plugins/<identity>/<viewId>`. | Not rendered |
-| `settings` | Any of the three kinds. A tab in the plugin's settings dialog. | Same (only when the plugin is enabled, loaded and fully consented). | Not rendered |
-| `taskDetail` | Any of the three kinds. A tab in the task details panel and the stand-alone details window. | Any of the three kinds. | Not rendered |
-| `window` | `nsh` or desktop script. Opened from the plugin row. | No entry. | Not rendered |
-| `auth` | Any of the three kinds. The whole content of the plugin's **sign-in** dialog (replaces the default site / credential form); the dialog title stays “Sign in to <plugin name>”. | Same. | Not rendered; the default sign-in flow is used |
+| `activity` | Any of the three kinds. A page in the activity bar. | Any of the three kinds. Page at `/plugins/<identity>/<viewId>`. | Any of the three kinds. A page listed on the Plugins page and in global search. |
+| `settings` | Any of the three kinds. A tab in the plugin's settings dialog. | Same (only when the plugin is enabled, loaded and fully consented). | Any of the three kinds. A row on the plugin's page. |
+| `taskDetail` | Any of the three kinds. A tab in the task details panel and the stand-alone details window. | Any of the three kinds. | Any of the three kinds. A segment of the task details. |
+| `window` | `nsh` or desktop script. Opened from the plugin row. | No entry. | **Open** on the plugin's page. |
+| `auth` | Any of the three kinds. The whole content of the plugin's **sign-in** dialog (replaces the default site / credential form); the dialog title stays “Sign in to <plugin name>”. | Same. | A row on the plugin's page, in place of the default sign-in flow. |
 
-The three kinds are `nsh` interfaces, portable views and desktop scripts. The Web UI runs desktop scripts through a compatibility layer, without local interfaces such as files and processes.
+The three kinds are `nsh` interfaces, portable views and desktop scripts. The Web UI and the mobile apps run desktop scripts through a compatibility layer, without local interfaces such as files and processes.
 
 - Only plugins that are **enabled, loaded and have no pending consent** contribute views and commands.
-- Mobile apps keep the protocol but ignore plugin view events.
 - Which implementation is used is described in [Fallback rules](#fallback-rules).
 
 ## Declaring views and commands
@@ -63,7 +62,7 @@ At most 16 views and 32 commands. A view that has a portable implementation (no 
 
 ## The `main` script
 
-`main` is a **classic script** (not an ES module) evaluated once in a QuickJS VM inside the daemon. Everything is registered through `flux.*` while the script is evaluated. Besides the APIs below, `main` has the same `flux.fetch`, `flux.storage`, `flux.fs`, `flux.logger`, `flux.info` and `flux.settings` as other entry scripts, plus `flux.auth`, `flux.ffmpeg` / `flux.ffprobe` and `flux.ytdlp` when the matching permission is declared (see [API reference](/docs/en/plugins/api-reference/)).
+`main` is a **classic script** (not an ES module) evaluated once in a QuickJS VM inside the daemon. Everything is registered through `flux.*` while the script is evaluated. Besides the APIs below, `main` has the same `flux.fetch`, `flux.storage`, `flux.fs`, `flux.logger`, `flux.info` and `flux.settings` as other entry scripts, plus `flux.auth`, `flux.ffmpeg` / `flux.ffprobe` and `flux.ytdlp` when the matching permission is declared; running ffmpeg or ffprobe here also needs the `tasks` permission and the `taskId` of a finished task (see [API reference](/docs/en/plugins/api-reference/#fluxffmpeg)).
 
 ### Lifecycle
 
@@ -262,7 +261,7 @@ If `event` or a later `render` throws, or produces an invalid tree, the view sho
 |---|---|
 | `flux.ui.h(kind, props, ...children)` | Builds `{ k, p, c }`. Children are flattened; `null`, `undefined`, `true` and `false` are dropped. Strings and numbers are **not** valid children. If `kind` is a function it is called with `{ ...props, children }` (a component). |
 | `flux.ui.Fragment` | Groups children without a node; cannot be a view root. |
-| `flux.ui.toast(level, text)` | `info`, `success`, `warning` or `error` (anything else is shown as `info`). Has no session: it is broadcast to **every connected client** (desktop app and Web UI; mobile ignores it). |
+| `flux.ui.toast(level, text)` | `info`, `success`, `warning` or `error` (anything else is shown as `info`). Has no session: it is broadcast to **every connected client** (desktop app, Web UI and mobile apps). |
 | `flux.commands.register(id, handler)` | `handler({ taskIds })`. Running an unregistered command fails with `command not registered: <id>`. |
 | `flux.rpc.handle(name, handler, opts?)` | Handler receives `(args, ctx)` and may return any JSON-serializable value (`undefined` becomes `null`). Called by your own plugin interfaces: `invoke(name, args)` in NSH, `fluxdown.invoke(name, args)` in desktop scripts (`ctx = { caller: "desktop" }` for both). With `opts = { page: true }` it is also callable from your [page scripts](/docs/en/plugins/page-scripts-guide/) (`ctx = { caller: "page", pageUrl }`, untrusted input). An unknown name fails with `rpc not registered: <name>`; a page call to a handler without `page: true` fails with `rpc not exposed to page: <name>`. |
 | `flux.events.on(name, handler)` | `name` is one of the `main.events` entries (`onStart`, `onDone`, `onError`, `onCancel`, `onMetaProbed`). Several listeners per name are allowed. An exception in a listener is logged as a warning and does not stop the others. All open sessions re-render afterwards. Payloads: see [Hooks guide](/docs/en/plugins/hooks-guide/). |
@@ -392,7 +391,7 @@ A command is declared in `contributes.commands` and implemented with `flux.comma
 | Flag | Where it appears | `taskIds` |
 |---|---|---|
 | `palette: true` | Desktop: command palette, titled `<Plugin name>: <command title>`. Web: a button in the header of the plugin's activity page. | Desktop: the task ids currently selected on the Downloads page (empty if none). Web: always `[]`. |
-| `taskMenu: true` | The task context menu on the Downloads page (desktop and Web). | The selected task ids. |
+| `taskMenu: true` | The task context menu on the Downloads page (the task menu in the mobile apps). | The selected task ids. |
 
 The handler runs inside `main` like any other call. If it throws, the client shows an error notification; a successful command shows nothing unless you call `flux.ui.toast`.
 
@@ -407,7 +406,7 @@ The handler runs inside `main` like any other call. If it throws, the client sho
 
 A view may ship its own interface code:
 
-- **`nsh`** (recommended): see [Plugin Interfaces](/docs/en/plugins/interface/). The desktop app and the Web UI run the same bundle, and no extra permission is needed.
+- **`nsh`** (recommended): see [Plugin Interfaces](/docs/en/plugins/interface/). The desktop app, the Web UI and the mobile apps run the same bundle, and no extra permission is needed.
 - **`desktop`** (legacy, permission `desktop`): an ES module that the desktop app runs in-process with **full trust**. See [Native desktop UI](/docs/en/plugins/desktop-ui-guide/) and [Permissions & audit](/docs/en/plugins/permissions/).
 
 | Declaration | Desktop app | Web UI |

@@ -13,6 +13,10 @@ globs:
   - '**/crates/plugin_ui/src/**'
   - '**/packages/plugin-ui/**'
   - '**/web/src/pages/plugins/**'
+  - '**/app/src/features/plugins/**'
+  - '**/app/src/shared/plugin*.ts'
+  - '**/app/android/**/plugins/**'
+  - '**/app/ios/**/Plugin*.swift'
   - '**/crates/extensions/src/market.rs'
   - '**/crates/extensions/tests/fixtures/**'
   - '**/web/src/pages/settings/sections/extensions/**'
@@ -43,7 +47,11 @@ interruptMode: never
 
 ## 插件界面宿主契约（`packages/plugin-ui/src/protocol.ts`：参数、事件、`fluxdown.*` / `portable.*` 调用）
 
-→ PC `crates/plugin_ui/src/nsh/{calls,mod}.rs` ↔ Web `web/src/pages/plugins/nsh/bridge.ts`：权限检查、跳转目标、外部链接协议、审计动作名两端同规则；应用侧 `packages/plugin-ui/src/app/`（随 SDK 以 `fluxdown-plugin-sdk/nsh` 发布）与兼容层 `src/gpui/fluxdown.ts`。NSH 版本四处同步：根 `Cargo.toml` 的 `nsh-*`、`app/scripts/fetch-sdk.ts`、`.github/actions/setup-nsh`、`docker/server.Dockerfile`
+→ PC `crates/plugin_ui/src/nsh/{calls,mod}.rs` ↔ Web `web/src/pages/plugins/nsh/{bridge,capabilities}.ts`（手机经 `app/src/shared/pluginView.ts` 直接引用）：权限检查、跳转目标、外部链接协议、能力授予（如 `audio`）、审计动作名三端同规则；新增调用名要同时加进 Android `app/plugins/PluginComponent.kt` 与 iOS `Controls/PluginSurface.swift` 的已知名单，否则手机上直接被拒；两端外壳的包校验（路径、丢弃的文件名、能力过滤）逐条相同，见 `app/CONTRACT.md` §3.13；应用侧 `packages/plugin-ui/src/app/`（随 SDK 以 `fluxdown-plugin-sdk/nsh` 发布）与兼容层 `src/gpui/fluxdown.ts`。NSH 版本四处同步：根 `Cargo.toml` 的 `nsh-*`、`app/scripts/fetch-sdk.ts`、`.github/actions/setup-nsh`、`docker/server.Dockerfile`
+
+## 插件脚本抛出的原因（`native/daemon/src/plugin_host_rpc.rs::host_error`：错误码 `invalidArgument` + `pluginDetail.scriptError`；超时、内存超限是 `internal`，不算脚本抛出）
+
+-> 只有前者把原文显示给用户：Web 与移动端 `web/src/lib/rpc/error.ts` 的 `RpcError.scriptMessage`、GPUI `crates/extensions/src/lib.rs::error_text` 与 `crates/app/src/plugin_contributions.rs::command_failed`、SDK `packages/plugin-ui/src/app/index.tsx::scriptError`
 
 ## GPUI Shell 兼容层（升级 gpui-shell 时）
 

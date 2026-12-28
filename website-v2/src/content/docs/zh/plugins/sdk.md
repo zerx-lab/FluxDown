@@ -150,8 +150,10 @@ my-plugin/
 |---|---|
 | 存在 `dist/manifest.json` | `dist/manifest.json missing` |
 | manifest 通过 `validateManifest(…, { strict: true })` | 每个问题一行，与引擎一样是中文（见[调试与排错](/docs/zh/plugins/debugging/#安装与校验报错)） |
-| `dist/` 中最多 **200 个文件** | `package has N files; the limit is 200` |
-| 总大小最多 **50 MB**（52,428,800 字节） | `package is N bytes; the limit is 52428800` |
+| `dist/` 中最多 **200 个文件** | `包内文件数 N 超过上限 200` |
+| 总大小最多 **50 MB**（52,428,800 字节） | `包解压总量 N 字节超过上限 52428800` |
+| 每个 NSH 界面目录最多 4 MiB、512 个文件、8 级 | `界面目录 <目录> …` |
+| 声明了 `nsh` 视图时 `minAppVersion` 至少为 `0.6.15` | `声明 nsh 视图时 minAppVersion 至少为 0.6.15` |
 | 声明的 `contributes.sniffRules` 文件是合法规则包（≤ 256 KiB，`format` 为 `fluxdown-sniff-pack`，≤ 500 条规则） | `validateSniffPack` 的信息 |
 
 引擎安装 zip 时同样限制 200 个条目和 50 MB（解压后）。插件市场另外把单个包限制在 10 MB 以内，见[打包与市场](/docs/zh/plugins/packaging/)。
@@ -224,9 +226,10 @@ defineMain((flux) => {
 
 ## 随包类型
 
-- `flux` 及其子接口（`Flux`、`FluxFetchOptions` 等）、入口上下文与返回值（`ResolveContext`、`ResolveResult`、`AuthContext`、`AuthResult`、`SubscribeContext`、`ArchiveContext`、`ArchiveResult`、`HookHandlers` 等）、`ViewEvent`、`ViewContext`、`ViewDefinition`、`FluxEvent`，以及全部视图类型与 JSX 内置元素——来自 `fluxdown-plugin-sdk`。
+- `flux` 及其子接口（`Flux`、`FluxFetchOptions` 等）、入口上下文与返回值（`ResolveContext`、`ResolveResult`、`AuthContext`、`AuthResult`、`SubscribeContext`、`ArchiveContext`、`ArchiveResult`、`HookHandlers` 等）、`ViewEvent`、`ViewContext`、`ViewDefinition`、`FluxEvent`，以及全部视图类型与 JSX 内置元素——来自 `fluxdown-plugin-sdk`。`MediaToolSpec` 是 `flux.ffmpeg.run` 与 `flux.ffprobe.run` 的参数类型，其中 `taskId` 只用于 [`main`](/docs/zh/plugins/api-reference/#fluxffmpeg)。
 - `ThemeTokenPath`——`fluxdown.theme().tokens` 能解析的每一个主题 token 路径，由主题注册表生成。
 - `fluxdown-plugin-sdk/types/desktop`——桌面界面脚本（`gpui-kit` 等）的类型声明，由桌面运行时生成。
+- `fluxdown-plugin-sdk/types/page`——[页面脚本](/docs/zh/plugins/page-scripts-guide/)的类型声明。
 
 ## 包导出
 
@@ -234,11 +237,12 @@ defineMain((flux) => {
 |---|---|
 | `fluxdown-plugin-sdk` | 类型（`flux`、视图节点、入口上下文、主题 token），以及对 manifest API 和运行时辅助函数的重新导出——插件代码里只从这里导入**类型**。导入它会把全局 `flux` / `console` 的声明带进作用域。 |
 | `fluxdown-plugin-sdk/manifest` | 零依赖的校验器，见下文。 |
-| `fluxdown-plugin-sdk/runtime` | `defineResolver`、`defineHooks`、`defineAuth`、`defineSubscription`、`defineMain`。 |
+| `fluxdown-plugin-sdk/runtime` | `defineResolver`、`defineHooks`、`defineInterceptors`、`defineAuth`、`defineSubscription`、`defineArchive`、`defineMain`，用法见上文。 |
 | `fluxdown-plugin-sdk/nsh` | 插件界面的应用接口（`invoke`、`call`、`toast`、`mountView` 等），以 TypeScript 源码发布，由你的 `nsh` 编译。见[插件界面](/docs/zh/plugins/interface/#应用接口)。 |
-| `fluxdown-plugin-sdk/nsh/ui` | 跟随主题的控件与 `theme()`。见[控件](/docs/zh/plugins/interface/#控件)。 |
+| `fluxdown-plugin-sdk/nsh/ui` | 跟随主题的控件与 `theme()`。控件会适配[手机与平板](/docs/zh/plugins/interface/#手机与平板)，并编译进你的 bundle，升级 SDK 后要重新构建。见[控件](/docs/zh/plugins/interface/#控件)。 |
 | `fluxdown-plugin-sdk/ui/jsx-runtime`、`…/ui/jsx-dev-runtime` | 可移植视图的 JSX 运行时；设置 `"jsxImportSource": "fluxdown-plugin-sdk/ui"`。 |
 | `fluxdown-plugin-sdk/types/desktop` | 仅类型：桌面界面脚本的声明。 |
+| `fluxdown-plugin-sdk/types/page` | 仅类型：页面脚本的声明。 |
 
 ## 校验器 API
 
@@ -258,6 +262,8 @@ networkHostsOf(manifest);  // 所有网络主机的去重并集，已排序
 | 导出 | 签名 / 取值 |
 |---|---|
 | `validateManifest(manifest, files, options?)` | `manifest: unknown`，`files?: Set<string>`（包内相对路径，用 `/`；省略时跳过文件存在性检查），`options.strict?: boolean`（strict 模式需要 `files`；缺省时只返回一条要求提供 `files` 的错误，不会抛异常）。返回 `{ ok: boolean; errors: string[] }`，包含发现的**全部**错误。信息为中文，与引擎一致。 |
+| `validatePackage(manifest, files)` | 对整个包做全部安装检查，始终是 strict 模式：manifest、体积上限、界面目录、嗅探规则、视图图标和页面脚本。`files` 是 `ReadonlyMap<string, Uint8Array \| string>`，从包内相对路径到文件内容。返回 `{ ok, errors }`。 |
+| `reviewOf(manifest)` | 审核者需要批准的内容，用于已通过 `validatePackage` 的 manifest：`{ permissions, risk, archiveEntry, networkHosts, downloadUrls, pageScriptMatches }`。 |
 | `validateSniffPack(content)` | `content: string \| Uint8Array`；返回 `{ ok, errors }`。 |
 | `riskOf(manifest)` | `permissions` 含 `desktop` 或 `pageScripts` 时为 `"full"`；含 `ffmpeg`、`ytdlp`、`auth`、`tasks`、`browserRules`、`background`、`intercept`、`archive` 中任意一个时为 `"elevated"`；否则为 `"standard"`。 |
 | `networkHostsOf(manifest)` | `main.imageHosts` 与视图 `nsh.networkHosts`、`desktop.networkHosts` 等主机的去重并集，已排序。 |

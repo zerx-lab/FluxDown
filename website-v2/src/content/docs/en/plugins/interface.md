@@ -1,17 +1,17 @@
 ---
 title: Plugin Interfaces
-description: Write one plugin interface in TSX (NSH) for desktop and web, from project creation to packaging, with the app API, controls, theming, permissions and debugging.
+description: Write one plugin interface in TSX (NSH) for desktop, web and phones, from project creation to packaging, with the app API, controls, theming, permissions and debugging.
 section: plugins
 order: 3.5
 ---
 
-New plugins write their interface with **NSH**: one TSX source compiles to a single `bundle.js`, and the desktop app and the web client run the same file. Use `fluxdown-plugin-sdk/nsh` to talk to FluxDown and `fluxdown-plugin-sdk/nsh/ui` for controls that follow the theme.
+New plugins write their interface with **NSH**: one TSX source compiles to a single `bundle.js`, and the desktop app, the web client and the mobile apps run the same file. Use `fluxdown-plugin-sdk/nsh` to talk to FluxDown and `fluxdown-plugin-sdk/nsh/ui` for controls that follow the theme.
 
-| | Desktop | Web | Mobile |
+| | Desktop | Web | Android and iOS (full edition) |
 |---|---|---|---|
-| NSH interfaces | Yes | Yes | Not shown yet |
+| NSH interfaces | Yes | Yes | Yes |
 
-The mobile apps do not show plugin interfaces yet. A bundle written as described here needs no separate mobile version later.
+The same file runs everywhere; there is no separate mobile build. What to watch for on a small touch screen is in [Phones and tablets](#phones-and-tablets). The store editions of the mobile apps do not include plugins.
 
 Maintaining an older plugin? [Portable views](/docs/en/plugins/ui-guide/) and [desktop scripts](/docs/en/plugins/desktop-ui-guide/) still work, but new plugins should not use them.
 
@@ -343,7 +343,7 @@ Import from `fluxdown-plugin-sdk/nsh`.
 | `mountView(content)` | Mounts the interface on FluxDown's background. Call it once per entry. |
 | Types `ThemeSnapshot`, `ToastLevel` | The theme snapshot and notification levels. |
 
-Functions called by `invoke` run one at a time in `main`, each within 2 s of CPU and 30 s of wall time. Text a function throws does not reach the interface; when the interface needs a message, return it as data, such as `{ ok: false, error: "…" }`.
+Functions called by `invoke` run one at a time in `main`, each within 2 s of CPU and 30 s of wall time. When a function throws, `invoke` rejects with the same `message` (up to 1000 characters), so you can show it to the user. In every other case, including a function stopped at the time or memory limit, `error.message` is JSON with a `code` (`internal` when stopped); after a stop, whatever `main` kept in memory is gone.
 
 ## Controls
 
@@ -356,7 +356,7 @@ Import from `fluxdown-plugin-sdk/nsh/ui`. They follow the FluxDown theme. Props 
 | `Checkbox`, `Switch` | `checked`, `onChange`, `label?`, `disabled?`, `accessibilityLabel?` |
 | `Select` | `value`, `options` (`{ value, label }[]`), `onChange`, `accessibilityLabel`, `placeholder?`, `disabled?` |
 | `Tabs` | `items` (`{ value, label }[]`), `value`, `onChange`, `accessibilityLabel`. Draws the tab strip only; render the content yourself. |
-| `DataTable` | `columns` (`{ key, title, width? }[]`), `rows`, `rowKey`, `cell(row, column)`, `accessibilityLabel`, `actions?` (`{ width, render(row) }`), `onRowPress?`, `empty?`, `maxVisibleRows?` (default 12). `row` and `column` are functions; call them to read the value. |
+| `DataTable` | `columns` (`{ key, title, width? }[]`), `rows`, `rowKey`, `cell(row, column, stacked)`, `accessibilityLabel`, `actions?` (`{ width, render(row) }`), `onRowPress?`, `empty?`, `maxVisibleRows?` (default 12). `row` and `column` are functions; call them to read the value. `stacked` is `true` when the row is drawn as a card on a small screen. |
 | `Badge` | `text`, `color` |
 | `Alert` | `tone` (`info`, `success`, `warning`, `danger`), `text`, `title?` |
 | `Progress` | `value` (0–1, `null` for indeterminate), `accessibilityLabel` |
@@ -368,7 +368,7 @@ Controls are controlled: your signal decides `value` or `checked`, so update it 
 
 ## Building complex interfaces
 
-A plugin interface is an ordinary NSH app: FluxDown runs your components directly, on the desktop and on the web, and no fixed set of nodes limits the layout. Three layers of components mix freely:
+A plugin interface is an ordinary NSH app: FluxDown runs your components directly on desktop, web and mobile, and no fixed set of nodes limits the layout. Three layers of components mix freely:
 
 | Import | What it gives you | Styling |
 |---|---|---|
@@ -500,6 +500,53 @@ Know the limits before you design:
 
 Pick strings by `locale()`, matching a prefix as the example does. The manifest `title` is not translated.
 
+## Phones and tablets
+
+The bundle you build for the desktop app also runs in the Web UI and in the full edition of the Android and iOS apps, with the same manifest entry. The apps pass in the theme and language as the desktop does.
+
+### Where views appear in the mobile apps
+
+| `location` | Android and iOS |
+|---|---|
+| `activity` | Listed at the top of the Plugins page in Settings and in global search |
+| `window` | **Open** on the plugin's page |
+| `taskDetail` | A segment of the task details |
+| `settings` | A row on the plugin's page, above the declared settings |
+| `auth` | A row on the plugin's page, in place of the built-in login |
+
+`taskMenu` commands are in the task menu, `palette` commands are under **More** on the plugin's view (on the plugin's page if it has no view to open), and `flux.ui.toast` messages appear in the app.
+
+### What the controls do by themselves
+
+On phones and tablets, including their browsers, the [controls](#controls) adapt. With a mouse the controls keep their compact size; only `DataTable` also adapts to narrow windows.
+
+- `Button`, `Input`, `Select`, `Tabs`, `Checkbox` and `Switch` (the whole labelled row) are at least 44 high.
+- `DataTable` draws each row as a card when its columns and actions do not fit: the first column is the title, the others read as name and value, and the actions come last. This happens on touch screens and in windows narrower than 600.
+- `Alert` titles wrap and long `Badge` text is shortened instead of pushing its neighbors out.
+- `tooltip()` text never shows on a touch screen. Put only optional help there.
+
+The controls are compiled into your bundle, so update the SDK and rebuild to get these.
+
+### What is up to you
+
+- **Scroll the view yourself.** The app gives the plugin the whole area below its title bar and does not scroll it. Put the content in a `Scroll` or a `List`. A focused input inside one is scrolled above the keyboard without any code; add `keyboardShouldPersistTaps="handled"` so buttons react while the keyboard is open.
+- **Lay out by width.** Let rows wrap (`flexWrap: "wrap"`) and give dialogs `width: 360, maxWidth: "100%"` rather than a fixed size. NSH tells you what you are running on; there is no SDK helper to learn:
+
+  ```tsx
+  import { horizontalSizeClass, platform } from "nsh";
+
+  const narrow = () => horizontalSizeClass() === "compact"; // narrower than 600; reactive
+  const touch = !platform.desktop; // phones and tablets, including their browsers
+  ```
+
+- **No hover.** Anything that appears on hover must also be reachable by pressing.
+
+The `feature-demo` example in the SDK repository has an interface with a list, a form and dialogs written this way, plus a test at phone width.
+
+### Older kinds of view
+
+[Portable views](/docs/en/plugins/ui-guide/) are drawn by the same controls and need no change. A [desktop script](/docs/en/plugins/desktop-ui-guide/) runs through the compatibility layer, as on the web: it was laid out for a computer window, so on a narrow screen it scrolls sideways and the app says so above it.
+
 ## Permissions and network
 
 By default an interface can only `invoke` its own `main`, use `toast` / `close` / `navigate` / `copy` / `openUrl`, and reach the hosts in `networkHosts`.
@@ -512,15 +559,27 @@ By default an interface can only `invoke` its own `main`, use `toast` / `close` 
 | Read the clipboard | No | Yes |
 | Run processes | No | No |
 
+The interface has less to work with outside the desktop app. Write for the smallest set and you need no per-platform code:
+
+| Interface capability | Desktop app | Web UI | Android and iOS |
+|---|---|---|---|
+| `invoke`, `call`, `toast`, `navigate`, `copy`, `openUrl` | Yes | Yes | Yes |
+| `fetch` to `networkHosts` | Yes | Yes, subject to CORS | Yes |
+| Local files (`fs`) | With `desktop` | No | No |
+| Raw sockets, `WebView`, processes | No | No | No |
+
+- A missing capability is an error, never a silent no-op: `fs` and socket calls reject with `error.code === "ERR_ACCESS_DENIED"`, and `WebView.available()` resolves `false`. File work belongs in `main` (`flux.fs`), reached through `invoke`; it then works from every client.
+- Use `openUrl` and `copy` from `fluxdown-plugin-sdk/nsh` rather than NSH's own modules.
+
 - List hosts before using the network: `"nsh": { "entry": "…", "networkHosts": ["api.github.com"] }`. New hosts need the user's consent again. On the web the browser's CORS rules also apply, so the server must allow cross-origin requests.
 - A listed host is allowed on any port. IPv6 literals (such as `::1`) work only in the desktop app: the browser's CSP does not accept them, so use a host name or IPv4 for the Web UI.
-- Local files and clipboard reads are only opened to a plugin running on the same machine: a desktop app connected to a remote host gives NSH plugins neither.
+- Local files and clipboard reads are only opened to a plugin running on the same machine: a desktop or mobile app connected to a remote host gives NSH plugins neither.
 - Declare the permission at the top level: `"permissions": ["desktop"]`. It is **full trust**; ask for it only when you need it. See [Permissions, Consent & Audit](/docs/en/plugins/permissions/).
 - An NSH interface by itself does not need the `desktop` permission.
 
 ## Locations, more views and assets
 
-`location` can be `activity`, `settings`, `taskDetail`, `auth` or `window`. A `window` view opens from the plugin row and only the desktop app has that entry. See the [Manifest Reference](/docs/en/plugins/manifest/#contributes) for view rules.
+`location` can be `activity`, `settings`, `taskDetail`, `auth` or `window`. A `window` view opens from the plugin row in the desktop app and from the plugin's page in the mobile apps; the Web UI has no entry for it. See the [Manifest Reference](/docs/en/plugins/manifest/#contributes) for view rules.
 
 To add another interface, write `src/ui/settings.tsx`, add `"ui/settings/bundle.js": "src/ui/settings.tsx"` under `nsh` in the configuration, and add a manifest view whose `nsh.entry` points to it.
 
@@ -531,7 +590,7 @@ import logo from "./logo.png";
 // <Image src={logo} style={{ width: 32, height: 32 }} />
 ```
 
-Each entry directory may hold at most 4 MiB, 512 files and 8 levels (counting the file name); above that the web client and a desktop app connected to a remote host cannot open the interface, so `fluxdown-plugin build` / `validate` and the plugin index reject the package. For whole-package limits see [Packaging & Plugin Market](/docs/en/plugins/packaging/).
+Each entry directory may hold at most 4 MiB, 512 files and 8 levels (counting the file name); above that the web client, the mobile apps and a desktop app connected to a remote host cannot open the interface, so `fluxdown-plugin build` / `validate` and the plugin index reject the package. For whole-package limits see [Packaging & Plugin Market](/docs/en/plugins/packaging/).
 
 ## Debugging
 

@@ -39,7 +39,7 @@
 
 UI 维护边界：PC 默认指 GPUI（`crates/*` 包 `fluxdown_ui_*` + `native/{agent,daemon,protocol}`）；headless Web SPA `web/` 同走 agent `/rpc`。移动端为 `mobile/Android` 与 `mobile/FluxDown`，经 `native/mobile` 的 UniFFI 共享核心。旧 Flutter 工程及 hub 已退役，不要求维护或恢复；共享 assets、当前客户端的旧数据/主题/升级兼容与官网旧主题编辑器保留。Android 正式发布沿用 `ANDROID_NATIVE_*` 原生签名，不能覆盖旧 Flutter APK。
 
-移动端：用户 2026-12-24 决定用 NSH 重写，工程放 `app/`，界面用 TSX，核心仍是 `native/mobile`。界面与交互是全新设计（`app/DESIGN.md`），取代同日较早的「共用 iOS 设计」决定；`mobile/FluxDown` 与 `mobile/Android` 只作功能参考。Android 独有功能和交互必须保留。iOS 的玻璃效果必须是原生组件与原生交互（用户 2026-12-24 晚）：导航层用 NSH 提供的系统组件（`UINavigationBar`、`UITabBar`、`UIMenu`、page sheet、可交互的 `UIGlassEffect`），页面两端共用，分工见 `app/DESIGN.md` §2.5。插件部分本轮两端都不做，Android 后续需要实现；iOS 商店版不含 P2P 与插件的约束不变。分层与桥接协议见 `app/CONTRACT.md`。切换发布前，`mobile/` 仍是线上版本，修复照常进行。Android 内置浏览器：用户 2026-12-24 决定做，排在页面重写之后，取代 #31 里「不做」的建议；决定只涉及 Android；用户 2026-12-26 要求任何内容都能下载，并能设为默认浏览器、有单独的桌面入口；方案见 `app/DESIGN.md` §16 与 `app/CONTRACT.md` §3.11。
+移动端：用户 2026-12-24 决定用 NSH 重写，工程放 `app/`，界面用 TSX，核心仍是 `native/mobile`。界面与交互是全新设计（`app/DESIGN.md`），取代同日较早的「共用 iOS 设计」决定；`mobile/FluxDown` 与 `mobile/Android` 只作功能参考。Android 独有功能和交互必须保留。iOS 的玻璃效果必须是原生组件与原生交互（用户 2026-12-24 晚）：导航层用 NSH 提供的系统组件（`UINavigationBar`、`UITabBar`、`UIMenu`、page sheet、可交互的 `UIGlassEffect`），页面两端共用，分工见 `app/DESIGN.md` §2.5。插件部分在 Android 与 iOS 完整版实现（用户 2026-12-28 要求 SDK 一份代码全端适配）；iOS 商店版不含 P2P 与插件的约束不变。分层与桥接协议见 `app/CONTRACT.md`。切换发布前，`mobile/` 仍是线上版本，修复照常进行。Android 内置浏览器：用户 2026-12-24 决定做，排在页面重写之后，取代 #31 里「不做」的建议；决定只涉及 Android；用户 2026-12-26 要求任何内容都能下载，并能设为默认浏览器、有单独的桌面入口；方案见 `app/DESIGN.md` §16 与 `app/CONTRACT.md` §3.11。
 
 ### 下载侧栏
 
@@ -73,7 +73,7 @@ BT 防吸血名字规则（用户 2026-11-12 决定）：按客户端名 / Peer 
 
 ### 插件界面
 
-插件界面（用户 2026-12-28 决定）：默认使用 NSH，取代 PC 与 Web 原先各自渲染的插件专用界面层；旧版插件（可移植视图、GPUI Shell 桌面脚本）必须继续可用。兼容层以 gpui-shell 源码支持的接口为准，不以现有插件用到的为限；做不到的行为逐条登记，不静默忽略。实现见 `clients.md`「插件界面」。
+插件界面（用户 2026-12-28 决定）：默认使用 NSH，取代 PC 与 Web 原先各自渲染的插件专用界面层；同一份 `bundle.js` 须在 PC、Web、Android 与 iOS 完整版直接可用，触屏与窄屏差异由 SDK 控件内部处理，不为手机另出包；旧版插件（可移植视图、GPUI Shell 桌面脚本）必须继续可用。兼容层以 gpui-shell 源码支持的接口为准，不以现有插件用到的为限；做不到的行为逐条登记，不静默忽略。实现见 `clients.md`「插件界面」。
 
 ### 静默更新
 

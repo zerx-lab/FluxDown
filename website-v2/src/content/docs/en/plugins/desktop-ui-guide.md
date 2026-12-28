@@ -9,7 +9,7 @@ order: 8
 
 A **desktop script** is an ES module that the FluxDown desktop app (GPUI) runs inside its own process to draw a fully native interface: your own layout, controls and styling instead of the fixed node kinds of [portable views](/docs/en/plugins/ui-guide/). This guide builds two plugins from scratch — a stand-alone **window** and an **embedded panel** — and then covers everything a desktop script can and cannot do.
 
-Desktop scripts run with **full trust**. The desktop app runs them natively with GPUI Shell; the Web UI runs them through a compatibility layer, without local interfaces such as files and processes; mobile does not show them; the daemon never executes them. Circular `import`s between plugin modules fail to open in the Web UI; bundling into a single file with the SDK avoids them.
+Desktop scripts run with **full trust**. The desktop app runs them natively with GPUI Shell; the Web UI runs them through a compatibility layer, without local interfaces such as files and processes; the mobile apps (full edition) do the same; the daemon never executes them. Circular `import`s between plugin modules fail to open in the Web UI; bundling into a single file with the SDK avoids them.
 
 ## Migrating to NSH
 
@@ -364,7 +364,7 @@ Import it by bare name inside a desktop script: `import { identity, taskId, call
 | Situation | What you see |
 |---|---|
 | `call` with a method outside `daemon.*` / `agent.*` | Throws **synchronously at the call**: ``fluxdown.call: `system.shutdown` is not allowed; only daemon.* and agent.* methods``. The attempt is recorded in the audit log as `denied`. |
-| `call` / `invoke` whose RPC fails | The promise **rejects** with the error details serialized as JSON text, for example `{"code":"invalidArgument","retryable":false,"field":"name"}`. The fields are `code`, `retryable` and optionally `field`, `reason`, `revision`. Parse `error.message` (or the value itself) with `JSON.parse`. |
+| `call` / `invoke` whose RPC fails | The promise **rejects** with the error details serialized as JSON text, for example `{"code":"invalidArgument","retryable":false,"field":"name"}`. The fields are `code`, `retryable` and optionally `field`, `reason`, `revision` and `pluginDetail`; when an `invoke` function throws, `pluginDetail` is `{"kind":"scriptError","message":"…"}`. Parse `error.message` (or the value itself) with `JSON.parse`. |
 | `toast` with another level | Throws ``fluxdown.toast: unknown level `x`; expected info, success, warning or error``. |
 | `theme()` when no theme is available | Throws `fluxdown.theme: theme is not available`. |
 | `toast` outside a script call (for example in a stray callback) | Throws `fluxdown.toast: no active application scope`. |
@@ -445,7 +445,7 @@ A view can have both implementations:
 | Desktop app, script file readable on this machine | The desktop script |
 | Desktop app, daemon on another machine (the package path is not readable locally) | The portable view if `portable: true`; otherwise the notice “This view is only available in the desktop app” |
 | Web UI | The portable view if `portable: true`; otherwise the desktop script through the compatibility layer (`window` views have no entry on the web) |
-| Mobile apps | Nothing (plugin views are not rendered) |
+| Mobile apps (full edition) | The portable view if `portable: true`; otherwise the desktop script through the same compatibility layer, scrolling sideways on narrow screens |
 
 There is no fallback in the other direction: if the desktop script is chosen but fails to load or throws while mounting, the view shows an error panel (“The plugin interface failed to load” with the cause) instead of the portable view. `window` views need a `desktop` entry; a portable-only `window` view is never shown.
 

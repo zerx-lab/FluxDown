@@ -14,7 +14,7 @@ This page covers the user-facing model and the rules a plugin author needs to kn
 | Permission | Grants |
 |---|---|
 | *(none)* | The base sandbox: `flux.fetch`, `flux.storage`, scratch files, logging, view / command contributions. |
-| `ffmpeg` | `flux.ffmpeg` / `flux.ffprobe` on finished files. |
+| `ffmpeg` | `flux.ffmpeg` / `flux.ffprobe` on finished files. Using them from `main` also needs `tasks`. |
 | `ytdlp` | `flux.ytdlp`. |
 | `auth` | Platform login flows and stored credentials used by `flux.fetch` / `flux.auth`. |
 | `tasks` | `flux.tasks.*`: list, create, pause, resume and delete download tasks. |
@@ -85,7 +85,7 @@ The index itself is checked automatically on every release. **The first registra
 
 An [NSH interface](/docs/en/plugins/interface/) (`views[].nsh`) is restricted by default: it may only reach the hosts in its `nsh.networkHosts`, call the functions its own `main` registered with `flux.rpc.handle`, and ask FluxDown to show a notification, close, navigate, write the clipboard and open links. New hosts need consent too.
 
-With the `desktop` permission it may also call `daemon.*` / `agent.*`, read the clipboard and, on the desktop app, read and write any file on the machine. NSH interfaces cannot run processes. Files and clipboard reads are only opened to a plugin running on the same machine: a desktop app connected to a remote host gives NSH plugins neither.
+With the `desktop` permission it may also call `daemon.*` / `agent.*`, read the clipboard and, on the desktop app, read and write any file on the machine. NSH interfaces cannot run processes. Files and clipboard reads are only opened to a plugin running on the same machine: a desktop or mobile app connected to a remote host gives NSH plugins neither.
 
 ## Full trust: desktop scripts
 
@@ -97,7 +97,7 @@ Install a plugin with `desktop` only if you trust its author the way you would t
 
 **Native file, process and network operations performed by desktop scripts are not logged one by one.** The audit log records that a desktop script was loaded, unloaded, and every `fluxdown.call` / `fluxdown.invoke` it made — the coarse boundary where it touched FluxDown — but nothing about what it did on its own with the operating system.
 
-Desktop scripts do not run in the daemon or on mobile. The Web UI runs them through a compatibility layer, without local interfaces such as files and processes.
+Desktop scripts do not run in the daemon. The Web UI and the mobile apps run them through a compatibility layer, without local interfaces such as files and processes.
 
 ## Page scripts in the browser
 

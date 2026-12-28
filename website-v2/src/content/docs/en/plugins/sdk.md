@@ -149,8 +149,10 @@ It checks only the background scripts in `src/`. Interfaces are checked by `nsh 
 |---|---|
 | `dist/manifest.json` exists | `dist/manifest.json missing` |
 | Manifest passes `validateManifest(…, { strict: true })` | one line per problem, in Chinese like the engine's (see [Debugging](/docs/en/plugins/debugging/#install-and-validation-errors)) |
-| At most **200 files** in `dist/` | `package has N files; the limit is 200` |
-| At most **50 MB** (52,428,800 bytes) in total | `package is N bytes; the limit is 52428800` |
+| At most **200 files** in `dist/` | `包内文件数 N 超过上限 200` |
+| At most **50 MB** (52,428,800 bytes) in total | `包解压总量 N 字节超过上限 52428800` |
+| Each NSH interface directory: at most 4 MiB, 512 files and 8 levels | `界面目录 <dir> …` |
+| `minAppVersion` is at least `0.6.15` when a view declares `nsh` | `声明 nsh 视图时 minAppVersion 至少为 0.6.15` |
 | A declared `contributes.sniffRules` file is a valid pack (≤ 256 KiB, `format` `fluxdown-sniff-pack`, ≤ 500 rules) | the `validateSniffPack` message |
 
 The engine applies the same 200-entry and 50 MB (uncompressed) limits when it installs a zip. The plugin market additionally caps packages at 10 MB; see [Packaging & market](/docs/en/plugins/packaging/).
@@ -223,9 +225,10 @@ defineMain((flux) => {
 
 ## Types shipped
 
-- `flux` and its sub-APIs (`Flux`, `FluxFetchOptions`, …), the entry contexts and results (`ResolveContext`, `ResolveResult`, `AuthContext`, `AuthResult`, `SubscribeContext`, `ArchiveContext`, `ArchiveResult`, `HookHandlers`, …), `ViewEvent`, `ViewContext`, `ViewDefinition`, `FluxEvent`, and all view types and intrinsic elements — from `fluxdown-plugin-sdk`.
+- `flux` and its sub-APIs (`Flux`, `FluxFetchOptions`, …), the entry contexts and results (`ResolveContext`, `ResolveResult`, `AuthContext`, `AuthResult`, `SubscribeContext`, `ArchiveContext`, `ArchiveResult`, `HookHandlers`, …), `ViewEvent`, `ViewContext`, `ViewDefinition`, `FluxEvent`, and all view types and intrinsic elements — from `fluxdown-plugin-sdk`. `MediaToolSpec` is the argument of `flux.ffmpeg.run` and `flux.ffprobe.run`; its `taskId` is for [`main`](/docs/en/plugins/api-reference/#fluxffmpeg) only.
 - `ThemeTokenPath` — every theme token path that `fluxdown.theme().tokens` resolves, generated from the theme registry.
 - `fluxdown-plugin-sdk/types/desktop` — declarations for desktop UI scripts (`gpui-kit` and friends), generated from the desktop runtime.
+- `fluxdown-plugin-sdk/types/page` — declarations for [page scripts](/docs/en/plugins/page-scripts-guide/).
 
 ## Package exports
 
@@ -233,11 +236,12 @@ defineMain((flux) => {
 |---|---|
 | `fluxdown-plugin-sdk` | Types (`flux`, view nodes, entry contexts, theme tokens), plus re-exports of the manifest API and runtime helpers — import **types only** from here in plugin code. Importing it brings the global `flux` / `console` declarations into scope. |
 | `fluxdown-plugin-sdk/manifest` | Zero-dependency validator, see below. |
-| `fluxdown-plugin-sdk/runtime` | `defineResolver`, `defineHooks`, `defineAuth`, `defineSubscription`, `defineMain`. |
+| `fluxdown-plugin-sdk/runtime` | `defineResolver`, `defineHooks`, `defineInterceptors`, `defineAuth`, `defineSubscription`, `defineArchive`, `defineMain`. See [Entry-point helpers](#entry-point-helpers). |
 | `fluxdown-plugin-sdk/nsh` | The app API for plugin interfaces (`invoke`, `call`, `toast`, `mountView` and more), shipped as TypeScript source and compiled by your `nsh`. See [Plugin Interfaces](/docs/en/plugins/interface/#app-api). |
-| `fluxdown-plugin-sdk/nsh/ui` | Themed controls and `theme()`. See [Controls](/docs/en/plugins/interface/#controls). |
+| `fluxdown-plugin-sdk/nsh/ui` | Themed controls and `theme()`. They adapt to [phones and tablets](/docs/en/plugins/interface/#phones-and-tablets) and are compiled into your bundle, so rebuild after updating the SDK. See [Controls](/docs/en/plugins/interface/#controls). |
 | `fluxdown-plugin-sdk/ui/jsx-runtime`, `…/ui/jsx-dev-runtime` | JSX runtime for portable views; set `"jsxImportSource": "fluxdown-plugin-sdk/ui"`. |
 | `fluxdown-plugin-sdk/types/desktop` | Types only: declarations for desktop UI scripts. |
+| `fluxdown-plugin-sdk/types/page` | Types only: declarations for page scripts. |
 
 ## Validator API
 
@@ -257,6 +261,8 @@ networkHostsOf(manifest);  // sorted union of all network hosts
 | Export | Signature / value |
 |---|---|
 | `validateManifest(manifest, files, options?)` | `manifest: unknown`, `files?: Set<string>` (package-relative paths with `/`; when omitted, file-existence checks are skipped), `options.strict?: boolean` (strict mode needs `files`; without it you get a single error asking for it, not a crash). Returns `{ ok: boolean; errors: string[] }` with **every** error found. Messages are in Chinese, mirroring the engine. |
+| `validatePackage(manifest, files)` | Every install check on a whole package, always strict: the manifest, size limits, interface directories, sniff rules, view icons and page scripts. `files` is a `ReadonlyMap<string, Uint8Array \| string>` from package-relative path to content. Returns `{ ok, errors }`. |
+| `reviewOf(manifest)` | What a reviewer has to approve, for a manifest that passed `validatePackage`: `{ permissions, risk, archiveEntry, networkHosts, downloadUrls, pageScriptMatches }`. |
 | `validateSniffPack(content)` | `content: string \| Uint8Array`; returns `{ ok, errors }`. |
 | `riskOf(manifest)` | `"full"` when `permissions` contains `desktop` or `pageScripts`; `"elevated"` for any of `ffmpeg`, `ytdlp`, `auth`, `tasks`, `browserRules`, `background`, `intercept`, `archive`; otherwise `"standard"`. |
 | `networkHostsOf(manifest)` | sorted, de-duplicated union of `main.imageHosts`, the views' `nsh.networkHosts` and `desktop.networkHosts`, and other declared hosts. |

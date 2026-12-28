@@ -3,7 +3,7 @@ title: 插件 API 参考
 description: 全部入口函数、flux.* 接口、JavaScript 运行环境、运行时限制，以及插件会遇到的错误信息。
 section: plugins
 order: 11
-sourceHash: "a9e11fd3bac0"
+sourceHash: "fc20707ea595"
 ---
 
 本页列出插件脚本能看到的一切：FluxDown 会调用的入口函数、注入的 `flux` 对象、JavaScript 运行环境、运行时限制，以及开发中会遇到的错误信息。这是一份参考手册；分步教程请看[你的第一个插件](/docs/zh/plugins/your-first-plugin/)、[TypeScript 项目](/docs/zh/plugins/typescript-project/)、[事件钩子指南](/docs/zh/plugins/hooks-guide/)、[账号登录指南](/docs/zh/plugins/auth-guide/)、[订阅源指南](/docs/zh/plugins/subscription-guide/)和[插件界面](/docs/zh/plugins/interface/)；旧写法见[可移植界面指南](/docs/zh/plugins/ui-guide/)和[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
@@ -193,9 +193,9 @@ GPUI 新建下载窗口在创建任务前，会对单个本地 GET 链接做预�
 - 钩子池饱和时，通知会被**丢弃**并记一条警告（`钩子并发已满，本次钩子被丢弃`）。拥有 `ffmpeg` / `ytdlp` 权限的钩子走独立的池，并有有界队列，见[并发与过载](#并发与过载)。
 - 钩子的失败从不计入熔断。
 
-两个例外：[`flux.task.requestRetry`](#fluxtaskrequestretryopts)（在 `onError` 中）和 [`flux.task.recordArtifact`](#fluxtaskrecordartifactname)（在 `onDone` 中）。
+两个例外：[`flux.task.requestRetry`](#fluxtaskrequestretryopts)（在 `onError` 中）和 [`flux.task.recordArtifact`](#fluxtaskrecordartifactname-opts)（在 `onDone` 中）。
 
-`onDone` 是唯一有产物文件的钩子：`flux.ffmpeg` / `flux.ffprobe` 可以在其中运行，被限制在完成文件所在的文件夹里。
+`onDone` 是唯一有产物文件的钩子：`flux.ffmpeg` / `flux.ffprobe` 可以在其中运行，被限制在完成文件所在的文件夹里。要由用户点菜单或界面按钮来处理已完成的任务，请在 [`main` 里带 `taskId` 调用](#fluxffmpeg)。
 
 ### `intercept(ctx)`
 
@@ -301,8 +301,8 @@ flux.timers.setInterval(() => flux.logger.info("tick"), 60000);
 | `flux.info` | 有 | 有 | 有 | 有 | 有 | 有 | **`undefined`** |
 | `flux.auth` | 权限 `auth` | 权限 `auth` | 权限 `auth` | 始终有（入口本身要求 `auth`） | 权限 `auth` | 权限 `auth` | **`undefined`** |
 | `flux.task.requestRetry` | 无效果（警告） | 仅 `onError` | 无效果 | 无效果 | 无效果 | 无效果 | **`undefined`** |
-| `flux.task.recordArtifact` | reject | reject | 可用 | reject | reject | reject | **`undefined`** |
-| `flux.ffmpeg`、`flux.ffprobe` | `undefined` | 权限 `ffmpeg`：对象存在，`run` 会 reject，`ffmpeg.available()` 可用 | 权限 `ffmpeg`，`run` 可用 | `undefined` | `undefined` | 权限 `ffmpeg`：对象存在，`run` 会 reject | `undefined` |
+| `flux.task.recordArtifact` | reject | reject | 可用 | reject | reject | 权限 `ffmpeg` 与 `tasks`，需带 `taskId` | **`undefined`** |
+| `flux.ffmpeg`、`flux.ffprobe` | `undefined` | 权限 `ffmpeg`：对象存在，`run` 会 reject，`ffmpeg.available()` 可用 | 权限 `ffmpeg`，`run` 可用 | `undefined` | `undefined` | 权限 `ffmpeg`，`available()` 可用；`run` 另需权限 `tasks` 并带 `taskId` | `undefined` |
 | `flux.ytdlp` | 权限 `ytdlp` | 权限 `ytdlp` | 权限 `ytdlp` | **`undefined`** | 权限 `ytdlp` | 权限 `ytdlp` | **`undefined`** |
 | `flux.ui`、`commands`、`rpc`、`events`、`timers`、`settings.update` | — | — | — | — | — | 有 | **`undefined`** |
 | `flux.tasks` | — | — | — | — | — | 权限 `tasks` | **`undefined`** |
@@ -471,9 +471,9 @@ try {
 
 `flux.task.requestRetry({ delayMs: 5000 })`——请求 FluxDown 在 `delayMs` 毫秒后重试失败的任务（非负整数，其他值按 `0` 处理）。调用是同步的，没有返回值。只有在 `onError` 里才有意义；在其他地方调用会记录 `flux.task.requestRetry 仅 onError 钩子可用，已忽略`，什么都不做。重试与任务的自动重试额度（`max_auto_retries`）共用，因此插件不可能无限重试。由于 `onError` 在 FluxDown 本来就会自动重试的失败上也会触发，请避免为应用自己会重试的错误再请求重试。
 
-### `flux.task.recordArtifact(name)`
+### `flux.task.recordArtifact(name, opts?)`
 
-`await flux.task.recordArtifact('video.srt')`——将下载文件旁已存在的文件登记为任务的**衍生产物**。用户删除任务**并删除文件**时，该产物会一并删除。可在 `onDone` 钩子及 `remux`、`finalize` 拦截阶段调用；其他位置调用会以 `flux.task.recordArtifact 仅 onDone 钩子可用` reject。
+`await flux.task.recordArtifact('video.srt')`——将下载文件旁已存在的文件登记为任务的**衍生产物**。用户删除任务**并删除文件**时，该产物会一并删除。可在 `onDone` 钩子及 `remux`、`finalize` 拦截阶段调用；在 `main` 里要写明任务：`recordArtifact(name, { taskId })`，需要 `ffmpeg` 与 `tasks` 权限。其他位置调用会以 `flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用` reject。
 
 `name` 必须是任务保存目录下的裸文件名：
 
@@ -495,10 +495,35 @@ try {
 | `args` | — | 必填，非空，至多 512 项，每项不超过 8 KB 且不含 NUL。ffmpeg 参数数组（不含程序名；`-nostdin` 会自动前置）。 |
 | `subdir` | 无 | 牢笼根下的工作子目录；安全的相对路径，不得逃逸。不存在时会创建。 |
 | `timeoutMs` | 300000 | 单次调用超时，上限 1800000（30 分钟）。 |
+| `taskId` | 无 | 只用于 `main`，且在那里必填：要处理的已完成任务。需要 FluxDown 0.6.15。 |
 
 返回 `{ code, stdout, stderr, timedOut, truncatedStdout, truncatedStderr }`——`code` 是退出码（被杀死 / 无退出码时为 `-1`），`stdout` / `stderr` 会被截断（256 KB / 64 KB），超时杀死时 `timedOut` 为 `true`（此时 `stdout` / `stderr` 为空）。非零退出码也会 **resolve**，请检查 `code`。
 
-**牢笼。** `flux.ffmpeg.run` 只在 `onDone`（唯一有产物文件的钩子）里可用；其他任何上下文调用都会以 `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用` reject（`available()` 仍可用）。工作目录就是完成文件所在的文件夹，这个文件夹就是牢笼——请用**相对**文件名（basename）引用文件，并加上 `./` 前缀，以防文件名以 `-` 开头。
+**牢笼。** `flux.ffmpeg.run` 在 `onDone`、`remux` 与 `finalize` 里可用，在 `main` 里要带 `taskId`；其他位置调用会 reject（`available()` 仍可用）。工作目录就是完成文件所在的文件夹，这个文件夹就是牢笼——请用**相对**文件名（basename）引用文件，并加上 `./` 前缀，以防文件名以 `-` 开头。
+
+**在 `main` 里处理已完成的任务。** 声明 `ffmpeg` 与 `tasks` 两项权限，把任务写在 `taskId` 里；任务未完成时 reject。`main` 的每次调用最多 30 秒，转码往往更久，所以不要等待它：先返回，完成后再通知用户。外部工具运行期间，插件不会因空闲被回收，「完成后关机」会等它结束，Android 上切到后台或熄屏也会继续。
+
+```js
+flux.commands.register('to-mp3', async ({ taskIds: [taskId] }) => {
+  const { fileName } = await flux.tasks.get(taskId);
+  const out = fileName.replace(/\.[^.]+$/, '') + '.mp3';
+  // 不写 await：命令立即返回，转换在后台进行。
+  flux.ffmpeg.run({ taskId, args: ['-n', '-i', './' + fileName, '-vn', './' + out], timeoutMs: 1800000 }).then(
+    (r) => {
+      // 因 -n 跳过已有文件时，新版 FFmpeg 的退出码也是 0。
+      const ok = r.code === 0 && !r.stderr.includes('already exists');
+      flux.ui.toast(ok ? 'success' : 'error', ok ? out : r.stderr.slice(-200));
+    },
+    (e) => flux.ui.toast('error', e.message),
+  );
+});
+```
+
+中途失败（超时、磁盘写满）会留下半个输出文件，`-n` 会让之后的重试一直跳过它。重试时换一个输出文件名，不要用 `-y`：那时旧文件名下可能已经是用户自己的文件。
+
+完整的例子见 [`media-tools`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/media-tools)。
+
+**手机。** Android 上在 设置 → 插件 → 外部组件 里安装 FFmpeg 与 yt-dlp，插件代码不用改；内存页为 16 KB 的 Android 设备上，FFmpeg 不能输出 WebP。iPhone 和 iPad 不允许应用运行外部程序：`available()` 返回 `available: false`，`run` 会 reject；连接电脑或 NAS 时，插件在那台主机上运行，不受影响。
 
 参数会被筛查；任何一个 token 命中以下情况，都会拒绝启动（`ffmpeg 参数 '<arg>' 被拒: <reason>`）：
 
@@ -536,7 +561,7 @@ globalThis.onDone = async (ctx) => {
 
 ### `flux.ffprobe`
 
-与 `flux.ffmpeg` 由同一个 `permissions: ["ffmpeg"]` 声明控制——没有单独的权限。它共用完全相同的牢笼（`run` **只**在 `onDone` 里可用，其他位置以 `flux.ffprobe.run 仅在有产物文件的钩子（如 onDone）中可用` reject）、相同的路径解析顺序（用户设置 → 托管安装 → 系统 `PATH`）和相同的参数筛查。ffprobe 随托管的 ffmpeg 一起安装——在 设置 → 扩展 → 组件 页安装 ffmpeg 时也会把 ffprobe 放进 `<data_dir>/bin`，无需单独安装。若缺失，`run` 会以 `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）` reject。
+与 `flux.ffmpeg` 由同一个 `permissions: ["ffmpeg"]` 声明控制——没有单独的权限。它共用完全相同的牢笼与可用位置（在 `main` 里同样要带 `taskId`）、相同的路径解析顺序（用户设置 → 托管安装 → 系统 `PATH`）和相同的参数筛查。ffprobe 随托管的 ffmpeg 一起安装——在 设置 → 扩展 → 组件 页安装 ffmpeg 时也会把 ffprobe 放进 `<data_dir>/bin`，无需单独安装。若缺失，`run` 会以 `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）` reject。
 
 - `flux.ffprobe.run(spec)` → `Promise<outcome>`——运行 ffprobe。`spec` 与返回的 `outcome` 形状和 `flux.ffmpeg.run` 完全一致（`args` / `subdir` / `timeoutMs`，返回 `{ code, stdout, stderr, timedOut, truncatedStdout, truncatedStderr }`）。与 ffmpeg 不同，不会前置 `-nostdin`。没有 `available()`。
 
@@ -620,13 +645,13 @@ globalThis.resolve = async (ctx) => {
 | `flux.ui.view(id, { init, render, event, dispose })` | 注册可移植视图；`id` 必须与已声明的视图一致。 |
 | `flux.ui.h(kind, props, ...children)` / `flux.ui.Fragment` | 构建 `{k, p, c}` 节点（子节点会被展平，`null` / `false` / `true` 被丢弃）。通过 [SDK](/docs/zh/plugins/sdk/#jsx) 使用 JSX 会产生同样的形状。 |
 | `flux.ui.toast(level, text)` | `info`、`success`、`warning` 或 `error`（其他值按 `info` 显示）。 |
-| `flux.commands.register(id, handler)` | 处理器收到 `{ taskIds }`。 |
+| `flux.commands.register(id, handler)` | 处理器收到 `{ taskIds }`。抛出错误时，用户会看到错误的 `message`。 |
 | `flux.rpc.handle(name, handler, opts?)` | `handler(args, ctx)`。你自己的插件界面可以调用它（[NSH](/docs/zh/plugins/interface/) 用 `invoke(name, args)`，桌面脚本用 `fluxdown.invoke(name, args)`），此时 `ctx` 为 `{ caller: "desktop" }`。把 `{ page: true }` 作为 `opts` 传入，还会向你的[页面脚本](/docs/zh/plugins/page-scripts-guide/)暴露该处理函数：页面脚本用 `fluxdown.invoke(name, args)` 调用，`ctx` 为 `{ caller: "page", pageUrl }`。没有带 `page: true` 注册的处理函数会在页面调用时被拒绝，错误为 `rpc not exposed to page: <name>`。`pageUrl` 与 `args` 都来自网页，请当作不可信输入。只接收 `args` 的旧处理函数照常工作。 |
 | `flux.events.on(name, handler)` | `name` 是钩子名（`onStart`、`onDone`、`onError`、`onMetaProbed`、`onCancel`），必须列在 `main.events` 中。这类投递**不受** `hooks.match.urls` 过滤。处理器抛异常会被记录并跳过。之后已打开的视图会重新渲染。 |
 | `flux.timers.setTimeout(fn, ms)` / `setInterval(fn, ms)` / `clear(id)` | 最多 64 个存活的定时器（`too many timers (max 64)`）。有视图会话打开时，间隔被限制为 ≥ 1 秒，否则 ≥ 60 秒。它们**不是**全局的 `setTimeout` / `setInterval`。 |
 | `flux.tasks.list()` / `get(id)` / `create(params)` / `pause(id)` / `resume(id)` / `remove(id, deleteFiles?)` | 需要权限 `tasks`。它们调用 daemon 的 `daemon.task.list` / `get` / `create` / `pause` / `resume` / `delete`，参数和结果与 [RPC API](/docs/zh/api/overview/) 相同（`create` 接受 `{ request: { url, … } }`；`get` / `pause` / `resume` / `remove` 接受任务 id 字符串）。`list()` 无参返回全部任务，任务数超过 5000 时会被拒绝；此时传 `list({ cursor, limit })` 按 `taskId` 升序分页（`cursor` = 上一页最后一个 `taskId`，`limit` ≤ 5000，返回数不足 `limit` 即末页）。只能调用这六个方法。`create` 限制为**每个插件每 60 秒 20 次**（`tasks.create rate limited`）。每次调用都会写入审计日志。 |
 | `flux.settings.update({ key: "value" })` | 写入你自己插件的设置。**值必须是字符串**；会按 `manifest.settings` 校验，键或值不合法则 reject。 |
-| `flux.ffmpeg`、`flux.ffprobe`、`flux.ytdlp`、`flux.auth` | 见[矩阵](#各入口里有哪些-flux-接口)。`flux.ffmpeg.run` 在 `main` 里总是 reject（没有产物文件）。 |
+| `flux.ffmpeg`、`flux.ffprobe`、`flux.ytdlp`、`flux.auth` | 见[矩阵](#各入口里有哪些-flux-接口)。`flux.ffmpeg.run` 在 `main` 里要带已完成任务的 `taskId`，并同时有 `tasks` 权限。 |
 
 ## JavaScript 运行环境
 
@@ -739,8 +764,9 @@ globalThis.resolve = async (ctx) => {
 | `storage 值超过 65536 字节上限` / `storage 键数超过 100 上限` | `storage.set` | 限制。 |
 | `flux.fs 文件名 '<name>' 非法: <reason>` | `fs.*` | 文件名不合法。 |
 | `flux.fs 文件超过 8388608 字节上限` / `工作区总量超过 67108864 字节上限` / `文件数超过 100 上限` | `fs.writeFile` | 限制。 |
-| `flux.task.recordArtifact 仅 onDone 钩子可用` / `recordArtifact: …` | `task.recordArtifact` | 钩子不对、名字非法、文件不以任务文件主干开头，或文件不存在。 |
-| `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用` / `flux.ffprobe.run …` | `ffmpeg.run` / `ffprobe.run` | 在 `onDone` 之外调用。 |
+| `flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用` / `recordArtifact: …` | `task.recordArtifact` | 钩子不对、名字非法、文件不以任务文件主干开头，或文件不存在。 |
+| `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone），或同时有 tasks 权限的 main 中可用` / `flux.ffprobe.run …` | `ffmpeg.run` / `ffprobe.run` | 调用位置没有产物文件，或 `main` 缺少 `tasks` 权限。 |
+| `flux.ffmpeg.run 在 main 中需要 taskId（已完成的任务）` / `flux.ffprobe.run …` | `ffmpeg.run` / `ffprobe.run` | `main` 里没有写 `taskId`。 |
 | `ffmpeg 未安装或不可用` / `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）` / `yt-dlp 未安装或不可用` | `run` | 工具没有安装。 |
 | `ffmpeg args 不可为空` / `yt-dlp args 不可为空` | `run` | `args` 为空（`spec` 畸形时也会产生）。 |
 | `ffmpeg 参数过多（>512）` / `ffmpeg 参数过长` / `ffmpeg 参数含 NUL`（`yt-dlp` 同理） | `run` | 参数数量 / 大小限制。 |
@@ -769,4 +795,4 @@ globalThis.resolve = async (ctx) => {
 - 视图和节点词汇：[视图](/docs/zh/plugins/views/)。
 - 工具链与类型化入口：[SDK](/docs/zh/plugins/sdk/)。
 - 排查故障：[调试与排错](/docs/zh/plugins/debugging/)。
-- 可运行的示例：[feature-demo](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo) 与 [youtube-down](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down) 插件。
+- 可运行的示例：[feature-demo](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo)、[media-tools](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/media-tools) 与 [youtube-down](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down) 插件。

@@ -3,7 +3,7 @@ title: TypeScript 项目
 description: 用 fluxdown-plugin-sdk 和 TypeScript 做一个完整插件——resolver、hook、设置、NSH 界面和命令——再校验并打成 .fxplug。
 section: plugins
 order: 3
-sourceHash: "fe9f4c058bb3"
+sourceHash: "eda624ab0191"
 ---
 
 这篇教程带你用 [`fluxdown-plugin-sdk`](/docs/zh/plugins/sdk/)，从一个空文件夹走到打好包的 `.fxplug`。你将做出 **Mirror Demo**，一个做五件事的小插件：
@@ -51,7 +51,7 @@ mirror-demo/
 - **`manifest.json`** 是唯一的事实来源。它声明了一个常驻的 `main` 脚本（`main.js`）、一个带 `nsh` 界面的活动栏视图 `dashboard` 和一个命令面板命令 `hello`。每个字段见 [Manifest 参考](/docs/zh/plugins/manifest/)。
 - **`fluxdown-plugin.config.json`** 把 *`dist/` 里的输出文件* 映射到 *源文件*：`entries` 是后台脚本，`nsh` 是界面。manifest 里点名的每个脚本，要么在这里列出，要么是项目根目录下的一个现成文件。
 - **`src/main.ts`** 运行在常驻的 `main` 上下文里。`defineMain((flux) => …)` 包住注册代码：`flux.rpc.handle` 提供界面要调用的函数，`flux.commands.register` 注册命令。
-- **`src/ui/dashboard.tsx`** 是界面，一份 TSX 在桌面端和 Web 端运行。它用 `invoke` 调用 `main` 里的函数。全部接口见[插件界面](/docs/zh/plugins/interface/)。
+- **`src/ui/dashboard.tsx`** 是界面，一份 TSX 在桌面端、Web 端和移动应用里运行。它用 `invoke` 调用 `main` 里的函数。全部接口见[插件界面](/docs/zh/plugins/interface/)。
 - **`dist/`** 现在还不存在。它是构建产物——FluxDown 真正安装的就是这个文件夹。
 
 ## 3. 先构建一次，装进 FluxDown
@@ -386,4 +386,4 @@ npm run validate      # valid (risk: elevated)
 - **更多能力：** [插件界面](/docs/zh/plugins/interface/)（控件、主题、语言、设置与任务详情页签、测试）、[事件钩子指南](/docs/zh/plugins/hooks-guide/)（重试、ffmpeg、yt-dlp）、[账号登录与认证指南](/docs/zh/plugins/auth-guide/)（登录流程）、[订阅源指南](/docs/zh/plugins/subscription-guide/)。
 - **出了问题：** [调试与排错](/docs/zh/plugins/debugging/)。
 - **参考：** [SDK 与 CLI](/docs/zh/plugins/sdk/)、[Manifest](/docs/zh/plugins/manifest/)、[API](/docs/zh/plugins/api-reference/)、[视图](/docs/zh/plugins/views/)。
-- **完整示例**在仓库里：[`feature-demo`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo)（覆盖全部能力，附验收清单）和 [`youtube-down`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down)（在插件内自研站点解析、打包第三方脚本、`memoryLimitMb`、多文件清单、DOM 嗅探规则）。
+- **完整示例**在仓库里：[`feature-demo`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo)（覆盖全部能力，附验收清单）和 [`youtube-down`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down)（在插件内自研站点解析、打包第三方脚本、`memoryLimitMb`、多文件清单、DOM 嗅探规则），以及 [`media-tools`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/media-tools)（用 FFmpeg 转换已完成的任务、用 yt-dlp 解析网页，界面在电脑、网页与手机上共用）。

@@ -3,7 +3,7 @@ title: 插件系统概览
 description: FluxDown 插件能做什么、如何选择开发路线（纯 JavaScript 或 TypeScript SDK）、怎么运行、怎么安装，以及各客户端的支持情况。
 section: plugins
 order: 1
-sourceHash: "eff7a1987849"
+sourceHash: "9a414944188f"
 ---
 
 FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip 包），里面有一份 `manifest.json` 和若干 JavaScript 文件。manifest 声明插件贡献了什么，脚本则由 FluxDown 在后台服务的沙箱里，于合适的时机调用。
@@ -28,7 +28,7 @@ FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip �
 | **拦截下载**——读取并修改任务的请求（URL、请求头、Cookie、请求体）、连接数、流媒体分片、下载中途的凭据以及完成后的文件；决定失败任务是否重试 | `interceptors` | `intercept` | [拦截器指南](/docs/zh/plugins/interceptors-guide/) | [API 参考](/docs/zh/plugins/api-reference/) |
 | **账号登录**（扫码、验证码等）与带凭据的请求 | `auth` | `auth` | [账号登录与认证指南](/docs/zh/plugins/auth-guide/) | [API 参考](/docs/zh/plugins/api-reference/) |
 | **订阅源 provider** | `subscriptions` | 无 | [订阅源指南](/docs/zh/plugins/subscription-guide/) | [API 参考](/docs/zh/plugins/api-reference/) |
-| **插件界面**——页面、设置页签、任务详情页签、命令、定时器；一份 TSX（NSH）在桌面端和 Web 端运行 | `main`、`contributes.views[].nsh`、`contributes.commands`、`settings` | 管理任务用 `tasks`，常驻用 `background`，直接调用 FluxDown 或读写本机用 `desktop` | [插件界面](/docs/zh/plugins/interface/) | [视图](/docs/zh/plugins/views/) |
+| **插件界面**——页面、设置页签、任务详情页签、命令、定时器；一份 TSX（NSH）在桌面端、Web 端和移动应用里运行 | `main`、`contributes.views[].nsh`、`contributes.commands`、`settings` | 管理任务用 `tasks`，常驻用 `background`，直接调用 FluxDown 或读写本机用 `desktop` | [插件界面](/docs/zh/plugins/interface/) | [视图](/docs/zh/plugins/views/) |
 | 旧写法：可移植视图（节点树）与桌面原生脚本 | `contributes.views`、`contributes.views[].desktop` | 桌面脚本需 `desktop` | [可移植界面](/docs/zh/plugins/ui-guide/)、[桌面原生界面](/docs/zh/plugins/desktop-ui-guide/) | [视图](/docs/zh/plugins/views/) |
 | **浏览器嗅探规则** | `contributes.sniffRules` | `browserRules` | [Manifest 参考](/docs/zh/plugins/manifest/) | [Manifest 参考](/docs/zh/plugins/manifest/) |
 | **浏览器页面脚本**——通过浏览器扩展在列出的网站中运行你的 JavaScript，并与插件互通 | `contributes.pageScripts` | `pageScripts` | [页面脚本](/docs/zh/plugins/page-scripts-guide/) | [Manifest 参考](/docs/zh/plugins/manifest/#pagescripts) |
@@ -134,17 +134,17 @@ hooks 是发出即不管的通知：
 
 插件逻辑始终在 FluxDown 的后台服务（daemon）里运行。各客户端的差别在于能**展示**什么：
 
-| | 桌面应用 | Web 端 | 移动端 |
+| | 桌面应用 | Web 端 | Android 与 iOS（完整版） |
 |---|---|---|---|
 | resolver、hooks、interceptors、auth、订阅 | 在 daemon 中运行，对所有客户端生效 | 同左 | 同左 |
 | 安装：zip、市场、目录（开发模式） | 支持 | 支持——目录路径是宿主上的路径 | 在已连接的宿主上支持 zip 与市场；不支持目录安装 |
-| 插件界面（`nsh`） | 支持 | 支持 | 暂不显示 |
-| 命令与旧可移植视图（`main`） | 支持 | 支持 | 不渲染 |
-| 旧桌面脚本视图（`desktop`） | 支持 | 经兼容层运行，文件与进程等本机接口不可用 | 不显示 |
-| `window` 视图 | 支持（插件行按钮） | 不显示 | 不显示 |
-| `auth` 插件的登录对话框 | 支持 | 支持 | 支持（不渲染插件视图） |
+| 插件界面（`nsh`） | 支持 | 支持 | 支持 |
+| 命令与旧可移植视图（`main`） | 支持 | 支持 | 支持 |
+| 旧桌面脚本视图（`desktop`） | 支持 | 经兼容层运行，文件与进程等本机接口不可用 | 经同一兼容层运行，窄屏上横向滚动 |
+| `window` 视图 | 支持（插件行按钮） | 不显示 | 支持（插件详情页） |
+| `auth` 插件的登录 | 支持 | 支持 | 支持，在插件详情页 |
 
-一个视图声明了多种实现时，两端都优先用 `nsh`。只有 `desktop` 和 `"portable": true` 的视图，桌面端用脚本，Web 端用节点树。详情见[视图](/docs/zh/plugins/views/#客户端支持)。
+一个视图声明了多种实现时，各端都优先用 `nsh`。只有 `desktop` 和 `"portable": true` 的视图，桌面端用脚本，Web 端和移动应用用节点树。详情见[视图](/docs/zh/plugins/views/#客户端支持)。
 
 ## 接下来
 

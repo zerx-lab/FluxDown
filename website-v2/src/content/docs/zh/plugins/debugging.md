@@ -3,7 +3,7 @@ title: 调试与排错
 description: 插件日志在哪、怎么搜；每种改动之后该做什么；以及你会遇到的报错信息、原因与解决办法对照表。
 section: plugins
 order: 9
-sourceHash: "203d797d8732"
+sourceHash: "c4a1e2bfdbdb"
 ---
 
 这一页写给「出问题了」的时刻：去哪里看、插件的各种状态是什么意思、某个改动需要什么操作，以及最有用的——**报错信息**与它们的原因。
@@ -180,7 +180,7 @@ resolver、拦截器、订阅 provider 或 `main` 调用中，**连续** 3 次�
 |---|---|
 | ``dist/ not found; run `fluxdown-plugin build` first`` | 没有先构建就运行了 `validate`。 |
 | `dist/manifest.json missing` | 构建产物不完整。 |
-| `package has N files; the limit is 200`、`package is N bytes; the limit is 52428800` | 包的大小限制。 |
+| `包内文件数 N 超过上限 200`、`包解压总量 N 字节超过上限 52428800` | 包的大小限制。 |
 | `fluxdown-plugin.config.json: unknown key '…'` / `…: entries must be an object of string → string` / `…: entries key '…' is not a safe relative path` | 配置文件写错了。 |
 | `<path> is not empty` | 往非空文件夹里执行了 `create`。 |
 | `<flag> needs a value` | `--选项` 后面没有值。 |
@@ -303,7 +303,7 @@ resolver 补丁被拒绝时则是 `[插件] <identity>: <message>`。`<message>`
 
 | 现象 | 原因与解决 |
 |---|---|
-| 视图没有出现在活动栏 / Web 端 | 插件没加载或没启用；或者它是 `window` 视图，Web 端没有入口。移动端暂不显示插件视图。 |
+| 视图没有出现在活动栏 / Web 端 | 插件没加载或没启用；或者它是 `window` 视图，Web 端没有入口。移动应用的商店版不含插件。 |
 | 视图顶部出现错误条，上一次的内容仍可见 | `render` 或 `event` 抛了异常，或返回了非法的树。错误条显示信息；下一次成功渲染后它会消失。来自 `main` 的信息有：`render() returned no node`（render 没有返回节点）、`view not registered: <id>`（`flux.ui.view` 里的 id 与 `contributes.views[].id` 不一致）、`command not registered: <id>`（manifest 里的命令没有对应的 `flux.commands.register`）、`unknown session: …`。 |
 | `invalid view node root/…: …` | 节点树违反了某条规则；路径就是节点 id。典型情况：`a node must be an object {k, p, c}`（**字符串**子节点——把文字包进 `<text text="…"/>`）、`<kind> unknown prop "…"; allowed props: …`、`<kind> prop "…": expected string, got a number`（数字要用 `String()` 转换）、`<kind> missing required prop "…"`、`duplicate sibling id: …`（两个同级节点的 `key` 相同）、`the tree has more than 5000 nodes`、`nesting is deeper than the limit of 64 levels`。见[视图](/docs/zh/plugins/views/)。 |
 | 第一次打开就失败，视图显示加载失败和**重新打开** | 第一次渲染就非法或抛了异常。修好，**重新加载**，点**重新打开**。 |

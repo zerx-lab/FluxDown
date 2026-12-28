@@ -264,20 +264,20 @@ At most 16.
 |---|---|---|
 | `id` | yes | Matches `^[a-z][a-z0-9-]{0,31}$`; unique among views. |
 | `title` | yes | 1–40 characters. |
-| `location` | yes | `activity`, `settings`, `taskDetail`, `window` or `auth`. At most one view may use `settings`, and at most one may use `auth`. An `auth` view requires the top-level `auth` declaration (`auth.entry`, which in turn requires the `auth` permission), otherwise the manifest fails with `location 为 auth 的 view 要求声明 auth`. It replaces the content of the plugin's **Log in** dialog in the desktop app (GPUI) and the Web UI; mobile apps do not render it and keep the default login flow. See [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui). Hosts that predate this location reject the plugin as an unknown `location`, so set `minAppVersion` to the next release or later. |
-| `nsh` | no | NSH interface (recommended), see below. When declared, the desktop app and the Web UI use it. |
+| `location` | yes | `activity`, `settings`, `taskDetail`, `window` or `auth`. At most one view may use `settings`, and at most one may use `auth`. An `auth` view requires the top-level `auth` declaration (`auth.entry`, which in turn requires the `auth` permission), otherwise the manifest fails with `location 为 auth 的 view 要求声明 auth`. It replaces the content of the plugin's **Log in** dialog in the desktop app (GPUI) and the Web UI, and the built-in login on the plugin's page in the mobile apps. See [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui). Hosts that predate this location reject the plugin as an unknown `location`, so set `minAppVersion` to the next release or later. |
+| `nsh` | no | NSH interface (recommended), see below. When declared, every client uses it. |
 | `desktop` | no | Legacy native desktop script, see below. A view with **neither** `nsh` nor `desktop` is portable and requires `main`. |
 | `portable` | no | Boolean, default `false`. Only allowed together with `nsh` or `desktop`. `true` means `main` also implements this view (via `flux.ui.view`); requires `main`. |
 | `icon` | no | Package-relative path of a `.svg` file (any `location`; currently only used by the `activity` bar). At most 16 KiB (16384 bytes), valid UTF-8, an SVG document (starts with `<svg` or `<?xml` and contains `<svg`). The host treats it as a **monochrome mask** tinted with the theme color and only uses its alpha channel, so a 24×24 `viewBox` with `stroke="currentColor"` or `fill="currentColor"` (lucide style) works best; colors are flattened to one tone. Omit it to get the default icon. |
 
 Where a view is shown depends on its declaration:
 
-| Declaration | Desktop (GPUI) | Web | Mobile |
+| Declaration | Desktop (GPUI) | Web | Android and iOS (full edition) |
 |---|---|---|---|
-| has `nsh` (with or without `desktop` / `portable`) | NSH interface | NSH interface | nothing is rendered |
-| `main` implementation only (portable) | rendered from `main` | rendered from `main` | nothing is rendered |
-| `desktop` + `portable: true` | native desktop script; falls back to the `main` implementation if the script package is not readable locally | rendered from `main` | nothing is rendered |
-| `desktop` only | native desktop script; when the plugin's script package is not readable on this machine (for example the daemon runs on a remote host) the GPUI client shows a desktop-only notice | the desktop script through a compatibility layer, without local interfaces such as files and processes | nothing is rendered |
+| has `nsh` (with or without `desktop` / `portable`) | NSH interface | NSH interface | NSH interface |
+| `main` implementation only (portable) | rendered from `main` | rendered from `main` | rendered from `main` |
+| `desktop` + `portable: true` | native desktop script; falls back to the `main` implementation if the script package is not readable locally | rendered from `main` | rendered from `main` |
+| `desktop` only | native desktop script; when the plugin's script package is not readable on this machine (for example the daemon runs on a remote host) the GPUI client shows a desktop-only notice | the desktop script through a compatibility layer, without local interfaces such as files and processes | the same compatibility layer; scrolls sideways on narrow screens |
 
 New plugins use `nsh`; see [Plugin Interfaces](/docs/en/plugins/interface/). The legacy approaches are described in the [portable UI guide](/docs/en/plugins/ui-guide/) and the [Desktop UI guide](/docs/en/plugins/desktop-ui-guide/).
 
@@ -299,7 +299,7 @@ New plugins use `nsh`; see [Plugin Interfaces](/docs/en/plugins/interface/). The
 | `width` / `height` | no | Initial window size in logical pixels. Only allowed when the view's `location` is `window`. Finite number within `[240, 4096]`. |
 | `networkHosts` | no | Hosts the UI script may connect to. At most 64 entries per view; each must be a lowercase DNS hostname (RFC 1123 labels, at most 253 characters) or an IP literal — no scheme, port, path or wildcard — and unique within the view. |
 
-Any view with `desktop` requires the `desktop` permission. `desktop.entry` is an ES module executed by the GPUI Shell built into the GPUI desktop client (it may `import` from `"gpui-kit"`, `"gpui-base"` and `"gpui-component"`). The engine and daemon **never** compile or execute it; they only validate the path and check that the file exists. The Web UI runs it through a compatibility layer (only for a view without `nsh` and `portable`); mobile clients do not run it.
+Any view with `desktop` requires the `desktop` permission. `desktop.entry` is an ES module executed by the GPUI Shell built into the GPUI desktop client (it may `import` from `"gpui-kit"`, `"gpui-base"` and `"gpui-component"`). The engine and daemon **never** compile or execute it; they only validate the path and check that the file exists. The Web UI and the mobile apps run it through a compatibility layer (only for a view without `nsh` and `portable`).
 
 `networkHosts` is an enforced allow-list: the script's network access is limited to exactly these hostnames. File system, process and clipboard access are **not** restricted — the script runs with full trust in the desktop process, so install only plugins you trust. See [Permissions](/docs/en/plugins/permissions/#full-trust-desktop-scripts). The union of all views' `networkHosts` is shown in the consent dialog and is part of what you approve. For both `nsh` and `desktop`, a listed host is allowed on any port; IPv6 literals (such as `::1`) work only in the desktop app, because the browser's CSP does not accept them — use a host name or IPv4 for the Web UI.
 
@@ -426,7 +426,7 @@ Permissions that a declaration depends on:
 
 ## `settings[]`
 
-Each entry describes one field; the app generates the form on desktop and Web. Keys must be unique and non-empty.
+Each entry describes one field; the app generates the form on desktop, Web and mobile. Keys must be unique and non-empty.
 
 ```json
 {

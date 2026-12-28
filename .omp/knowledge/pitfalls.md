@@ -225,6 +225,22 @@
 
 - **无后缀 HLS 在 `prepare` 换签时要保留协议判定**。仅按新 URL 后缀判断会把签名更新误判为 HTTP，连同补丁内的请求头一起拒绝。只有去掉查询串后地址仍相同时才沿用 HLS 提示，换路径仍须独立判断协议；运行中的 `refresh` 继续禁止改写 HLS 地址 → `native/engine/src/intercept/patch.rs::validate_url_rewrite`、`native/engine/tests/engine/plugin_interceptors.rs::prepare_renews_hinted_hls_signature_for_this_run_only`。
 
+- **Apple 芯片上的 Android 模拟器里 libx264 报 `Illegal instruction` 不是产品问题**：虚拟机的 CPU 特性只有 `sve2` 没有 `sve`，x264 误选 SVE2 代码；验证时加 `-x264-params asm=ARMv8,NEON`，或用 FFmpeg 7.0.1（4 KB 页设备）。
+
+- **用解释器运行工具时，工作目录不能参与模块查找**：`python3 -c` 把当前目录放在 `sys.path` 首位，而 yt-dlp 的工作目录是插件不需权限就能写的工作区，放一个 `runpy.py` 就能以应用身份执行任意代码、绕过参数白名单。启动必须带 `-P`（不能用 `-I`，它忽略必需的 `PYTHONHOME`）→ `native/engine/src/components/android/mod.rs::python_launch`。
+
+- **`kill_on_drop` 只结束直接子进程**：yt-dlp 超时或取消后，它启动的 FFmpeg / qjs 会继续跑。桌面端官方 yt-dlp 是 PyInstaller 单文件包，外层进程之下还有一个真正的 yt-dlp。各端统一用 `proc::ProcessTree`（Unix 独立进程组，Windows `taskkill /T`）结束整棵树，守卫必须在 `Child` 之后声明。
+
+- **被中断的 JS 后台任务会污染下一次调用**：中断异常留在 `Ctx` 里没人取，下一次 `async_with` 会把它当成自己的错误（"interrupted" → `Timeout`，宿主随即被回收）；`drive` 也不再执行排在它后面的任务、不留唤醒。`native/engine/src/plugin/quickjs_host.rs`：`run_call` 开头先 `ctx.catch()`，`actor_main` 发现预算用尽就重新推进，连续 3 次用尽即停止宿主并按超时计入熔断（不断重新排队的死循环自己不会停）。
+
+- **给 JS 补 CPU 预算不能直接累加挂起时长**：常驻宿主每次推进都会重新计时，工具跑 20 分钟后再加 20 分钟，其后的死循环就占住线程 20 分钟，停用插件也停不下。统一用 `native/engine/src/plugin/quickjs.rs::CpuBudget::credit`，剩余不超过一整份预算。
+
+- **`ffmpeg -n` 跳过已有文件时，新版退出码也是 0**：判断成败要看 stderr 的 `already exists` → `packages/plugin-sdk/examples/media-tools/src/formats.ts::convertError`。
+
+- **RPC 应答可能早于事件投影**：移动端事件按 100 ms 成批，应答不等。刚装好的插件在 `host.data` 里还不存在，不能把「没找到」当成「已处理」去关面板 → `app/src/features/plugins/manage/ConsentSheet.tsx`。
+
+- **yt-dlp 的 `vcodec` / `acodec` 为 `null` 是「不知道」，`"none"` 才是「没有这一轨」**：直链与 archive.org 等站点全是 `null`，按「有编码才算」筛选会得到空列表 → `packages/plugin-sdk/examples/media-tools/src/formats.ts::pickFormats`。
+
 - **插件视图 `view.event` 的应答只确认入队**：图片释放等异步处理的测试要等对应会话的视图帧，再检查 HTTP 结果；直接请求会与 JS 回调抢跑，偶发拿到 200 → `native/daemon/src/plugin_host_rpc.rs::tests::image_resources_cross_js_and_authenticated_http_and_expire_on_close`。
 - **QuickJS 抛 `null` 要按异常值识别为 OOM**：内存紧贴上限时 QuickJS 连 `"out of memory"` 错误对象都分配不出，改抛 `null`，字符串匹配的 `reclassify_oom` 认不出，该次 OOM 不计入熔断；必须在仍持有异常值时判定（代价：插件主动 `throw null` 也计 OOM） → `native/engine/src/plugin/quickjs.rs::caught_error`、回归 `null_exception_sentinel_counts_as_memory_limit_exceeded`。
 - **拦截器链必须显式按 identity 升序排序，不能依赖插件加载顺序**：目录遍历和去重都不保证 identity 顺序，后续插件会看到前一个插件改写后的请求，乱序会改变下载行为 → `native/engine/src/plugin/manager.rs::PluginManager::task_interceptor`；回归 `plugin::manager::tests::task_interceptors_follow_identity_order_not_load_order`。
@@ -514,7 +530,14 @@
 - **iOS 会给刚建的文件补文档编号**：「文件」应用里可见的文件在创建后 10～430 ms 内被系统写一次属性，只改状态变更时间，修改时间与内容不变（隐藏文件不受影响）。校验或查重刚好跨过这一刻，会把下完的任务判成「文件已改变」而失败。读内容用 `hash_verified_file`，改名与删除暂存文件用 `act_on_stage`，只有属性变了时按内容重新核对；不要直接比整份 `PersistentFileVersion` → `native/engine/src/file_hash.rs`。
 - **换链接会撤掉自动重试**：引擎换源时取消已排的重试、清空失败原因，只发整表。等重试时换链接的界面要自己接着发「继续」；整表里原因为空的任务不能再当作在等 → `app/src/features/task/editors.tsx::LinkEditor`、`app/src/store/verdict.ts::keepWaiting`。
 - **`nsh run` 显示的是演示数据**：它装的是 NSH 自带的开发宿主，里面没有 FluxDown 的外壳与 Rust 核心，界面接的是内存里的假外壳，终端会提示一次。看真实数据用 `task app:ios` / `app:android`，之后只改界面时用 `task app:ios:ui` → `app/src/bridge/index.ts::systemPort`、`Taskfile.yml`。
-- **界面测试的 `app.press` 等动画停下才返回，最多等 5 秒**：画面上有一直在动的东西时每一步都等满，3 秒的提示条早已消失，后面的 `until` 找不到它。样例主机的速度记录会让曲线一直滚动，所以只在演示时给出 → `app/src/bridge/fake/core.ts::recordSpeed`。
+- **界面测试的 `app.press` 等动画停下才返回，最多等 5 秒**：画面上有一直在动的东西时每一步都等满，3 秒的提示条早已消失，后面的 `until` 找不到它；期间主机的推送也送不进界面，限时等推送的逻辑会落空。样例任务的时刻随钟点收近，用真实时间的用例会只在凌晨失败，这类用例用 `MANUAL` 时钟。样例主机的速度记录会让曲线一直滚动，所以只在演示时给出 → `app/src/bridge/fake/core.ts::recordSpeed`。
+- **iOS 上有标签的 `Table` 会把里面的按钮藏起来**：NSH 只把 `list` / `group` 等角色当容器，`table` 不算；带 `accessibilityLabel` 就整张表成为一个元素，旁白按不到行内按钮。卡片列表用 `role="list"`，表格在 iOS 写 `accessible={false}` → `packages/plugin-ui/src/ui/DataTable.tsx`。
+- **`Page scroll={false}` 不显示 `banner` 与 `tag`**：它们属于页面自带的滚动区，没有任何提示。列表用 `usePageScroll()` 的 `header()` 带上，其余内容自己在上方放 `OfflineNotice` → `app/src/features/plugins/view/PluginViewPage.tsx`。
+- **Android 上嵌套的 `NshView` 会抢系统返回**：每个引擎在窗口上各自注册返回回调，被盖住的页面也不例外；它不处理时还会直接退出整个应用。插件界面放在 `PluginFrame` 里，只有最上面那一页登记，退出请求交回主界面 → `app/android/app/src/main/java/com/fluxdown/app/plugins/PluginFrame.kt`、`host/NshActivity.kt`。
+- **iOS 商店版抽查可执行文件时别用协议里也有的词**：错误码 `PluginPackageTooLarge` 会让 `PluginPackage` 误报 → `app/ios/scripts/testflight.sh`。
+- **iOS 面板的 `footer` 只放按钮**：它没有底色，靠按钮自带的玻璃，勾选框和文字会与滚过的内容叠在一起；放到内容末尾 → `app/src/features/plugins/manage/ConsentSheet.tsx`。
+- **插件入口顶层抛错时，NSH 只给一段文字、不给类别**：外壳认不出是停机，界面一直空白。没画出过内容的报错等 1 秒复查，仍没内容就算打不开（首帧与报错的先后不定，不能只等一轮主循环）→ `PluginComponent.kt`、`PluginSurface.swift`。
+- **quickjs-jit 没有 Android / iOS 的预生成绑定**：要开 `bindgen`，并把 NDK / Xcode 的 libclang 与 sysroot 指给它；NDK 30 起目标还须带 API 级别。`full-async` 带的 `dyn-load` 在 Android 编译不过，引擎只用 `futures` → `native/engine/Cargo.toml`、`app/android/bridge/build.gradle.kts`、`app/ios/scripts/build-core.sh`。
 - **iOS 系统分段控件是半透明的**：钉在滚动内容上面时，滚过的文字会从底下透出来，深色下与选项叠在一起。`Tabs` 在它下面垫了同形状的页面底色；别处要钉住它也得垫 → `app/src/ui/ios/controls.tsx::SystemSegmented` 的 `pinned`。
 - **行尾的装饰图标放进 `Row` 的 `control` 会变成点不动的死区**：`control` 在按钮之外，只放能点的控件；勾选、复制这类提示用 `accessory` → `app/src/ui/Row.tsx`。
 - **随数据变化的文字不能靠 `flex-wrap` 决定排版**：速度从 9.9 变成 10.5 就会换行，下面的内容跟着跳；大字号按 `isLargeText()` 固定分行 → `app/src/features/task/HeroCard.tsx::ProgressBlock`。

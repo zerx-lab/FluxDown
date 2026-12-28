@@ -27,7 +27,7 @@ Every row links to the tutorial for that capability and to the reference that li
 | **Intercept downloads** — read and change a task's request (URL, headers, cookies, body), connection count, streaming segments, credentials mid-run, and the finished file; decide whether a failed task is retried | `interceptors` | `intercept` | [Interceptors guide](/docs/en/plugins/interceptors-guide/) | [API reference](/docs/en/plugins/api-reference/) |
 | **Account login** (QR code, verification code, …) and authenticated requests | `auth` | `auth` | [Auth guide](/docs/en/plugins/auth-guide/) | [API reference](/docs/en/plugins/api-reference/) |
 | **Subscription provider** | `subscriptions` | none | [Subscription guide](/docs/en/plugins/subscription-guide/) | [API reference](/docs/en/plugins/api-reference/) |
-| **Plugin interface** — pages, settings tab, task-detail tabs, commands, timers; one TSX (NSH) source runs on desktop and Web | `main`, `contributes.views[].nsh`, `contributes.commands`, `settings` | `tasks` to manage tasks, `background` to stay resident, `desktop` to call FluxDown directly or use the local machine | [Plugin Interfaces](/docs/en/plugins/interface/) | [Views](/docs/en/plugins/views/) |
+| **Plugin interface** — pages, settings tab, task-detail tabs, commands, timers; one TSX (NSH) source runs on desktop, Web and mobile | `main`, `contributes.views[].nsh`, `contributes.commands`, `settings` | `tasks` to manage tasks, `background` to stay resident, `desktop` to call FluxDown directly or use the local machine | [Plugin Interfaces](/docs/en/plugins/interface/) | [Views](/docs/en/plugins/views/) |
 | Legacy: portable (node-tree) views and native desktop scripts | `contributes.views`, `contributes.views[].desktop` | desktop scripts need `desktop` | [Portable UI](/docs/en/plugins/ui-guide/), [Desktop UI](/docs/en/plugins/desktop-ui-guide/) | [Views](/docs/en/plugins/views/) |
 | **Browser sniffing rules** | `contributes.sniffRules` | `browserRules` | [Manifest reference](/docs/en/plugins/manifest/) | [Manifest reference](/docs/en/plugins/manifest/) |
 | **Browser page scripts** — run your JavaScript on listed websites through the browser extension, with a bridge back to the plugin | `contributes.pageScripts` | `pageScripts` | [Page scripts](/docs/en/plugins/page-scripts-guide/) | [Manifest reference](/docs/en/plugins/manifest/#pagescripts) |
@@ -133,17 +133,17 @@ The complete table, with logs and error messages, is in [Debugging](/docs/en/plu
 
 Plugin logic always runs in FluxDown's background service (daemon). Clients differ in what they can *show*:
 
-| | Desktop app | Web UI | Mobile apps |
+| | Desktop app | Web UI | Android and iOS (full edition) |
 |---|---|---|---|
 | Resolvers, hooks, interceptors, auth, subscriptions | run in the daemon for every client | same | same |
 | Install: zip, market, directory (dev) | yes | yes — directory path is on the host | zip and market on a connected host; no directory install |
-| Plugin interfaces (`nsh`) | yes | yes | not shown yet |
-| Commands and legacy portable views (`main`) | yes | yes | not rendered |
-| Legacy desktop script views (`desktop`) | yes | through a compatibility layer, without local interfaces such as files and processes | not shown |
-| `window` views | yes (plugin row button) | not shown | not shown |
-| Login dialog for `auth` plugins | yes | yes | yes (plugin views are not rendered) |
+| Plugin interfaces (`nsh`) | yes | yes | yes |
+| Commands and legacy portable views (`main`) | yes | yes | yes |
+| Legacy desktop script views (`desktop`) | yes | through a compatibility layer, without local interfaces such as files and processes | the same compatibility layer; scrolls sideways on narrow screens |
+| `window` views | yes (plugin row button) | not shown | yes (plugin's page) |
+| Login for `auth` plugins | yes | yes | yes, on the plugin's page |
 
-When a view declares several implementations, both clients prefer `nsh`. A view with only `desktop` and `"portable": true` uses the script on desktop and the node tree on Web. Details are in [Views](/docs/en/plugins/views/#client-support).
+When a view declares several implementations, every client prefers `nsh`. A view with only `desktop` and `"portable": true` uses the script on desktop and the node tree on Web and mobile. Details are in [Views](/docs/en/plugins/views/#client-support).
 
 ## Where to go next
 

@@ -7,7 +7,7 @@ order: 7
 
 > **This is the legacy approach.** New plugins should use [Plugin Interfaces](/docs/en/plugins/interface/) (NSH). Portable views keep working and this page is for maintaining them; to move over, see [Migrating to NSH](#migrating-to-nsh). Section 1 about `main` applies to NSH plugins too.
 
-A plugin can show real UI without shipping any UI code. Its resident **`main` script** returns a tree of plain data nodes (`stack`, `button`, `table`, …); the desktop app and the Web UI render that tree with their own native controls and the active theme. Because the tree is data, one implementation works in every client that renders plugin views. This guide builds such a UI step by step and ends with a complete plugin: a live task table, a quick-add form, two commands, a settings page and a task-detail tab.
+A plugin can show real UI without shipping any UI code. Its resident **`main` script** returns a tree of plain data nodes (`stack`, `button`, `table`, …); the desktop app, the Web UI and the mobile apps render that tree with FluxDown's controls and the active theme. Because the tree is data, one implementation works in every client that renders plugin views. This guide builds such a UI step by step and ends with a complete plugin: a live task table, a quick-add form, two commands, a settings page and a task-detail tab.
 
 This is the **portable** route. For the complete list of node kinds and their props, keep the [Views reference](/docs/en/plugins/views/) open. To write the same code in TypeScript and JSX, see [the SDK reference](/docs/en/plugins/sdk/#jsx).
 
@@ -433,7 +433,7 @@ flux.commands.register("pause-selected", async ({ taskIds }) => {
   - *Desktop command palette* (`palette: true`): the tasks currently selected on the main window's download page; the palette entry is titled `<plugin name>: <command title>`.
   - *Web* has no palette: `palette` commands become buttons in the header of the plugin's activity page, and run with `taskIds` set to `[]`. A plugin whose only UI is a `palette` command therefore has no Web entry point without an activity view.
 - If the handler throws, the client shows the error message in an error toast. Return normally on success.
-- `flux.ui.toast(level, text)` shows a notification in every connected desktop and Web client. `level` is `info`, `success`, `warning` or `error`; anything else counts as `info`.
+- `flux.ui.toast(level, text)` shows a notification in every connected client (desktop, Web and mobile). `level` is `info`, `success`, `warning` or `error`; anything else counts as `info`.
 - A command declared in the manifest but not registered fails with `command not registered: <id>`.
 
 ## 7. A settings page
@@ -511,17 +511,17 @@ Always handle the task being gone: render an `empty` node, not `undefined`. The 
 
 ## 9. Where things appear
 
-| Contribution | Desktop app (GPUI) | Web UI | Mobile apps |
+| Contribution | Desktop app (GPUI) | Web UI | Android and iOS (full edition) |
 |---|---|---|---|
-| `activity` view | An entry in the activity bar, titled with the view title; its icon is the SVG declared by the manifest `icon` (the default icon when not declared). | An entry in the activity bar, with the same `icon` SVG (default icon when not declared); the page lives at `/plugins/<identity>/<viewId>` (each segment URL-encoded, so `@` becomes `%40`). The page header shows the plugin name, the view title and the `palette` commands as buttons. | Not rendered |
-| `taskDetail` view | A tab in the task detail panel and in the stand-alone task detail window. | A tab in the task detail panel. | Not rendered |
-| `settings` view | **Plugin settings** tab in the plugin's settings dialog. | Same. | Not rendered |
-| `palette` command | Command palette, as `<plugin name>: <title>`. | Button in the activity page header. | — |
-| `taskMenu` command | Task context menu. | Task context menu. | — |
-| `window` view | Desktop implementation only; see [desktop UI](/docs/en/plugins/desktop-ui-guide/). | Not shown. | Not rendered |
-| `auth` view | Content of the plugin's **Log in** dialog (see [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui)). | Same (portable only). | Not rendered |
+| `activity` view | An entry in the activity bar, titled with the view title; its icon is the SVG declared by the manifest `icon` (the default icon when not declared). | An entry in the activity bar, with the same `icon` SVG (default icon when not declared); the page lives at `/plugins/<identity>/<viewId>` (each segment URL-encoded, so `@` becomes `%40`). The page header shows the plugin name, the view title and the `palette` commands as buttons. | A page listed on the Plugins page in Settings and in global search. |
+| `taskDetail` view | A tab in the task detail panel and in the stand-alone task detail window. | A tab in the task detail panel. | A segment of the task details. |
+| `settings` view | **Plugin settings** tab in the plugin's settings dialog. | Same. | A row on the plugin's page. |
+| `palette` command | Command palette, as `<plugin name>: <title>`. | Button in the activity page header. | **More** on the plugin's view, or the plugin's page if it has no view to open. |
+| `taskMenu` command | Task context menu. | Task context menu. | Task menu. |
+| `window` view | Desktop implementation only; see [desktop UI](/docs/en/plugins/desktop-ui-guide/). | Not shown. | **Open** on the plugin's page. |
+| `auth` view | Content of the plugin's **Log in** dialog (see [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui)). | Same (portable only). | A row on the plugin's page, in place of the built-in login. |
 
-Mobile apps keep the protocol but do not render plugin views yet. Contributions only appear for plugins that are enabled, loaded successfully and fully approved by the user.
+The mobile apps draw portable views with the same controls as the Web UI; see [Phones and tablets](/docs/en/plugins/interface/#phones-and-tablets). Contributions only appear for plugins that are enabled, loaded successfully and fully approved by the user.
 
 A view that also declares a `desktop` entry and `"portable": true` uses the desktop script where the desktop app can run it, and your `main` view on the Web UI; without `portable: true` the Web UI runs the desktop script through a compatibility layer. See [Build a desktop-native UI](/docs/en/plugins/desktop-ui-guide/).
 

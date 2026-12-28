@@ -3,7 +3,7 @@ title: Manifest 参考
 description: manifest.json 全部字段及校验规则、设置项 widget 矩阵、URL pattern 规则，以及安装与加载时的检查方式。
 section: plugins
 order: 10
-sourceHash: "6a15b6adafa1"
+sourceHash: "bf745196047e"
 ---
 
 `manifest.json` 位于插件包根部，声明插件是什么、带有哪些入口脚本、向界面贡献什么，以及需要哪些能力。所有键名使用 camelCase。**未知键会被拒绝**——写错字段名会让整份 manifest 校验失败，而不是被静默忽略。
@@ -265,20 +265,20 @@ RSS 订阅建立的任务同样遵循这条规则：订阅没有单独设置保�
 |---|---|---|
 | `id` | 是 | 匹配 `^[a-z][a-z0-9-]{0,31}$`，在视图间唯一。 |
 | `title` | 是 | 1–40 个字符。 |
-| `location` | 是 | `activity`、`settings`、`taskDetail`、`window` 或 `auth`；`settings` 至多一个视图使用，`auth` 也至多一个。`auth` 视图要求顶层声明 `auth`（`auth.entry`，后者又要求 `auth` 权限），否则 manifest 报错 `location 为 auth 的 view 要求声明 auth`。它会替换桌面端（GPUI）与 Web 端插件**登录**对话框的内容；移动端不渲染它，仍用默认登录流程。见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)。不认识该 location 的旧版本应用会拒绝加载此插件，请把 `minAppVersion` 设为下一个版本或更高。 |
-| `nsh` | 否 | NSH 界面（推荐），见下。声明后桌面端与 Web 端使用它。 |
+| `location` | 是 | `activity`、`settings`、`taskDetail`、`window` 或 `auth`；`settings` 至多一个视图使用，`auth` 也至多一个。`auth` 视图要求顶层声明 `auth`（`auth.entry`，后者又要求 `auth` 权限），否则 manifest 报错 `location 为 auth 的 view 要求声明 auth`。它会替换桌面端（GPUI）与 Web 端插件**登录**对话框的内容，在移动应用里替换插件详情页上的内置登录流程。见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)。不认识该 location 的旧版本应用会拒绝加载此插件，请把 `minAppVersion` 设为下一个版本或更高。 |
+| `nsh` | 否 | NSH 界面（推荐），见下。声明后各端都使用它。 |
 | `desktop` | 否 | 旧的桌面原生脚本，见下。`nsh` 和 `desktop` **都没有**的视图是可移植视图，要求声明 `main`。 |
 | `portable` | 否 | 布尔值，默认 `false`。仅允许与 `nsh` 或 `desktop` 同时声明。`true` 表示 `main` 也通过 `flux.ui.view` 实现了该视图；要求声明 `main`。 |
 | `icon` | 否 | `.svg` 文件的包内相对路径（任何 `location` 都允许，目前仅活动栏 `activity` 使用）。至多 16 KiB（16384 字节），合法 UTF-8，且是 SVG 文档（以 `<svg` 或 `<?xml` 开头并包含 `<svg`）。宿主把它当作**单色蒙版**按主题色着色，只使用 alpha 通道，因此建议 24×24 的 `viewBox`，并使用 `stroke="currentColor"` 或 `fill="currentColor"`（lucide 风格）；彩色会被压成单色。不声明则使用默认图标。 |
 
 视图在哪里显示，取决于它的声明方式：
 
-| 声明方式 | 桌面（GPUI） | Web | 移动端 |
+| 声明方式 | 桌面（GPUI） | Web | Android 与 iOS（完整版） |
 |---|---|---|---|
-| 有 `nsh`（无论是否另有 `desktop` / `portable`） | NSH 界面 | NSH 界面 | 不渲染任何内容 |
-| 只有 `main` 实现（可移植） | 由 `main` 渲染 | 由 `main` 渲染 | 不渲染任何内容 |
-| `desktop` + `portable: true` | 运行桌面原生脚本；若本机读不到该插件的脚本包，则回退到 `main` 的实现 | 由 `main` 渲染 | 不渲染任何内容 |
-| 仅 `desktop` | 运行桌面原生脚本；若本机读不到该插件的脚本包（例如 daemon 在远端主机上），GPUI 客户端显示「仅桌面端可用」提示 | 经兼容层运行桌面脚本，文件与进程等本机接口不可用 | 不渲染任何内容 |
+| 有 `nsh`（无论是否另有 `desktop` / `portable`） | NSH 界面 | NSH 界面 | NSH 界面 |
+| 只有 `main` 实现（可移植） | 由 `main` 渲染 | 由 `main` 渲染 | 由 `main` 渲染 |
+| `desktop` + `portable: true` | 运行桌面原生脚本；若本机读不到该插件的脚本包，则回退到 `main` 的实现 | 由 `main` 渲染 | 由 `main` 渲染 |
+| 仅 `desktop` | 运行桌面原生脚本；若本机读不到该插件的脚本包（例如 daemon 在远端主机上），GPUI 客户端显示「仅桌面端可用」提示 | 经兼容层运行桌面脚本，文件与进程等本机接口不可用 | 同样经兼容层运行，窄屏上横向滚动 |
 
 新插件用 `nsh`，见[插件界面](/docs/zh/plugins/interface/)。旧写法的细节见[可移植界面指南](/docs/zh/plugins/ui-guide/)与[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
 
@@ -300,7 +300,7 @@ RSS 订阅建立的任务同样遵循这条规则：订阅没有单独设置保�
 | `width` / `height` | 否 | 初始窗口尺寸（逻辑像素），仅当视图的 `location` 为 `window` 时允许。有限数，范围 `[240, 4096]`。 |
 | `networkHosts` | 否 | 界面脚本可连接的网络主机，每个视图至多 64 项；每项须是小写 DNS 主机名（RFC 1123 标签，总长不超过 253 个字符）或 IP 字面量，不带 scheme、端口、路径或通配符，且在视图内不得重复。 |
 
-任何带 `desktop` 的视图都要求声明 `desktop` 权限。`desktop.entry` 是由 GPUI 桌面客户端内置的 GPUI Shell 执行的 ES module（可 `import` 自 `"gpui-kit"`、`"gpui-base"`、`"gpui-component"`）。引擎和 daemon **从不**编译或执行它，只校验路径并确认文件存在。Web 端经兼容层运行它（只有视图没有 `nsh` 和 `portable` 时）；移动端不运行它。
+任何带 `desktop` 的视图都要求声明 `desktop` 权限。`desktop.entry` 是由 GPUI 桌面客户端内置的 GPUI Shell 执行的 ES module（可 `import` 自 `"gpui-kit"`、`"gpui-base"`、`"gpui-component"`）。引擎和 daemon **从不**编译或执行它，只校验路径并确认文件存在。Web 端和移动应用经兼容层运行它（只有视图没有 `nsh` 和 `portable` 时）。
 
 `networkHosts` 是强制生效的白名单：脚本的网络访问被限制在这些主机名之内。文件系统、进程与剪贴板访问则**不受**限制——脚本在桌面进程内以完全信任运行，请只安装你信任的插件，见[权限](/docs/zh/plugins/permissions/#完全信任桌面脚本)。所有视图 `networkHosts` 的并集会显示在授权对话框里，是你批准内容的一部分。`nsh` 与 `desktop` 一样：放行的是主机，不限端口；IPv6 字面量（如 `::1`）只在桌面端有效，浏览器的 CSP 不接受 IPv6 字面量，Web 端请改用主机名或 IPv4。
 
@@ -427,7 +427,7 @@ RSS 订阅建立的任务同样遵循这条规则：订阅没有单独设置保�
 
 ## `settings[]`
 
-每一项描述一个字段，应用据此在桌面与 Web 生成表单。key 必须唯一且非空。
+每一项描述一个字段，应用据此在桌面端、Web 端和移动应用里生成表单。key 必须唯一且非空。
 
 ```json
 {

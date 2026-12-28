@@ -3,14 +3,14 @@ title: 原生桌面界面（旧）
 description: 旧写法：用 gpui-shell ES 模块为插件构建原生桌面窗口与嵌入式面板。含到 NSH 插件界面的迁移对照。
 section: plugins
 order: 8
-sourceHash: "a3af4f8b8d74"
+sourceHash: "e085d79d7eb8"
 ---
 
 > **这是旧写法。** 新插件请用[插件界面](/docs/zh/plugins/interface/)（NSH）。已有的桌面脚本继续可用，本页供维护它们时查阅；要改用新写法，见[迁移到 NSH](#迁移到-nsh)。
 
 **桌面脚本**是 FluxDown 桌面端（GPUI）在自身进程内运行的 ES 模块，用来绘制完全原生的界面：布局、控件和样式都由你自己决定，而不是使用[可移植视图](/docs/zh/plugins/ui-guide/)那套固定的节点类型。本指南会从零构建两个插件——一个独立**窗口**和一个**嵌入式面板**——然后讲清桌面脚本能做什么、不能做什么。
 
-桌面脚本以**完全信任**运行。桌面端由 GPUI Shell 原生运行它；Web 端经兼容层运行，文件与进程等本机接口不可用；移动端不显示；daemon 从不执行它。插件模块之间的循环 `import` 在 Web 端打不开，用 SDK 打包成单文件即可。
+桌面脚本以**完全信任**运行。桌面端由 GPUI Shell 原生运行它；Web 端经兼容层运行，文件与进程等本机接口不可用；移动应用（完整版）也是如此；daemon 从不执行它。插件模块之间的循环 `import` 在 Web 端打不开，用 SDK 打包成单文件即可。
 
 ## 迁移到 NSH
 
@@ -365,7 +365,7 @@ export default class Inspector extends View {
 | 情形 | 你会看到 |
 |---|---|
 | `call` 的方法不在 `daemon.*` / `agent.*` 内 | **在调用处同步抛出**：``fluxdown.call: `system.shutdown` is not allowed; only daemon.* and agent.* methods``。这次尝试会在审计日志里记为 `denied`。 |
-| `call` / `invoke` 的 RPC 失败 | Promise 以序列化成 JSON 文本的错误详情 **reject**，例如 `{"code":"invalidArgument","retryable":false,"field":"name"}`。字段有 `code`、`retryable`，以及可选的 `field`、`reason`、`revision`。用 `JSON.parse` 解析 `error.message`（或该值本身）。 |
+| `call` / `invoke` 的 RPC 失败 | Promise 以序列化成 JSON 文本的错误详情 **reject**，例如 `{"code":"invalidArgument","retryable":false,"field":"name"}`。字段有 `code`、`retryable`，以及可选的 `field`、`reason`、`revision`、`pluginDetail`；`invoke` 的函数抛错时，`pluginDetail` 是 `{"kind":"scriptError","message":"…"}`。用 `JSON.parse` 解析 `error.message`（或该值本身）。 |
 | `toast` 传入其他 level | 抛出 ``fluxdown.toast: unknown level `x`; expected info, success, warning or error``。 |
 | 没有可用主题时调用 `theme()` | 抛出 `fluxdown.theme: theme is not available`。 |
 | 在脚本调用之外（例如游离的回调里）调用 `toast` | 抛出 `fluxdown.toast: no active application scope`。 |
@@ -446,7 +446,7 @@ window.open_dialog(() => div().child("按 Esc 关闭"));
 | 桌面端，脚本文件在本机可读 | 桌面脚本 |
 | 桌面端，daemon 在另一台机器上（包路径在本机不可读） | `portable: true` 时显示可移植视图；否则显示提示「该视图仅在桌面端可用」 |
 | Web 端 | `portable: true` 时显示可移植视图；否则经兼容层运行桌面脚本（`window` 视图在 Web 端没有入口） |
-| 移动端 | 什么都不显示（不渲染插件视图） |
+| 移动应用（完整版） | `portable: true` 时显示可移植视图；否则经同一兼容层运行桌面脚本，窄屏上横向滚动 |
 
 反方向没有回退：如果选中了桌面脚本，但它加载失败或挂载时抛出异常，视图显示的是错误面板（「插件界面加载失败」及原因），而不是可移植视图。`window` 视图必须有 `desktop` 入口；只有可移植实现的 `window` 视图永远不会显示。
 

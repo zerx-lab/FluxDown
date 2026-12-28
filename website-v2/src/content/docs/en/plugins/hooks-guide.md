@@ -124,11 +124,11 @@ All events carry `event`, `taskId` and `url`.
 | `flux.fetch`, `flux.storage`, `flux.fs`, `flux.logger` / `console`, `flux.settings`, `flux.info` | none | every hook |
 | `flux.task.requestRetry({ delayMs })` | none | `onError` only |
 | `flux.task.recordArtifact(name)` | none | `onDone` only |
-| `flux.ffmpeg`, `flux.ffprobe` | `ffmpeg` | `onDone` only (they exist elsewhere but `run` rejects) |
+| `flux.ffmpeg`, `flux.ffprobe` | `ffmpeg` | `onDone` only (they exist in other hooks but `run` rejects). To process finished tasks outside hooks, use [`main` with a `taskId`](/docs/en/plugins/api-reference/#fluxffmpeg) |
 | `flux.ytdlp` | `ytdlp` | every hook |
 | `flux.auth` | `auth` | every hook |
 
-`flux.tasks`, `flux.ui` and the other resident-script facades are **not** available in hooks. Calling a facade where it is not valid logs a warning (`flux.task.requestRetry 仅 onError 钩子可用，已忽略` — “requestRetry is only available in onError hooks, ignored”) or rejects with an error (`flux.task.recordArtifact 仅 onDone 钩子可用` — “only available in onDone hooks”).
+`flux.tasks`, `flux.ui` and the other resident-script facades are **not** available in hooks. Calling a facade where it is not valid logs a warning (`flux.task.requestRetry 仅 onError 钩子可用，已忽略` — “requestRetry is only available in onError hooks, ignored”) or rejects with an error (`flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用` — “only available in the onDone hook, or in main with a taskId”).
 
 Declaring `ffmpeg` or `ytdlp` makes FluxDown ask the user for approval on install. It also raises the time budget (see above) and moves the plugin's hooks to the separate queueing pool. With only `ffmpeg` the long budget applies to `onDone`; the plugin's other hooks keep the 5 s limit. See [Permissions](/docs/en/plugins/permissions/).
 
@@ -397,7 +397,7 @@ async function onDone(ctx) {
 
 Rules to keep in mind (the full table is in the [API reference](/docs/en/plugins/api-reference/)):
 
-- **Permission and event.** `flux.ffmpeg`/`flux.ffprobe` exist only with `"ffmpeg"` in `permissions`, and `run` works only inside `onDone`. Elsewhere it rejects with `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用` (“only available in hooks that have a produced file, such as onDone”). ffmpeg must also be installed (Settings → Extensions → Components); otherwise `ffmpeg 未安装或不可用` (“ffmpeg is not installed or unavailable”). `flux.ffmpeg.available()` tells you beforehand. ffprobe is installed with ffmpeg; `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）` means it is missing.
+- **Permission and event.** `flux.ffmpeg`/`flux.ffprobe` exist only with `"ffmpeg"` in `permissions`, and among the hooks `run` works only inside `onDone`. In `main` it needs the `tasks` permission and the `taskId` of a finished task; without one it rejects with `flux.ffmpeg.run 在 main 中需要 taskId（已完成的任务）` (“needs a taskId (a finished task) in main”). ffmpeg must also be installed (Settings → Extensions → Components); otherwise `ffmpeg 未安装或不可用` (“ffmpeg is not installed or unavailable”). `flux.ffmpeg.available()` tells you beforehand. ffprobe is installed with ffmpeg; `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）` means it is missing.
 - **The jail.** The working directory is the folder that contains the finished file, and the process cannot step out of it. Use **relative** names.
 - **Argument screening.** Each argument is checked before spawning. Rejected: URLs and protocol prefixes (`http://…`, `file:…`, `concat:…`), absolute paths and drive letters, `..` segments, absolute paths embedded after `=` or `:` (`subtitles=/etc/x`), the `tee` muxer, options that read values from files (`-/…`, `-filter_script`, `-filter_complex_script`), `-safe`, and `-protocol_whitelist`/`-protocol_blacklist`. Normal syntax such as `30000/1001`, `0:a`, `-c:v` or `scale=1280:720` passes. A rejection reads `ffmpeg 参数 '<arg>' 被拒: <reason>` (“ffmpeg argument rejected: <reason>”). `args` must be non-empty, at most 512 items of at most 8 KB each.
 - **Timeouts.** `timeoutMs` defaults to 300 000 (5 min) and is capped at 1 800 000 (30 min); on timeout the process is killed and `timedOut` is `true`. The whole hook may run for about 30 minutes. At most two ffmpeg/ffprobe processes run at once across all plugins, so batches queue.

@@ -3,7 +3,7 @@ title: 权限、授权与审计
 description: 各插件权限授予什么、风险等级与授权如何运作（界面与无界面两种方式）、市场如何校验插件包、哪些操作会被审计，以及「完全信任」的含义。
 section: plugins
 order: 14
-sourceHash: "73082151f2f9"
+sourceHash: "30b879886a8f"
 ---
 
 插件并非被沙箱限制到毫无用处：它可以申请很强的能力。FluxDown 的规则是：每项能力都必须在 manifest 里**声明**，在生效之前**展示给你并由你批准**，并**记入**审计日志。
@@ -15,7 +15,7 @@ sourceHash: "73082151f2f9"
 | 权限 | 授予 |
 |---|---|
 | *（无）* | 基础沙箱：`flux.fetch`、`flux.storage`、临时文件、日志、视图 / 命令贡献。 |
-| `ffmpeg` | 对下载完成的文件使用 `flux.ffmpeg` / `flux.ffprobe`。 |
+| `ffmpeg` | 对下载完成的文件使用 `flux.ffmpeg` / `flux.ffprobe`。在 `main` 里使用还需要 `tasks`。 |
 | `ytdlp` | `flux.ytdlp`。 |
 | `auth` | 平台登录流程，以及 `flux.fetch` / `flux.auth` 使用的已存凭据。 |
 | `tasks` | `flux.tasks.*`：列出、创建、暂停、继续、删除下载任务。 |
@@ -86,7 +86,7 @@ sourceHash: "73082151f2f9"
 
 [NSH 界面](/docs/zh/plugins/interface/)（`views[].nsh`）默认运行在受限环境里：只能访问自己 `nsh.networkHosts` 里的主机、调用自己 `main` 里用 `flux.rpc.handle` 注册的函数，以及请求 FluxDown 弹通知、关闭、跳转、写剪贴板和打开链接。新增主机同样需要授权。
 
-声明 `desktop` 权限后，它还能调用 `daemon.*` / `agent.*`、读剪贴板，并在桌面端读写本机任意文件。NSH 界面不能启动进程。读写文件与读剪贴板只对运行在本机的插件放开：连着远端主机的桌面端不给 NSH 插件这两项能力。
+声明 `desktop` 权限后，它还能调用 `daemon.*` / `agent.*`、读剪贴板，并在桌面端读写本机任意文件。NSH 界面不能启动进程。读写文件与读剪贴板只对运行在本机的插件放开：连着远端主机的桌面端和移动应用不给 NSH 插件这两项能力。
 
 ## 完全信任：桌面脚本
 
@@ -98,7 +98,7 @@ sourceHash: "73082151f2f9"
 
 **桌面脚本所做的原生文件、进程、网络操作不会被逐条记录。** 审计日志只记录桌面脚本被加载、卸载，以及它发起的每一次 `fluxdown.call` / `fluxdown.invoke`——也就是它接触 FluxDown 的那条粗粒度边界——至于它自己对操作系统做了什么，则不留记录。
 
-桌面脚本不会在 daemon 或移动端运行。Web 端经兼容层运行它，文件与进程等本机接口不可用。
+桌面脚本不会在 daemon 中运行。Web 端和移动应用经兼容层运行它，文件与进程等本机接口不可用。
 
 ## 浏览器中的页面脚本
 

@@ -1,18 +1,18 @@
 ---
 title: 插件界面
-description: 用 TSX（NSH）写一份插件界面，桌面端与 Web 端通用：从创建项目到打包，以及应用接口、控件、主题、权限与调试。
+description: 用 TSX（NSH）写一份插件界面，桌面端、Web 端与手机通用：从创建项目到打包，以及应用接口、控件、主题、权限与调试。
 section: plugins
 order: 3.5
-sourceHash: "3c54bd585095"
+sourceHash: "ee18d7856f1c"
 ---
 
-新插件的界面用 **NSH** 编写：一份 TSX 源码编译成一个 `bundle.js`，桌面端和 Web 端运行同一个文件。界面里的逻辑用 `fluxdown-plugin-sdk/nsh` 和 FluxDown 交互，用 `fluxdown-plugin-sdk/nsh/ui` 里跟随主题的控件搭界面。
+新插件的界面用 **NSH** 编写：一份 TSX 源码编译成一个 `bundle.js`，桌面端、Web 端和手机端运行同一个文件。界面里的逻辑用 `fluxdown-plugin-sdk/nsh` 和 FluxDown 交互，用 `fluxdown-plugin-sdk/nsh/ui` 里跟随主题的控件搭界面。
 
-| | 桌面端 | Web 端 | 移动端 |
+| | 桌面端 | Web 端 | Android 与 iOS（完整版） |
 |---|---|---|---|
-| NSH 界面 | 支持 | 支持 | 暂不显示 |
+| NSH 界面 | 支持 | 支持 | 支持 |
 
-移动端目前不显示插件界面。按本页写出的 bundle 不需要为将来的移动端另写一套。
+各端运行同一个文件，不需要另出手机包。小尺寸触屏上要注意的事见[手机与平板](#手机与平板)。移动应用的商店版不含插件。
 
 维护旧插件？[可移植视图](/docs/zh/plugins/ui-guide/)和[桌面脚本](/docs/zh/plugins/desktop-ui-guide/)仍然可用，但不再推荐给新插件。
 
@@ -344,7 +344,7 @@ npm run pack         # 生成 me@link-shelf-0.1.0.fxplug
 | `mountView(content)` | 把界面挂载到 FluxDown 的背景上。每个入口调用一次。 |
 | 类型 `ThemeSnapshot`、`ToastLevel` | 主题快照与通知级别。 |
 
-`invoke` 调用的函数在 `main` 里逐个串行执行，单次最多 2 秒 CPU、30 秒墙钟时间。函数抛出的文字不会传回界面，需要提示信息时返回数据，例如 `{ ok: false, error: "…" }`。
+`invoke` 调用的函数在 `main` 里逐个串行执行，单次最多 2 秒 CPU、30 秒墙钟时间。函数抛错时 `invoke` 以同样的 `message` reject，最多 1000 个字符，可以直接显示给用户。其他失败（包括函数因超时或内存超限被中止）的 `error.message` 是带 `code` 的 JSON，被中止时 `code` 为 `internal`；中止后 `main` 存在内存里的内容会丢失。
 
 ## 控件
 
@@ -357,7 +357,7 @@ npm run pack         # 生成 me@link-shelf-0.1.0.fxplug
 | `Checkbox`、`Switch` | `checked`、`onChange`、`label?`、`disabled?`、`accessibilityLabel?` |
 | `Select` | `value`、`options`（`{ value, label }[]`）、`onChange`、`accessibilityLabel`、`placeholder?`、`disabled?` |
 | `Tabs` | `items`（`{ value, label }[]`）、`value`、`onChange`、`accessibilityLabel`。只画标签条，内容由你渲染。 |
-| `DataTable` | `columns`（`{ key, title, width? }[]`）、`rows`、`rowKey`、`cell(row, column)`、`accessibilityLabel`、`actions?`（`{ width, render(row) }`）、`onRowPress?`、`empty?`、`maxVisibleRows?`（默认 12）。`row`、`column` 是函数，要调用取值。 |
+| `DataTable` | `columns`（`{ key, title, width? }[]`）、`rows`、`rowKey`、`cell(row, column, stacked)`、`accessibilityLabel`、`actions?`（`{ width, render(row) }`）、`onRowPress?`、`empty?`、`maxVisibleRows?`（默认 12）。`row`、`column` 是函数，要调用取值。小屏幕上这一行画成卡片时 `stacked` 为 `true`。 |
 | `Badge` | `text`、`color` |
 | `Alert` | `tone`（`info`、`success`、`warning`、`danger`）、`text`、`title?` |
 | `Progress` | `value`（0–1，`null` 为不确定）、`accessibilityLabel` |
@@ -369,7 +369,7 @@ npm run pack         # 生成 me@link-shelf-0.1.0.fxplug
 
 ## 做复杂界面
 
-插件界面就是普通的 NSH 应用：FluxDown 在桌面端和 Web 端直接运行你写的组件，布局不受固定节点集合限制。组件分三层，可以混用：
+插件界面就是普通的 NSH 应用：FluxDown 在桌面端、Web 端和移动应用里直接运行你写的组件，布局不受固定节点集合限制。组件分三层，可以混用：
 
 | 导入 | 提供什么 | 样式 |
 |---|---|---|
@@ -501,6 +501,53 @@ export function RenameDialog(props: {
 
 语言用 `locale()` 判断，像示例那样按前缀选词条。manifest 里的 `title` 不会自动翻译。
 
+## 手机与平板
+
+为桌面端构建的 bundle 原样运行在 Web 端和 Android、iOS 完整版里，manifest 条目也是同一个。移动应用像桌面端一样把主题和语言交给界面。
+
+### 视图在移动应用里出现在哪里
+
+| `location` | Android 与 iOS |
+|---|---|
+| `activity` | 设置里「插件」页的最上面，也能从全局搜索打开 |
+| `window` | 插件详情页的**打开** |
+| `taskDetail` | 任务详情的一个分段 |
+| `settings` | 插件详情页里的一行，在声明式设置上方 |
+| `auth` | 插件详情页里的一行，代替内置登录流程 |
+
+`taskMenu` 命令在任务菜单里，`palette` 命令在插件视图的**更多**里（没有可打开的视图时在插件详情页），`flux.ui.toast` 的提示会在应用里显示。
+
+### 控件自己做的适配
+
+在手机和平板上（含它们的浏览器），[控件](#控件)会自行调整。使用鼠标时控件保持紧凑尺寸，只有 `DataTable` 还会适应窄窗口。
+
+- `Button`、`Input`、`Select`、`Tabs`、`Checkbox`、`Switch`（带文字时整行）高度不低于 44。
+- `DataTable` 在列和操作放不下时把每行画成一张卡片：第一列作标题，其余列写成「列名 + 值」，操作排在最后。触屏和宽度小于 600 的窗口会这样处理。
+- `Alert` 标题换行显示，过长的 `Badge` 文字会省略，不把旁边的内容挤出去。
+- `tooltip()` 的文字在触屏上看不到，只放可有可无的补充说明。
+
+控件会编进你的 bundle，更新 SDK 后重新构建才能得到这些适配。
+
+### 需要你自己处理的
+
+- **自己滚动。** 应用把标题栏以下的整块区域交给插件，不替它滚动。内容放进 `Scroll` 或 `List`。里面获得焦点的输入框会自动滚到键盘上方，不用写代码；再加 `keyboardShouldPersistTaps="handled"`，键盘弹出时按钮点一下就生效。
+- **按宽度排版。** 横排允许换行（`flexWrap: "wrap"`），对话框写 `width: 360, maxWidth: "100%"` 而不是固定尺寸。运行环境用 NSH 自带接口判断，没有需要另学的 SDK 助手：
+
+  ```tsx
+  import { horizontalSizeClass, platform } from "nsh";
+
+  const narrow = () => horizontalSizeClass() === "compact"; // 窄于 600；响应式
+  const touch = !platform.desktop; // 手机、平板，含它们的浏览器
+  ```
+
+- **没有悬停。** 悬停才出现的内容，必须点按也能拿到。
+
+SDK 仓库里的 `feature-demo` 示例有一个按这些写法做的界面（列表、表单、对话框），附手机宽度下的测试。
+
+### 旧式视图
+
+[可移植视图](/docs/zh/plugins/ui-guide/)由同一套控件绘制，不用改。[桌面脚本](/docs/zh/plugins/desktop-ui-guide/)和在 Web 端一样经兼容层运行：它是按电脑窗口排版的，窄屏上需要横向滚动，应用会在上方注明。
+
 ## 权限与网络
 
 界面默认只能做这几件事：`invoke` 自己的 `main`、用 `toast` / `close` / `navigate` / `copy` / `openUrl`，以及访问 `networkHosts` 里的主机。
@@ -513,15 +560,27 @@ export function RenameDialog(props: {
 | 读剪贴板 | 不可以 | 可以 |
 | 启动进程 | 不可以 | 不可以 |
 
+桌面应用之外，界面能用的东西更少。按最小集合写，就不需要分平台的代码：
+
+| 界面能力 | 桌面应用 | Web 端 | Android 与 iOS |
+|---|---|---|---|
+| `invoke`、`call`、`toast`、`navigate`、`copy`、`openUrl` | 支持 | 支持 | 支持 |
+| `fetch` 访问 `networkHosts` | 支持 | 支持，受 CORS 限制 | 支持 |
+| 本机文件（`fs`） | 需要 `desktop` | 不支持 | 不支持 |
+| 裸 socket、`WebView`、进程 | 不支持 | 不支持 | 不支持 |
+
+- 缺少能力时会报错，不会悄悄什么都不做：`fs` 与 socket 调用以 `error.code === "ERR_ACCESS_DENIED"` reject，`WebView.available()` 返回 `false`。文件操作放在 `main`（`flux.fs`），界面经 `invoke` 调用，任何客户端都能用。
+- 打开链接和写剪贴板用 `fluxdown-plugin-sdk/nsh` 的 `openUrl`、`copy`，不要用 NSH 自带模块。
+
 - 访问网络要先列主机：`"nsh": { "entry": "…", "networkHosts": ["api.github.com"] }`。新增主机需要用户重新授权。Web 端的请求还受浏览器 CORS 限制，对方接口要允许跨域。
 - 放行的是主机，不限端口。IPv6 字面量（如 `::1`）只在桌面端有效：浏览器的 CSP 不接受 IPv6 字面量，Web 端请改用主机名或 IPv4。
-- 读写本机文件与读剪贴板只对运行在本机的插件放开：连着远端主机的桌面端不给 NSH 插件这两项能力。
+- 读写本机文件与读剪贴板只对运行在本机的插件放开：连着远端主机的桌面端和移动应用不给 NSH 插件这两项能力。
 - `desktop` 权限写在顶层 `"permissions": ["desktop"]`。它是**完全信任**级别，只在确实需要时申请，见[权限、授权与审计](/docs/zh/plugins/permissions/)。
 - NSH 界面本身不需要 `desktop` 权限。
 
 ## 视图位置、多个界面与资源
 
-`location` 可以是 `activity`、`settings`、`taskDetail`、`auth` 或 `window`。`window` 视图从插件行打开，只在桌面端有入口。视图规则见 [Manifest 参考](/docs/zh/plugins/manifest/#contributes)。
+`location` 可以是 `activity`、`settings`、`taskDetail`、`auth` 或 `window`。`window` 视图在桌面端从插件行打开，在移动应用里从插件详情页打开；Web 端没有入口。视图规则见 [Manifest 参考](/docs/zh/plugins/manifest/#contributes)。
 
 再加一个界面：写 `src/ui/settings.tsx`，在配置的 `nsh` 里加 `"ui/settings/bundle.js": "src/ui/settings.tsx"`，再在 manifest 里加一个视图，`nsh.entry` 指向它。
 
@@ -532,7 +591,7 @@ import logo from "./logo.png";
 // <Image src={logo} style={{ width: 32, height: 32 }} />
 ```
 
-每个入口目录合计不超过 4 MiB、512 个文件、8 级（含文件名），超出后 Web 端和连接远端主机的桌面端打不开界面；`fluxdown-plugin build` / `validate` 与插件索引准入会直接拒绝。整个插件包的上限见[打包与插件市场](/docs/zh/plugins/packaging/)。
+每个入口目录合计不超过 4 MiB、512 个文件、8 级（含文件名），超出后 Web 端、移动应用和连接远端主机的桌面端打不开界面；`fluxdown-plugin build` / `validate` 与插件索引准入会直接拒绝。整个插件包的上限见[打包与插件市场](/docs/zh/plugins/packaging/)。
 
 ## 调试
 
