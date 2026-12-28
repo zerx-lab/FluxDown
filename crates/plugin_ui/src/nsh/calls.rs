@@ -5,7 +5,6 @@ use std::sync::Arc;
 use fluxdown_protocol::{NAV_BUILTIN_TARGETS, plugin_route_id};
 use fluxdown_ui_components::toast;
 use gpui::{App, ClipboardItem};
-use gpui_component::WindowExt as _;
 use nsh_engine::HostCall;
 use serde_json::{Value, json};
 
@@ -125,10 +124,5 @@ fn show_toast(level: &str, text: String, cx: &mut App) {
         "error" => toast::error(text),
         _ => toast::info(text),
     };
-    let Some(handle) = cx.active_window() else {
-        return;
-    };
-    if let Err(error) = handle.update(cx, |_, window, cx| window.push_notification(note, cx)) {
-        log::warn!("plugin toast dropped: {error}");
-    }
+    crate::container::push_notice(note, cx);
 }

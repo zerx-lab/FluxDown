@@ -25,7 +25,10 @@ pub mod portable;
 #[cfg(test)]
 mod tests;
 
-pub use container::{CloseHandler, Navigator, ViewContainer, navigate, set_navigator};
+pub use container::{
+    CloseHandler, Navigator, NoticeWindow, ViewContainer, navigate, set_navigator,
+    set_notice_window,
+};
 pub use desktop::{desktop_view, load_desktop_view, load_failure_view};
 
 /// 创建独立窗口的内容视图；加载失败时返回错误面板。

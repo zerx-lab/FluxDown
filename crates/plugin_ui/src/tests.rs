@@ -13,6 +13,7 @@ use gpui::{
     AnyView, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, TestApp, Window, div,
 };
+use gpui_component::WindowExt as _;
 use gpui_shell::{ScriptView, ShellRoot, ToastRequest};
 use serde_json::{Value, json};
 
@@ -253,6 +254,36 @@ export default class Window extends View {
             json!({ "closed": true, "rejected": [true, true, true, true] })
         )]
     );
+}
+
+/// 用户切到别的程序后应用没有活动窗口，插件这时发出的通知要落到后备窗口，不能丢。
+#[test]
+fn notices_without_an_active_window_use_the_fallback_window() {
+    let mut app = TestApp::new();
+    app.update(gpui_component::init);
+    let mut window = app.open_window(|window, cx| {
+        let host = cx.new(|cx| Host {
+            content: cx.new(|_| gpui::Empty).into(),
+        });
+        gpui_component::Root::new(host, window, cx)
+    });
+    let notify = |app: &mut TestApp| {
+        app.update(|cx| {
+            assert!(cx.active_window().is_none(), "no window may be active");
+            crate::container::push_notice(
+                gpui_component::notification::Notification::info("done"),
+                cx,
+            );
+        });
+        app.run_until_parked();
+    };
+    let mut shown = || window.update(|_, window, cx| window.notifications(cx).len());
+
+    notify(&mut app);
+    assert_eq!(shown(), 0);
+    app.update(|cx| super::set_notice_window(cx, |cx| cx.windows().first().copied()));
+    notify(&mut app);
+    assert_eq!(shown(), 1);
 }
 
 #[test]
