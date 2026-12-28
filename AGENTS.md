@@ -62,7 +62,7 @@
 ```bash
 # ── 构建 / 静态检查 ──
 cargo check -p <crate> --lib          # 验证编译按 crate（不要整 workspace）
-cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings   # 提交前必过；含测试目标
+cargo fmt --check && task lint:rust   # 提交前必过；含测试目标
 git config core.hooksPath .githooks   # 每个 clone 一次：pre-commit 拒收未 rustfmt 的暂存 .rs，失败就 cargo fmt 后重新 add，禁止 --no-verify
 python3 scripts/lint-changed.py       # 改动行严格 lint 棘轮（字符边界切片 / panic! / dbg! 阻断）
 python3 .github/scripts/check_ci_paths.py   # ci.yml 路径过滤覆盖自检
@@ -163,7 +163,7 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 |`rule://mirror-downloads`|下载页纯模型（新建解析 / aria2c / 菜单事实 / 远程命令 / 做种 / 排序 / 任务组 / 剧集名称 / 来源构成 / 设备 / 重扫节流 / 历史与限速记忆 / 任务信息导出）↔ Web / 移动端；扩展 → Android App 外部唤起载荷（Intent extra / 协议参数）|
 |`rule://mirror-category-route`|分类目录路由、新建下载分类选择器、一键分类目录名推导（四端）|
 |`rule://mirror-engine-logic`|RSS 过滤、Content-Disposition / 字符集、Webhook 事件与端点、线程数风险档、代理直连名单归一化（engine ↔ agent）、站点代理规则与路由标签、站点 User-Agent 规则（engine ↔ 四端）、防吸血名字规则宽松解析（engine ↔ GPUI / Web / FluxCloud）|
-|`rule://mirror-theme-shell`|主题 token 注册表、文件图标包、chrome 布局|
+|`rule://mirror-theme-shell`|主题 token 注册表、组件配色投影（桌面端 ↔ 插件兼容层）、文件图标包、chrome 布局|
 |`rule://mirror-settings-account`|访问密钥策略（含 LuCI）、开机自启、应用更新 / 更新说明、云端推送、套餐购买|
 |`rule://mirror-plugins`|插件 manifest、视图协议、贡献点授权、市场排序、嗅探规则层、页面脚本、扩展规则（含 FluxCloud 云端检查器）|
 |`rule://api-openapi-sync` · `rule://i18n-baseline-zh-en` · `rule://dual-client-parity`|`native/api` ↔ OpenAPI；UI 文案 en + zh 基线；Web 设置归属以 GPUI 为准|

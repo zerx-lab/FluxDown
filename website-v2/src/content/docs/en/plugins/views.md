@@ -5,24 +5,27 @@ section: plugins
 order: 12
 ---
 
+> **Node views (portable views) are the legacy approach.** New plugins should build their interface with [Plugin Interfaces](/docs/en/plugins/interface/) (NSH); see the [migration table](/docs/en/plugins/ui-guide/#migrating-to-nsh). What this page says about `main`, commands, `flux.rpc`, events and timers applies to NSH interfaces too.
+
 This page is the reference for plugin UI: the resident **`main` script**, the `flux.ui` / `flux.commands` / `flux.rpc` / `flux.events` / `flux.timers` APIs, every node kind with its props, events and limits, and which client shows what. For step-by-step walkthroughs see [Building a UI with portable views](/docs/en/plugins/ui-guide/) and [Native desktop UI](/docs/en/plugins/desktop-ui-guide/).
 
-A plugin can show UI without shipping any UI code. The `main` script returns a tree of **data nodes** `{ k, p, c }` (kind, props, children); the desktop app (GPUI) and the Web UI render that tree with their own native controls, using the active theme. Because the tree is data, one view works in every client that supports portable views. This is called a **portable view**. A view may also have a **desktop implementation** (see [Desktop implementations](#desktop-implementations)).
+Portable views let a plugin show UI without shipping any UI code. The `main` script returns a tree of **data nodes** `{ k, p, c }` (kind, props, children); the desktop app (GPUI) and the Web UI render that tree with their own native controls, using the active theme. Because the tree is data, one view works in every client that supports portable views. This is called a **portable view**. A view may also ship its own interface code: `nsh` (recommended) or a legacy **desktop script**; see [Own interfaces](#own-interfaces).
 
 ## Client support
 
-| `location` | Desktop app (GPUI) | Web UI | Mobile apps |
+| `location` | Desktop (GPUI) | Web UI | Mobile |
 |---|---|---|---|
-| `activity` | Portable and desktop implementations. A page in the activity bar. | Portable only. A page at `/plugins/<identity>/<viewId>`. | Not rendered |
-| `settings` | Portable and desktop. A tab in the plugin's settings dialog. | Portable only. A tab in the plugin's settings dialog (only while the plugin is enabled, loaded and fully authorized). | Not rendered |
-| `taskDetail` | Portable and desktop. A tab in the task detail panel and in stand-alone task detail windows. | Portable only. | Not rendered |
-| `window` | **Desktop implementation only.** Opened from the plugin row. | No entry. | Not rendered |
-| `auth` | Portable and desktop. The whole content of the plugin's **Log in** dialog (replaces the default site / login-info form). The dialog title stays "Log in <plugin>". | Portable only. Same. | Not rendered; the default login flow is used |
+| `activity` | Any of the three kinds. A page in the activity bar. | Any of the three kinds. Page at `/plugins/<identity>/<viewId>`. | Not rendered |
+| `settings` | Any of the three kinds. A tab in the plugin's settings dialog. | Same (only when the plugin is enabled, loaded and fully consented). | Not rendered |
+| `taskDetail` | Any of the three kinds. A tab in the task details panel and the stand-alone details window. | Any of the three kinds. | Not rendered |
+| `window` | `nsh` or desktop script. Opened from the plugin row. | No entry. | Not rendered |
+| `auth` | Any of the three kinds. The whole content of the plugin's **sign-in** dialog (replaces the default site / credential form); the dialog title stays “Sign in to <plugin name>”. | Same. | Not rendered; the default sign-in flow is used |
 
-- Only plugins that are **enabled, loaded and have no pending consent** contribute views and commands. The Web settings tab additionally requires the plugin to be usable in the same sense.
-- On the Web a view is shown only when its `portable` flag is true. A view that declares `desktop` without `portable: true` never appears on the Web; opening its address directly shows the "The view session has ended" placeholder, not a "desktop only" card.
+The three kinds are `nsh` interfaces, portable views and desktop scripts. The Web UI runs desktop scripts through a compatibility layer, without local interfaces such as files and processes.
+
+- Only plugins that are **enabled, loaded and have no pending consent** contribute views and commands.
 - Mobile apps keep the protocol but ignore plugin view events.
-- In the desktop app, when a view has both implementations, the desktop script is used if its package file is readable on this machine; otherwise the portable view is used (see [Fallback rules](#fallback-rules)).
+- Which implementation is used is described in [Fallback rules](#fallback-rules).
 
 ## Declaring views and commands
 
@@ -52,10 +55,11 @@ A plugin can show UI without shipping any UI code. The `main` script returns a t
 | `id` | `^[a-z][a-z0-9-]{0,31}$`, unique among the plugin's views. |
 | `title` | 1–40 characters. Shown as the page / tab / window title. |
 | `location` | `activity`, `settings`, `taskDetail`, `window` or `auth`. At most one `settings` view and at most one `auth` view per plugin. `auth` requires the top-level `auth` declaration (see [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui)); older apps reject the unknown location, so set `minAppVersion`. |
-| `portable` | Only valid together with `desktop`. `true` means `main` also implements the view. Without `desktop` a view is always portable. |
+| `nsh` | `{ entry, networkHosts?, width?, height? }`; see [Plugin Interfaces](/docs/en/plugins/interface/). |
+| `portable` | Only valid together with `nsh` or `desktop`. `true` means `main` also implements the view. A view with neither is always portable. |
 | `desktop` | `{ entry, networkHosts?, width?, height? }`; needs the `desktop` permission. See [Native desktop UI](/docs/en/plugins/desktop-ui-guide/). |
 
-At most 16 views and 32 commands. A view that has a portable implementation (no `desktop`, or `portable: true`) and any command require a `main` entry. Command `id` follows the same pattern as view ids; `title` is 1–40 characters. [Manifest reference](/docs/en/plugins/manifest/#contributes) lists every validation rule.
+At most 16 views and 32 commands. A view that has a portable implementation (no `nsh` and no `desktop`, or `portable: true`) and any command require a `main` entry. Command `id` follows the same pattern as view ids; `title` is 1–40 characters. [Manifest reference](/docs/en/plugins/manifest/#contributes) lists every validation rule.
 
 ## The `main` script
 
@@ -189,7 +193,7 @@ flux.ui.view(id: string, def: {
 | `images.release(src)` | Returns a promise; explicitly releases a session image after removing all uses, including prefetched state. Identical images share a reference, so release invalidates every use of it. |
 | `refresh()` | Requests a re-render of this session. Keep `ctx` (for example inside `state`) to refresh from timers, commands or event handlers. |
 | `close()` | Closes the container that hosts this view and ends the session: the login dialog (`auth`), the settings dialog (`settings`) or a stand-alone window. A view embedded in a page (activity page, task-detail tab) has no container, so it shows "The view session has ended" with a **Reopen** button instead. Calling it again is a no-op. It may be called inside `init` (for example when the user is already logged in): the client shows the view and closes it right away. |
-| `navigate(target)` | Returns a promise. Brings the main window to the front and switches to a page. `target` is `"downloads"`, `"rss"`, `"webhooks"`, or `{ view: "<id>" }` for one of this plugin's `activity` views. An unknown target rejects with `navigate: unknown target …`; a `{ view }` that is not an `activity` view of this plugin rejects with `navigate: view '<id>' is not an activity view of this plugin`; calling it after `close()` rejects with `navigate: the view has been closed; call navigate() before close()`. It may be called inside `init`. If the page is not available on the client (for example the Web UI cannot show a desktop-only view) the client ignores the request and logs a warning. Only the client that opened this session is affected. |
+| `navigate(target)` | Returns a promise. Brings the main window to the front and switches to a page. `target` is `"downloads"`, `"rss"`, `"webhooks"`, or `{ view: "<id>" }` for one of this plugin's `activity` views. An unknown target rejects with `navigate: unknown target …`; a `{ view }` that is not an `activity` view of this plugin rejects with `navigate: view '<id>' is not an activity view of this plugin`; calling it after `close()` rejects with `navigate: the view has been closed; call navigate() before close()`. It may be called inside `init`. If the page is not available on the client the client ignores the request and logs a warning. Only the client that opened this session is affected. |
 
 TypeScript types `ViewContext`, `ViewEvent` and `ViewDefinition` are exported by `fluxdown-plugin-sdk` (see [SDK reference](/docs/en/plugins/sdk/)).
 
@@ -260,7 +264,7 @@ If `event` or a later `render` throws, or produces an invalid tree, the view sho
 | `flux.ui.Fragment` | Groups children without a node; cannot be a view root. |
 | `flux.ui.toast(level, text)` | `info`, `success`, `warning` or `error` (anything else is shown as `info`). Has no session: it is broadcast to **every connected client** (desktop app and Web UI; mobile ignores it). |
 | `flux.commands.register(id, handler)` | `handler({ taskIds })`. Running an unregistered command fails with `command not registered: <id>`. |
-| `flux.rpc.handle(name, handler, opts?)` | Handler receives `(args, ctx)` and may return any JSON-serializable value (`undefined` becomes `null`). Called by your own desktop views with `fluxdown.invoke(name, args)` (`ctx = { caller: "desktop" }`). With `opts = { page: true }` it is also callable from your [page scripts](/docs/en/plugins/page-scripts-guide/) (`ctx = { caller: "page", pageUrl }`, untrusted input). An unknown name fails with `rpc not registered: <name>`; a page call to a handler without `page: true` fails with `rpc not exposed to page: <name>`. |
+| `flux.rpc.handle(name, handler, opts?)` | Handler receives `(args, ctx)` and may return any JSON-serializable value (`undefined` becomes `null`). Called by your own plugin interfaces: `invoke(name, args)` in NSH, `fluxdown.invoke(name, args)` in desktop scripts (`ctx = { caller: "desktop" }` for both). With `opts = { page: true }` it is also callable from your [page scripts](/docs/en/plugins/page-scripts-guide/) (`ctx = { caller: "page", pageUrl }`, untrusted input). An unknown name fails with `rpc not registered: <name>`; a page call to a handler without `page: true` fails with `rpc not exposed to page: <name>`. |
 | `flux.events.on(name, handler)` | `name` is one of the `main.events` entries (`onStart`, `onDone`, `onError`, `onCancel`, `onMetaProbed`). Several listeners per name are allowed. An exception in a listener is logged as a warning and does not stop the others. All open sessions re-render afterwards. Payloads: see [Hooks guide](/docs/en/plugins/hooks-guide/). |
 | `flux.timers.setTimeout / setInterval / clear` | At most 64 live timers (`too many timers (max 64)`). An interval is clamped to ≥ 1 s while any view session is open and ≥ 60 s otherwise. Timers do not re-render views by themselves: call `ctx.refresh()`. |
 | `flux.tasks.*` | `list()`, `get(id)`, `create(params)`, `pause(id)`, `resume(id)`, `remove(id, deleteFiles?)`. Needs the `tasks` permission. `create` takes the `daemon.task.create` parameters (for example `{ request: { url, startPaused } }`) and is limited to 20 per minute per plugin. |
@@ -374,7 +378,7 @@ Column `kind` decides how a cell value is formatted: `text` (string), `bytes` (b
 Every control is **controlled**: the props you render are the source of truth, and an event is only a *request* to change. Store the value from the event in your state and render it back on the next frame.
 
 - `switch`, `checkbox` and `tabs` display the `checked` / `value` you rendered in both clients; if the handler does not update the state, the control snaps back to the old value.
-- `select` should be treated the same way. (The Web UI snaps back; the desktop app may keep the user's pick on screen until your `value` changes, so do not rely on either behaviour.)
+- `select` behaves the same on both clients: the user's pick shows first, then the `value` your plugin returns wins; if the plugin does not take it (the old value is still rendered) it snaps back within about 3 seconds. A `value` of `""` with no matching option shows the placeholder again; with no `value` at all the interface remembers the pick.
 - `input` and `textarea` keep what the user types while they are typing: a re-render never overwrites a focused field, nor a value equal to the last one the user sent. Frame values are adopted once the field loses focus.
 - `change` from `input` / `textarea` is **debounced by 300 ms**, and is sent immediately when the field loses focus.
 - Pressing Enter in an `input` first flushes any pending `change`, then sends `submit`. So a handler always sees the `change` with the final text before `submit`; `submit`'s `ev.value` is the text at that moment.
@@ -397,24 +401,31 @@ The handler runs inside `main` like any other call. If it throws, the client sho
 - Desktop `activity` pages are created the first time the page is opened and cached for the life of the main window. The Web UI serves them at `/plugins/<identity>/<viewId>` (both segments URL-encoded).
 - Each open view has a daemon-side session. It ends when the client closes the view, when keep-alives stop for 90 seconds (reason `expired`), or when the plugin's host is discarded (reason `pluginUnloaded`). Clients show "The view session has ended" with **Reopen**; reopening creates a new session and runs `init` again, so state is lost.
 - After a daemon restart or a lost connection, clients first try to re-sync the session; if the daemon no longer knows it, they open a new one.
-- Opening fails with an error page when the plugin is missing (`plugin not found: <identity>`), disabled (`plugin disabled: <identity>`), has no `main` (`plugin has no main: <identity>`), the view is not declared (`view not declared: <id>`) or is desktop-only (`view is desktop-only: <id>`).
+- Opening fails with an error page when the plugin is missing (`plugin not found: <identity>`), disabled (`plugin disabled: <identity>`), has no `main` (`plugin has no main: <identity>`), the view is not declared (`view not declared: <id>`) or has no portable implementation (it declares `nsh` / `desktop` without `"portable": true`; `view has no portable implementation: <id>`).
 
-## Desktop implementations
+## Own interfaces
 
-A view may declare `desktop` (permission `desktop`): an ES module that the desktop app runs in-process for a richer, fully native UI. Desktop scripts run with **full trust**; read [Permissions & audit](/docs/en/plugins/permissions/) before shipping one, and [Native desktop UI](/docs/en/plugins/desktop-ui-guide/) for the walkthrough.
+A view may ship its own interface code:
+
+- **`nsh`** (recommended): see [Plugin Interfaces](/docs/en/plugins/interface/). The desktop app and the Web UI run the same bundle, and no extra permission is needed.
+- **`desktop`** (legacy, permission `desktop`): an ES module that the desktop app runs in-process with **full trust**. See [Native desktop UI](/docs/en/plugins/desktop-ui-guide/) and [Permissions & audit](/docs/en/plugins/permissions/).
 
 | Declaration | Desktop app | Web UI |
 |---|---|---|
-| `desktop` only | Desktop script | Not shown |
+| Has `nsh` (with or without `desktop` / `portable`) | NSH interface | NSH interface |
+| `desktop` only | Desktop script | The desktop script through the compatibility layer |
 | `desktop` + `portable: true` | Desktop script (or the portable view when the script file is not readable) | Portable view from `main` |
-| no `desktop` | Portable view | Portable view |
+| neither | Portable view | Portable view |
 
-The `fluxdown` module is available inside desktop scripts only: `identity()`, `taskId()`, `call(method, params)`, `invoke(name, args)`, `theme()`, `locale()` and `toast(level, text)`. It is documented in [Native desktop UI](/docs/en/plugins/desktop-ui-guide/#the-fluxdown-module).
+The `fluxdown` module is available inside desktop scripts only (NSH interfaces use `fluxdown-plugin-sdk/nsh`): `identity()`, `taskId()`, `call(method, params)`, `invoke(name, args)`, `theme()`, `locale()` and `toast(level, text)`. It is documented in [Native desktop UI](/docs/en/plugins/desktop-ui-guide/#the-fluxdown-module).
 
 ### Fallback rules
 
 For each view the desktop app picks an implementation when the view is created:
 
-1. If the view has `desktop` and the script file exists at the package path **on this machine**, the desktop script is used. If it then fails to load or throws while mounting, an error panel is shown; there is no automatic fallback to the portable view.
-2. Otherwise (no `desktop`, or the package is not readable, for example when the desktop app is connected to a daemon on another machine) the portable view is used if the view is portable.
-3. Otherwise a "this view is only available on the desktop" notice is shown.
+1. If the view has `nsh`, it is used. When the desktop app is connected to a daemon on another machine, the interface files are fetched from that machine.
+2. Otherwise, if the view has `desktop` and the script file exists at the package path **on this machine**, the desktop script is used.
+3. Otherwise (no `desktop`, or the package is not readable) the portable view is used if the view is portable.
+4. Otherwise a "this view is only available on the desktop" notice is shown.
+
+If an `nsh` interface or a desktop script fails to load, an error panel is shown; there is no automatic fallback to the portable view.

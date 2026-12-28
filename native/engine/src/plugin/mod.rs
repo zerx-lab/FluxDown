@@ -57,6 +57,7 @@ pub mod sniff_pack;
 #[cfg(test)]
 mod sync_state_tests;
 mod tool_path;
+pub mod ui_package;
 pub use manager::routing;
 pub use manager::{
     DisabledReason, LoadedPlugin, PluginLoadStatus, PluginManager, PluginOrigin,

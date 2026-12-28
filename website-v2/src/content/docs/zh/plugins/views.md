@@ -3,27 +3,30 @@ title: 视图、命令与 UI API
 description: 可移植插件视图、命令与常驻 main 脚本的参考：节点、属性、事件、限制、生命周期与各客户端支持矩阵。
 section: plugins
 order: 12
-sourceHash: "27f52f2d7607"
+sourceHash: "c529a49e4192"
 ---
+
+> **节点视图（可移植视图）是旧写法。** 新插件的界面请用[插件界面](/docs/zh/plugins/interface/)（NSH），迁移对照见[构建可移植界面](/docs/zh/plugins/ui-guide/#迁移到-nsh)。本页关于 `main`、命令、`flux.rpc`、事件和定时器的内容对 NSH 界面同样适用。
 
 本页是插件界面的参考资料：常驻的 **`main` 脚本**、`flux.ui` / `flux.commands` / `flux.rpc` / `flux.events` / `flux.timers` 这组 API、每种节点的属性、事件与限制，以及各客户端分别能显示什么。分步骤的教程见[用可移植视图构建界面](/docs/zh/plugins/ui-guide/)和[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/)。
 
-插件不需要自带任何 UI 代码也能展示界面。`main` 脚本返回一棵由**数据节点** `{ k, p, c }`（类型、属性、子节点）组成的树，桌面端（GPUI）和 Web 端用各自的原生控件、按当前主题渲染它。树就是数据，所以同一个视图在所有支持可移植视图的客户端上都能用，这种视图叫**可移植视图**。视图还可以另有**桌面实现**，见[桌面实现](#桌面实现)。
+可移植视图让插件不带任何 UI 代码就能展示界面。`main` 脚本返回一棵由**数据节点** `{ k, p, c }`（类型、属性、子节点）组成的树，桌面端（GPUI）和 Web 端用各自的原生控件、按当前主题渲染它。树就是数据，所以同一个视图在所有支持可移植视图的客户端上都能用，这种视图叫**可移植视图**。视图也可以自带界面代码：`nsh`（推荐）或旧的**桌面脚本**，见[自带界面](#自带界面)。
 
 ## 客户端支持
 
 | `location` | 桌面端（GPUI） | Web 端 | 移动端 |
 |---|---|---|---|
-| `activity` | 可移植与桌面实现均可。活动栏中的一个页面。 | 仅可移植。页面地址为 `/plugins/<identity>/<viewId>`。 | 不渲染 |
-| `settings` | 可移植与桌面实现均可。插件设置对话框中的一个标签页。 | 仅可移植。插件设置对话框中的标签页（仅当插件已启用、已加载且授权齐全时出现）。 | 不渲染 |
-| `taskDetail` | 可移植与桌面实现均可。任务详情面板与独立任务详情窗口中的标签页。 | 仅可移植。 | 不渲染 |
-| `window` | **仅桌面实现。** 从插件行打开。 | 没有入口。 | 不渲染 |
-| `auth` | 可移植与桌面实现均可。插件**登录**对话框的全部内容（替换默认的站点 / 登录信息表单）；对话框标题仍为「登录 <插件名>」。 | 仅可移植。同左。 | 不渲染，使用默认登录流程 |
+| `activity` | 三种写法均可。活动栏中的一个页面。 | 三种写法均可。页面地址为 `/plugins/<identity>/<viewId>`。 | 不渲染 |
+| `settings` | 三种写法均可。插件设置对话框中的一个标签页。 | 同左（仅当插件已启用、已加载且授权齐全时出现）。 | 不渲染 |
+| `taskDetail` | 三种写法均可。任务详情面板与独立任务详情窗口中的标签页。 | 三种写法均可。 | 不渲染 |
+| `window` | `nsh` 或桌面脚本。从插件行打开。 | 没有入口。 | 不渲染 |
+| `auth` | 三种写法均可。插件**登录**对话框的全部内容（替换默认的站点 / 登录信息表单）；对话框标题仍为「登录 <插件名>」。 | 同左。 | 不渲染，使用默认登录流程 |
+
+「三种写法」指 `nsh` 界面、可移植视图和桌面脚本。桌面脚本在 Web 端经兼容层运行，文件与进程等本机接口不可用。
 
 - 只有**已启用、已加载、授权已齐**的插件才会贡献视图和命令。
-- Web 端只显示 `portable` 为 true 的视图。声明了 `desktop` 但没有 `portable: true` 的视图在 Web 端不会出现；直接访问它的地址会看到「视图会话已结束」占位，而不是「仅桌面端」卡片。
 - 移动端保留了协议，但会忽略插件视图事件。
-- 桌面端上，如果视图同时有两种实现，且桌面脚本文件在本机可读，就使用桌面脚本，否则使用可移植视图（见[回退规则](#回退规则)）。
+- 选用哪种实现见[回退规则](#回退规则)。
 
 ## 声明视图与命令
 
@@ -53,10 +56,11 @@ sourceHash: "27f52f2d7607"
 | `id` | 匹配 `^[a-z][a-z0-9-]{0,31}$`，在插件的视图中唯一。 |
 | `title` | 1–40 个字符，用作页面 / 标签页 / 窗口标题。 |
 | `location` | `activity`、`settings`、`taskDetail`、`window` 或 `auth`。每个插件至多一个 `settings` 视图、至多一个 `auth` 视图。`auth` 要求顶层声明 `auth`（见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)）；旧版本应用会拒绝未知 location，请设置 `minAppVersion`。 |
-| `portable` | 只能与 `desktop` 同时出现。`true` 表示 `main` 也实现了该视图。没有 `desktop` 的视图恒为可移植。 |
+| `nsh` | `{ entry, networkHosts?, width?, height? }`，见[插件界面](/docs/zh/plugins/interface/)。 |
+| `portable` | 只能与 `nsh` 或 `desktop` 同时出现。`true` 表示 `main` 也实现了该视图。两者都没有的视图恒为可移植。 |
 | `desktop` | `{ entry, networkHosts?, width?, height? }`，需要 `desktop` 权限，见[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/)。 |
 
-视图至多 16 个，命令至多 32 个。有可移植实现的视图（没有 `desktop`，或 `portable: true`）以及任何命令都要求声明 `main`。命令的 `id` 与视图 `id` 规则相同，`title` 为 1–40 个字符。全部校验规则见 [manifest 参考](/docs/zh/plugins/manifest/#contributes)。
+视图至多 16 个，命令至多 32 个。有可移植实现的视图（没有 `nsh` 和 `desktop`，或 `portable: true`）以及任何命令都要求声明 `main`。命令的 `id` 与视图 `id` 规则相同，`title` 为 1–40 个字符。全部校验规则见 [manifest 参考](/docs/zh/plugins/manifest/#contributes)。
 
 ## `main` 脚本
 
@@ -190,7 +194,7 @@ flux.ui.view(id: string, def: {
 | `images.release(src)` | 返回 Promise；移除包括预加载状态在内的所有用途后，显式释放会话图片。相同图片共享引用，释放会使该引用的所有用途失效。 |
 | `refresh()` | 请求重新渲染该会话。把 `ctx` 保存起来（例如放进 `state`），就能在定时器、命令或事件处理函数里触发刷新。 |
 | `close()` | 关闭承载该视图的容器并结束会话：登录对话框（`auth`）、设置对话框（`settings`）或独立窗口。嵌入页面的视图（活动栏页、任务详情标签页）没有容器，改为显示「视图会话已结束」和**重新打开**按钮。重复调用不做任何事。可以在 `init` 里调用（例如用户已经登录）：客户端显示视图后立即关闭。 |
-| `navigate(target)` | 返回 Promise。让主窗口到前台并切换到某个页面。`target` 为 `"downloads"`、`"rss"`、`"webhooks"`，或用 `{ view: "<id>" }` 指向本插件的某个 `activity` 视图。未知目标会以 `navigate: unknown target …` reject；`{ view }` 不是本插件的 `activity` 视图时以 `navigate: view '<id>' is not an activity view of this plugin` reject；在 `close()` 之后调用会以 `navigate: the view has been closed; call navigate() before close()` reject。可以在 `init` 里调用。目标页面在该客户端不可用（例如 Web 端无法显示仅桌面实现的视图）时，客户端忽略该请求并记录警告日志。只影响打开该会话的那个客户端。 |
+| `navigate(target)` | 返回 Promise。让主窗口到前台并切换到某个页面。`target` 为 `"downloads"`、`"rss"`、`"webhooks"`，或用 `{ view: "<id>" }` 指向本插件的某个 `activity` 视图。未知目标会以 `navigate: unknown target …` reject；`{ view }` 不是本插件的 `activity` 视图时以 `navigate: view '<id>' is not an activity view of this plugin` reject；在 `close()` 之后调用会以 `navigate: the view has been closed; call navigate() before close()` reject。可以在 `init` 里调用。目标页面在该客户端不可用时，客户端忽略该请求并记录警告日志。只影响打开该会话的那个客户端。 |
 
 `ViewContext`、`ViewEvent`、`ViewDefinition` 这些 TypeScript 类型由 `fluxdown-plugin-sdk` 导出（见 [SDK 参考](/docs/zh/plugins/sdk/)）。
 
@@ -261,7 +265,7 @@ flux.ui.view("add", {
 | `flux.ui.Fragment` | 不产生节点，只用来分组子节点；不能作为视图根。 |
 | `flux.ui.toast(level, text)` | `info`、`success`、`warning` 或 `error`（其他值按 `info` 显示）。它不属于任何会话，会广播给**所有已连接的客户端**（桌面端与 Web 端都显示，移动端忽略）。 |
 | `flux.commands.register(id, handler)` | `handler({ taskIds })`。执行未注册的命令会失败：`command not registered: <id>`。 |
-| `flux.rpc.handle(name, handler, opts?)` | 处理函数收到 `(args, ctx)`，可返回任何可 JSON 序列化的值（`undefined` 变成 `null`）。供你自己的桌面视图用 `fluxdown.invoke(name, args)` 调用（`ctx = { caller: "desktop" }`）。传入 `opts = { page: true }` 后，你的[页面脚本](/docs/zh/plugins/page-scripts-guide/)也能调用它（`ctx = { caller: "page", pageUrl }`，属于不可信输入）。未知名称会失败：`rpc not registered: <name>`；页面调用没有 `page: true` 的处理函数会失败：`rpc not exposed to page: <name>`。 |
+| `flux.rpc.handle(name, handler, opts?)` | 处理函数收到 `(args, ctx)`，可返回任何可 JSON 序列化的值（`undefined` 变成 `null`）。供你自己的插件界面调用：NSH 界面用 `invoke(name, args)`，桌面脚本用 `fluxdown.invoke(name, args)`（两者的 `ctx` 都是 `{ caller: "desktop" }`）。传入 `opts = { page: true }` 后，你的[页面脚本](/docs/zh/plugins/page-scripts-guide/)也能调用它（`ctx = { caller: "page", pageUrl }`，属于不可信输入）。未知名称会失败：`rpc not registered: <name>`；页面调用没有 `page: true` 的处理函数会失败：`rpc not exposed to page: <name>`。 |
 | `flux.events.on(name, handler)` | `name` 是 `main.events` 中的某一项（`onStart`、`onDone`、`onError`、`onCancel`、`onMetaProbed`）。同一个名称可以有多个监听者；某个监听者抛错只记一条警告日志，不影响其他监听者。之后所有打开的会话都会重新渲染。载荷见[钩子指南](/docs/zh/plugins/hooks-guide/)。 |
 | `flux.timers.setTimeout / setInterval / clear` | 同时存在的定时器至多 64 个（`too many timers (max 64)`）。有视图会话打开时间隔被钳制到 ≥ 1 秒，否则 ≥ 60 秒。定时器本身不会让视图重新渲染，需要调用 `ctx.refresh()`。 |
 | `flux.tasks.*` | `list()`、`get(id)`、`create(params)`、`pause(id)`、`resume(id)`、`remove(id, deleteFiles?)`，需要 `tasks` 权限。`create` 的参数就是 `daemon.task.create` 的参数（例如 `{ request: { url, startPaused } }`），每个插件每分钟至多 20 次。 |
@@ -375,7 +379,7 @@ Web 端的活动页、任务详情标签页，以及插件的设置和登录对�
 所有控件都是**受控**的：你渲染出的属性才是唯一的事实来源，事件只是「请求修改」。把事件里的值存进 state，下一帧再渲染回去。
 
 - `switch`、`checkbox`、`tabs` 在两端都显示你渲染的 `checked` / `value`；处理函数不更新 state，控件就会弹回旧值。
-- `select` 也应当这样处理。（Web 端会弹回；桌面端可能在你的 `value` 变化之前一直保留用户的选择，所以不要依赖任何一种行为。）
+- `select` 两端行为一致：选中后先显示用户的选择，之后以插件返回的 `value` 为准；插件没有采纳（重绘后仍是旧值）时约 3 秒内弹回。`value` 为空串且没有对应选项时回到占位文字；完全不给 `value` 时由界面记住用户的选择。
 - `input` 与 `textarea` 在用户输入时会保留他输入的内容：重新渲染不会覆盖正在聚焦的输入框，也不会覆盖与用户最近一次发出的值相同的内容。失焦后才采用帧里的值。
 - `input` / `textarea` 的 `change` **去抖 300 毫秒**，失焦时立即发送。
 - 在 `input` 里按回车，会先把尚未发出的 `change` 冲刷出去，再发 `submit`。所以处理函数总会先看到带最终文本的 `change`，再看到 `submit`；`submit` 的 `ev.value` 是当时的文本。
@@ -398,24 +402,31 @@ Web 端的活动页、任务详情标签页，以及插件的设置和登录对�
 - 桌面端的 `activity` 页面在第一次打开该页面时创建，并在主窗口存续期间缓存。Web 端的地址是 `/plugins/<identity>/<viewId>`（两段都经 URL 编码）。
 - 每个打开的视图在 daemon 端有一个会话。它会在客户端关闭视图、保活停止 90 秒（原因 `expired`），或插件宿主被丢弃（原因 `pluginUnloaded`）时结束。客户端显示「视图会话已结束」和**重新打开**；重新打开会创建新会话并重新执行 `init`，所以状态会丢失。
 - daemon 重启或连接中断后，客户端会先尝试重新同步会话；如果 daemon 已不认识它，就重新打开一个新的。
-- 以下情况打开会失败并显示错误页：插件不存在（`plugin not found: <identity>`）、已禁用（`plugin disabled: <identity>`）、没有 `main`（`plugin has no main: <identity>`）、视图未声明（`view not declared: <id>`）或视图只有桌面实现（`view is desktop-only: <id>`）。
+- 以下情况打开会失败并显示错误页：插件不存在（`plugin not found: <identity>`）、已禁用（`plugin disabled: <identity>`）、没有 `main`（`plugin has no main: <identity>`）、视图未声明（`view not declared: <id>`）或视图没有可移植实现（声明了 `nsh` / `desktop` 而没有 `"portable": true`，`view has no portable implementation: <id>`）。
 
-## 桌面实现
+## 自带界面
 
-视图可以声明 `desktop`（权限 `desktop`）：一个由桌面端在自身进程内运行的 ES 模块，用来做更丰富、完全原生的界面。桌面脚本以**完全信任**运行，发布前请阅读[权限与审计](/docs/zh/plugins/permissions/)；详细教程见[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/)。
+视图可以自带界面代码：
+
+- **`nsh`**（推荐）：见[插件界面](/docs/zh/plugins/interface/)。桌面端和 Web 端运行同一个 bundle，不需要额外权限。
+- **`desktop`**（旧写法，权限 `desktop`）：一个由桌面端在自身进程内运行的 ES 模块，以**完全信任**运行。见[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/)和[权限与审计](/docs/zh/plugins/permissions/)。
 
 | 声明 | 桌面端 | Web 端 |
 |---|---|---|
-| 只有 `desktop` | 桌面脚本 | 不显示 |
+| 有 `nsh`（无论是否另有 `desktop` / `portable`） | NSH 界面 | NSH 界面 |
+| 只有 `desktop` | 桌面脚本 | 经兼容层运行桌面脚本 |
 | `desktop` + `portable: true` | 桌面脚本（脚本文件不可读时用可移植视图） | `main` 提供的可移植视图 |
-| 没有 `desktop` | 可移植视图 | 可移植视图 |
+| 都没有 | 可移植视图 | 可移植视图 |
 
-`fluxdown` 模块只在桌面脚本里可用：`identity()`、`taskId()`、`call(method, params)`、`invoke(name, args)`、`theme()`、`locale()`、`toast(level, text)`，详见[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/#fluxdown-模块)。
+`fluxdown` 模块只在桌面脚本里可用（NSH 界面用 `fluxdown-plugin-sdk/nsh`）：`identity()`、`taskId()`、`call(method, params)`、`invoke(name, args)`、`theme()`、`locale()`、`toast(level, text)`，详见[原生桌面界面](/docs/zh/plugins/desktop-ui-guide/#fluxdown-模块)。
 
 ### 回退规则
 
 桌面端在创建视图时为每个视图选择实现：
 
-1. 视图有 `desktop`，并且脚本文件在**本机**的包路径上存在，就使用桌面脚本。如果它随后加载失败，或挂载时抛出异常，显示的是错误面板，**不会**自动回退到可移植视图。
-2. 否则（没有 `desktop`，或包不可读，例如桌面端连接的是另一台机器上的 daemon），视图是可移植的就使用可移植视图。
-3. 否则显示「该视图仅在桌面端可用」的提示。
+1. 视图有 `nsh` 就使用它。连接另一台机器上的 daemon 时，界面文件从那台机器取回。
+2. 否则视图有 `desktop`，并且脚本文件在**本机**的包路径上存在，就使用桌面脚本。
+3. 否则（没有 `desktop`，或包不可读），视图是可移植的就使用可移植视图。
+4. 否则显示「该视图仅在桌面端可用」的提示。
+
+`nsh` 界面或桌面脚本加载失败时显示错误面板，**不会**自动回退到可移植视图。

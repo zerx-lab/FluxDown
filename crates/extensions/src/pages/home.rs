@@ -611,7 +611,7 @@ impl ExtensionsView {
                             && plugin.enabled
                             && plugin.package_dir.is_some()
                             && view.location == "window"
-                            && view.desktop.is_some()
+                            && (view.nsh.is_some() || view.desktop.is_some())
                     })
                     .map(|view| {
                         let target = plugin.clone();

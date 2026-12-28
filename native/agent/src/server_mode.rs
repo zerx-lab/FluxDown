@@ -1255,10 +1255,14 @@ pub fn router(handle: Arc<ServerHandle>) -> Router {
     router.fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
         let webroot = webroot.clone();
         async move {
-            let response = match webroot {
+            let plugin_ui = crate::web_assets::is_plugin_ui(uri.path());
+            let mut response = match webroot {
                 Some(root) => crate::web_assets::disk_handler(root, method, uri).await,
                 None => crate::web_assets::handler(method, uri, headers).await,
             };
+            if plugin_ui {
+                crate::web_assets::allow_any_origin(&mut response);
+            }
             crate::web_assets::with_security_headers(response)
         }
     })

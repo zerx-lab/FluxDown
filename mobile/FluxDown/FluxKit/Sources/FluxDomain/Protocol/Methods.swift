@@ -124,6 +124,7 @@ public enum HostMethod {
     public static let daemonPluginSniffRules = "daemon.plugin.sniffRules"
     public static let daemonPluginPageScripts = "daemon.plugin.pageScripts"
     public static let daemonPluginPageScriptSource = "daemon.plugin.pageScriptSource"
+    public static let daemonPluginUiPackage = "daemon.plugin.ui.package"
     public static let daemonPluginAuth = "daemon.plugin.auth"
     public static let daemonPluginSetEnabled = "daemon.plugin.setEnabled"
     public static let daemonPluginUpdateSettings = "daemon.plugin.updateSettings"

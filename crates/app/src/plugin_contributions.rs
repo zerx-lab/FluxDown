@@ -19,7 +19,7 @@ use fluxdown_ui_downloads::{
 };
 use fluxdown_ui_extensions::{PluginViewFactory, PluginViewSlot};
 use fluxdown_ui_plugin_ui::{
-    ViewContainer,
+    PluginWindowSpec, ViewContainer,
     contrib::{CommandRef, Contributions, ViewRef, view_for},
 };
 use fluxdown_ui_shell::{RouteId, ShellRoute};
@@ -443,7 +443,7 @@ pub(crate) fn dialog_view_factory() -> PluginViewFactory {
             identity: plugin.identity.clone(),
             plugin_name: plugin.name.clone(),
             view: view.clone(),
-            package_dir: plugin.package_dir.clone(),
+            ui: PluginWindowSpec::from_view(plugin, view),
             package_revision: plugin.package_revision,
         };
         let container = match slot {

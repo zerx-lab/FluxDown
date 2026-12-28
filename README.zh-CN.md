@@ -244,7 +244,7 @@ flowchart TD
 
 ## 从源码构建
 
-首先安装 [Rust 工具链](https://www.rust-lang.org/tools/install) 与平台原生构建工具（Windows 使用 MSVC，macOS 使用 Xcode 命令行工具）。Linux 桌面构建还需要图形、音频与托盘开发库，维护中的 Ubuntu 依赖列表见 [CI 配置](.github/workflows/ci.yml)。Web UI 需要 [Bun](https://bun.sh)；Android 使用 Android Studio 的 JBR、Android SDK/NDK 与 `cargo-ndk`，iOS 使用 Xcode。
+首先安装 [Rust 工具链](https://www.rust-lang.org/tools/install) 与平台原生构建工具（Windows 使用 MSVC，macOS 使用 Xcode 命令行工具）。Linux 桌面构建还需要图形、音频与托盘开发库，维护中的 Ubuntu 依赖列表见 [CI 配置](.github/workflows/ci.yml)。Web UI 需要 [Bun](https://bun.sh)，以及 `PATH` 中的 [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.11.0)（版本必须是 0.11.0，用于构建插件界面运行时）；在 Windows 上构建桌面端还需要 [LLVM](https://llvm.org)（提供 `libclang`）。Android 使用 Android Studio 的 JBR、Android SDK/NDK 与 `cargo-ndk`，iOS 使用 Xcode。
 
 ```shell
 # 克隆开发分支（main = 日常开发，stable = 稳定版本）
@@ -325,7 +325,8 @@ cargo test -p fluxdown_mobile        # 原生移动端共享核心
 
 ```shell
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --exclude fluxdown_ui_app --exclude fluxdown_ui_plugin_ui --all-targets -- -D warnings
+cargo clippy -p fluxdown_ui_app -p fluxdown_ui_plugin_ui --all-targets -- -D warnings
 ```
 
 完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

@@ -3,7 +3,7 @@ title: 贡献方式总览
 description: 插件、主题、嗅探规则、翻译、文档与代码分别贡献到哪里、用哪个公开仓库。
 section: contributing
 order: 0
-sourceHash: "7f25abc08a11"
+sourceHash: "a02eae328fd1"
 ---
 
 FluxDown 在几个公开 GitHub 仓库中公开开发。每类贡献都有各自的仓库和流程——找到与你想分享的内容对应的那一行即可。
@@ -18,7 +18,7 @@ FluxDown 在几个公开 GitHub 仓库中公开开发。每类贡献都有各自
 
 ## 贡献者工具
 
-- **插件 SDK** —— npm 上的 [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk)：带类型的 `flux.*` API、用于视图的 JSX 运行时、与引擎和插件索引同一套的 manifest 校验器，以及打包 `.fxplug` 的 CLI。源码位于主仓库的 [`packages/plugin-sdk`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk)，用法见[插件 SDK 与 CLI](/docs/zh/plugins/sdk/)。
+- **插件 SDK** —— npm 上的 [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk)：带类型的 `flux.*` API、NSH 插件界面的接口与控件、与引擎和插件索引同一套的 manifest 校验器，以及打包 `.fxplug` 的 CLI。源码位于主仓库的 [`packages/plugin-sdk`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk)，用法见[插件 SDK 与 CLI](/docs/zh/plugins/sdk/)。
 - **主题编辑器** —— [主题编辑器](/zh/theme-builder/)对照桌面客户端的实时预览编辑每一个主题 token，并导出主题 JSON。
 - **规则测试台** —— 扩展**嗅探规则**页里的规则测试台可以在分享前验证你的本地规则。
 

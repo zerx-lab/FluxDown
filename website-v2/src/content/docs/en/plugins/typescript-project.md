@@ -1,6 +1,6 @@
 ---
 title: TypeScript Project
-description: Build a complete plugin with fluxdown-plugin-sdk and TypeScript — resolver, hook, settings, a JSX view and a command — then validate and pack it into a .fxplug.
+description: Build a complete plugin with fluxdown-plugin-sdk and TypeScript — resolver, hook, settings, an NSH interface and a command — then validate and pack it into a .fxplug.
 section: plugins
 order: 3
 ---
@@ -12,10 +12,10 @@ This tutorial takes you from an empty folder to a packed `.fxplug` using [`fluxd
 | a **resolver** that rewrites `https://mirror-demo.invalid/files/<name>` to a configurable mirror | `src/resolve.ts` |
 | a **hook** that counts finished downloads | `src/hooks.ts` |
 | a **settings** form with the mirror URL | `manifest.json` → `settings` |
-| a **view** on the activity bar and a **command** that adds a sample download | `src/main.tsx` |
-| the `tasks` **permission** the view needs to create downloads | `manifest.json` → `permissions` |
+| an **interface** on the activity bar and a **command** that adds a sample download | `src/ui/dashboard.tsx`, `src/main.ts` |
+| the `tasks` **permission** needed to create downloads | `manifest.json` → `permissions` |
 
-You need Node.js 20 or newer, and FluxDown (desktop app, or the Web UI of a server you control). The tutorial assumes you have read nothing else, but [Your first plugin](/docs/en/plugins/your-first-plugin/) explains the resolver concepts in more depth, and the [overview](/docs/en/plugins/overview/) explains the execution model.
+You need Node.js 20 or newer, the NSH 0.11 command line `nsh` (download it from the [NSH releases page](https://github.com/longbridge/nsh/releases) and put it on your `PATH`), and FluxDown 0.6.15 or newer (desktop app, or the Web UI of a server you control). The tutorial assumes you have read nothing else, but [Your first plugin](/docs/en/plugins/your-first-plugin/) explains the resolver concepts in more depth, and the [overview](/docs/en/plugins/overview/) explains the execution model.
 
 ## 1. Create the project
 
@@ -35,38 +35,43 @@ npm install
 mirror-demo/
 ├── manifest.json                  what the plugin is and contributes
 ├── fluxdown-plugin.config.json    which source files are bundled into which script
-├── package.json                   scripts: build, validate, pack, dev, typecheck
-├── tsconfig.json                  strict, ES2022, JSX from the SDK, no DOM
-├── .gitignore                     node_modules/, dist/, *.fxplug
+├── package.json                   scripts: build, validate, pack, dev, check
+├── tsconfig.json                  checks the background scripts only: strict, ES2022, no DOM
+├── .gitignore                     node_modules/, dist/, .nsh/, *.fxplug
 └── src/
     ├── env.d.ts                   makes the global `flux` known to TypeScript
-    └── main.tsx                   a counter view and a "Say hello" command
+    ├── main.ts                    functions the interface calls, and a "Say hello" command
+    └── ui/
+        ├── dashboard.tsx          a counter interface
+        ├── nsh.json               NSH project config (generated; rarely edited)
+        └── tsconfig.json          type-check config for the interface
 ```
 
-- **`manifest.json`** is the source of truth. It declares a resident `main` script (`main.js`), one activity-bar view `dashboard` and one palette command `hello`. The [manifest reference](/docs/en/plugins/manifest/) lists every field.
-- **`fluxdown-plugin.config.json`** maps *output script in `dist/`* to *source file*: `"main.js": "src/main.tsx"`. Every script the manifest names must either be listed here or exist as a plain file in the project root.
-- **`src/main.tsx`** runs in the resident `main` context. `defineMain((flux) => …)` wraps the registration code: `flux.ui.view("dashboard", …)` registers the view whose `id` is declared in the manifest, and `flux.commands.register("hello", …)` registers the command. The JSX tags (`<stack>`, `<button>`, …) are view nodes; the [SDK reference](/docs/en/plugins/sdk/#jsx) lists the rules.
+- **`manifest.json`** is the source of truth. It declares a resident `main` script (`main.js`), one activity-bar view `dashboard` with an `nsh` interface, and one palette command `hello`. The [manifest reference](/docs/en/plugins/manifest/) lists every field.
+- **`fluxdown-plugin.config.json`** maps *output file in `dist/`* to *source file*: `entries` are background scripts, `nsh` are interfaces. Every script the manifest names must either be listed here or exist as a plain file in the project root.
+- **`src/main.ts`** runs in the resident `main` context. `defineMain((flux) => …)` wraps the registration code: `flux.rpc.handle` provides functions the interface calls, and `flux.commands.register` registers commands.
+- **`src/ui/dashboard.tsx`** is the interface: one TSX source runs on desktop and in the Web UI. It calls functions in `main` with `invoke`. See [Plugin Interfaces](/docs/en/plugins/interface/) for the full API.
 - **`dist/`** does not exist yet. It is the build output — the folder FluxDown actually installs.
 
 ## 3. Build once and install it in FluxDown
 
 ```bash
-npm run typecheck     # tsc --noEmit: type errors only, no files written
 npm run build         # bundles src/ into dist/, copies manifest.json, validates
+npm run check         # type-checks background scripts and the interface; writes nothing to dist/
 npm run validate      # prints: valid (risk: standard)
 ```
 
-`dist/` now contains `main.js` and `manifest.json`. Install it as a **dev plugin**:
+`dist/` now contains `main.js`, `manifest.json` and `ui/dashboard/bundle.js`. Install it as a **dev plugin**:
 
 1. Open **Settings → Extensions → Plugins**.
 2. Under **Install from directory (dev mode)** choose the **`dist/`** folder (not the project root) and press **Install**. In the Web UI, type the absolute path of `dist/` **on the machine that runs FluxDown**; for a server or Docker container that means a path inside it (for example a bind mount).
 
-A dev plugin stores the folder path instead of copying the files, shows a **Dev** badge and has a **Reload** button (tooltip: “Reload (re-read manifest and scripts)”). The plugin has no permissions, so it is enabled right away. You should see a **Mirror Demo** entry on the activity bar with a click counter, and **Say hello** in the command palette.
+A dev plugin stores the folder path instead of copying the files, shows a **Dev** badge and has a **Reload** button (tooltip: “Reload (re-read manifest and scripts)”). The plugin has no permissions, so it is enabled right away. You should see a **Mirror Demo** entry on the activity bar with a counter, and **Say hello** in the command palette.
 
 Two rules of the dev loop, both important when `dist/` is the installed folder:
 
 - **`npm run build`, `npm run pack` and `npm run dev` delete `dist/` before they rebuild.** For a moment the installed folder is empty; let the build finish. If the plugin row shows **Load failed** after a rebuild, press **Reload** once the build is done.
-- **Manifest and `main` changes need the Reload button.** Resolver, hooks, auth and subscription scripts of a dev plugin are re-read on every call, so for those a rebuild is enough.
+- **Manifest, `main` and interface changes need the Reload button.** Resolver, hooks, auth and subscription scripts of a dev plugin are re-read on every call, so for those a rebuild is enough.
 
 From now on keep the watcher running in a second terminal:
 
@@ -110,10 +115,10 @@ A resolver rewrites a task's URL right before it starts. Ours rewrites `https://
 ```json
 {
   "entries": {
-    "main.js": "src/main.tsx",
+    "main.js": "src/main.ts",
     "resolve.js": "src/resolve.ts"
   },
-  "desktop": {},
+  "nsh": { "ui/dashboard/bundle.js": "src/ui/dashboard.tsx" },
   "assets": []
 }
 ```
@@ -204,40 +209,34 @@ defineHooks({
 
 **Try it.** After **Reload**, let any download finish. The log shows `[plugin:me@mirror-demo] finished <task id> <file path>`.
 
-## 6. Add a view, a command and a permission
+## 6. Add an interface, a command and a permission
 
-The resident `main` script is where views and commands live. Ours shows the settings and statistics, and has a button that creates a download through `flux.tasks`. That API is guarded by a permission, so we declare it and let FluxDown ask the user.
+Data and commands live in the resident `main` script; the interface displays them. Ours shows the setting and the statistics and has a button that creates a download. Creating downloads goes through `flux.tasks`, which is permission-gated, so we declare the permission and let FluxDown ask the user for it.
 
-Final `src/shared.ts` — add the sample URL (the resolver will rewrite it):
+The final `src/shared.ts` — add the sample URL (which the resolver will rewrite) and the type of the data the interface receives:
 
 ```ts
-/** Storage keys shared by the hook (writer) and the view (reader). */
+/** Storage keys the hook writes and the main script reads. */
 export const DONE_COUNT_KEY = "doneCount";
 export const LAST_FILE_KEY = "lastFile";
 
-/** A link the resolver rewrites; the host name does not need to exist. */
+/** A link the resolver rewrites; the host name does not have to exist. */
 export const SAMPLE_URL = "https://mirror-demo.invalid/files/1Mb.dat";
-```
 
-Replace `src/main.tsx`:
-
-```tsx
-import { defineMain } from "fluxdown-plugin-sdk/runtime";
-import type { MainFlux, ViewEvent } from "fluxdown-plugin-sdk";
-import { DONE_COUNT_KEY, LAST_FILE_KEY, SAMPLE_URL } from "./shared";
-
-interface State {
+/** What the main script sends to the interface. */
+export interface Stats {
+  mirror: string;
   doneCount: number;
   lastFile: string;
-  note: string;
 }
+```
 
-async function loadStats(): Promise<Pick<State, "doneCount" | "lastFile">> {
-  return {
-    doneCount: Number((await flux.storage.get(DONE_COUNT_KEY)) ?? "0"),
-    lastFile: (await flux.storage.get(LAST_FILE_KEY)) ?? "",
-  };
-}
+Replace `src/main.ts`:
+
+```ts
+import { defineMain } from "fluxdown-plugin-sdk/runtime";
+import type { MainFlux } from "fluxdown-plugin-sdk";
+import { DONE_COUNT_KEY, LAST_FILE_KEY, SAMPLE_URL, type Stats } from "./shared";
 
 async function downloadSample(flux: MainFlux): Promise<void> {
   if (!flux.tasks) throw new Error('declare the "tasks" permission in manifest.json');
@@ -245,48 +244,13 @@ async function downloadSample(flux: MainFlux): Promise<void> {
 }
 
 defineMain((flux) => {
-  flux.ui.view<State>("dashboard", {
-    init: async () => ({ ...(await loadStats()), note: "" }),
-
-    render: (state) => (
-      <stack gap="md" padding="md">
-        <heading text="Mirror Demo" />
-        <callout
-          tone="info"
-          text="Links under mirror-demo.invalid/files/ are downloaded from the mirror set in this plugin's settings."
-        />
-        <kv
-          items={[
-            { key: "Mirror", value: String(flux.settings.mirror) },
-            { key: "Completed downloads", value: String(state.doneCount) },
-            { key: "Last file", value: state.lastFile || "-" },
-          ]}
-        />
-        <stack key="actions" direction="row" gap="sm">
-          <button key="sample" text="Download sample file" variant="primary" />
-          <button key="refresh" text="Refresh" />
-        </stack>
-        {state.note ? <text text={state.note} tone="muted" /> : null}
-      </stack>
-    ),
-
-    async event(state, ev: ViewEvent) {
-      if (ev.type !== "press") return;
-      switch (ev.node) {
-        case "root/actions/sample":
-          try {
-            await downloadSample(flux);
-            state.note = "Sample download added.";
-          } catch (error) {
-            state.note = `Could not add the download: ${String(error)}`;
-          }
-          break;
-        case "root/actions/refresh":
-          Object.assign(state, await loadStats(), { note: "" });
-          break;
-      }
-    },
-  });
+  // The interface calls these through invoke("stats") and invoke("sample").
+  flux.rpc.handle("stats", async (): Promise<Stats> => ({
+    mirror: String(flux.settings.mirror),
+    doneCount: Number((await flux.storage.get(DONE_COUNT_KEY)) ?? "0"),
+    lastFile: (await flux.storage.get(LAST_FILE_KEY)) ?? "",
+  }));
+  flux.rpc.handle("sample", () => downloadSample(flux));
 
   flux.commands.register("download-sample", async () => {
     await downloadSample(flux);
@@ -295,12 +259,51 @@ defineMain((flux) => {
 });
 ```
 
+Replace `src/ui/dashboard.tsx`:
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { invoke, mountView, toast } from "fluxdown-plugin-sdk/nsh";
+import { Alert, Button, theme } from "fluxdown-plugin-sdk/nsh/ui";
+import type { Stats } from "../shared";
+
+function Dashboard() {
+  const stats = signal<Stats | null>(null);
+  const run = async (action?: "sample") => {
+    try {
+      if (action) await invoke(action);
+      stats.set(await invoke<Stats>("stats"));
+    } catch (error) {
+      toast("error", String(error));
+    }
+  };
+  void run();
+
+  const line = () => ({ ...theme().text.sm, color: theme().color.foreground });
+  return (
+    <View style={{ padding: theme().space.lg, gap: theme().space.md, alignItems: "flex-start" }}>
+      <Alert tone="info" text="Links under mirror-demo.invalid/files/ are downloaded from the mirror in this plugin's settings." />
+      <Text style={line()}>Mirror: {stats()?.mirror ?? "-"}</Text>
+      <Text style={line()}>Completed downloads: {stats()?.doneCount ?? "-"}</Text>
+      <Text style={line()}>Last file: {stats()?.lastFile || "-"}</Text>
+      <View style={{ flexDirection: "row", gap: theme().space.sm }}>
+        <Button label="Download sample file" variant="primary" onPress={() => void run("sample")} />
+        <Button label="Refresh" onPress={() => void run()} />
+      </View>
+    </View>
+  );
+}
+
+mountView(() => <Dashboard />);
+```
+
 How it works:
 
-- **`init`** builds the initial state when the view opens; **`render(state)`** turns state into a node tree and must have no side effects; **`event(state, ev)`** mutates `state` in place and FluxDown re-renders afterwards.
-- **Node ids.** The root node is `root`; a child's id is its `key`, or its position when it has none. The row `<stack key="actions">` contains the buttons keyed `sample` and `refresh`, so their ids are `root/actions/sample` and `root/actions/refresh` — that is what `ev.node` carries. Keys must be unique among siblings. The [UI guide](/docs/en/plugins/ui-guide/) goes deeper into events, controlled inputs and timers.
-- **JSX children are nodes only.** There is no `<button>Text</button>`: text goes into the `text` prop, and free text needs a `<text>` node. `null` and `false` children are dropped, which is why `{cond ? <text …/> : null}` works.
-- **`defineMain` hands you a `MainFlux`**: the global `flux` type is shared by every entry script, so `ui`, `commands`, `rpc`, `events` and `timers` are only typed on the `flux` that `defineMain` passes in. `flux.tasks` is optional in the types because it only exists when the manifest declares the `tasks` permission. The guard turns a missing declaration into a readable message instead of a `TypeError`.
+- **`flux.rpc.handle(name, fn)`** registers a function the interface can call. This plugin has no `desktop` permission, so its interface can only call functions the plugin registered itself: data and downloads live in `main`.
+- **`invoke(name)`** calls the function of that name from the interface and returns a promise. If the function throws, the promise rejects; here `toast` shows the error.
+- **`signal`** holds interface state. Places that read it update after `set`.
+- **`theme()`, `Alert` and `Button`** follow FluxDown's current theme. `mountView` mounts the root component.
+- **`defineMain` hands you a `MainFlux`**: the global `flux` type is shared by every entry script, so `commands`, `rpc` and the like are only typed on the `flux` that `defineMain` passes in. `flux.tasks` is optional in the types because it only exists when the manifest declares the `tasks` permission. The guard turns a missing declaration into a readable message instead of a `TypeError`.
 - **`flux.commands.register`** ties a handler to the manifest command with the same `id`; `flux.ui.toast` shows a notification.
 - `flux.settings` in `main` reflects the saved settings, and `flux.storage` is the same store the hook writes to.
 
@@ -312,6 +315,7 @@ Now update the manifest. This is the **complete** `manifest.json` at this point:
   "name": "Mirror Demo",
   "version": "0.1.0",
   "description": "Rewrites mirror-demo.invalid links to a configurable mirror and shows download stats.",
+  "minAppVersion": "0.6.15",
   "resolvers": [
     {
       "match": { "urls": ["*://mirror-demo.invalid/files/*"] },
@@ -325,7 +329,12 @@ Now update the manifest. This is the **complete** `manifest.json` at this point:
   "main": { "entry": "main.js" },
   "contributes": {
     "views": [
-      { "id": "dashboard", "title": "Mirror Demo", "location": "activity" }
+      {
+        "id": "dashboard",
+        "title": "Mirror Demo",
+        "location": "activity",
+        "nsh": { "entry": "ui/dashboard/bundle.js" }
+      }
     ],
     "commands": [
       { "id": "download-sample", "title": "Mirror Demo: download sample file", "palette": true }
@@ -359,12 +368,12 @@ The changes since step 3: the command `hello` became `download-sample`, and `per
 ## 7. Typecheck, validate and pack
 
 ```bash
-npm run typecheck
-npm run validate      # valid (risk: elevated)
+npm run check
 npm run pack          # packed …/me@mirror-demo-0.1.0.fxplug
+npm run validate      # valid (risk: elevated)
 ```
 
-- `typecheck` runs `tsc --noEmit` with strict settings; fix what it reports before packing.
+- `check` runs `tsc --noEmit` and `nsh check src/ui`; fix what it reports before packing. `build` and `pack` do not type-check.
 - `validate` applies the same rules as the app and the plugin index, in strict mode. The result line includes the **risk level** derived from the permissions. Error messages are in Chinese, like the engine's; the [Debugging](/docs/en/plugins/debugging/#install-and-validation-errors) page translates the common ones.
 - `pack` builds, validates and zips `dist/` into `<identity>-<version>.fxplug` in the project root, with the manifest at the archive root. The zip is deterministic, so repeated packs of the same sources give the same bytes.
 
@@ -373,7 +382,7 @@ To test the package the way a user would install it, first **uninstall the dev c
 ## 8. Where to go next
 
 - **Ship it:** bump `version` in `manifest.json` for every release, then follow [Packaging & market](/docs/en/plugins/packaging/) to publish the `.fxplug` to the plugin index.
-- **More capabilities:** [Hooks guide](/docs/en/plugins/hooks-guide/) (retries, ffmpeg, yt-dlp), [Auth guide](/docs/en/plugins/auth-guide/) (login flows), [Subscription guide](/docs/en/plugins/subscription-guide/), [UI guide](/docs/en/plugins/ui-guide/) (inputs, tables, timers, settings and task-detail tabs), [Desktop UI guide](/docs/en/plugins/desktop-ui-guide/).
+- **More capabilities:** [Plugin Interfaces](/docs/en/plugins/interface/) (controls, themes, languages, settings and task-detail tabs, tests), [Hooks guide](/docs/en/plugins/hooks-guide/) (retries, ffmpeg, yt-dlp), [Auth guide](/docs/en/plugins/auth-guide/) (login flows), [Subscription guide](/docs/en/plugins/subscription-guide/).
 - **When something is off:** [Debugging](/docs/en/plugins/debugging/).
 - **Reference:** [SDK & CLI](/docs/en/plugins/sdk/), [Manifest](/docs/en/plugins/manifest/), [API](/docs/en/plugins/api-reference/), [Views](/docs/en/plugins/views/).
 - **Full examples** in the repository: [`feature-demo`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo) (every capability, with an acceptance checklist) and [`youtube-down`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down) (a self-contained site parser, bundled third-party scripts, `memoryLimitMb`, multi-file listings, DOM sniffing rules).

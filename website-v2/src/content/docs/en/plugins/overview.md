@@ -27,8 +27,8 @@ Every row links to the tutorial for that capability and to the reference that li
 | **Intercept downloads** — read and change a task's request (URL, headers, cookies, body), connection count, streaming segments, credentials mid-run, and the finished file; decide whether a failed task is retried | `interceptors` | `intercept` | [Interceptors guide](/docs/en/plugins/interceptors-guide/) | [API reference](/docs/en/plugins/api-reference/) |
 | **Account login** (QR code, verification code, …) and authenticated requests | `auth` | `auth` | [Auth guide](/docs/en/plugins/auth-guide/) | [API reference](/docs/en/plugins/api-reference/) |
 | **Subscription provider** | `subscriptions` | none | [Subscription guide](/docs/en/plugins/subscription-guide/) | [API reference](/docs/en/plugins/api-reference/) |
-| **Portable UI** — pages, settings tab, task-detail tabs, commands, timers; the same code renders on desktop and Web | `main`, `contributes.views`, `contributes.commands`, `settings` | `tasks` to manage tasks, `background` to stay resident | [UI guide](/docs/en/plugins/ui-guide/) | [Views](/docs/en/plugins/views/) |
-| **Native desktop UI** — GPUI scripts with full desktop access | `contributes.views[].desktop` | `desktop` | [Desktop UI guide](/docs/en/plugins/desktop-ui-guide/) | [Views](/docs/en/plugins/views/) |
+| **Plugin interface** — pages, settings tab, task-detail tabs, commands, timers; one TSX (NSH) source runs on desktop and Web | `main`, `contributes.views[].nsh`, `contributes.commands`, `settings` | `tasks` to manage tasks, `background` to stay resident, `desktop` to call FluxDown directly or use the local machine | [Plugin Interfaces](/docs/en/plugins/interface/) | [Views](/docs/en/plugins/views/) |
+| Legacy: portable (node-tree) views and native desktop scripts | `contributes.views`, `contributes.views[].desktop` | desktop scripts need `desktop` | [Portable UI](/docs/en/plugins/ui-guide/), [Desktop UI](/docs/en/plugins/desktop-ui-guide/) | [Views](/docs/en/plugins/views/) |
 | **Browser sniffing rules** | `contributes.sniffRules` | `browserRules` | [Manifest reference](/docs/en/plugins/manifest/) | [Manifest reference](/docs/en/plugins/manifest/) |
 | **Browser page scripts** — run your JavaScript on listed websites through the browser extension, with a bridge back to the plugin | `contributes.pageScripts` | `pageScripts` | [Page scripts](/docs/en/plugins/page-scripts-guide/) | [Manifest reference](/docs/en/plugins/manifest/#pagescripts) |
 | **Plugin settings form** | `settings` | none | [Your first plugin](/docs/en/plugins/your-first-plugin/#6-add-a-setting-optional) | [Manifest reference](/docs/en/plugins/manifest/) |
@@ -37,7 +37,7 @@ The base sandbox **cannot** create tasks or read arbitrary files. It talks to th
 
 ## Choose your path
 
-There are two ways to author the same plugin format. Both produce a folder with `manifest.json` plus classic `.js` files, and the engine cannot tell them apart.
+There are two ways to author the same plugin format. Both produce a folder with `manifest.json` plus `.js` files, and the engine cannot tell them apart.
 
 | | Plain JavaScript | SDK + TypeScript |
 |---|---|---|
@@ -45,7 +45,7 @@ There are two ways to author the same plugin format. Both produce a folder with 
 | Build step | none | `npm run build` bundles `src/` into `dist/` |
 | Types and autocomplete for `flux.*` | no | yes |
 | Several source files and imports | no — one script per entry | yes — bundled into one script per entry |
-| JSX for views | no — build nodes with `flux.ui.h` | yes |
+| Plugin interfaces (NSH, TSX) | no — they need a build | yes (also needs the `nsh` command line) |
 | Manifest validation before install | at install time, in the app | `npm run validate` locally, with the same rules the app and the plugin index use |
 | Best for | a single resolver or hook, quick experiments | anything with a UI, several entries, or code you will maintain |
 
@@ -59,7 +59,7 @@ FluxDown has two execution models. Which one you get depends on the entry.
 |---|---|---|
 | Entries | `resolvers[].entry`, `hooks.entry`, `interceptors.entry`, `auth.entry`, `subscriptions[].entry` | `main.entry` |
 | Lifetime | a **fresh** JavaScript context (QuickJS) for every call; nothing survives, use `flux.storage` to persist | **one long-lived context per plugin**; global variables survive between calls |
-| Called by | downloads (resolve, hooks, interceptors), the login dialog, subscription refresh | views, commands, timers, `flux.events` subscriptions |
+| Called by | downloads (resolve, hooks, interceptors), the login dialog, subscription refresh | `invoke` from a plugin interface, legacy portable views, commands, timers, `flux.events` subscriptions |
 | Started | on demand, per call | on demand when a view opens or an event arrives; reclaimed after 5 minutes without sessions, timers or running calls, unless `main.background` is `true` (needs the `background` permission) |
 | Concurrency | calls run independently | calls of one plugin run **one at a time**: a slow `await` delays every other view, command and timer of that plugin |
 | Extra API | `flux.*` core | the core plus `flux.ui`, `flux.commands`, `flux.rpc`, `flux.events`, `flux.timers`, and `flux.tasks` with the `tasks` permission |
@@ -125,7 +125,7 @@ Installed (non-dev) plugins live under `<data dir>/plugins/<identity>/`. New ins
 |---|---|
 | a resolver, hooks, interceptors, auth or subscription script | nothing — dev plugins re-read these on every call |
 | `main` script, `manifest.json`, or a new entry | press **Reload** on the plugin row (tooltip: "Reload (re-read manifest and scripts)") — it re-reads the manifest and every script and re-checks them like an install; on failure the dev registration is kept and the error is shown |
-| desktop UI script (`desktop.entry`) | **Reload**, then reopen the view |
+| plugin interface (`nsh.entry`) or desktop UI script (`desktop.entry`) | **Reload**, then reopen the view |
 
 The complete table, with logs and error messages, is in [Debugging](/docs/en/plugins/debugging/).
 
@@ -137,17 +137,18 @@ Plugin logic always runs in FluxDown's background service (daemon). Clients diff
 |---|---|---|---|
 | Resolvers, hooks, interceptors, auth, subscriptions | run in the daemon for every client | same | same |
 | Install: zip, market, directory (dev) | yes | yes — directory path is on the host | zip and market on a connected host; no directory install |
-| Portable views and commands (`main`) | yes | yes | not rendered |
-| Native desktop views (`desktop`) | yes | not shown | not shown |
+| Plugin interfaces (`nsh`) | yes | yes | not shown yet |
+| Commands and legacy portable views (`main`) | yes | yes | not rendered |
+| Legacy desktop script views (`desktop`) | yes | through a compatibility layer, without local interfaces such as files and processes | not shown |
 | `window` views | yes (plugin row button) | not shown | not shown |
-| Login dialog for `auth` plugins | yes | yes | yes |
+| Login dialog for `auth` plugins | yes | yes | yes (plugin views are not rendered) |
 
-A view that has both a `desktop` entry and `"portable": true` uses the native one on desktop and the portable one on Web. Details are in [Views](/docs/en/plugins/views/#client-support).
+When a view declares several implementations, both clients prefer `nsh`. A view with only `desktop` and `"portable": true` uses the script on desktop and the node tree on Web. Details are in [Views](/docs/en/plugins/views/#client-support).
 
 ## Where to go next
 
 1. [Your first plugin](/docs/en/plugins/your-first-plugin/) — a working resolver in plain JavaScript.
-2. [TypeScript project](/docs/en/plugins/typescript-project/) — resolver, hook, view and settings with the SDK, up to a packed `.fxplug`.
-3. Guides: [Hooks](/docs/en/plugins/hooks-guide/), [Interceptors](/docs/en/plugins/interceptors-guide/), [Page scripts](/docs/en/plugins/page-scripts-guide/), [Auth](/docs/en/plugins/auth-guide/), [Subscriptions](/docs/en/plugins/subscription-guide/), [Portable UI](/docs/en/plugins/ui-guide/), [Desktop UI](/docs/en/plugins/desktop-ui-guide/).
+2. [TypeScript project](/docs/en/plugins/typescript-project/) — resolver, hook, interface and settings with the SDK, up to a packed `.fxplug`.
+3. Guides: [Plugin Interfaces](/docs/en/plugins/interface/), [Hooks](/docs/en/plugins/hooks-guide/), [Interceptors](/docs/en/plugins/interceptors-guide/), [Page scripts](/docs/en/plugins/page-scripts-guide/), [Auth](/docs/en/plugins/auth-guide/), [Subscriptions](/docs/en/plugins/subscription-guide/).
 4. [Debugging](/docs/en/plugins/debugging/) — logs, reload semantics, error messages and fixes.
 5. Reference: [Manifest](/docs/en/plugins/manifest/), [API](/docs/en/plugins/api-reference/), [Views](/docs/en/plugins/views/), [SDK & CLI](/docs/en/plugins/sdk/), [Permissions](/docs/en/plugins/permissions/), [Packaging & market](/docs/en/plugins/packaging/).

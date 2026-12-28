@@ -53,7 +53,7 @@
 - [ ] 将分类规则配置到任务分类路由后，`.mkv` 任务按签名规则归入 `Series` 子目录；手动指定保存目录仍优先。
 - [ ] 通过插件 `settings` 视图调用 `flux.archiveRules.status()` / `update()`，状态与详情一致；配置项里不展示私钥。
 
-### 桌面脚本（仅 GPUI；Web 不显示这些仅桌面视图的入口）
+### 桌面脚本（GPUI 原生运行；Web 经兼容层显示嵌入式面板，本机文件与进程接口不可用，独立窗口在 Web 没有入口）
 - **桌面脚本面板**（活动栏，嵌入式）
   - [ ] 显示 identity、语言、`colors.primary`；切换主题后颜色值与 revision 变化。
   - [ ] `invoke stats` / `invoke echo` 返回 main 的结果；`call daemon.task.list` 返回任务数；非白名单 `system.shutdown` 报错。

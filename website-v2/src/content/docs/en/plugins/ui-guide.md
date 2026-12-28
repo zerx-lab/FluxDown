@@ -1,15 +1,43 @@
 ---
-title: Build a Portable UI
-description: A step-by-step tutorial for plugin UI that runs on the desktop app and the Web UI — the resident main script, views, events, forms, live task data, commands, settings pages and task-detail tabs.
+title: Build a Portable UI (legacy)
+description: "Legacy approach: plugin UI from a node tree in the main script — views, events, forms, commands, settings pages and task-detail tabs, with a migration table to NSH."
 section: plugins
 order: 7
 ---
 
+> **This is the legacy approach.** New plugins should use [Plugin Interfaces](/docs/en/plugins/interface/) (NSH). Portable views keep working and this page is for maintaining them; to move over, see [Migrating to NSH](#migrating-to-nsh). Section 1 about `main` applies to NSH plugins too.
+
 A plugin can show real UI without shipping any UI code. Its resident **`main` script** returns a tree of plain data nodes (`stack`, `button`, `table`, …); the desktop app and the Web UI render that tree with their own native controls and the active theme. Because the tree is data, one implementation works in every client that renders plugin views. This guide builds such a UI step by step and ends with a complete plugin: a live task table, a quick-add form, two commands, a settings page and a task-detail tab.
 
-This is the **portable** route. If you need fully native desktop widgets, windows or access to the desktop's resources, read [Build a desktop-native UI](/docs/en/plugins/desktop-ui-guide/) afterwards — a view can have both. For the complete list of node kinds and their props, keep the [Views reference](/docs/en/plugins/views/) open. To write the same code in TypeScript and JSX, see [TypeScript project](/docs/en/plugins/typescript-project/).
+This is the **portable** route. For the complete list of node kinds and their props, keep the [Views reference](/docs/en/plugins/views/) open. To write the same code in TypeScript and JSX, see [the SDK reference](/docs/en/plugins/sdk/#jsx).
 
 **You need:** FluxDown with plugin dev mode (see [Your first plugin](/docs/en/plugins/your-first-plugin/) for installing a folder as a dev-mode plugin) and a text editor. The examples are plain JavaScript; no build step.
+
+## Migrating to NSH
+
+First set up the project as in [Adding an NSH interface to an existing project](/docs/en/plugins/interface/#adding-an-nsh-interface-to-an-existing-project) (`src/ui/nsh.json`, `src/ui/tsconfig.json`, the root `tsconfig.json` `exclude`, and a warning about older app versions). Then add `nsh` to the view (see [Plugin Interfaces](/docs/en/plugins/interface/#2-manifest-and-build-configuration)), set `minAppVersion` to `0.6.15` or newer, rewrite `render` in TSX and turn the `flux.*` work in your events into `flux.rpc.handle` functions. With `nsh` declared, clients show only the NSH interface, so you can then delete `flux.ui.view`.
+
+| Portable view | NSH |
+|---|---|
+| A view with no implementation, rendered by `flux.ui.view` | `views[].nsh.entry` plus `src/ui/*.tsx` |
+| The `state` returned by `init` | `signal()` in the component |
+| `render(state)` | JSX |
+| `event(state, ev)` dispatching on `ev.node` | `onPress` / `onChange` on controls |
+| `flux.*` calls in events | `flux.rpc.handle` plus `invoke` in the interface |
+| `ctx.refresh()` (timers, event pushes) | `invoke` on a `setInterval` timer; `main` cannot push |
+| `ctx.taskId`, `ctx.locale` | `taskId()`, `locale()` |
+| `ctx.close()`, `ctx.navigate()` | `close()`, `navigate()` |
+| `ctx.images.load` | `<Image src="https://…">` with the host in `nsh.networkHosts` |
+| `stack`, `scroll` | `View`, `Scroll` |
+| `text`, `heading`, `markdown` | `Text`; `TextView` from `nsh/base` for Markdown |
+| `button`, `link` | `Button`; use `openUrl` for links |
+| `switch`, `checkbox`, `select`, `tabs` | Controls of the same name |
+| `input`, `textarea` | `Input` (set `rows` for multi-line) |
+| `table`, `list` | `DataTable`, `List` from `nsh` |
+| `badge`, `callout`, `progress`, `spinner` | `Badge`, `Alert`, `Progress`, `Spinner` |
+| `card`, `section`, `divider`, `kv`, `empty`, `code` | Lay them out with `View`, `Text` and `theme()` |
+
+`commands`, `settings` and the `flux.*` calls in `main` stay as they are.
 
 ## 1. How the `main` script runs
 
@@ -495,7 +523,7 @@ Always handle the task being gone: render an `empty` node, not `undefined`. The 
 
 Mobile apps keep the protocol but do not render plugin views yet. Contributions only appear for plugins that are enabled, loaded successfully and fully approved by the user.
 
-A view that also declares a `desktop` entry and `"portable": true` uses the desktop implementation where it can run and falls back to your `main` view elsewhere; without `portable: true` the Web UI does not show it at all. See [Build a desktop-native UI](/docs/en/plugins/desktop-ui-guide/).
+A view that also declares a `desktop` entry and `"portable": true` uses the desktop script where the desktop app can run it, and your `main` view on the Web UI; without `portable: true` the Web UI runs the desktop script through a compatibility layer. See [Build a desktop-native UI](/docs/en/plugins/desktop-ui-guide/).
 
 ## 10. Common mistakes
 
@@ -977,8 +1005,8 @@ flux.events.on("onError", async (ev) => {
 ## Next steps
 
 - [Views reference](/docs/en/plugins/views/) — every node kind, prop, limit and event.
-- [Build a desktop-native UI](/docs/en/plugins/desktop-ui-guide/) — fully native windows and widgets for the desktop app, side by side with your portable views.
-- [TypeScript project](/docs/en/plugins/typescript-project/) — the same plugin with types, JSX and a build step.
+- [Plugin Interfaces](/docs/en/plugins/interface/) — how new plugins build their interface.
+- [TypeScript project](/docs/en/plugins/typescript-project/) — a complete plugin with types and a build step.
 - [Debugging](/docs/en/plugins/debugging/) — logs, reload behavior and error messages.
 - [Manifest reference](/docs/en/plugins/manifest/) and [Permissions & audit](/docs/en/plugins/permissions/).
 - The [`feature-demo` example](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo) shows every node kind in one plugin.

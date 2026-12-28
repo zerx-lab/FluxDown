@@ -1,14 +1,14 @@
 # Modified by Longbridge for gpui-fast publication.
 [package]
 name = "gpui-fast-windows"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2024"
 publish = ["crates-io"]
 license = "Apache-2.0"
 description = "gpui_platform_windows: GPUI with gpui-fast rendering and layout optimizations"
 repository = "https://github.com/longbridge/gpui-fast"
 readme = "README.md"
-documentation = "https://docs.rs/gpui-fast-windows/0.1.23/gpui_platform_windows/"
+documentation = "https://docs.rs/gpui-fast-windows/0.1.24/gpui_platform_windows/"
 autoexamples = false
 autobenches = false
 autotests = false
@@ -55,13 +55,13 @@ version = "0.3.34"
 [target."cfg(target_os = \"windows\")".dependencies.gpui]
 default-features = false
 package = "gpui-fast"
-version = "^0.1.23"
+version = "^0.1.24"
 path = "../gpui"
 
 [target."cfg(target_os = \"windows\")".dependencies.gpui_renderer_d3d11]
 optional = true
 package = "gpui-fast-d3d11"
-version = "^0.1.23"
+version = "^0.1.24"
 path = "../gpui_renderer_d3d11"
 
 [target."cfg(target_os = \"windows\")".dependencies.gpui_util]
@@ -94,7 +94,7 @@ version = "0.6"
 
 [target."cfg(target_os = \"windows\")".dependencies.gpui_scheduler]
 package = "gpui-fast-scheduler"
-version = "^0.1.23"
+version = "^0.1.24"
 path = "../gpui_scheduler"
 
 [target."cfg(target_os = \"windows\")".dependencies.smallvec]

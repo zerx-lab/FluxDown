@@ -603,7 +603,7 @@ impl PluginManager {
                 None => return Err(PluginError::Runtime(format!("view not declared: {view}"))),
                 Some(false) => {
                     return Err(PluginError::Runtime(format!(
-                        "view is desktop-only: {view}"
+                        "view has no portable implementation: {view}"
                     )));
                 }
                 Some(true) => {}

@@ -21,11 +21,11 @@ This page covers the user-facing model and the rules a plugin author needs to kn
 | `browserRules` | Contribute rules to the browser extension (`contributes.sniffRules`). |
 | `background` | Keep the `main` script running with the daemon. |
 | `intercept` | Interceptors: read and change the URL, request headers, cookies and body of matching tasks, control their connection count, skip the probe, swap credentials mid-download, rewrite or filter streaming segments, choose the quality or DASH Period, process the file before completion, and ask for a retry after a task fails. See the [Interceptors guide](/docs/en/plugins/interceptors-guide/). |
-| `desktop` | Run native desktop scripts with **full trust** (see below). |
+| `desktop` | **Full trust**: NSH interfaces may call FluxDown, read the clipboard and, on the desktop app, read and write files; legacy native desktop scripts run (see below). |
 | `pageScripts` | Run the plugin's scripts on the websites it lists in `contributes.pageScripts`, through the FluxDown browser extension, with **Full** risk (see [Page scripts](#page-scripts-in-the-browser)). |
 | `archive` | Let `contributes.archive` choose safe directories using filename, source metadata, fixed task creation date, and optional host-observed content facts at completion. Its phase/content context requires host 0.6.5 or matching development host (not a claim of publication). `categoryRouting: true` advertises support for stable built-in category results; older hosts omit it, and plugins must explicitly reject category routing if absent. The host resolves `video`, `audio`, `document`, `image`, `program`, `archive`, or `other` against the submission's category configuration snapshot to the configured visible category's save directory; renamed categories retain `builtinType`, while missing, hidden, or directory-less categories are declined. Custom category names are not guessed. Category results cannot be combined with `directories` or `folderName`; those existing results remain supported. Explicit directories bypass category resolution. The callback gets no file bytes, paths, URLs, headers, or credentials. Completion re-evaluates even a cached start choice; `null` or errors preserve it. Groups are routed at start without content reading. BT is eligible only at first completion with exactly one actually selected non-padding file and an authorized default directory. Multiple selections, explicit directories, eD2K, and failed detection/moves do not relocate the task. No file, network, task or process APIs are granted. Risk: **Elevated**. |
 
-Subscription providers, hooks, resolvers and portable views need no permission of their own.
+Subscription providers, hooks, resolvers, portable views and NSH interfaces need no permission of their own.
 
 Category results are accepted only for completed, non-group files. The host rejects `{ category }` at start and for groups; group routing continues to support `{ directories }` and legacy `{ folderName }`.
 
@@ -66,7 +66,7 @@ On a headless server, or in any setup without the desktop dialog, approve throug
 }
 ```
 
-- `permissions` is the plugin's whole `permissions` array; `networkHosts` is the union of `main.imageHosts`, every view's `desktop.networkHosts`, and any declared `archiveRules.updateUrl` hostname. Order and duplicates do not matter; hosts are compared exactly (case-sensitive).
+- `permissions` is the plugin's whole `permissions` array; `networkHosts` is the union of `main.imageHosts`, every view's `nsh.networkHosts` and `desktop.networkHosts`, and any declared `archiveRules.updateUrl` hostname. Order and duplicates do not matter; hosts are compared exactly (case-sensitive).
 - If either list differs from what the manifest requests, the call fails with `consent does not match requested capabilities`. Read the plugin's current request from `daemon.plugin.list` (`consentPending`, `consentPendingHosts`) first.
 - Until consent is complete, enabling the plugin (`daemon.plugin.setEnabled` with `true`, or `PUT /api/v1/plugins/{identity}/enabled`) fails with `consent required`.
 
@@ -81,6 +81,12 @@ The plugin index entry carries the permissions and network hosts that the market
 
 The index itself is checked automatically on every release. **The first registration of a plugin is reviewed by a maintainer; later releases of an already registered plugin are not reviewed by hand** — they pass or fail the automatic admission checks. Permissions are always shown to you before you install. See [Packaging & Plugin Market](/docs/en/plugins/packaging/#publishing-to-the-plugin-index).
 
+## What a plugin interface may do
+
+An [NSH interface](/docs/en/plugins/interface/) (`views[].nsh`) is restricted by default: it may only reach the hosts in its `nsh.networkHosts`, call the functions its own `main` registered with `flux.rpc.handle`, and ask FluxDown to show a notification, close, navigate, write the clipboard and open links. New hosts need consent too.
+
+With the `desktop` permission it may also call `daemon.*` / `agent.*`, read the clipboard and, on the desktop app, read and write any file on the machine. NSH interfaces cannot run processes. Files and clipboard reads are only opened to a plugin running on the same machine: a desktop app connected to a remote host gives NSH plugins neither.
+
 ## Full trust: desktop scripts
 
 A view's `desktop` script runs inside the desktop app process, as an ES module under the GPUI Shell. It is **not sandboxed** with respect to your machine: it can read and write files, start processes and use the clipboard with your user's privileges.
@@ -91,7 +97,7 @@ Install a plugin with `desktop` only if you trust its author the way you would t
 
 **Native file, process and network operations performed by desktop scripts are not logged one by one.** The audit log records that a desktop script was loaded, unloaded, and every `fluxdown.call` / `fluxdown.invoke` it made — the coarse boundary where it touched FluxDown — but nothing about what it did on its own with the operating system.
 
-Desktop scripts do not run in the daemon, on Web or on mobile.
+Desktop scripts do not run in the daemon or on mobile. The Web UI runs them through a compatibility layer, without local interfaces such as files and processes.
 
 ## Page scripts in the browser
 
@@ -128,12 +134,12 @@ The same data is available over RPC: `daemon.plugin.audit.list` (paged, optional
 | `intercept.<stage>` | An interceptor call for that stage (`prepare`, `segments`, `finalize`, …); the target is the task id, the detail is empty or the error text. |
 | `tasks.create`, `tasks.control` | `flux.tasks` calls from `main`. Task creation is rate limited; a refused call is recorded with outcome `denied`. |
 | `settings.update` | `flux.settings.update`. |
-| `desktop.load`, `desktop.unload` | A desktop script started / stopped; the detail lists the grants it ran with. |
-| `desktop.call`, `desktop.invoke` | RPCs made from a desktop script. |
+| `desktop.load`, `desktop.unload` | A plugin interface (NSH or desktop script) started; a desktop script stopped. The detail lists the grants it ran with. |
+| `desktop.call`, `desktop.invoke` | RPCs made from a plugin interface. |
 | `audit.clear` | The log was cleared. |
 
 Details:
 
 - A row's target is cut to 512 bytes and its detail to 2048 bytes.
-- `desktop.*` rows are reported by the desktop client through `daemon.plugin.audit.record`; the origin is always forced to `desktop`, at most 100 rows per call.
+- `desktop.*` rows are reported by the client through `daemon.plugin.audit.record`; the origin is always forced to `desktop`, at most 100 rows per call.
 - Reads, `flux.storage` and logging are not recorded. Rows older than 90 days are removed, and the log keeps at most the latest 20,000 rows. Nothing is written while plugins are idle.

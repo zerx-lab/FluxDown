@@ -133,12 +133,13 @@ pub(crate) fn attach(window: MacWindow, request: Option<PopupRequest>) -> Result
         place_panel(panel);
 
         if request.show {
+            // Adding the child window shows it right above the parent; a
+            // passive popup is not ordered to the front as well, which would
+            // bring the parent in front of the application's other windows.
             let _: () =
                 msg_send![parent, addChildWindow: panel, ordered: NSWindowOrderingMode::Above];
             if grab {
                 let _: () = msg_send![panel, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-            } else {
-                let _: () = msg_send![panel, orderFront: ptr::null_mut::<AnyObject>()];
             }
         }
 

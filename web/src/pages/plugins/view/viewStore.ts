@@ -326,13 +326,18 @@ export async function reopenOnRevisionChange(plugins: readonly PluginRevision[])
   await Promise.all(reopening)
 }
 
-function runEffect(effect: ViewEffect): void {
-  if (effect.kind !== 'navigate' || !('target' in effect) || typeof effect.target !== 'string') return
+/** 跳到主界面页面或插件页（路由 id）；外壳未注册跳转器时忽略。 */
+export function pluginNavigate(target: string): void {
   if (pluginNavigator === null) {
-    console.warn('plugin navigate ignored: no navigator registered', effect.target)
+    console.warn('plugin navigate ignored: no navigator registered', target)
     return
   }
-  pluginNavigator(effect.target)
+  pluginNavigator(target)
+}
+
+function runEffect(effect: ViewEffect): void {
+  if (effect.kind !== 'navigate' || !('target' in effect) || typeof effect.target !== 'string') return
+  pluginNavigate(effect.target)
 }
 
 /** 仅测试用：直接注入事件帧。 */

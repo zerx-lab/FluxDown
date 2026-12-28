@@ -60,7 +60,7 @@ A plugin may declare any combination of `resolvers`, `subscriptions`, `hooks`, `
 | `hooks` | no | object | Download lifecycle callbacks. See [`hooks`](#hooks). |
 | `interceptors` | no | object | Task interceptors (request rewrite, segment filtering, post-processing). See [`interceptors`](#interceptors). |
 | `auth` | no | object | Platform login entry. See [`auth`](#auth). |
-| `main` | no | object | Always-on script for portable views, commands and background logic. See [`main`](#main). |
+| `main` | no | object | Always-on script for commands, background logic, functions that interfaces call and legacy portable views. See [`main`](#main). |
 | `contributes` | no | object | Views, commands, archive classification, browser sniff rules and page scripts. See [`contributes`](#contributes). |
 | `permissions` | no | array | Capability grants; unknown values are rejected. See [`permissions`](#permissions). |
 | `settings` | no | array | Declarative settings fields. See [`settings[]`](#settings). |
@@ -80,7 +80,11 @@ Always write the strict form. A version the client tolerates can still be reject
 
 If the running FluxDown is older than `minAppVersion` (or either side cannot be parsed), the plugin is **not loaded**. It appears in the plugin list with a *failed* load status and the reason `需要 App ≥ X，当前 Y` (“requires App ≥ X, current is Y”) — it is not silently skipped. Installing such a package is rejected with `安装后未能加载插件（校验失败或版本门槛不满足）` (“the plugin could not be loaded after install (validation failed or version gate not met)”) and rolled back.
 
-Raise `minAppVersion` whenever you start using a field, event or permission that older versions do not know: an older client rejects an unknown key or permission outright as an invalid manifest, so the version gate is what produces a clear message instead.
+The marketplace only offers the newest version the running FluxDown can install. If the newest version requires a later FluxDown, it falls back to an older compatible version; an installed version is never offered an update it cannot load; and when no version fits, the button says which FluxDown version is needed.
+
+The gate takes effect from 0.6.15. Earlier clients (0.6.14 and below, and 0.6.15-rc.1) do not check `minAppVersion`: they still see the new version, and installing it fails with an invalid manifest as soon as they meet an unknown key or permission. Development builds from source (version `0.1.0`) are exempt from the gate.
+
+Raise `minAppVersion` whenever you start using a field, event or permission that older versions do not know.
 
 ## `resolvers[0]`
 
@@ -210,7 +214,7 @@ Validation runs after `auth`, in this order: `entry` path → `stages` non-empty
 
 Remote image loading is performed by the host, never directly by the UI. Declare every image source host in `main.imageHosts`; requests to other hosts are rejected. Existing manifests may omit this field (equivalent to `[]`). See the [API reference](/docs/en/plugins/api-reference/).
 
-`main` is the always-on part of a plugin: portable views, commands and background logic run here, inside the daemon. See the [UI guide](/docs/en/plugins/ui-guide/).
+`main` is the always-on part of a plugin: commands, background logic, the `flux.rpc.handle` functions interfaces call, and legacy portable views run here, inside the daemon. See [Plugin Interfaces](/docs/en/plugins/interface/) and the [Views reference](/docs/en/plugins/views/).
 
 ## `contributes`
 
@@ -218,8 +222,8 @@ Remote image loading is performed by the host, never directly by the UI. Declare
 {
   "contributes": {
     "views": [{ "id": "dashboard", "title": "Dashboard", "location": "activity",
-                "desktop": { "entry": "ui/dashboard.js", "networkHosts": ["api.example.com"] },
-                "portable": true, "icon": "icons/dashboard.svg" }],
+                "nsh": { "entry": "ui/dashboard/bundle.js", "networkHosts": ["api.example.com"] },
+                "icon": "icons/dashboard.svg" }],
     "commands": [{ "id": "refresh", "title": "Refresh", "palette": true, "taskMenu": false }],
     "sniffRules": "rules.json",
     "pageScripts": [{ "id": "hello", "title": "Hello", "matches": ["https://*.example.com/*"], "js": ["page/hello.js"] }],
@@ -260,20 +264,32 @@ At most 16.
 |---|---|---|
 | `id` | yes | Matches `^[a-z][a-z0-9-]{0,31}$`; unique among views. |
 | `title` | yes | 1–40 characters. |
-| `location` | yes | `activity`, `settings`, `taskDetail`, `window` or `auth`. At most one view may use `settings`, and at most one may use `auth`. An `auth` view requires the top-level `auth` declaration (`auth.entry`, which in turn requires the `auth` permission), otherwise the manifest fails with `location 为 auth 的 view 要求声明 auth`. It replaces the content of the plugin's **Log in** dialog in the desktop app (GPUI) and the Web UI (the Web UI only shows portable implementations); mobile apps do not render it and keep the default login flow. See [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui). Hosts that predate this location reject the plugin as an unknown `location`, so set `minAppVersion` to the next release or later. |
-| `desktop` | no | Native desktop implementation, see below. A view **without** `desktop` is portable and requires `main`. |
-| `portable` | no | Boolean, default `false`. Only allowed together with `desktop`. `true` means `main` also implements this view (via `flux.ui.view`) so clients that cannot run desktop scripts can show it; requires `main`. |
+| `location` | yes | `activity`, `settings`, `taskDetail`, `window` or `auth`. At most one view may use `settings`, and at most one may use `auth`. An `auth` view requires the top-level `auth` declaration (`auth.entry`, which in turn requires the `auth` permission), otherwise the manifest fails with `location 为 auth 的 view 要求声明 auth`. It replaces the content of the plugin's **Log in** dialog in the desktop app (GPUI) and the Web UI; mobile apps do not render it and keep the default login flow. See [Custom login UI](/docs/en/plugins/auth-guide/#custom-login-ui). Hosts that predate this location reject the plugin as an unknown `location`, so set `minAppVersion` to the next release or later. |
+| `nsh` | no | NSH interface (recommended), see below. When declared, the desktop app and the Web UI use it. |
+| `desktop` | no | Legacy native desktop script, see below. A view with **neither** `nsh` nor `desktop` is portable and requires `main`. |
+| `portable` | no | Boolean, default `false`. Only allowed together with `nsh` or `desktop`. `true` means `main` also implements this view (via `flux.ui.view`); requires `main`. |
 | `icon` | no | Package-relative path of a `.svg` file (any `location`; currently only used by the `activity` bar). At most 16 KiB (16384 bytes), valid UTF-8, an SVG document (starts with `<svg` or `<?xml` and contains `<svg`). The host treats it as a **monochrome mask** tinted with the theme color and only uses its alpha channel, so a 24×24 `viewBox` with `stroke="currentColor"` or `fill="currentColor"` (lucide style) works best; colors are flattened to one tone. Omit it to get the default icon. |
 
 Where a view is shown depends on its declaration:
 
 | Declaration | Desktop (GPUI) | Web | Mobile |
 |---|---|---|---|
-| no `desktop` (portable) | rendered from `main` | rendered from `main` | nothing is rendered |
+| has `nsh` (with or without `desktop` / `portable`) | NSH interface | NSH interface | nothing is rendered |
+| `main` implementation only (portable) | rendered from `main` | rendered from `main` | nothing is rendered |
 | `desktop` + `portable: true` | native desktop script; falls back to the `main` implementation if the script package is not readable locally | rendered from `main` | nothing is rendered |
-| `desktop` only | native desktop script; when the plugin's script package is not readable on this machine (for example the daemon runs on a remote host) the GPUI client shows a desktop-only notice | not shown at all — the Web UI lists only portable views and never shows a "desktop only" card | nothing is rendered |
+| `desktop` only | native desktop script; when the plugin's script package is not readable on this machine (for example the daemon runs on a remote host) the GPUI client shows a desktop-only notice | the desktop script through a compatibility layer, without local interfaces such as files and processes | nothing is rendered |
 
-Use `portable: true` when you want the same view on Web, and keep the desktop script as an enhancement. Details of the node tree and events are in the [Views reference](/docs/en/plugins/views/) and the [UI guide](/docs/en/plugins/ui-guide/); native scripts are covered by the [Desktop UI guide](/docs/en/plugins/desktop-ui-guide/).
+New plugins use `nsh`; see [Plugin Interfaces](/docs/en/plugins/interface/). The legacy approaches are described in the [portable UI guide](/docs/en/plugins/ui-guide/) and the [Desktop UI guide](/docs/en/plugins/desktop-ui-guide/).
+
+### `views[].nsh`
+
+| Field | Required | Rules |
+|---|---|---|
+| `entry` | yes | The bundle produced by `nsh build`; safe relative path inside the package, ending in `.js`, inside a subdirectory. The whole directory (including `assets/`) is sent to clients. |
+| `width` / `height` | no | Same as `views[].desktop` below. |
+| `networkHosts` | no | Hosts the interface may reach; same rules as `views[].desktop.networkHosts`. |
+
+`nsh` needs no permission. If the plugin also has the `desktop` permission, its NSH interfaces can additionally call `daemon.*` / `agent.*`, read the clipboard and, on the desktop app, read and write files. A manifest with `nsh` needs `minAppVersion` `0.6.15` or newer: older clients reject the whole manifest.
 
 ### `views[].desktop`
 
@@ -283,9 +299,9 @@ Use `portable: true` when you want the same view on Web, and keep the desktop sc
 | `width` / `height` | no | Initial window size in logical pixels. Only allowed when the view's `location` is `window`. Finite number within `[240, 4096]`. |
 | `networkHosts` | no | Hosts the UI script may connect to. At most 64 entries per view; each must be a lowercase DNS hostname (RFC 1123 labels, at most 253 characters) or an IP literal — no scheme, port, path or wildcard — and unique within the view. |
 
-Any view with `desktop` requires the `desktop` permission. `desktop.entry` is an ES module executed by the GPUI Shell built into the GPUI desktop client (it may `import` from `"gpui-kit"`, `"gpui-base"` and `"gpui-component"`). The engine and daemon **never** compile or execute it; they only validate the path and check that the file exists. Web and mobile clients do not run it.
+Any view with `desktop` requires the `desktop` permission. `desktop.entry` is an ES module executed by the GPUI Shell built into the GPUI desktop client (it may `import` from `"gpui-kit"`, `"gpui-base"` and `"gpui-component"`). The engine and daemon **never** compile or execute it; they only validate the path and check that the file exists. The Web UI runs it through a compatibility layer (only for a view without `nsh` and `portable`); mobile clients do not run it.
 
-`networkHosts` is an enforced allow-list: the script's network access is limited to exactly these hostnames. File system, process and clipboard access are **not** restricted — the script runs with full trust in the desktop process, so install only plugins you trust. See [Permissions](/docs/en/plugins/permissions/#full-trust-desktop-scripts). The union of all views' `networkHosts` is shown in the consent dialog and is part of what you approve.
+`networkHosts` is an enforced allow-list: the script's network access is limited to exactly these hostnames. File system, process and clipboard access are **not** restricted — the script runs with full trust in the desktop process, so install only plugins you trust. See [Permissions](/docs/en/plugins/permissions/#full-trust-desktop-scripts). The union of all views' `networkHosts` is shown in the consent dialog and is part of what you approve. For both `nsh` and `desktop`, a listed host is allowed on any port; IPv6 literals (such as `::1`) work only in the desktop app, because the browser's CSP does not accept them — use a host name or IPv4 for the Web UI.
 
 ### `commands[]`
 
@@ -495,11 +511,11 @@ The manifest is validated when the plugin is installed and every time it is load
 
 ### Order of checks
 
-identity format → `name` non-empty → `version` format → `minAppVersion` format → `icon` path safety → at most one resolver → resolver `entry` path, non-empty `match.urls`, `timeoutMs ≠ 0`, `memoryLimitMb ≠ 0` → at most one subscription → `providerId` format and not `rss`, `entry` path, `timeoutMs ≠ 0` → hooks `entry` path, non-empty valid `events`, non-empty `match.urls` if present → auth `entry` path, `auth` permission present, `timeoutMs ≠ 0` → `main` (path, `.js`, valid `events`, `background` permission) → `contributes` (view and command limits and ids, `settings` location at most once, `portable` only with `desktop`, `main` required for portable views and commands, desktop entry and size and hosts rules, `desktop` permission, view `icon` path / `.svg` extension, `sniffRules` path / extension / `browserRules` permission, `archive` package-relative path / `.js` extension / `archive` permission, then `pageScripts`: at most 16 → `pageScripts` permission → per script: `id` format and uniqueness, `title` length, `matches` count and patterns, `excludeMatches` count and patterns, `js` count, safe `.js` paths, no duplicates) → `settings` (keys unique, per-field rules and widget × type matrix) → every `permissions` value known.
+identity format → `name` non-empty → `version` format → `minAppVersion` format → `icon` path safety → at most one resolver → resolver `entry` path, non-empty `match.urls`, `timeoutMs ≠ 0`, `memoryLimitMb ≠ 0` → at most one subscription → `providerId` format and not `rss`, `entry` path, `timeoutMs ≠ 0` → hooks `entry` path, non-empty valid `events`, non-empty `match.urls` if present → auth `entry` path, `auth` permission present, `timeoutMs ≠ 0` → `main` (path, `.js`, valid `events`, `background` permission) → `contributes` (view and command limits and ids, `settings` location at most once, `portable` only with `nsh` or `desktop`, `main` required for portable views and commands, nsh / desktop entry and size and hosts rules, `desktop` permission, view `icon` path / `.svg` extension, `sniffRules` path / extension / `browserRules` permission, `archive` package-relative path / `.js` extension / `archive` permission, then `pageScripts`: at most 16 → `pageScripts` permission → per script: `id` format and uniqueness, `title` length, `matches` count and patterns, `excludeMatches` count and patterns, `js` count, safe `.js` paths, no duplicates) → `settings` (keys unique, per-field rules and widget × type matrix) → every `permissions` value known.
 
 ### Files that must exist
 
-At install and load time the package must contain every declared entry script (`resolvers[0].entry`, `hooks.entry`, `auth.entry`, `subscriptions[0].entry`, `main.entry`, `contributes.archive`), every `desktop.entry`, every view `icon` (which must also pass the icon content check above), the `sniffRules` file (which must also pass the content check above) and every file listed in a page script's `js` (each at most 256 KiB of valid UTF-8, at most 384 KiB per script once joined). A missing file is reported as `包内缺少文件 '<path>'` (“the package is missing file '<path>'”); an entry script that exists but cannot be read as UTF-8 text is reported as `读取入口文件 '<path>' 失败: …` (“failed to read entry file”). This applies to dev-mode plugins too: the plugin is listed as **Load failed** instead of failing later, on the first call.
+At install and load time the package must contain every declared entry script (`resolvers[0].entry`, `hooks.entry`, `auth.entry`, `subscriptions[0].entry`, `main.entry`, `contributes.archive`), every `nsh.entry` and `desktop.entry`, every view `icon` (which must also pass the icon content check above), the `sniffRules` file (which must also pass the content check above) and every file listed in a page script's `js` (each at most 256 KiB of valid UTF-8, at most 384 KiB per script once joined). A missing file is reported as `包内缺少文件 '<path>'` (“the package is missing file '<path>'”); an entry script that exists but cannot be read as UTF-8 text is reported as `读取入口文件 '<path>' 失败: …` (“failed to read entry file”). This applies to dev-mode plugins too: the plugin is listed as **Load failed** instead of failing later, on the first call.
 
 ### Compile checks at install
 

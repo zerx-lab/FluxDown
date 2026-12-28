@@ -124,6 +124,7 @@ object HostMethod {
     const val daemonPluginSniffRules = "daemon.plugin.sniffRules"
     const val daemonPluginPageScripts = "daemon.plugin.pageScripts"
     const val daemonPluginPageScriptSource = "daemon.plugin.pageScriptSource"
+    const val daemonPluginUiPackage = "daemon.plugin.ui.package"
     const val daemonPluginAuth = "daemon.plugin.auth"
     const val daemonPluginSetEnabled = "daemon.plugin.setEnabled"
     const val daemonPluginUpdateSettings = "daemon.plugin.updateSettings"

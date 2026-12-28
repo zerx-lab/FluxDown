@@ -19,11 +19,10 @@ export interface PluginViewRef {
   view: PluginViewDeclDto
 }
 
-// Web 无法运行桌面脚本：只有桌面实现（`portable: false`）的视图不出现在任何入口。
 function viewsAt(plugins: readonly PluginDto[], location: string): PluginViewRef[] {
   return plugins.filter(pluginUsable).flatMap((plugin) =>
     plugin.contributions.views
-      .filter((view) => view.portable && view.location === location)
+      .filter((view) => view.location === location)
       .map((view) => ({ identity: plugin.identity, pluginName: plugin.name, view })),
   )
 }
@@ -108,9 +107,9 @@ export function deriveDetailTabs(plugins: readonly PluginDto[]): PluginDetailTab
   return viewsAt(plugins, 'taskDetail').map((ref) => ({ ...ref, value: pluginRouteId(ref.identity, ref.view.id) }))
 }
 
-/** 插件的可移植设置视图（至多一个；插件未启用 / 授权不全时仍可设置，故不按 usable 过滤）。 */
+/** 插件的设置视图（至多一个；插件未启用 / 授权不全时仍可设置，故不按 usable 过滤）。 */
 export function settingsViewOf(plugin: PluginDto): PluginViewDeclDto | undefined {
-  return plugin.contributions.views.find((view) => view.portable && view.location === 'settings')
+  return plugin.contributions.views.find((view) => view.location === 'settings')
 }
 
 /** 设置对话框里实际可运行的设置视图：与 GPUI 一致，仅插件可用（已启用且授权齐全）时才有。 */
@@ -118,9 +117,9 @@ export function activeSettingsViewOf(plugin: PluginDto): PluginViewDeclDto | und
   return pluginUsable(plugin) ? settingsViewOf(plugin) : undefined
 }
 
-/** 插件的登录视图（可移植，至多一个）。 */
+/** 插件的登录视图（至多一个）。 */
 export function authViewOf(plugin: PluginDto): PluginViewDeclDto | undefined {
-  return plugin.contributions.views.find((view) => view.portable && view.location === 'auth')
+  return plugin.contributions.views.find((view) => view.location === 'auth')
 }
 
 /** 登录弹窗实际承载的视图：仅插件可用时才有；有则弹窗只承载它，否则走固定登录流程。 */

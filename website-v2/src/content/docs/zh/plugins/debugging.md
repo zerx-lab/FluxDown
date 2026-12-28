@@ -3,7 +3,7 @@ title: 调试与排错
 description: 插件日志在哪、怎么搜；每种改动之后该做什么；以及你会遇到的报错信息、原因与解决办法对照表。
 section: plugins
 order: 9
-sourceHash: "82ec05b141de"
+sourceHash: "203d797d8732"
 ---
 
 这一页写给「出问题了」的时刻：去哪里看、插件的各种状态是什么意思、某个改动需要什么操作，以及最有用的——**报错信息**与它们的原因。
@@ -82,7 +82,7 @@ Web 端没有可打开的文件夹，请用**导出日志**。（旧版服务端
 | `main` 脚本 | **重新加载。** `main` 是一个长期存活的上下文，只在启动时读取；打开着的视图会话会结束（显示「视图会话已结束」和**重新打开**按钮），重新打开后运行的是新代码。 |
 | `manifest.json`（任何内容：匹配规则、入口、设置项、视图、命令、权限、版本） | **重新加载。** manifest 只在加载插件时解析。 |
 | 新增了权限或网络主机的 manifest 改动 | **重新加载**，然后在对话框里批准（见[插件状态](#插件状态)）。 |
-| 桌面脚本（`desktop.entry`） | 关掉视图再重新打开；如果同时改了 manifest，还要**重新加载**。 |
+| 插件界面（`nsh.entry`）或桌面脚本（`desktop.entry`） | 关掉视图再重新打开；如果同时改了 manifest，还要**重新加载**。界面的报错见[常见错误](/docs/zh/plugins/interface/#常见错误)。 |
 | 某个插件设置项的值 | 什么都不用做——下次调用时就会传入（并会推送给运行中的 `main`）。 |
 | SDK 的配置文件（`fluxdown-plugin.config.json`） | 重启 `npm run dev`，然后**重新加载**。 |
 | 由 `.fxplug` 或市场安装的插件 | 重新安装：非开发模式插件在加载时只读入内存一次。 |
@@ -147,7 +147,7 @@ resolver、拦截器、订阅 provider 或 `main` 调用中，**连续** 3 次�
 | `main.background 为 true 时 permissions 必须包含 background` | `main.background` 为 `true` 却没有 `background` 权限。 | 加上 `"background"`。 |
 | `声明 pageScripts 时 permissions 必须包含 pageScripts` | 有 `contributes.pageScripts` 却没有对应权限。 | 把 `"pageScripts"` 加进 `permissions`。 |
 | `pageScript '<id>' …`（id、title、matches、js 相关错误） | 某条页面脚本违反了 [Manifest 参考](/docs/zh/plugins/manifest/#pagescripts)中的规则。 | 修正消息里指出的字段。 |
-| `view '<id>' 有可移植实现，必须声明 main` | 没有 `desktop`（或带 `portable: true`）的视图需要 `main` 脚本。 | 声明 `main`。 |
+| `view '<id>' 有可移植实现，必须声明 main` | 没有 `nsh` 和 `desktop`（或带 `portable: true`）的视图需要 `main` 脚本。 | 声明 `main`。 |
 | `声明 commands 时必须声明 main` | 命令需要 `main`。 | 声明 `main`。 |
 | `view id '…' 非法：…` / `command id '…' 非法：须匹配 ^[a-z][a-z0-9-]{0,31}$` | id 不是以小写字母开头、由 `a-z0-9-` 组成、至多 32 个字符。 | 改名。 |
 | `view id '…' 重复` / `command id '…' 重复` / `setting key '…' 重复` | id 或 key 重复。 | 改成唯一的。 |
@@ -303,7 +303,7 @@ resolver 补丁被拒绝时则是 `[插件] <identity>: <message>`。`<message>`
 
 | 现象 | 原因与解决 |
 |---|---|
-| 视图没有出现在活动栏 / Web 端 | 插件没加载或没启用；或者视图只有 `desktop` 实现——Web 端只显示可移植的视图（没有 `desktop` 入口，或带 `"portable": true`）。移动端不渲染插件视图。 |
+| 视图没有出现在活动栏 / Web 端 | 插件没加载或没启用；或者它是 `window` 视图，Web 端没有入口。移动端暂不显示插件视图。 |
 | 视图顶部出现错误条，上一次的内容仍可见 | `render` 或 `event` 抛了异常，或返回了非法的树。错误条显示信息；下一次成功渲染后它会消失。来自 `main` 的信息有：`render() returned no node`（render 没有返回节点）、`view not registered: <id>`（`flux.ui.view` 里的 id 与 `contributes.views[].id` 不一致）、`command not registered: <id>`（manifest 里的命令没有对应的 `flux.commands.register`）、`unknown session: …`。 |
 | `invalid view node root/…: …` | 节点树违反了某条规则；路径就是节点 id。典型情况：`a node must be an object {k, p, c}`（**字符串**子节点——把文字包进 `<text text="…"/>`）、`<kind> unknown prop "…"; allowed props: …`、`<kind> prop "…": expected string, got a number`（数字要用 `String()` 转换）、`<kind> missing required prop "…"`、`duplicate sibling id: …`（两个同级节点的 `key` 相同）、`the tree has more than 5000 nodes`、`nesting is deeper than the limit of 64 levels`。见[视图](/docs/zh/plugins/views/)。 |
 | 第一次打开就失败，视图显示加载失败和**重新打开** | 第一次渲染就非法或抛了异常。修好，**重新加载**，点**重新打开**。 |
@@ -313,7 +313,7 @@ resolver 补丁被拒绝时则是 `[插件] <identity>: <message>`。`<message>`
 | 点按钮没反应 | `ev.node` 里的节点 id 写错了——它是 `root/<key>/…`；先把 `ev.node` 打到日志里看一次真实的 id。 |
 | 在输入框里打字会跳动或丢失 | 输入框必须是受控的：把文字存进状态，再作为 `value` 传回去。见[可移植界面指南](/docs/zh/plugins/ui-guide/)。 |
 | 命令没有出现 | 它需要 `palette: true`（命令面板）或 `taskMenu: true`（任务右键菜单）、一个 `main` 脚本，以及与之对应的 `flux.commands.register`。 |
-| Web 端提示仅桌面可用，或什么都没显示 | 原生 `desktop` 视图只在桌面应用里存在。 |
+| 旧桌面脚本在 Web 端表现不一样 | Web 端经兼容层运行它，文件与进程等本机接口不可用。改用[插件界面](/docs/zh/plugins/interface/)。 |
 
 `main` 的调用是逐个串行的，每次调用的预算是墙钟 30 秒、CPU 2 秒、内存 64 MB；超出预算会结束该插件所有视图会话，并计入熔断。
 
@@ -322,7 +322,7 @@ resolver 补丁被拒绝时则是 `[插件] <identity>: <message>`。`<message>`
 - 插件逻辑和它的日志都在**服务器**上。插件输出在 `$FLUXDOWN_DATA_DIR/logs/fluxdown_YYYY-MM-DD.log`（Docker 镜像里是 `/data/logs/`，所以挂载的目录或命名卷能把它保留下来）。在 Web 端用**设置 → 关于 → 导出日志**下载它们。
 - Web 端的**从目录安装**填的是**服务器 / 容器内**的路径。把你的构建产物挂载进去，例如 `-v "$PWD/dist:/plugins-dev/mirror-demo:ro"`，然后填 `/plugins-dev/mirror-demo`。从浏览器上传 `.fxplug` 则不需要挂载。
 - 开发循环是一样的：在 Web 端也可以点**重新加载**。
-- 没有桌面会话时，`desktop` 视图无处显示；Web 端只显示可移植视图。
+- 没有桌面会话时，`nsh` 界面和可移植视图在 Web 端可用；旧的 `desktop` 视图经兼容层运行，文件与进程等本机接口不可用。
 - `flux.fetch` 在服务器上执行，所以它用的是服务器的网络、代理设置和 DNS——而不是你浏览器的。
 
 ## 常见问题

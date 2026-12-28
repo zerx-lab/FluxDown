@@ -81,7 +81,7 @@ Install your plugin from a directory (**Install from directory (dev mode)**) to 
 | The `main` script | **Reload.** `main` is one long-lived context that is read when it starts; open view sessions end (“The view session has ended” with a **Reopen** button) and the reopened view runs the new code. |
 | `manifest.json` (anything: patterns, entries, settings, views, commands, permissions, version) | **Reload.** The manifest is only parsed when plugins are loaded. |
 | A manifest change that adds permissions or network hosts | **Reload**, then approve the dialog (see [Plugin states](#plugin-states)). |
-| A desktop script (`desktop.entry`) | Close and reopen the view; **Reload** if you also changed the manifest. |
+| A plugin interface (`nsh.entry`) or desktop script (`desktop.entry`) | Close and reopen the view; **Reload** if you also changed the manifest. For interface errors see [common errors](/docs/en/plugins/interface/#common-errors). |
 | A plugin setting's value | Nothing — it is passed on the next call (and pushed to a running `main`). |
 | The `config` of the SDK (`fluxdown-plugin.config.json`) | Restart `npm run dev`, then **Reload**. |
 | A plugin installed from a `.fxplug` or the market | Reinstall: non-dev plugins are loaded into memory once. |
@@ -146,7 +146,7 @@ The table quotes the engine's original messages, not the desktop or Web text. Ma
 | `main.background 为 true 时 permissions 必须包含 background` | `main.background` is `true` without the `background` permission. | Add `"background"`. |
 | `声明 pageScripts 时 permissions 必须包含 pageScripts` | `contributes.pageScripts` without the permission. | Add `"pageScripts"` to `permissions`. |
 | `pageScript '<id>' …` (id, title, matches, js errors) | A page script breaks a rule in the [manifest reference](/docs/en/plugins/manifest/#pagescripts). | Fix the named field. |
-| `view '<id>' 有可移植实现，必须声明 main` | A view without `desktop` (or with `portable: true`) needs a `main` script. | Declare `main`. |
+| `view '<id>' 有可移植实现，必须声明 main` | A view without `nsh` and `desktop` (or with `portable: true`) needs a `main` script. | Declare `main`. |
 | `声明 commands 时必须声明 main` | Commands need `main`. | Declare `main`. |
 | `view id '…' 非法` / `command id '…' 非法：须匹配 ^[a-z][a-z0-9-]{0,31}$` | Id is not lowercase-letter-first, `a-z0-9-`, at most 32 characters. | Rename. |
 | `view id '…' 重复` / `command id '…' 重复` / `setting key '…' 重复` | Duplicate id or key. | Make it unique. |
@@ -302,7 +302,7 @@ Every call writes an audit row `intercept.<stage>` (for example `intercept.prepa
 
 | Symptom | Cause and fix |
 |---|---|
-| The view does not appear in the activity bar / Web UI | The plugin is not loaded or enabled; or the view is `desktop`-only — the Web UI shows only views that are portable (no `desktop` entry, or `"portable": true`). Mobile apps do not render plugin views. |
+| The view does not appear in the activity bar / Web UI | The plugin is not loaded or enabled; or it is a `window` view, which has no entry in the Web UI. Mobile apps do not show plugin views yet. |
 | An error bar at the top of the view, last content still visible | `render` or `event` threw, or returned an invalid tree. The bar shows the message; the next successful render clears it. Messages from `main`: `render() returned no node` (render returned nothing), `view not registered: <id>` (the id in `flux.ui.view` does not match `contributes.views[].id`), `command not registered: <id>` (no `flux.commands.register` for a manifest command), `unknown session: …`. |
 | `invalid view node root/…: …` | The tree broke a rule; the path is the node id. Typical: `a node must be an object {k, p, c}` (a **string** child — wrap text in `<text text="…"/>`), `<kind> unknown prop "…"; allowed props: …`, `<kind> prop "…": expected string, got a number` (convert numbers with `String()`), `<kind> missing required prop "…"`, `duplicate sibling id: …` (two siblings share a `key`), `the tree has more than 5000 nodes`, `nesting is deeper than the limit of 64 levels`. See [Views](/docs/en/plugins/views/). |
 | The first open fails and the view shows a load failure with **Reopen** | The very first render was invalid or threw. Fix, **Reload**, press **Reopen**. |
@@ -312,7 +312,7 @@ Every call writes an audit row `intercept.<stage>` (for example `intercept.prepa
 | Button press does nothing | Wrong node id in `ev.node` — it is `root/<key>/…`; log `ev.node` once to see the real ids. |
 | Typing in an input jumps or is lost | The input must be controlled: keep its text in state and pass it back as `value`. See the [UI guide](/docs/en/plugins/ui-guide/). |
 | A command does not show up | It needs `palette: true` (command palette) or `taskMenu: true` (task context menu), a `main` script, and a matching `flux.commands.register`. |
-| The Web UI says desktop-only or shows nothing | Native `desktop` views exist on the desktop app only. |
+| A legacy desktop script behaves differently in the Web UI | The Web UI runs it through a compatibility layer, without local interfaces such as files and processes. Move to a [plugin interface](/docs/en/plugins/interface/). |
 
 `main` calls run one at a time and have a 30 s wall-clock, 2 s CPU and 64 MB budget per call; hitting them ends all view sessions of the plugin and counts toward the circuit breaker.
 
@@ -321,7 +321,7 @@ Every call writes an audit row `intercept.<stage>` (for example `intercept.prepa
 - The plugin logic and its logs live on the **server**. Plugin output is in `$FLUXDOWN_DATA_DIR/logs/fluxdown_YYYY-MM-DD.log` (in the Docker image: `/data/logs/`, so a bind-mounted or named volume keeps it). Use **Settings → About → Export Logs** in the Web UI to download them.
 - **Install from directory** in the Web UI takes a path **on the server / inside the container**. Bind-mount your build output, for example `-v "$PWD/dist:/plugins-dev/mirror-demo:ro"`, and enter `/plugins-dev/mirror-demo`. Uploading a `.fxplug` from the browser needs no mount.
 - The dev loop is the same: **Reload** works from the Web UI.
-- Without a desktop session, `desktop` views have nothing to show; the Web UI shows portable views only.
+- Without a desktop session, `nsh` interfaces and portable views work in the Web UI; legacy `desktop` views run through a compatibility layer, without local interfaces such as files and processes.
 - `flux.fetch` runs on the server, so it sees the server's network, proxy settings and DNS — not your browser's.
 
 ## FAQ

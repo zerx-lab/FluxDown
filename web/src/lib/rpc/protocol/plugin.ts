@@ -42,12 +42,36 @@ export interface SettingFieldDto {
 
 export type PluginRisk = "standard" | "elevated" | "full";
 
-/** 视图的桌面增强入口：仅 GPUI 桌面端经 GPUI Shell 运行，Web 不执行。 */
-export interface PluginDesktopEntryDto {
+/** 视图的界面入口：`nsh`（NSH bundle）或 `desktop`（GPUI Shell 脚本，Web 经兼容层运行）。 */
+export interface PluginUiEntryDto {
   entry: string;
   width?: number;
   height?: number;
   networkHosts: string[];
+}
+
+/** `daemon.plugin.ui.package` 参数。 */
+export interface PluginUiPackageParams {
+  identity: string;
+  view: string;
+}
+
+export interface PluginUiFileDto {
+  path: string;
+  /** `utf8` / `base64`。 */
+  encoding: 'utf8' | 'base64';
+  data: string;
+}
+
+/** `daemon.plugin.ui.package` 返回；`app` 模式的路径相对入口所在目录，`gpui` 模式相对包根。 */
+export interface PluginUiPackageDto {
+  mode: 'app' | 'gpui';
+  entry: string;
+  networkHosts: string[];
+  /** 插件有 `desktop` 权限。 */
+  privileged: boolean;
+  revision: number;
+  files: PluginUiFileDto[];
 }
 
 /** 视图贡献声明。 */
@@ -58,7 +82,8 @@ export interface PluginViewDeclDto {
   location: string;
   /** 是否有可移植实现：无 `desktop` 的视图恒为 true；带 `desktop` 的仅在 manifest 显式 `portable: true` 时为 true。 */
   portable: boolean;
-  desktop?: PluginDesktopEntryDto;
+  desktop?: PluginUiEntryDto;
+  nsh?: PluginUiEntryDto;
   /** 视图图标 SVG 文本（daemon 加载期读入并校验）；只当单色蒙版按主题着色。未声明时缺省，用默认图标。 */
   iconSvg?: string;
 }

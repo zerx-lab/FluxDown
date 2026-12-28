@@ -68,6 +68,8 @@ import type {
   PluginViewSessionParams,
   PluginViewSetLocaleParams,
   PluginViewSnapshotDto,
+  PluginUiPackageDto,
+  PluginUiPackageParams,
   PluginIdentityParams,
   PluginInstallDevParams,
   PluginInstallParams,
@@ -408,6 +410,9 @@ const plugin = (call: RpcCall) => ({
   /** 会话续期；90 s 无续期的会话会被关闭。 */
   viewKeepalive: (params: PluginViewKeepaliveParams) =>
     call<OkResult>(METHOD.DAEMON_PLUGIN_VIEW_KEEPALIVE, params),
+  /** app / gpui 插件界面的包内容（上限 4 MiB）。 */
+  uiPackage: (params: PluginUiPackageParams) =>
+    call<PluginUiPackageDto>(METHOD.DAEMON_PLUGIN_UI_PACKAGE, params, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
   command: (params: PluginCommandParams) =>
     call<OkResult>(METHOD.DAEMON_PLUGIN_COMMAND, params, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
   invoke: (params: PluginInvokeParams) =>

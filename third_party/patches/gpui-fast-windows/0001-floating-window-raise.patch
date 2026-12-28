@@ -3,7 +3,7 @@ Subject: windows: raise floating windows once without keeping them topmost
 Floating windows rise once on Windows without retaining the topmost style.
 
 diff --git a/src/window.rs b/src/window.rs
-index 7abb26e1ace8a02af2ace16e69b22fb5566db151..e680f88cc754de5f012e58dfc48588a0003e3950 100644
+index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12a1e5821e 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -115,6 +115,7 @@ pub(crate) struct WindowsWindowInner {
@@ -52,7 +52,7 @@ index 7abb26e1ace8a02af2ace16e69b22fb5566db151..e680f88cc754de5f012e58dfc48588a0
              min_size: params.window_min_size,
              executor,
              current_cursor,
-@@ -906,6 +917,7 @@ impl PlatformWindow for WindowsWindow {
+@@ -907,6 +918,7 @@ impl PlatformWindow for WindowsWindow {
                      // request can grant permission with AllowSetForegroundWindow.
                      let _ = SetForegroundWindow(hwnd);
                  }
@@ -60,7 +60,7 @@ index 7abb26e1ace8a02af2ace16e69b22fb5566db151..e680f88cc754de5f012e58dfc48588a0
              })
              .detach();
      }
-@@ -1895,6 +1907,28 @@ pub(crate) fn set_window_composition_attribute(
+@@ -1897,6 +1909,28 @@ pub(crate) fn set_window_composition_attribute(
      }
  }
  
@@ -89,7 +89,7 @@ index 7abb26e1ace8a02af2ace16e69b22fb5566db151..e680f88cc754de5f012e58dfc48588a0
  // When the platform title bar is hidden, Windows may think that our application is meant to appear 'fullscreen'
  // and will stop the taskbar from appearing on top of our window. Prevent this.
  // https://devblogs.microsoft.com/oldnewthing/20250522-00/?p=111211
-@@ -1930,11 +1964,109 @@ fn is_cloaked(hwnd: HWND) -> bool {
+@@ -1932,11 +1966,109 @@ fn is_cloaked(hwnd: HWND) -> bool {
  mod tests {
      use super::{
          ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,

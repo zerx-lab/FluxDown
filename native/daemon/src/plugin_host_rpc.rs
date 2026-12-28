@@ -2,12 +2,13 @@
 //! 命令与 invoke。作为 `service` 的子模块编译，复用其私有辅助函数。
 
 use super::{DaemonService, internal_error, invalid_argument, parse_params, to_value};
+use base64::Engine as _;
 use fluxdown_engine::plugin::PluginError;
 use fluxdown_protocol::{
     PluginArchiveRulesParams, PluginCommandParams, PluginInvokeParams, PluginPageInvokeParams,
-    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewKeepaliveParams,
-    PluginViewOpenParams, PluginViewOpenedDto, PluginViewSessionParams, PluginViewSnapshotDto,
-    RpcErrorObject, method, normalize_view,
+    PluginPageInvokeResultDto, PluginUiFileDto, PluginUiPackageDto, PluginViewEventParams,
+    PluginViewKeepaliveParams, PluginViewOpenParams, PluginViewOpenedDto, PluginViewSessionParams,
+    PluginViewSnapshotDto, RpcErrorObject, method, normalize_view,
 };
 use serde_json::{Map, Value, json};
 
@@ -19,6 +20,37 @@ fn host_error(field: &str, error: &PluginError) -> RpcErrorObject {
             invalid_argument(field, message)
         }
         other => internal_error(other.to_string()),
+    }
+}
+
+/// 文本按 UTF-8 原样下发，其余（图片、字体）用 Base64。
+pub(super) fn ui_package_to_dto(
+    package: fluxdown_engine::plugin::ui_package::UiPackage,
+) -> PluginUiPackageDto {
+    PluginUiPackageDto {
+        mode: package.mode.as_str().to_owned(),
+        entry: package.entry,
+        network_hosts: package.network_hosts,
+        privileged: package.privileged,
+        revision: package.revision,
+        files: package
+            .files
+            .into_iter()
+            .map(|file| {
+                let (encoding, data) = match String::from_utf8(file.bytes) {
+                    Ok(text) => ("utf8", text),
+                    Err(error) => (
+                        "base64",
+                        base64::engine::general_purpose::STANDARD.encode(error.as_bytes()),
+                    ),
+                };
+                PluginUiFileDto {
+                    path: file.path,
+                    encoding: encoding.to_owned(),
+                    data,
+                }
+            })
+            .collect(),
     }
 }
 

@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use fluxdown_protocol::PluginDesktopEntryDto;
+use fluxdown_protocol::PluginUiEntryDto;
 use fluxdown_ui_i18n::{I18nCatalog, Translator};
 use gpui::{
     AnyView, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -72,7 +72,10 @@ fn spec(package: &Package, entry: &str) -> PluginWindowSpec {
         view_id: "main".to_owned(),
         view_title: "Window".to_owned(),
         package_dir: package.0.clone(),
-        entry: PluginDesktopEntryDto {
+        kind: super::UiKind::GpuiShell,
+        privileged: true,
+        routes: Vec::new(),
+        entry: PluginUiEntryDto {
             entry: entry.to_owned(),
             width: None,
             height: None,

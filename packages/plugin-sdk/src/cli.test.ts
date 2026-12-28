@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
 import { validateManifest } from "./manifest";
@@ -87,4 +87,57 @@ describe("fluxdown-plugin cli", () => {
     expect(out).toContain('from "fluxdown"');
     expect(out).toContain("export");
   }, 30_000);
+
+  // The stand-in `nsh` is a shell script, which Windows cannot spawn by name.
+  test.skipIf(process.platform === "win32")("dev rebuilds for source changes only", async () => {
+    const dir = project(
+      {
+        identity: "t@dev",
+        name: "Dev",
+        version: "1.0.0",
+        minAppVersion: "0.6.15",
+        contributes: { views: [{ id: "w", title: "W", location: "activity", nsh: { entry: "ui/w/bundle.js" } }] },
+      },
+      {
+        "fluxdown-plugin.config.json": JSON.stringify({ nsh: { "ui/w/bundle.js": "src/ui/w.tsx" } }),
+        "src/ui/w.tsx": "export {};\n",
+        "src/ui/logo.png": "png",
+      },
+    );
+    // A build that raises an event on a source without changing it, as copying an image does on macOS.
+    const bin = mkdtempSync(join(tmpdir(), "fxplug-bin-"));
+    temps.push(bin);
+    const log = join(bin, "builds.log");
+    writeFileSync(join(bin, "nsh"), `#!/bin/sh\necho build >> "${log}"\necho code > "$4/bundle.js"\ntouch -r src/ui/logo.png src/ui/logo.png\n`);
+    chmodSync(join(bin, "nsh"), 0o755);
+
+    const proc = Bun.spawn([process.execPath, cli, "dev", dir], {
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}` },
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    const builds = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").length - 1 : 0);
+    // One rebuild per change: it happens, and no further one follows while nothing else changes.
+    // Real time on purpose: the watcher runs in another process, and "nothing follows" has no event to await.
+    const settlesAt = async (count: number) => {
+      const deadline = Date.now() + 10_000;
+      while (builds() < count && Date.now() < deadline) await Bun.sleep(50);
+      await Bun.sleep(1_000);
+      expect(builds()).toBe(count);
+    };
+    try {
+      await settlesAt(1);
+      writeFileSync(join(dir, "src/ui/w.tsx"), "export const edited = true;\n");
+      await settlesAt(2);
+      writeFileSync(join(dir, "src/ui/extra.ts"), "export {};\n");
+      await settlesAt(3);
+      renameSync(join(dir, "src/ui/extra.ts"), join(dir, "src/ui/renamed.ts"));
+      await settlesAt(4);
+      rmSync(join(dir, "src/ui/renamed.ts"));
+      await settlesAt(5);
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
+  }, 60_000);
 });

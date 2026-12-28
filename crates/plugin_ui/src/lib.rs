@@ -1,7 +1,7 @@
-//! 插件界面 capability，两层：
+//! 插件界面 capability，三种：
 //! - [`portable`]：跨端可移植视图。daemon 常驻宿主（manifest `main`）产出数据树，经
-//!   `PluginViewFrame` 帧同步到这里，按 `native/protocol/src/plugin_view_schema.json` 的节点表
-//!   原生渲染；Web 有同构实现。
+//!   `PluginViewFrame` 帧同步到这里，由内置 NSH 应用渲染，Web 用同一份应用。
+//! - NSH 应用（`nsh`）：插件自带的界面，各端同一份，优先于下面两种。
 //! - 桌面脚本（`desktop`）：用 gpui-kit 的 GPUI Shell 在本进程运行 `contributes.views[].desktop`
 //!   的 ES module（默认导出继承 `View` 的类，可 import `gpui-kit` / `gpui-base` /
 //!   `gpui-component` 与本 crate 注册的 `fluxdown` 模块），只在 GPUI 桌面端存在。
@@ -20,12 +20,29 @@ pub mod contrib;
 mod desktop;
 mod grant;
 mod host_value;
+mod nsh;
 pub mod portable;
 #[cfg(test)]
 mod tests;
 
 pub use container::{CloseHandler, Navigator, ViewContainer, navigate, set_navigator};
 pub use desktop::{desktop_view, load_desktop_view, load_failure_view};
+
+/// 创建独立窗口的内容视图；加载失败时返回错误面板。
+pub fn window_view(
+    spec: &PluginWindowSpec,
+    container: ViewContainer,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) -> gpui::AnyView {
+    match spec.kind {
+        UiKind::Nsh => nsh::app::app_view(spec.clone(), None, container, cx),
+        UiKind::GpuiShell => match load_desktop_view(spec, container, window, cx) {
+            Ok(view) => view.into(),
+            Err(error) => load_failure_view(&error, cx),
+        },
+    }
+}
 
 /// 为独立窗口包一层脚本浮层宿主 `ShellRoot`。窗口根须是 `Root(ShellRoot(…))`
 /// （`ShellRoot::find` 只认根自身或 `Root` 的直接内层），app 以此包住标题栏与脚本视图。
@@ -39,16 +56,9 @@ pub fn wrap_shell_root(
         .into()
 }
 
-use std::{
-    collections::HashMap,
-    future::Future,
-    path::{Path, PathBuf},
-    pin::Pin,
-    rc::Rc,
-    sync::Arc,
-};
+use std::{collections::HashMap, future::Future, path::PathBuf, pin::Pin, rc::Rc, sync::Arc};
 
-use fluxdown_protocol::{PluginDesktopEntryDto, PluginViewDeclDto, RpcErrorData};
+use fluxdown_protocol::{NAV_BUILTIN_TARGETS, PluginUiEntryDto, PluginViewDeclDto, RpcErrorData};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::{FluxThemeState, active_theme};
 use gpui::{App, Entity, Global, WeakEntity};
@@ -80,7 +90,16 @@ pub enum PluginUiError {
     Load { identity: String, message: String },
 }
 
-/// 一个待打开的插件桌面界面（来自 `PluginDto`：本机 daemon 的包目录 + 某个 view 的 `desktop` 入口）。
+/// 视图自带界面的种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiKind {
+    /// NSH 应用，各端同一份。
+    Nsh,
+    /// 旧的 GPUI Shell 脚本。
+    GpuiShell,
+}
+
+/// 一个待打开的插件界面（来自 `PluginDto`：包目录 + 某个 view 的 `nsh` 或 `desktop` 入口）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginWindowSpec {
     pub identity: String,
@@ -88,26 +107,59 @@ pub struct PluginWindowSpec {
     pub view_id: String,
     pub view_title: String,
     pub package_dir: PathBuf,
-    pub entry: PluginDesktopEntryDto,
+    pub kind: UiKind,
+    pub entry: PluginUiEntryDto,
+    /// 插件有 `desktop` 权限。
+    pub privileged: bool,
+    /// `fluxdown.navigate` 可用的目标：内置页名与本插件的 `view:<id>`。
+    pub routes: Vec<String>,
 }
 
 impl PluginWindowSpec {
-    /// 只有已加载、该 view 带 `desktop` 入口且给出包目录的插件才可打开桌面界面。
+    /// 选出视图自带的界面：优先 `nsh`，其次旧 `desktop` 脚本。插件未启用、未加载、待授权或视图
+    /// 没有自带界面时为 `None`。不读盘；能否在本机运行见 [`Self::is_available`]。
     pub fn from_view(
         plugin: &fluxdown_protocol::PluginDto,
         view: &PluginViewDeclDto,
     ) -> Option<Self> {
-        if plugin.load_status == "Failed" {
+        if !contrib::is_active(plugin) {
             return None;
         }
+        let package_dir = PathBuf::from(plugin.package_dir.as_ref()?);
+        let (kind, entry) = match (&view.nsh, &view.desktop) {
+            (Some(entry), _) => (UiKind::Nsh, entry),
+            (None, Some(entry)) => (UiKind::GpuiShell, entry),
+            (None, None) => return None,
+        };
+        let routes = NAV_BUILTIN_TARGETS
+            .iter()
+            .map(|target| (*target).to_owned())
+            .chain(
+                plugin
+                    .contributions
+                    .views
+                    .iter()
+                    .filter(|view| view.location == "activity")
+                    .map(|view| format!("view:{}", view.id)),
+            )
+            .collect();
         Some(Self {
             identity: plugin.identity.clone(),
             name: plugin.name.clone(),
             view_id: view.id.clone(),
             view_title: view.title.clone(),
-            package_dir: PathBuf::from(plugin.package_dir.as_ref()?),
-            entry: view.desktop.clone()?,
+            package_dir,
+            kind,
+            entry: entry.clone(),
+            privileged: plugin.permissions.iter().any(|p| p == "desktop"),
+            routes,
         })
+    }
+
+    /// 能否在本机运行：NSH 应用的文件可从 daemon 取回；旧脚本要求包目录就在本机
+    /// （连着远端主机时该路径不存在）。
+    pub fn is_available(&self) -> bool {
+        self.kind == UiKind::Nsh || self.package_dir.join(&self.entry.entry).is_file()
     }
 }
 
@@ -264,13 +316,6 @@ impl PluginUiPort for NullPort {
 #[must_use]
 pub fn fluxdown_module_declarations_only() -> HostModule {
     desktop::fluxdown_module("", None, ViewContainer::default(), Arc::new(NullPort))
-}
-
-/// 插件包目录是否就是本机可读路径（远端主机的插件目录在本机不存在）。
-pub fn package_available(spec: &PluginWindowSpec) -> bool {
-    Path::new(&spec.package_dir)
-        .join(&spec.entry.entry)
-        .is_file()
 }
 
 #[cfg(test)]

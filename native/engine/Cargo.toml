@@ -44,7 +44,7 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "fluxdown-legacy-tls", "cookies", "json", "socks", "charset", "http2", "system-proxy", "macos-system-configuration"] }
 # 与 gpui-shell 同一 Longbridge `quickjs-jit` 分叉（rquickjs API；以 `rquickjs` 名引用）。禁止叠加
 # `rust-alloc` / `allocator`（`set_memory_limit` 会静默失效）；`parallel` 必带（Async* 的 Send/Sync）。
-rquickjs = { package = "quickjs-jit", version = "0.14.1", features = ["full-async", "parallel"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "0.15.3", features = ["full-async", "parallel"], optional = true }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -78,8 +78,10 @@ windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32
 winreg = "0.55"
 
 [target."cfg(not(windows))".dependencies]
-# 固定 0.2.189（全工作区经此统一）：放开前跑 CI `ios-core`（或 cargo check -p fluxdown_mobile --target aarch64-apple-ios）。
-libc = "=0.2.189"
+# 固定 0.2.192（全工作区经此统一）：`nsh-js` 要求 getrandom ≥ 0.4.4，后者要求 libc ≥ 0.2.190
+# （cargo 解析计入全部目标平台），不能退回原先的 0.2.189。0.2.190 起 Apple 路由 / in6 符号收窄到仅 macOS，
+# 升降前跑 CI `ios-core`（或 cargo check -p fluxdown_mobile --target aarch64-apple-ios，含 --no-default-features）。
+libc = "=0.2.192"
 librqbit = { version = "9", default-features = false, features = ["rust-tls"], optional = true }
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]

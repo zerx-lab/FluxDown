@@ -724,8 +724,14 @@ fn plugin_contributions_to_dto(
     mut view_icons: Vec<(String, String)>,
 ) -> fluxdown_protocol::daemon::PluginContributionsDto {
     use fluxdown_protocol::daemon::{
-        PluginCommandDeclDto, PluginContributionsDto, PluginDesktopEntryDto,
-        PluginPageScriptDeclDto, PluginViewDeclDto,
+        PluginCommandDeclDto, PluginContributionsDto, PluginPageScriptDeclDto, PluginUiEntryDto,
+        PluginViewDeclDto,
+    };
+    let entry = |decl: &fluxdown_engine::model::UiEntryDecl| PluginUiEntryDto {
+        entry: decl.entry.clone(),
+        width: decl.width,
+        height: decl.height,
+        network_hosts: decl.network_hosts.clone(),
     };
     PluginContributionsDto {
         views: contributes
@@ -736,12 +742,8 @@ fn plugin_contributions_to_dto(
                 title: view.title.clone(),
                 location: view.location.as_str().to_owned(),
                 portable: view.is_portable(),
-                desktop: view.desktop.as_ref().map(|d| PluginDesktopEntryDto {
-                    entry: d.entry.clone(),
-                    width: d.width,
-                    height: d.height,
-                    network_hosts: d.network_hosts.clone(),
-                }),
+                nsh: view.nsh.as_ref().map(entry),
+                desktop: view.desktop.as_ref().map(entry),
                 icon_svg: view_icons
                     .iter()
                     .position(|(id, _)| *id == view.id)

@@ -1,0 +1,453 @@
+{
+ "elements": {
+  "Table": {
+   "methods": [
+    "accessibility_label",
+    "size"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableHeader": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableBody": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableFooter": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableRow": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableHead": {
+   "methods": [
+    "col_span",
+    "text_center",
+    "text_right"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableCell": {
+   "methods": [
+    "col_span",
+    "text_center",
+    "text_right"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TableCaption": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "DataTable": {
+   "methods": [
+    "accessibility_label",
+    "bordered",
+    "cell_selectable",
+    "column_movable",
+    "column_resizable",
+    "column_selectable",
+    "row_header",
+    "row_selectable",
+    "scrollbar_visible",
+    "sortable",
+    "stripe"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "Tree": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "TreeItem": {
+   "methods": [
+    "disabled",
+    "expanded"
+   ],
+   "refused": [
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "Resizable": {
+   "methods": [
+    "axis",
+    "cross_size"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "ResizablePanel": {
+   "methods": [
+    "size",
+    "size_range",
+    "visible"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "Scroll": {
+   "methods": [
+    "scroll_axis"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "Scrollbar": {
+   "methods": [
+    "mode",
+    "scroll_axis",
+    "viewport_from_layout"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "GridLayout": {
+   "methods": [
+    "accessibility_label",
+    "cols",
+    "compaction",
+    "draggable",
+    "on_change",
+    "on_select",
+    "prevent_collision",
+    "reflow",
+    "resizable",
+    "row_height"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "GridItem": {
+   "methods": [
+    "accessibility_label",
+    "col",
+    "col_span",
+    "drag_handle_only",
+    "locked",
+    "max_span",
+    "min_span",
+    "row",
+    "row_span"
+   ],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  },
+  "GridDragHandle": {
+   "methods": [],
+   "refused": [
+    "disabled",
+    "frames",
+    "loop",
+    "on_click",
+    "role",
+    "selected",
+    "spin",
+    "spring",
+    "transition"
+   ]
+  }
+ },
+ "componentStatics": {
+  "Table": [
+   "new"
+  ],
+  "TableHeader": [
+   "new"
+  ],
+  "TableBody": [
+   "new"
+  ],
+  "TableFooter": [
+   "new"
+  ],
+  "TableRow": [
+   "new"
+  ],
+  "TableHead": [
+   "new"
+  ],
+  "TableCell": [
+   "new"
+  ],
+  "TableCaption": [
+   "new"
+  ],
+  "DataTable": [
+   "new"
+  ],
+  "Tree": [
+   "new"
+  ],
+  "TreeItem": [
+   "new"
+  ],
+  "Resizable": [
+   "new"
+  ],
+  "ResizablePanel": [
+   "new"
+  ],
+  "Scroll": [
+   "new"
+  ],
+  "Scrollbar": [
+   "new"
+  ],
+  "GridLayout": [
+   "new"
+  ],
+  "GridItem": [
+   "new"
+  ],
+  "GridDragHandle": [
+   "new"
+  ],
+  "DataTableState": [
+   "new"
+  ],
+  "ScrollbarHandle": [
+   "new"
+  ],
+  "GridLayoutState": [
+   "new"
+  ]
+ },
+ "componentStates": {
+  "DataTableState": [
+   "release"
+  ],
+  "ScrollbarHandle": [
+   "release"
+  ],
+  "GridLayoutState": [
+   "release"
+  ]
+ },
+ "baseStatics": {
+  "TableRow": [
+   "new"
+  ],
+  "TableHead": [
+   "new"
+  ],
+  "TableCell": [
+   "new"
+  ],
+  "Scrollbar": [
+   "horizontal",
+   "new",
+   "vertical"
+  ],
+  "DockArea": [
+   "new",
+   "register_panel"
+  ]
+ },
+ "baseExports": [
+  "Table",
+  "TableHeader",
+  "TableBody",
+  "TableRow",
+  "TableHead",
+  "TableCell",
+  "TableCaption",
+  "h_resizable",
+  "v_resizable",
+  "resizable_panel",
+  "Scrollbar",
+  "DockArea",
+  "dock_area",
+  "dock_content"
+ ],
+ "dockArea": [
+  "add_panel",
+  "dock_size",
+  "dump",
+  "has_dock",
+  "is_dock_open",
+  "is_locked",
+  "is_zoomed",
+  "load",
+  "on",
+  "panels",
+  "release",
+  "remove_dock",
+  "remove_panel",
+  "set_dock_collapsible",
+  "set_dock_size",
+  "set_locked",
+  "toggle_dock",
+  "zoom_out"
+ ],
+ "dockElement": [
+  "dock",
+  "drop_indicator",
+  "empty_group",
+  "tab_bar"
+ ]
+}

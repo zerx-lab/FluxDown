@@ -1,13 +1,11 @@
 //! 可移植视图宿主：一个视图会话对应一个 `PluginViewHost` 实体。
 //!
-//! 会话由 daemon 持有；本实体只缓存最新的树与序号，帧不连续时用 snapshot 追平。
+//! 会话由 daemon 持有；本实体只缓存最新的树与序号，帧不连续时用 snapshot 追平。画面由内置的
+//! NSH 应用（`packages/plugin-ui/portable.tsx`）渲染：每次变化把整棵树发给它，用户操作由它发回。
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{rc::Rc, sync::Arc};
 
+use base64::Engine as _;
 use fluxdown_protocol::{
     PluginViewEventParams, PluginViewFrameDto, PluginViewOpenParams, PluginViewOpenedDto,
     PluginViewSnapshotDto, VIEW_CLOSE_REASON_REQUESTED, ViewEffect, ViewEventDto, ViewNode,
@@ -15,38 +13,27 @@ use fluxdown_protocol::{
 };
 use fluxdown_ui_i18n::Translator;
 use gpui::{
-    AnyElement, App, Context, Entity, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Task, Window, div,
 };
 use gpui_component::{
     Sizable as _,
-    alert::Alert,
     button::{Button, ButtonVariants as _},
     spinner::Spinner,
 };
-use serde_json::{Value, json};
+use nsh_engine::Capabilities;
+use serde_json::{Map, Value, json};
 
-use super::{PortableSessions, render};
-use crate::{PluginUiPort, PortFuture, ViewContainer};
+use super::PortableSessions;
+use crate::{
+    PluginUiPort, PortFuture, ViewContainer,
+    nsh::{HostContext, NshSurface, SurfaceEvent, SurfaceSpec},
+};
 
-/// 图片失败后的最大自动重试次数（首次请求之外）。
-const MAX_IMAGE_RETRIES: u8 = 3;
-const IMAGE_RETRY_BASE: Duration = Duration::from_secs(2);
-/// 输入框 `change` 事件的去抖间隔（与 schema `debounceMs` 一致）。
-pub(super) const INPUT_DEBOUNCE: Duration = Duration::from_millis(300);
-/// 一次帧后仍保留「已发送但未被插件确认」的输入回显的最大帧数。
-const SENT_INPUT_GRACE_FRAMES: u8 = 2;
+/// 渲染应用（`packages/plugin-ui/scripts/build-desktop.ts` 生成，勿手改）。
+const RENDERER: &str = include_str!("../../assets/portable.js");
 
-/// 用户已输入、尚未被插件回显确认的输入框内容。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PendingInput {
-    pub value: String,
-    /// 去抖代数：只有最新一次输入的定时器才会发送。
-    generation: u64,
-    sent: bool,
-    frames_since_sent: u8,
-}
+const IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -71,16 +58,11 @@ pub struct PluginViewHost {
     session: Option<String>,
     seq: u64,
     tree: Option<ViewNode>,
-    /// 每次树变化 +1，供渲染层缓存大表数据。
+    /// 每次发给渲染应用的画面 +1。
     revision: u64,
     error: Option<String>,
-    images: HashMap<String, Arc<Image>>,
-    image_loads: HashMap<(String, String), (u64, u8)>,
-    /// 已尝试的重试次数与定时器代数；次数超过上限表示终止失败。
-    image_retries: HashMap<String, (u8, u64)>,
-    image_generation: u64,
-    pending_inputs: HashMap<String, PendingInput>,
-    input_generation: u64,
+    /// 渲染应用；每个会话一个，首次渲染时创建。
+    surface: Option<Entity<NshSurface>>,
     resyncing: bool,
 }
 
@@ -95,7 +77,7 @@ impl PluginViewHost {
         translator: Entity<Translator>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.on_release(|host: &mut Self, cx: &mut App| host.release(cx))
+        cx.on_release(|host: &mut Self, cx: &mut App| host.close_session(cx))
             .detach();
         cx.observe(&translator, |this, _, cx| this.sync_locale(cx))
             .detach();
@@ -113,12 +95,7 @@ impl PluginViewHost {
             tree: None,
             revision: 0,
             error: None,
-            images: HashMap::new(),
-            image_loads: HashMap::new(),
-            image_retries: HashMap::new(),
-            image_generation: 0,
-            pending_inputs: HashMap::new(),
-            input_generation: 0,
+            surface: None,
             resyncing: false,
         }
     }
@@ -129,129 +106,6 @@ impl PluginViewHost {
 
     pub fn view_id(&self) -> &str {
         &self.view
-    }
-    fn load_image(&mut self, id: String, cx: &mut Context<Self>) {
-        self.load_image_attempt(id, 0, cx);
-    }
-
-    fn load_image_attempt(&mut self, id: String, prior_attempts: u8, cx: &mut Context<Self>) {
-        if self.images.contains_key(&id)
-            || (prior_attempts == 0
-                && self
-                    .image_retries
-                    .get(&id)
-                    .is_some_and(|(attempts, _)| *attempts > 0))
-            || self
-                .image_retries
-                .get(&id)
-                .is_some_and(|(attempts, _)| *attempts > MAX_IMAGE_RETRIES)
-        {
-            return;
-        }
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        let key = (session.clone(), id.clone());
-        if self.images.len() + self.image_loads.len() >= 128 || self.image_loads.contains_key(&key)
-        {
-            return;
-        }
-        self.image_generation = self.image_generation.wrapping_add(1);
-        let request_generation = self.image_generation;
-        self.image_loads
-            .insert(key.clone(), (request_generation, prior_attempts));
-        let request_id = id.clone();
-        let future = self.port.image(session.clone(), id);
-        cx.spawn(async move |this, cx| {
-            let result = future.await;
-            if this
-                .update(cx, |host, cx| {
-                    let Some((generation, prior_attempts)) = host.image_loads.get(&key).copied()
-                    else {
-                        return;
-                    };
-                    if generation != request_generation {
-                        return;
-                    }
-                    host.image_loads.remove(&key);
-                    if host.session.as_deref() != Some(session.as_str())
-                        || !host
-                            .tree
-                            .as_ref()
-                            .is_some_and(|tree| tree_has_image(tree, &request_id))
-                    {
-                        return;
-                    }
-                    match result {
-                        Ok(bytes)
-                            if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-                                && bytes.len() <= 4 * 1024 * 1024 =>
-                        {
-                            host.images.insert(
-                                request_id.clone(),
-                                Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-                            );
-                            host.image_retries.remove(&request_id);
-                        }
-                        Ok(_) => {
-                            host.image_retries
-                                .insert(request_id, (MAX_IMAGE_RETRIES + 1, request_generation));
-                        }
-                        // The image port collapses transport and response failures into
-                        // RpcErrorData; retry all of them, but with a strict exponential cap.
-                        Err(_) => host.schedule_image_retry(
-                            request_id.clone(),
-                            session.clone(),
-                            prior_attempts,
-                            cx,
-                        ),
-                    }
-                    cx.notify();
-                })
-                .is_err()
-            {
-                log::trace!("plugin image host released before fetched resource was applied");
-            }
-        })
-        .detach();
-    }
-    fn schedule_image_retry(
-        &mut self,
-        id: String,
-        session: String,
-        prior_attempts: u8,
-        cx: &mut Context<Self>,
-    ) {
-        let attempts = prior_attempts.saturating_add(1);
-        self.image_generation = self.image_generation.wrapping_add(1);
-        let retry_generation = self.image_generation;
-        self.image_retries
-            .insert(id.clone(), (attempts, retry_generation));
-        if attempts > MAX_IMAGE_RETRIES {
-            return;
-        }
-        let delay = IMAGE_RETRY_BASE.saturating_mul(1 << (attempts - 1));
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            if this
-                .update(cx, |host, cx| {
-                    let retry_is_current =
-                        host.image_retries.get(&id) == Some(&(attempts, retry_generation));
-                    let still_in_tree = host.session.as_deref() == Some(session.as_str())
-                        && host
-                            .tree
-                            .as_ref()
-                            .is_some_and(|tree| tree_has_image(tree, &id));
-                    if retry_is_current && still_in_tree {
-                        host.load_image_attempt(id, attempts, cx);
-                    }
-                })
-                .is_err()
-            {
-                log::trace!("plugin image retry host released before timer fired");
-            }
-        })
-        .detach();
     }
 
     pub fn session(&self) -> Option<&str> {
@@ -264,10 +118,6 @@ impl PluginViewHost {
 
     pub fn tree(&self) -> Option<&ViewNode> {
         self.tree.as_ref()
-    }
-    #[cfg(test)]
-    pub(super) fn has_loaded_image(&self, id: &str) -> bool {
-        self.images.contains_key(id)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -350,8 +200,7 @@ impl PluginViewHost {
                 && this
                     .update(cx, |host, cx| {
                         if host.session.as_deref() == Some(session.as_str()) {
-                            host.error = Some(error_text(&error));
-                            cx.notify();
+                            host.show_error(&error, cx);
                         }
                     })
                     .is_err()
@@ -495,15 +344,12 @@ impl PluginViewHost {
         if let Some(session) = self.session.take() {
             PortableSessions::unregister(&session, cx);
         }
-        self.images.clear();
-        self.image_loads.clear();
-        self.image_retries.clear();
-        self.pending_inputs.clear();
+        self.surface = None;
         self.resyncing = false;
     }
 
-    /// 实体释放：注销并通知 daemon 关闭会话。
-    fn release(&mut self, cx: &mut App) {
+    /// 注销并通知 daemon 关闭会话（实体释放、渲染应用崩溃）。
+    fn close_session(&mut self, cx: &mut App) {
         if let Some(session) = self.session.take() {
             PortableSessions::unregister(&session, cx);
             let call = self.call(
@@ -519,31 +365,47 @@ impl PluginViewHost {
         }
     }
 
-    fn after_tree_change(&mut self, cx: &mut Context<Self>) {
-        self.revision += 1;
+    fn after_tree_change(&mut self, cx: &mut App) {
         self.error = None;
-        let Some(tree) = self.tree.as_ref() else {
-            return;
-        };
-        let mut values = HashMap::new();
-        let mut image_ids = HashSet::new();
-        collect_values(tree, &mut values);
-        collect_images(tree, &mut image_ids);
-        self.images.retain(|id, _| image_ids.contains(id));
-        self.image_retries.retain(|id, _| image_ids.contains(id));
-        self.image_loads.retain(|(_, id), _| image_ids.contains(id));
-        self.pending_inputs.retain(|node, pending| {
-            if pending.sent {
-                pending.frames_since_sent = pending.frames_since_sent.saturating_add(1);
-            }
-            let confirmed = values
-                .get(node.as_str())
-                .is_some_and(|v| *v == pending.value);
-            !(confirmed || pending.frames_since_sent >= SENT_INPUT_GRACE_FRAMES)
-        });
-        for id in image_ids {
-            self.load_image(id, cx);
+        self.revision += 1;
+        self.publish(cx);
+    }
+
+    /// 会话仍在、只是某次操作失败：在内容上方显示横幅，下一次树变化时消失。
+    fn show_error(&mut self, error: &fluxdown_protocol::RpcErrorData, cx: &mut App) {
+        self.error = Some(error_text(error));
+        self.publish(cx);
+    }
+
+    /// 把当前画面发给渲染应用；应用尚未创建时由首帧参数带上。
+    pub(super) fn publish(&self, cx: &App) {
+        if let (Some(surface), Some(frame)) = (&self.surface, self.frame(cx)) {
+            surface.read(cx).send("portable.frame", frame);
         }
+    }
+
+    /// 契约里的 `PortableFrame`。
+    pub(super) fn frame(&self, cx: &App) -> Option<Value> {
+        let tree = self.tree.as_ref()?;
+        let banner = tree
+            .p
+            .get("__error")
+            .and_then(Value::as_str)
+            .filter(|message| !message.is_empty())
+            .or(self.error.as_deref())
+            .map(|message| {
+                self.translator
+                    .read(cx)
+                    .text_with("pluginViewError", &[("message", message)])
+            });
+        let units = if fluxdown_ui_components::size_units::is_iec() {
+            "iec"
+        } else {
+            "legacy"
+        };
+        Some(json!({
+            "revision": self.revision, "tree": tree, "banner": banner, "fileSizeUnits": units,
+        }))
     }
 
     fn call(&self, method: &str, params: serde_json::Result<Value>) -> PortFuture<Value> {
@@ -575,10 +437,7 @@ impl PluginViewHost {
         cx.spawn(async move |this, cx| {
             if let Err(error) = call.await
                 && this
-                    .update(cx, |host, cx| {
-                        host.error = Some(error_text(&error));
-                        cx.notify();
-                    })
+                    .update(cx, |host, cx| host.show_error(&error, cx))
                     .is_err()
             {
                 log::debug!("plugin view host released before event finished");
@@ -587,77 +446,83 @@ impl PluginViewHost {
         .detach();
     }
 
-    /// 输入框内容变化：记入 pending 并去抖发送 `change`。
-    pub(super) fn input_changed(&mut self, node: &str, value: String, cx: &mut Context<Self>) {
-        self.input_generation += 1;
-        let generation = self.input_generation;
-        self.pending_inputs.insert(
-            node.to_owned(),
-            PendingInput {
-                value,
-                generation,
-                sent: false,
-                frames_since_sent: 0,
-            },
-        );
-        let node = node.to_owned();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(INPUT_DEBOUNCE).await;
-            if this
-                .update(cx, |host, cx| host.flush_input(&node, Some(generation), cx))
-                .is_err()
-            {
-                log::debug!("plugin view host released before input debounce fired");
+    /// 渲染应用发来的消息。
+    pub(super) fn on_surface_event(&mut self, event: SurfaceEvent, cx: &mut Context<Self>) {
+        let call = match event {
+            SurfaceEvent::Call(call) => call,
+            SurfaceEvent::Failed(message) => {
+                self.close_session(cx);
+                return self.on_session_lost(message, cx);
             }
-        })
-        .detach();
-    }
-
-    /// 立即发送待发的输入（失焦 / 回车）。`generation` 为 `Some` 时只发送该代数。
-    pub(super) fn flush_input(
-        &mut self,
-        node: &str,
-        generation: Option<u64>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pending) = self.pending_inputs.get_mut(node) else {
+        };
+        let context = HostContext {
+            identity: self.identity.clone(),
+            container: self.container.clone(),
+            port: self.port.clone(),
+            privileged: false,
+        };
+        let Some(call) = context.handle(call, cx) else {
             return;
         };
-        if pending.sent || generation.is_some_and(|g| g != pending.generation) {
-            return;
+        match call.name() {
+            "portable.event" => {
+                let node = call.data().get("node").and_then(Value::as_str);
+                let event = call.data().get("event").cloned().unwrap_or_default();
+                match (node, serde_json::from_value::<ViewEventDto>(event)) {
+                    (Some(node), Ok(event)) => {
+                        self.send_event(node, event, cx);
+                        call.resolve(Value::Null);
+                    }
+                    (_, Err(error)) => call.reject(error.to_string()),
+                    (None, _) => call.reject("portable.event needs a node"),
+                }
+            }
+            "portable.image" => {
+                let id = call.data().get("id").and_then(Value::as_str);
+                let image = self.load_image(id.unwrap_or_default().to_owned(), cx);
+                cx.spawn(async move |_, _| call.reply(image.await.map(Value::from)))
+                    .detach();
+            }
+            name => {
+                let message = format!("{name} is not available here");
+                call.reject(message);
+            }
         }
-        pending.sent = true;
-        let value = pending.value.clone();
-        self.send_event(
-            node,
-            ViewEventDto {
-                kind: "change".to_owned(),
-                value: Some(Value::String(value)),
-                key: None,
-                action: None,
-            },
-            cx,
-        );
+    }
+
+    /// 取 `flux-image:<uuid>` 的 PNG，返回 data URL。重试由渲染应用负责（`packages/plugin-ui/src/portable/images.ts`）。
+    pub(super) fn load_image(
+        &self,
+        id: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<String, String>> {
+        let shown = self
+            .tree
+            .as_ref()
+            .is_some_and(|tree| tree_has_image(tree, &id));
+        let Some(session) = self.session.clone().filter(|_| shown) else {
+            return Task::ready(Err("the image is no longer shown".to_owned()));
+        };
+        let request = self.port.image(session, id);
+        cx.spawn(async move |_, _| match request.await {
+            Ok(bytes) => image_data_url(&bytes),
+            Err(error) => Err(error_text(&error)),
+        })
     }
 
     fn text(&self, key: &str, cx: &App) -> String {
         self.translator.read(cx).text(key).to_owned()
     }
 }
-fn collect_images(node: &ViewNode, out: &mut HashSet<String>) {
-    if let Some(id) = node
-        .p
-        .get("src")
-        .and_then(Value::as_str)
-        .and_then(|src| src.strip_prefix("flux-image:"))
-        .filter(|id| render::canonical_uuid(id))
-    {
-        out.insert(id.to_owned());
+
+fn image_data_url(bytes: &[u8]) -> Result<String, String> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() > IMAGE_MAX_BYTES {
+        return Err("not a PNG image within the size limit".to_owned());
     }
-    for child in &node.c {
-        collect_images(child, out);
-    }
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:image/png;base64,{data}"))
 }
+
 fn tree_has_image(node: &ViewNode, id: &str) -> bool {
     node.p
         .get("src")
@@ -667,18 +532,7 @@ fn tree_has_image(node: &ViewNode, id: &str) -> bool {
         || node.c.iter().any(|child| tree_has_image(child, id))
 }
 
-/// 节点 id → 其 `p.value` 字符串（input / textarea）。
-fn collect_values<'a>(node: &'a ViewNode, out: &mut HashMap<&'a str, String>) {
-    if matches!(node.k.as_str(), "input" | "textarea") {
-        let value = node.p.get("value").and_then(Value::as_str).unwrap_or("");
-        out.insert(node.id.as_str(), value.to_owned());
-    }
-    for child in &node.c {
-        collect_values(child, out);
-    }
-}
-
-pub(super) fn error_text(error: &fluxdown_protocol::RpcErrorData) -> String {
+pub(crate) fn error_text(error: &fluxdown_protocol::RpcErrorData) -> String {
     serde_json::to_string(error).unwrap_or_else(|_| format!("{:?}", error.code))
 }
 
@@ -722,64 +576,52 @@ impl Render for PluginViewHost {
                     .on_click(cx.listener(|host, _, _, cx| host.activate(cx)));
                 column.child(reopen).into_any_element()
             }
-            Phase::Open => self.render_open(root, window, cx),
+            Phase::Open => root.child(self.surface(window, cx)).into_any_element(),
         }
     }
 }
 
 impl PluginViewHost {
-    fn render_open(
-        &mut self,
-        root: gpui::Stateful<gpui::Div>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(tree) = self.tree.as_ref() else {
-            return root.into_any_element();
-        };
-        let session = self.session.clone().unwrap_or_default();
-        let weak = cx.weak_entity();
-        let fill_available = tree.k == "stack"
-            && tree.p.get("direction").and_then(Value::as_str) != Some("row")
-            && tree.p.get("grow").and_then(Value::as_bool) == Some(true);
-        let env = render::RenderEnv {
-            host: &weak,
-            session: &session,
-            revision: self.revision,
-            pending: &self.pending_inputs,
-            images: &self.images,
-            fill_available,
-        };
-        let content = render::render_tree(tree, &env, window, cx);
-        let spacing = fluxdown_ui_theme::active_theme(cx).tokens().spacing;
-        let mut column = root.flex().flex_col().gap(spacing.sm).overflow_y_scroll();
-        let tree_error = tree
-            .p
-            .get("__error")
-            .and_then(Value::as_str)
-            .filter(|message| !message.is_empty());
-        let banner = tree_error.or(self.error.as_deref());
-        if let Some(message) = banner {
-            let text = self
-                .translator
-                .read(cx)
-                .text_with("pluginViewError", &[("message", message)]);
-            column = column.child(
-                Alert::error(SharedString::from("plugin-view-error"), text)
-                    .w_full()
-                    .flex_none(),
-            );
+    fn surface(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<NshSurface> {
+        if let Some(surface) = &self.surface {
+            return surface.clone();
         }
-        column
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .when(fill_available, |this| {
-                        this.flex().flex_col().flex_1().min_h_0()
-                    })
-                    .child(content),
-            )
-            .into_any_element()
+        let mut params = Map::new();
+        params.insert("mode".to_owned(), "portable".into());
+        params.insert("identity".to_owned(), self.identity.clone().into());
+        params.insert("view".to_owned(), self.view.clone().into());
+        params.insert("taskId".to_owned(), json!(self.task_id));
+        params.insert("closable".to_owned(), self.container.can_close().into());
+        params.insert("routes".to_owned(), json!([]));
+        params.insert("privileged".to_owned(), false.into());
+        params.insert("portable".to_owned(), json!(self.frame(cx)));
+        let weak = cx.weak_entity();
+        let surface = NshSurface::new(
+            SurfaceSpec {
+                app_id: "com.fluxdown.plugin-ui".to_owned(),
+                code: RENDERER.to_owned(),
+                assets: None,
+                data_dir: None,
+                capabilities: renderer_capabilities(),
+                params,
+            },
+            Some(self.translator.clone()),
+            Rc::new(move |event, cx| {
+                if let Err(error) = weak.update(cx, |host, cx| host.on_surface_event(event, cx)) {
+                    log::debug!("plugin view host released before its event ran: {error:#}");
+                }
+            }),
+            window,
+            cx,
+        );
+        self.surface = Some(surface.clone());
+        surface
     }
+}
+
+/// 渲染应用只能调用宿主函数；插件给出的图片均为 data URL 或经 `portable.image` 取得。
+fn renderer_capabilities() -> Capabilities {
+    let mut capabilities = Capabilities::default();
+    capabilities.host = vec!["fluxdown.*".to_owned(), "portable.*".to_owned()];
+    capabilities
 }

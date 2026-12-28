@@ -6,9 +6,12 @@ globs:
   - '**/native/engine/src/plugin/**'
   - '**/packages/plugin-sdk/**'
   - '**/native/protocol/src/plugin_view/**'
+  - '**/native/protocol/src/version.rs'
+  - '**/native/engine-protocol/src/**'
   - '**/native/protocol/tests/fixtures/plugin_view_apply.json'
   - '**/web/src/lib/rpc/protocol/{pluginView,plugin}.ts'
   - '**/crates/plugin_ui/src/**'
+  - '**/packages/plugin-ui/**'
   - '**/web/src/pages/plugins/**'
   - '**/crates/extensions/src/market.rs'
   - '**/crates/extensions/tests/fixtures/**'
@@ -30,9 +33,21 @@ interruptMode: never
 
 → 先改跨实现夹具 `native/engine/src/plugin/fixtures/manifest_cases.json`；SDK `packages/plugin-sdk/src/manifest.ts` 逐条对齐（`manifest.test.ts` 共用夹具；包内容检查只加在 `validatePackage`、审核摘要只加在 `reviewOf`），发布 SDK（`plugin-sdk-v*` tag）后插件索引仓 `sync-validator` 工作流自动同步 `vendor/fluxdown-plugin-manifest.mjs`（索引仓禁止手改，CI 校验与 npm 发布物逐字节一致）；官网 `website-v2/src/content/docs/{en,zh}/plugins/{manifest,permissions}.md`
 
+## 插件版本门槛与市场选版（`native/protocol/src/version.rs`：三段比较、`UNRELEASED_APP_VERSION` 放行、取装得上的最新版）
+
+→ 引擎同值实现 `native/engine/src/plugin/semver.rs`（引擎不依赖 protocol，由 `native/engine-protocol` 的对照测试锁住）↔ Web `web/src/pages/settings/sections/extensions/logic.ts::supportsMinAppVersion`；GPUI `crates/extensions/src/market.rs`、agent 云同步与专属插件目录直接用 protocol 实现；官网 `plugins/manifest.md` 的 `minAppVersion` 一节
+
 ## 插件视图协议（`native/protocol/src/plugin_view/`：`normalize_view` / `diff_view` / `apply_view_ops`；节点表 `plugin_view_schema.json`、色调 `plugin_view_tones.json`）
 
-→ Web `web/src/lib/rpc/protocol/pluginView.ts::applyViewOps` 与 Rust 共用 `native/protocol/tests/fixtures/plugin_view_apply.json`；渲染器 GPUI `crates/plugin_ui/src/portable/render.rs` ↔ Web `web/src/pages/plugins/view/nodes/*`（色调表两端测试对照同一 JSON）；SDK `bun run gen` 重新生成 `src/types/view.d.ts`（CI `gen:check` 守漂移）；宿主 JS API（`quickjs_host.rs::HOST_PRELUDE`）↔ SDK `src/types/flux.d.ts`；桌面 `fluxdown` 模块 ↔ `cargo run -p fluxdown_ui_plugin_ui --example gen_plugin_typings` → `packages/plugin-sdk/types/desktop.d.ts`
+→ Web `web/src/lib/rpc/protocol/pluginView.ts::applyViewOps` 与 Rust 共用 `native/protocol/tests/fixtures/plugin_view_apply.json`；渲染只有一份 `packages/plugin-ui/src/portable/`（色调表 `tones.ts` 由测试对照 JSON），改后重跑 `bun packages/plugin-ui/scripts/build-desktop.ts` 更新 PC 内置产物；SDK `bun run gen` 重新生成 `src/types/view.d.ts`（CI `gen:check` 守漂移）；宿主 JS API（`quickjs_host.rs::HOST_PRELUDE`）↔ SDK `src/types/flux.d.ts`；桌面 `fluxdown` 模块 ↔ `cargo run -p fluxdown_ui_plugin_ui --example gen_plugin_typings` → `packages/plugin-sdk/types/desktop.d.ts`
+
+## 插件界面宿主契约（`packages/plugin-ui/src/protocol.ts`：参数、事件、`fluxdown.*` / `portable.*` 调用）
+
+→ PC `crates/plugin_ui/src/nsh/{calls,mod}.rs` ↔ Web `web/src/pages/plugins/nsh/bridge.ts`：权限检查、跳转目标、外部链接协议、审计动作名两端同规则；应用侧 `packages/plugin-ui/src/app/`（随 SDK 以 `fluxdown-plugin-sdk/nsh` 发布）与兼容层 `src/gpui/fluxdown.ts`。NSH 版本四处同步：根 `Cargo.toml` 的 `nsh-*`、`app/scripts/fetch-sdk.ts`、`.github/actions/setup-nsh`、`docker/server.Dockerfile`
+
+## GPUI Shell 兼容层（升级 gpui-shell 时）
+
+→ 重跑 `cargo run -p fluxdown_ui_plugin_ui --example gen_gpui_styles` 与 `packages/plugin-ui/scripts/gen-surface.ts`、`gen-icons.ts`，`nsh test tests/gpui/surface.test.tsx` 列出的新接口在 `src/gpui/components/` 实现，做不到的登记进该组 `support.ts`
 
 ## 插件贡献点与授权判定（`crates/plugin_ui/src/contrib.rs::Contributions::from_plugins`、`crates/extensions/src/market.rs::{risk_of, consent_matches, consent_flow}`）
 

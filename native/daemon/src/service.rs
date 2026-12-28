@@ -1591,6 +1591,19 @@ impl DaemonService {
                 })
             }
             #[cfg(feature = "plugins")]
+            method::DAEMON_PLUGIN_UI_PACKAGE => {
+                let params = parse_params::<fluxdown_protocol::PluginUiPackageParams>(params)?;
+                let plugins = self.plugin_manager()?.list().await;
+                let package = fluxdown_engine::plugin::ui_package::load(
+                    &plugins,
+                    &params.identity,
+                    &params.view,
+                )
+                .await
+                .map_err(|error| invalid_argument("view", &error.to_string()))?;
+                to_value(plugin_host_rpc::ui_package_to_dto(package))
+            }
+            #[cfg(feature = "plugins")]
             method::DAEMON_PLUGIN_AUTH => {
                 let request = parse_params::<fluxdown_protocol::PluginAuthRequest>(params)?;
                 let result = self
@@ -1977,6 +1990,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_SNIFF_RULES
             | method::DAEMON_PLUGIN_PAGE_SCRIPTS
             | method::DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE
+            | method::DAEMON_PLUGIN_UI_PACKAGE
             | method::DAEMON_PLUGIN_SET_ENABLED
             | method::DAEMON_PLUGIN_UPDATE_SETTINGS
             | method::DAEMON_PLUGIN_INSTALL

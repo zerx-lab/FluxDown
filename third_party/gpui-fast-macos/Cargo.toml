@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-fast-macos"
-version = "0.1.23"
+version = "0.1.24"
 authors = ["Longbridge"]
 build = false
 include = [
@@ -31,7 +31,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "gpui_platform_macos: GPUI with gpui-fast rendering and layout optimizations"
-documentation = "https://docs.rs/gpui-fast-macos/0.1.23/gpui_platform_macos/"
+documentation = "https://docs.rs/gpui-fast-macos/0.1.24/gpui_platform_macos/"
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/longbridge/gpui-fast"
@@ -62,7 +62,7 @@ path = "src/gpui_platform_macos.rs"
 doctest = false
 
 [dependencies.gpui]
-version = "^0.1.23"
+version = "^0.1.24"
 default-features = false
 package = "gpui-fast"
 
@@ -107,11 +107,11 @@ version = "0.5"
 version = "0.3.34"
 
 [target.'cfg(target_os = "macos")'.dependencies.gpui_platform_apple]
-version = "^0.1.23"
+version = "^0.1.24"
 package = "gpui-fast-apple"
 
 [target.'cfg(target_os = "macos")'.dependencies.gpui_scheduler]
-version = "^0.1.23"
+version = "^0.1.24"
 package = "gpui-fast-scheduler"
 
 [target.'cfg(target_os = "macos")'.dependencies.gpui_util]
