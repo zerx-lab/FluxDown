@@ -360,6 +360,7 @@
 
 - **嵌入的 NSH `AppView` 默认画自己的窗口底色**：应用根不铺底时露出 NSH 的 `#0a0a0a`，与宿主页面不一致。嵌入时设 `transparent: true` → `crates/plugin_ui/src/nsh/mod.rs`。
 - **`cargo clippy --workspace` 会掩盖 gpui-kit 分叉漏开的 feature**：分叉给 `objc2-app-kit` 关了默认 feature，菜单勾选用的 `NSCell` 漏开，只有不含桌面端的那次调用才报错。改分叉的 feature 后用 `task lint:rust` 验证，两组都要过。
+- **第三方副本升级后 `git status` 可能漏报**：crate 包里的文件时间统一是 2006 年，内容变了但大小没变时，git 只比时间和大小，会当成没改。`quickjs-jit-runtime/src/abi.rs` 的 `SOURCE_REVISION` 曾因此漏提交，工作区能跑，干净检出却报 `incompatible QuickJS JIT ABI`。升级后对每个副本跑 `python3 scripts/vendor-patches.py check <crate>`，并在干净检出里测一遍 → `scripts/vendor-patches.py::fetch_pristine`。
 - **检出副本不在 rustup 的目录 override 里**：`ovnfs` 副本默认用 nightly，会报 stable 与 CI 都没有的 lint。在副本里跑门禁先设 `RUSTUP_TOOLCHAIN=stable`。
 
 ## Web SPA
