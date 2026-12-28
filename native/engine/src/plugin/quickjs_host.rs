@@ -6,20 +6,25 @@
 //! RPC / 事件 / 定时器都留在 JS 全局里；之后所有调用经 `mpsc` 串行进入
 //! `globalThis.__fluxHost.dispatch(kind, json)`。
 //!
+//! 两次调用之间 actor 继续推进未完成的 JS 异步任务（如处理函数没有等待的 ffmpeg），每次
+//! 推进同样受 2 s CPU 预算约束。
+//!
 //! 预算：内存 64 MiB；每次调用的**中断（CPU）预算** 2 s（挂起在宿主 await 上的时间会
 //! 补回预算，同 `quickjs.rs` 的 ffmpeg/yt-dlp 处理）；每次调用的**墙钟**上限 30 s。
 //! 超时 / OOM 之后 JS 状态不再可信，actor 随即退出，由 manager 熔断计数并丢弃句柄。
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object, Promise};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::quickjs::{FLUX_PRELUDE, QUICKJS_STACK_SIZE, info_json, inject_bridge, set_json_global};
+use super::quickjs::{
+    CpuBudget, FLUX_PRELUDE, QUICKJS_STACK_SIZE, info_json, inject_bridge, set_json_global,
+};
 use super::runtime::{
     HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginBridge, PluginError,
     PluginHost, PluginScript, PluginTaskPort, StartedTasks, WallPause,
@@ -31,8 +36,6 @@ const HOST_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const HOST_CPU_BUDGET: Duration = Duration::from_secs(2);
 /// 每次调用的墙钟上限。
 const HOST_WALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// 中断截止的「未武装」值：取 `u64::MAX / 2`，使挂起补偿的 `fetch_add` 永不回绕。
-const DISARMED_NS: u64 = u64::MAX / 2;
 /// `flux.tasks.*` 允许的方法里，算作「开始任务」的两个。
 const TASK_CREATE: &str = "daemon.task.create";
 const TASK_RESUME: &str = "daemon.task.resume";
@@ -43,40 +46,6 @@ type StartScope = Arc<Mutex<Option<StartedTasks>>>;
 
 fn scope_lock(scope: &StartScope) -> std::sync::MutexGuard<'_, Option<StartedTasks>> {
     scope.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// 中断预算状态：handler 读、actor / 桥接函数写。
-struct Budget {
-    base: Instant,
-    deadline_ns: Arc<AtomicU64>,
-}
-
-impl Budget {
-    fn new() -> Self {
-        Self {
-            base: Instant::now(),
-            deadline_ns: Arc::new(AtomicU64::new(DISARMED_NS)),
-        }
-    }
-
-    /// 开始一次调用：截止 = 此刻 + CPU 预算。
-    fn arm(&self) {
-        let now = self.base.elapsed().as_nanos() as u64;
-        self.deadline_ns.store(
-            now.saturating_add(HOST_CPU_BUDGET.as_nanos() as u64),
-            Ordering::Release,
-        );
-    }
-
-    fn disarm(&self) {
-        self.deadline_ns.store(DISARMED_NS, Ordering::Release);
-    }
-
-    fn handler(&self) -> Box<dyn FnMut() -> bool + Send + 'static> {
-        let base = self.base;
-        let dl = self.deadline_ns.clone();
-        Box::new(move || base.elapsed().as_nanos() as u64 >= dl.load(Ordering::Acquire))
-    }
 }
 
 /// 一次排队的调用。
@@ -128,16 +97,18 @@ pub(super) async fn start(
     let rt = AsyncRuntime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
     rt.set_max_stack_size(QUICKJS_STACK_SIZE).await;
     rt.set_memory_limit(HOST_MEMORY_LIMIT).await;
-    let budget = Arc::new(Budget::new());
+    let budget = Arc::new(CpuBudget::new(HOST_CPU_BUDGET));
     rt.set_interrupt_handler(Some(budget.handler())).await;
     let ctx = AsyncContext::full(&rt)
         .await
         .map_err(|e| PluginError::Runtime(e.to_string()))?;
 
     let identity = plugin.identity.clone();
+    let runaway_identity = identity.clone();
+    let runaway_events = events.clone();
     let info = info_json(&plugin.identity, &plugin.version, &plugin.app_version);
     let source = plugin.source;
-    let interrupt_ns = budget.deadline_ns.clone();
+    let cpu = budget.clone();
     let wall_pause = Arc::new(WallPause::default());
     let scope: StartScope = Arc::default();
     let bridge_scope = scope.clone();
@@ -155,19 +126,14 @@ pub(super) async fn start(
             host.auth_permitted,
             host.private_network_allowed,
             host.egress.clone(),
-            interrupt_ns.clone(),
+            host.finished_tasks.clone(),
+            host.inflight.clone(),
+            cpu.clone(),
             wall_pause,
         )
         .map_err(|e| PluginError::Runtime(format!("注入 flux 失败: {e}")))?;
-        inject_host_bridge(
-            &ctx,
-            &identity,
-            &events,
-            task_port,
-            &interrupt_ns,
-            bridge_scope,
-        )
-        .map_err(|e| PluginError::Runtime(format!("注入宿主桥接失败: {e}")))?;
+        inject_host_bridge(&ctx, &identity, &events, task_port, &cpu, bridge_scope)
+            .map_err(|e| PluginError::Runtime(format!("注入宿主桥接失败: {e}")))?;
         set_json_global(&ctx, "__flux_settings_json", &settings_json)?;
         set_json_global(&ctx, "__flux_info", &info)?;
         ctx.eval::<rquickjs::Value, _>(FLUX_PRELUDE)
@@ -190,24 +156,82 @@ pub(super) async fn start(
 
     let (tx, rx) = mpsc::unbounded_channel();
     let (shutdown, shutdown_rx) = watch::channel(false);
-    handle.spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx));
+    let runaway = move || runaway_events.runaway(&runaway_identity);
+    handle.spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx, runaway));
     Ok(Arc::new(QuickJsHost { tx, shutdown }))
 }
 
-/// actor：串行处理调用，直到句柄 dispose / drop 或出现致命错误。
+/// 后台任务连续这么多次用尽 CPU 预算就判定失控：不断重新排队的死循环自己不会停。
+const MAX_BACKGROUND_STRIKES: u32 = 3;
+
+/// 一次后台推进的结果。
+enum Background {
+    /// 用尽预算被打断。`drive` 不再执行排在它后面的任务，也不留唤醒，要重新推进。
+    Interrupted,
+    /// 被打断之后又在预算内跑完了。
+    Recovered,
+    /// 运行时已释放，等同于退出。
+    Ended,
+}
+
+/// actor：串行处理调用，直到句柄 dispose / drop、出现致命错误，或后台任务失控（调一次 `runaway`）。
 async fn actor_main(
     rt: AsyncRuntime,
     ctx: AsyncContext,
-    budget: Arc<Budget>,
+    budget: Arc<CpuBudget>,
     scope: StartScope,
     mut rx: mpsc::UnboundedReceiver<Message>,
     mut shutdown: watch::Receiver<bool>,
+    runaway: impl FnOnce(),
 ) {
+    let mut strikes = 0;
     loop {
-        let message = tokio::select! {
-            biased;
-            _ = shutdown.changed() => None,
-            message = rx.recv() => message,
+        let message = {
+            let mut background = std::pin::pin!(rt.drive());
+            let background = std::future::poll_fn(|cx| {
+                budget.arm();
+                let mut polled = background.as_mut().poll(cx);
+                // 微任务抛错时 `drive` 提前返回，也不留唤醒；在同一份预算内接着执行排在后面的。
+                while polled.is_pending() && !budget.expired() {
+                    let job = std::pin::pin!(rt.execute_pending_job()).poll(cx);
+                    if !matches!(job, Poll::Ready(Ok(true) | Err(_))) {
+                        break;
+                    }
+                    polled = background.as_mut().poll(cx);
+                }
+                let expired = budget.expired();
+                budget.disarm();
+                if polled.is_ready() {
+                    Poll::Ready(Background::Ended)
+                } else if expired {
+                    Poll::Ready(Background::Interrupted)
+                } else if strikes > 0 {
+                    Poll::Ready(Background::Recovered)
+                } else {
+                    Poll::Pending
+                }
+            });
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => None,
+                // 刚被打断过时先不接新调用：调用期间会把排队的死循环一直跑下去，退不出来。
+                message = rx.recv(), if strikes == 0 => message,
+                step = background => match step {
+                    Background::Ended => None,
+                    Background::Recovered => {
+                        strikes = 0;
+                        continue;
+                    }
+                    Background::Interrupted => {
+                        strikes += 1;
+                        if strikes < MAX_BACKGROUND_STRIKES {
+                            continue;
+                        }
+                        runaway();
+                        break;
+                    }
+                },
+            }
         };
         let Some(Message { call, reply }) = message else {
             break;
@@ -316,7 +340,7 @@ fn decode(kind: &str, value: serde_json::Value, started: StartedTasks) -> HostRe
 /// 执行一次调用（含预算与墙钟超时）。
 async fn run_call(
     ctx: &AsyncContext,
-    budget: &Budget,
+    budget: &CpuBudget,
     scope: &StartScope,
     call: HostCall,
 ) -> Result<HostReply, PluginError> {
@@ -331,6 +355,8 @@ async fn run_call(
     *scope_lock(scope) = page_call.then(StartedTasks::default);
     budget.arm();
     let exec = ctx.async_with(async move |ctx| -> Result<String, PluginError> {
+        // 后台任务被打断时异常留在上下文里没人取，不清掉会算到这次调用头上。
+        ctx.catch();
         let host_obj: Object = ctx
             .globals()
             .get("__fluxHost")
@@ -369,13 +395,15 @@ async fn run_call(
         .get("e")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown error");
-    Err(reclassify(PluginError::Runtime(message.to_string())))
+    Err(reclassify(PluginError::Thrown(message.to_string())))
 }
 
 /// 把 QuickJS 的 OOM / 中断异常归一为可熔断的错误类型（其余原样）。
 fn reclassify(error: PluginError) -> PluginError {
     let message = match &error {
-        PluginError::Runtime(m) | PluginError::CompileFailed(m) => m.as_str(),
+        PluginError::Runtime(m) | PluginError::Thrown(m) | PluginError::CompileFailed(m) => {
+            m.as_str()
+        }
         _ => return error,
     };
     if message.contains("out of memory") || message.contains("Allocation failed") {
@@ -390,16 +418,16 @@ fn reclassify(error: PluginError) -> PluginError {
 /// 面向 JS 的错误文本：`Runtime` 只给原因（不带本地化前缀），其余用 `Display`。
 fn plain_error(error: &PluginError) -> String {
     match error {
-        PluginError::Runtime(message) => message.clone(),
+        PluginError::Runtime(message) | PluginError::Thrown(message) => message.clone(),
         other => other.to_string(),
     }
 }
 
 /// 在 `fut` 挂起期间不消耗 CPU 预算：完成后把挂起时长补回中断截止。
-async fn credited<T>(deadline_ns: &AtomicU64, fut: impl Future<Output = T>) -> T {
+async fn credited<T>(cpu: &CpuBudget, fut: impl Future<Output = T>) -> T {
     let started = Instant::now();
     let out = fut.await;
-    deadline_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Release);
+    cpu.credit(started);
     out
 }
 
@@ -409,7 +437,7 @@ fn inject_host_bridge(
     identity: &str,
     events: &Arc<dyn HostEvents>,
     task_port: Option<Arc<dyn PluginTaskPort>>,
-    interrupt_ns: &Arc<AtomicU64>,
+    cpu: &Arc<CpuBudget>,
     scope: StartScope,
 ) -> Result<(), rquickjs::Error> {
     let globals = ctx.globals();
@@ -417,7 +445,7 @@ fn inject_host_bridge(
     {
         let ev = events.clone();
         let pid = identity.to_string();
-        let dl = interrupt_ns.clone();
+        let dl = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |session: String, options_json: String| {
@@ -461,7 +489,7 @@ fn inject_host_bridge(
     {
         let ev = events.clone();
         let pid = identity.to_string();
-        let dl = interrupt_ns.clone();
+        let dl = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |session: String, src: String| {
@@ -529,7 +557,7 @@ fn inject_host_bridge(
     {
         let ev = events.clone();
         let pid = identity.to_string();
-        let dl = interrupt_ns.clone();
+        let dl = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |session: String, target_json: String| {
@@ -584,7 +612,7 @@ fn inject_host_bridge(
     {
         let ev = events.clone();
         let pid = identity.to_string();
-        let dl = interrupt_ns.clone();
+        let dl = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |entries_json: String| {
@@ -616,7 +644,7 @@ fn inject_host_bridge(
     {
         let ev = events.clone();
         let pid = identity.to_string();
-        let dl = interrupt_ns.clone();
+        let dl = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |refresh: bool| {
@@ -638,7 +666,7 @@ fn inject_host_bridge(
 
     // __flux_task_port(method, paramsJson) -> Promise<String(JSON)>（仅 tasks 权限）
     if let Some(port) = task_port {
-        let dl = interrupt_ns.clone();
+        let dl = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |method: String, params_json: String| {
@@ -1107,17 +1135,10 @@ mod tests {
         let release = Arc::new(Notify::new());
         let rt = AsyncRuntime::new().unwrap();
         let ctx = AsyncContext::full(&rt).await.unwrap();
-        let budget = Arc::new(Budget::new());
+        let budget = Arc::new(CpuBudget::new(HOST_CPU_BUDGET));
         let scope: StartScope = Arc::default();
         ctx.with(|ctx| {
-            inject_host_bridge(
-                &ctx,
-                IDENTITY,
-                &callbacks,
-                None,
-                &budget.deadline_ns,
-                scope.clone(),
-            )?;
+            inject_host_bridge(&ctx, IDENTITY, &callbacks, None, &budget, scope.clone())?;
             let entered = entered.clone();
             let release = release.clone();
             let pause = Function::new(
@@ -1161,7 +1182,7 @@ flux.rpc.handle("delivered", () => delivered);
         let (tx, rx) = mpsc::unbounded_channel();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let host = QuickJsHost { tx, shutdown };
-        let actor = tokio::spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx));
+        let actor = tokio::spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx, || {}));
         host.call(HostCall::ViewOpen {
             session: "closed".to_owned(),
             view: "cover".to_owned(),

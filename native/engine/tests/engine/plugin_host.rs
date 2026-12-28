@@ -149,7 +149,7 @@ struct Fixture {
     pm: Arc<PluginManager>,
     sink: Arc<CaptureSink>,
     port: Arc<RecordingPort>,
-    _engine: Engine,
+    engine: Engine,
 }
 
 /// 安装并授权测试插件，装好任务端口。
@@ -196,7 +196,7 @@ async fn fixture_with(
         pm,
         sink,
         port,
-        _engine: engine,
+        engine,
     }
 }
 
@@ -360,7 +360,7 @@ async fn plugin_host_rejects_unregistered_and_undeclared_views() {
         .await
         .expect_err("ghost is not registered");
     assert!(
-        matches!(&err, PluginError::Runtime(m) if m == "view not registered: ghost"),
+        matches!(&err, PluginError::Thrown(m) if m == "view not registered: ghost"),
         "unexpected error: {err:?}"
     );
     // manifest 没有声明的 view。
@@ -437,6 +437,298 @@ async fn plugin_host_delivers_declared_events_timers_and_toasts() {
         .await
         .expect("state after event");
     assert_eq!(state["seen"], json!(["t1"]));
+}
+
+const CONVERT_MANIFEST: &str = r#"{
+  "identity": "tester@host",
+  "name": "Convert Test",
+  "version": "1.0.0",
+  "permissions": ["ffmpeg", "tasks"],
+  "main": { "entry": "main.js" },
+  "contributes": { "commands": [{ "id": "convert", "title": "Convert" }] }
+}"#;
+
+const CONVERT_JS: &str = r#"
+const run = (taskId, name) => flux.ffmpeg
+  .run({ taskId, args: ["-i", "movie.mp4", name] })
+  .then((r) => flux.task.recordArtifact(name, { taskId }).then(() => r.code));
+flux.commands.register("convert", ({ taskIds }) => {
+  // 不等待：命令立即返回，转换在后台进行。
+  run(taskIds[0], "movie.mp3").then(
+    (code) => flux.ui.toast("success", "converted " + code),
+    (e) => flux.ui.toast("error", e.message),
+  );
+});
+flux.rpc.handle("noTask", () => flux.ffmpeg.run({ args: ["-version"] }).then(String, (e) => e.message));
+flux.rpc.handle("on", (taskId) => run(taskId, "movie.mp3").then(String, (e) => e.message));
+"#;
+
+/// 用脚本代替 ffmpeg：最后一个参数是输出文件，写到它的工作目录。
+#[cfg(unix)]
+async fn use_fake_ffmpeg(engine: &Engine, dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join("fake-ffmpeg");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\nsleep 0.5\nfor out; do :; done\necho converted > \"$out\"\n",
+    )
+    .expect("script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    engine
+        .db
+        .set_config("component.ffmpeg.path", &path.to_string_lossy())
+        .await
+        .expect("path");
+}
+
+#[cfg(unix)]
+async fn add_task(engine: &Engine, id: &str, dir: &Path, status: i32) {
+    engine
+        .db
+        .insert_task(
+            id,
+            "https://example.com/movie.mp4",
+            "movie.mp4",
+            &dir.to_string_lossy(),
+            1,
+            1,
+            "",
+            "",
+            "",
+            status,
+        )
+        .await
+        .expect("task");
+}
+
+/// `main` 能在后台处理已完成任务的文件：命令不等待也会跑完，期间不需要别的调用推动。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_converts_a_finished_task_in_the_background() {
+    let fx = fixture_with(CONVERT_MANIFEST, CONVERT_JS, &["ffmpeg", "tasks"], &[]).await;
+    let dir = std::env::temp_dir().join(format!("fluxdown-convert-{}", uniq()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    use_fake_ffmpeg(&fx.engine, &dir).await;
+    add_task(&fx.engine, "done", &dir, 3).await;
+    add_task(&fx.engine, "running", &dir, 1).await;
+
+    let started = std::time::Instant::now();
+    fx.pm
+        .run_command(IDENTITY, "convert", vec!["done".to_string()])
+        .await
+        .expect("command");
+    assert!(started.elapsed() < Duration::from_millis(450));
+    // 工具运行期间算本机仍在工作：完成后关机要等它，手机靠它保活。
+    fx.sink
+        .wait_for(|event| {
+            matches!(event, EngineEvent::LocalWorkChanged { active: true }).then_some(())
+        })
+        .await;
+    let text = fx
+        .sink
+        .wait_for(|event| match event {
+            EngineEvent::PluginToast { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(text, "converted 0");
+    fx.sink
+        .wait_for(|event| {
+            matches!(event, EngineEvent::LocalWorkChanged { active: false }).then_some(())
+        })
+        .await;
+    assert!(dir.join("movie.mp3").is_file());
+    let artifacts = fx.engine.db.load_task_artifacts("done").await;
+    assert_eq!(artifacts.expect("artifacts"), ["movie.mp3"]);
+
+    for (rpc, args, expected) in [
+        ("on", json!("running"), "还没有下载完"),
+        ("on", json!("missing"), "任务不存在"),
+        ("noTask", Value::Null, "需要 taskId"),
+    ] {
+        let message = fx.pm.invoke(IDENTITY, rpc, args).await.expect("rpc");
+        let message = message.as_str().unwrap_or_default().to_owned();
+        assert!(message.contains(expected), "{message}");
+    }
+    std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+/// 只有 `ffmpeg` 权限的 `main` 不能碰任务的文件。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_needs_the_tasks_permission_to_convert() {
+    let manifest = CONVERT_MANIFEST.replace(r#"["ffmpeg", "tasks"]"#, r#"["ffmpeg"]"#);
+    let fx = fixture_with(&manifest, CONVERT_JS, &["ffmpeg"], &[]).await;
+    let dir = std::env::temp_dir().join(format!("fluxdown-convert-{}", uniq()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    use_fake_ffmpeg(&fx.engine, &dir).await;
+    add_task(&fx.engine, "done", &dir, 3).await;
+    let message = fx
+        .pm
+        .invoke(IDENTITY, "on", json!("done"))
+        .await
+        .expect("rpc");
+    assert!(
+        message.as_str().is_some_and(|m| m.contains("tasks")),
+        "{message}"
+    );
+    assert!(!dir.join("movie.mp3").exists());
+    std::fs::remove_dir_all(dir).expect("clean up");
+}
+
+/// 后台任务里的死循环只中断它自己，宿主还能继续响应。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_survives_a_busy_loop_in_background_work() {
+    let main_js = r#"
+flux.commands.register("convert", () => {
+  flux.storage.get("x").then(() => {
+    flux.ui.toast("info", "looping");
+    while (true) {}
+  });
+});
+flux.rpc.handle("ping", () => "pong");
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    // 循环开始之后再调用：先到的调用会和它共用一份预算。
+    fx.sink
+        .wait_for(|event| match event {
+            EngineEvent::PluginToast { text, .. } if text == "looping" => Some(()),
+            _ => None,
+        })
+        .await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(8),
+        fx.pm.invoke(IDENTITY, "ping", Value::Null),
+    )
+    .await
+    .expect("host still answers")
+    .expect("ping");
+    assert_eq!(reply, "pong");
+}
+
+/// 死循环被打断后，排在它后面的后台任务不用等下一次调用就能执行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_runs_background_work_queued_behind_a_busy_loop() {
+    let main_js = r#"
+flux.commands.register("convert", () => {
+  const read = flux.storage.get("x");
+  read.then(() => { while (true) {} });
+  read.then(() => flux.storage.set("after", "1"));
+});
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    let key = format!("plugin.{IDENTITY}.kv.after");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fx
+            .engine
+            .db
+            .get_config(&key)
+            .await
+            .expect("config")
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("queued work ran without another call");
+}
+
+/// 不断重新排队的死循环：宿主自己停下并计入熔断，之后的调用用新宿主照常应答。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_background_work_that_never_ends() {
+    let main_js = r#"
+const spin = () => { Promise.resolve().then(spin); while (true) {} };
+flux.commands.register("convert", () => {
+  flux.storage.get("x").then(() => {
+    flux.ui.toast("info", "spinning");
+    spin();
+  });
+});
+flux.rpc.handle("ping", () => "pong");
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    fx.sink
+        .wait_for(|event| match event {
+            EngineEvent::PluginToast { text, .. } if text == "spinning" => Some(()),
+            _ => None,
+        })
+        .await;
+    // 循环期间的调用以失败结束，不会一直等下去。
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        fx.pm.invoke(IDENTITY, "ping", Value::Null),
+    )
+    .await
+    .expect("the queued call ends")
+    .expect_err("the host stopped");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fx.pm.invoke(IDENTITY, "ping", Value::Null).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a new host answers");
+}
+
+/// 停用再启用后，旧宿主还没停下的死循环不会把新宿主一起停掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_runaway_of_an_old_host_leaves_the_new_one() {
+    let main_js = r#"
+const spin = () => { Promise.resolve().then(spin); while (true) {} };
+let calls = 0;
+flux.commands.register("convert", () => { flux.storage.get("x").then(spin); });
+flux.rpc.handle("count", () => ++calls);
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    // 第三次用尽预算（约 4 - 6 秒）期间换宿主。
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    fx.pm.set_enabled(IDENTITY, false).await.expect("disable");
+    fx.pm.set_enabled(IDENTITY, true).await.expect("enable");
+    let count = || fx.pm.invoke(IDENTITY, "count", Value::Null);
+    assert_eq!(count().await.expect("new host"), json!(1));
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(count().await.expect("same host"), json!(2));
+}
+
+/// 微任务抛错不会让排在它后面的后台任务停住。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_runs_background_work_behind_a_throwing_microtask() {
+    let main_js = r#"
+flux.commands.register("convert", () => {
+  flux.storage.get("x").then(() => {
+    queueMicrotask(() => { throw new Error("boom"); });
+    Promise.resolve().then(() => flux.ui.toast("info", "after"));
+  });
+});
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    fx.sink
+        .wait_for(|event| match event {
+            EngineEvent::PluginToast { text, .. } if text == "after" => Some(()),
+            _ => None,
+        })
+        .await;
 }
 
 const CTX_MANIFEST: &str = r#"{

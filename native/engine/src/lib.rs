@@ -465,7 +465,8 @@ impl Engine {
                     retry_tx,
                     data_dir_p.clone(),
                 )
-                .map_err(|e| EngineError::Plugin(e.to_string()))?,
+                .map_err(|e| EngineError::Plugin(e.to_string()))?
+                .with_activity_sink(plugin_sink.clone()),
             );
             let bridge: Arc<dyn plugin::PluginBridge> = Arc::new(
                 plugin::audit::AuditingBridge::new(engine_bridge.clone(), audit.clone()),

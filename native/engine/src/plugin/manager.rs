@@ -412,17 +412,16 @@ struct PreparedResolve {
 /// 计划内所有路径都断在网络层：错误文案附上已尝试的出口，便于用户判断是网络问题。
 /// 只改写插件运行时错误的文案；`Timeout` 等变体保持原样（调用方按变体分支）。
 fn with_tried_routes(error: PluginError, failed: &[crate::route::RoutePath]) -> PluginError {
+    let explain = |message: String| {
+        let tried: Vec<&str> = failed
+            .iter()
+            .map(|route| route_name(Some(*route)))
+            .collect();
+        format!("{message}（已依次尝试{}，均断在网络层）", tried.join(" → "))
+    };
     match error {
-        PluginError::Runtime(message) if failed.len() > 1 => {
-            let tried: Vec<&str> = failed
-                .iter()
-                .map(|route| route_name(Some(*route)))
-                .collect();
-            PluginError::Runtime(format!(
-                "{message}（已依次尝试{}，均断在网络层）",
-                tried.join(" → ")
-            ))
-        }
+        PluginError::Runtime(message) if failed.len() > 1 => PluginError::Runtime(explain(message)),
+        PluginError::Thrown(message) if failed.len() > 1 => PluginError::Thrown(explain(message)),
         other => other,
     }
 }
@@ -1659,6 +1658,8 @@ impl PluginManager {
                 private_network_allowed: p.dev,
                 // 通知钩子 fire-and-forget、不重跑：按全局规则 + 全局模式选出口。
                 egress: None,
+                finished_tasks: None,
+                inflight: None,
             };
             // 授权外部工具（ffmpeg 有产物牢笼 / yt-dlp 任意上下文）→ 抬升墙钟预算。
             let budget = if (ffmpeg_permitted && host.ffmpeg_root.is_some()) || ytdlp_permitted {

@@ -321,6 +321,66 @@ async fn stdout_cap_boundary() {
     );
 }
 
+/// 官方单文件包的外层进程会再启动真正的 yt-dlp，超时与取消都要连它一起结束。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_and_cancel_end_the_programs_it_started() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data_dir = unique_dir("data_tree");
+    let script = data_dir.join("fake-yt-dlp.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nsleep 60 &\necho $! > \"$FLUXDOWN_TEST_CHILD\"\nwait\n".replace(
+            "$FLUXDOWN_TEST_CHILD",
+            &data_dir.join("child").to_string_lossy(),
+        ),
+    )
+    .expect("write script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let db = Db::open(&data_dir).await.expect("open db");
+    db.set_config(
+        fluxdown_engine::components::CONFIG_YTDLP_PATH,
+        script.to_str().expect("utf8"),
+    )
+    .await
+    .expect("seed path");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let bridge =
+        EngineBridge::new(db, &ProxyConfig::default(), tx, data_dir.clone()).expect("bridge");
+    let running = || {
+        let pid = std::fs::read_to_string(data_dir.join("child")).expect("child started");
+        std::process::Command::new("sh")
+            .args(["-c", &format!("kill -0 {}", pid.trim())])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("sh")
+            .success()
+    };
+    let ended = async || {
+        for _ in 0..50 {
+            if !running() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        false
+    };
+
+    let mut timed = spec(&["https://example.com/slow"]);
+    timed.timeout_ms = Some(1_000);
+    let out = bridge.run_ytdlp("test@yt", timed).await.expect("run");
+    assert!(out.timed_out);
+    assert!(ended().await, "still running after the timeout");
+
+    std::fs::remove_file(data_dir.join("child")).expect("reset");
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        bridge.run_ytdlp("test@yt", spec(&["https://example.com/slow"])),
+    );
+    assert!(cancelled.await.is_err());
+    assert!(ended().await, "still running after the call was dropped");
+}
+
 /// 动态上限：单插件 config `plugin.<id>.ytdlp.stdout_cap` 覆盖默认，且越界夹到区间。
 /// 同一假 yt-dlp 的 5 MiB 输出，在默认上限下不截断，在小上限下必须截断。
 #[cfg(unix)]
