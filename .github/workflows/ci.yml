@@ -26,6 +26,7 @@ env:
 jobs:
   changes:
     name: Detect Changes
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,6 +50,7 @@ jobs:
         with:
           filters: |
             rust:
+              - '.config/nextest.toml'
               - 'native/**'
               - 'crates/**'
               - 'scripts/desktop-dev/**'
@@ -193,6 +195,7 @@ jobs:
   # 每次都跑（只读源码 + `cargo metadata --no-deps --offline`，秒级）。
   ci-paths:
     name: CI paths filter coverage
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -206,6 +209,7 @@ jobs:
 
   memory:
     name: Project memory structure
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -215,6 +219,7 @@ jobs:
 
   rust-lint:
     name: Rust fmt + clippy
+    timeout-minutes: 60
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
@@ -283,6 +288,7 @@ jobs:
 
   macos-compat:
     name: macOS deployment targets and imports
+    timeout-minutes: 120
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
@@ -309,6 +315,7 @@ jobs:
 
   linux-arm64:
     name: UOS desktop (ARM64)
+    timeout-minutes: 45
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04-arm
@@ -323,6 +330,7 @@ jobs:
 
   windows-tls:
     name: Windows download TLS (${{ matrix.runner }})
+    timeout-minutes: 60
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
@@ -344,6 +352,7 @@ jobs:
   # clippy -D warnings 与 nextest；GPUI 编译过重，不在此 job（release desktop check 已覆盖编译）。
   windows-rust:
     name: Windows Rust (clippy + test)
+    timeout-minutes: 120
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
@@ -371,6 +380,7 @@ jobs:
 
   rust-test:
     name: Test (${{ matrix.name }})
+    timeout-minutes: 60
     needs: changes
     if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
@@ -428,6 +438,7 @@ jobs:
 
   web:
     name: Web SPA (lint + test + build)
+    timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -447,6 +458,7 @@ jobs:
   # 原生外壳见 app-android 与 app-ios。
   app-ui:
     name: Mobile UI (check + test + build)
+    timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.app == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -469,6 +481,7 @@ jobs:
   # runner 与 cargo-ndk、NDK、Maven 镜像的取舍同下方 android 任务。
   app-android:
     name: Mobile Android shell (test + assemble + lint)
+    timeout-minutes: 90
     needs: changes
     if: needs.changes.outputs.app_android == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -505,6 +518,7 @@ jobs:
   # 不链接、不启动模拟器；引擎在 iOS 上的条件编译由 ios-core 检查。Xcode 版本同打包流水线。
   app-ios:
     name: Mobile iOS shell (typecheck + test)
+    timeout-minutes: 60
     needs: changes
     if: needs.changes.outputs.app_ios == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
@@ -527,6 +541,7 @@ jobs:
 
   website-v2:
     name: Website v2 tests
+    timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.website == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -541,6 +556,7 @@ jobs:
 
   plugin-sdk:
     name: Plugin SDK (gen + typecheck + test + build)
+    timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.sdk == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -571,6 +587,7 @@ jobs:
 
   extension:
     name: Browser extension build
+    timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.extension == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -602,6 +619,7 @@ jobs:
   # Android 产物不依赖宿主 glibc，无需像桌面 Linux 发行物那样锁 22.04 基线。
   android:
     name: Native Android (test + assemble + lint)
+    timeout-minutes: 90
     needs: changes
     if: needs.changes.outputs.android == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -638,6 +656,7 @@ jobs:
   # check 级（不链接、不生成 xcframework），几分钟内完成。
   ios-core:
     name: iOS core cross-check (full + store)
+    timeout-minutes: 60
     needs: changes
     if: needs.changes.outputs.ios == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
@@ -670,6 +689,7 @@ jobs:
   # 单架构、不做 release 编译），workspace 成员 / [patch] / include_bytes! / build.rs 读文件都会被解析。
   docker-context:
     name: Docker build context (server-check)
+    timeout-minutes: 45
     needs: changes
     if: needs.changes.outputs.docker == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
