@@ -8,8 +8,12 @@ use tokio::io::AsyncReadExt;
 const MAX_TORRENT_BYTES: u64 = 4 * 1024 * 1024;
 
 fn invalid(message: impl Into<String>) -> RpcErrorObject {
+    invalid_field("taskId", message)
+}
+
+fn invalid_field(field: &str, message: impl Into<String>) -> RpcErrorObject {
     let mut data = RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false);
-    data.field = Some("taskId".to_owned());
+    data.field = Some(field.to_owned());
     RpcErrorObject::application(message, data)
 }
 
@@ -88,12 +92,16 @@ pub(crate) async fn read_completed_torrent(task: &TaskDto) -> Result<Vec<u8>, Rp
     {
         return Err(invalid("the torrent artifact is empty or exceeds 4 MiB"));
     }
-    tokio::task::spawn_blocking(move || {
-        if fluxdown_engine::bt_downloader::valid_torrent_metainfo(&bytes) {
-            Ok(bytes)
-        } else {
-            Err(invalid("the artifact is not valid torrent metainfo"))
-        }
+    validated_metainfo(bytes, "taskId").await
+}
+
+/// Return `bytes` if they are valid torrent metainfo; `field` names the parameter to blame.
+pub(crate) async fn validated_metainfo(
+    bytes: Vec<u8>,
+    field: &str,
+) -> Result<Vec<u8>, RpcErrorObject> {
+    let checked = tokio::task::spawn_blocking(move || {
+        fluxdown_engine::bt_downloader::valid_torrent_metainfo(&bytes).then_some(bytes)
     })
     .await
     .map_err(|error| {
@@ -101,7 +109,8 @@ pub(crate) async fn read_completed_torrent(task: &TaskDto) -> Result<Vec<u8>, Rp
             format!("could not validate torrent artifact: {error}"),
             RpcErrorData::new(ApplicationErrorCode::Internal, false),
         )
-    })?
+    })?;
+    checked.ok_or_else(|| invalid_field(field, "the artifact is not valid torrent metainfo"))
 }
 
 #[cfg(test)]

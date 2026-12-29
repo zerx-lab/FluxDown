@@ -241,8 +241,10 @@ impl Harness {
             fail_revoke,
             ..FakeHost::default()
         });
-        let service =
+        let mut service =
             PrivatePluginService::with_parts(cloud, host.clone(), Egress::system_default());
+        // 固定成发布版号:本地构建的版本对 `minAppVersion` 从宽放行。
+        service.app_version = "1.0.0";
         Self {
             service,
             mock,
@@ -297,6 +299,27 @@ impl Harness {
         }
         panic!("expected {n} revocation call(s)");
     }
+}
+
+#[tokio::test]
+async fn a_version_needing_a_newer_app_gives_way_to_the_installable_one() {
+    let h = Harness::start(true, false).await;
+    let mut older = entry_json("1.0.0", 1, &sha(b"v1"), "none");
+    older["minAppVersion"] = json!("");
+    let mut latest = entry_json("2.0.0", 2, &sha(b"v2"), "none");
+    latest["minAppVersion"] = json!("999.0.0");
+    h.set_catalog(vec![older, latest], vec![]);
+
+    let listed = h.service.list().await.expect("list");
+    let versions: Vec<&str> = listed.entries.iter().map(|e| e.version.as_str()).collect();
+    assert_eq!(versions, ["1.0.0"]);
+    let error = h
+        .service
+        .install(Harness::request("2.0.0"))
+        .await
+        .expect_err("the incompatible version is not the installable one");
+    assert_eq!(error.reason, Some(ErrorReason::MarketVersionChanged));
+    assert_eq!(h.installed(), 0);
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@ title: 打包与插件市场
 description: 构建 .fxplug、本地自检、安装/更新/卸载语义、发布到插件索引的完整流程，以及通过 REST/RPC 管理插件。
 section: plugins
 order: 15
-sourceHash: "e362e9be2b99"
+sourceHash: "61de834d014d"
 ---
 
 本页带着一个写好的插件，从源码文件夹走到用户可安装的插件包，再走到官方插件市场。想先学怎么写插件，请从[写第一个插件](/docs/zh/plugins/your-first-plugin/)或 [TypeScript 项目](/docs/zh/plugins/typescript-project/)开始；manifest 的全部规则见 [Manifest 参考](/docs/zh/plugins/manifest/)。
@@ -57,7 +57,7 @@ zip -r -X -D ../acme-demo-1.0.0.fxplug . -x "*.DS_Store" -x "__MACOSX/*"
 | 解压总大小 | ≤ 50 MB（按实际解压出的字节数统计，而不是 zip 里声明的大小） |
 | 条目路径 | 必须落在目标目录内——`..` 和绝对路径被拒绝（防 zip-slip） |
 | manifest | 完整解析并校验（见 [Manifest 参考](/docs/zh/plugins/manifest/#校验)） |
-| 文件 | `main.entry`、每个 `desktop.entry` 与 `sniffRules` 文件必须存在 |
+| 文件 | `main.entry`、每个 `nsh.entry` 与 `desktop.entry`、视图图标、`sniffRules`、归档脚本与规则文件、页面脚本的 `js` 必须存在 |
 | 脚本 | resolver、hooks、auth、subscription 入口会做编译检查，语法错误中止安装 |
 | 设置项 | 每个 `pattern` 都必须能按 JavaScript RegExp 编译 |
 | 加载 | 安装后插件必须真正加载成功——其中包含 `minAppVersion` 门槛 |
@@ -68,7 +68,7 @@ zip -r -X -D ../acme-demo-1.0.0.fxplug . -x "*.DS_Store" -x "__MACOSX/*"
 
 按顺序做这几步；每一步都能提前发现后一步要等发布之后才会暴露的问题。
 
-1. **校验 manifest 与插件包。** 用 SDK：`fluxdown-plugin validate`（`pack` 也会运行它）。它应用引擎规则，再加上市场更严格的要求：严格的 `MAJOR.MINOR.PATCH` 版本号与 `minAppVersion`、所有 resolver / hooks / auth / subscription 入口与图标都必须在包内、200 条目与 50 MB 限制，以及嗅探规则包的内容检查。
+1. **校验 manifest 与插件包。** 用 SDK：`fluxdown-plugin validate`（`pack` 也会运行它）。它应用引擎规则，再加上市场更严格的要求：严格的 `MAJOR.MINOR.PATCH` 版本号与 `minAppVersion`、所有 resolver / hooks / auth / subscription 入口与图标都必须在包内、200 条目与 50 MB 限制、每个 NSH 界面目录 4 MiB / 512 个文件 / 8 级的限制，以及嗅探规则包的内容检查。
 2. **真正装一次。** 先把文件夹作为开发模式插件加载，再在干净的配置下通过*设置 → 扩展 → 插件*（或 `POST /api/v1/plugins/install`，见下文）安装打好的 `.fxplug`，证明可用的是插件包而不只是文件夹。走一遍授权，把插件的功能各用一次。出错时见[调试与排错](/docs/zh/plugins/debugging/)。
 3. **演练索引准入**（可选，推荐）。索引仓库自带机器人所运行的同一套准入代码。克隆后使用 Node 20 或更高版本，无需任何依赖：
 

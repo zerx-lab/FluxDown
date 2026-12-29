@@ -54,43 +54,45 @@ fn ytdlp_binary_name() -> &'static str {
     }
 }
 
-/// 当前平台对应的 yt-dlp 官方 Release 资产名。`None` = 无官方构建（几乎不
-/// 会命中——yt-dlp 覆盖所有主流桌面/服务器平台）。musl 目标选 musllinux
-/// 构建（FluxDown Linux 发行版为 musl-static），glibc 目标选普通 linux 构建。
-fn platform_asset() -> Option<&'static str> {
+/// 当前平台可用的 yt-dlp 官方 Release 资产名，按优先级排列。空 = 无官方构建（几乎不
+/// 会命中——yt-dlp 覆盖所有主流桌面/服务器平台）。
+///
+/// Linux 上 glibc 与 musl 构建都是动态链接的，能否运行取决于宿主系统，与 FluxDown 自身的
+/// 编译目标无关（发行版为 musl 静态链接，照样装在 glibc 系统上，#1413）：有 glibc 加载器
+/// 就先用 glibc 构建，另一种留作探版失败时的后备。
+fn platform_assets() -> &'static [&'static str] {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some("yt-dlp.exe")
+        &["yt-dlp.exe"]
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        Some("yt-dlp_arm64.exe")
+        &["yt-dlp_arm64.exe"]
     } else if cfg!(all(target_os = "windows", target_arch = "x86")) {
-        Some("yt-dlp_x86.exe")
+        &["yt-dlp_x86.exe"]
     } else if cfg!(target_os = "macos") {
         // 官方 macOS 构建为 universal2（x86_64 + arm64 通用）。
-        Some("yt-dlp_macos")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        target_env = "musl"
-    )) {
-        Some("yt-dlp_musllinux")
+        &["yt-dlp_macos"]
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("yt-dlp_linux")
-    } else if cfg!(all(
-        target_os = "linux",
-        target_arch = "aarch64",
-        target_env = "musl"
-    )) {
-        Some("yt-dlp_musllinux_aarch64")
+        if Path::new("/lib64/ld-linux-x86-64.so.2").exists() {
+            &["yt-dlp_linux", "yt-dlp_musllinux"]
+        } else {
+            &["yt-dlp_musllinux", "yt-dlp_linux"]
+        }
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some("yt-dlp_linux_aarch64")
+        if Path::new("/lib/ld-linux-aarch64.so.1").exists() {
+            &["yt-dlp_linux_aarch64", "yt-dlp_musllinux_aarch64"]
+        } else {
+            &["yt-dlp_musllinux_aarch64", "yt-dlp_linux_aarch64"]
+        }
+    } else if cfg!(all(target_os = "android", not(target_arch = "x86"))) {
+        // 与平台无关的 zipapp，由随组件安装的 Python 运行（见 `super::android`）。
+        &["yt-dlp"]
     } else {
-        None
+        &[]
     }
 }
 
 /// 当前平台是否提供 yt-dlp 托管安装（几乎所有平台均可）。
 fn managed_install_supported() -> bool {
-    platform_asset().is_some()
+    !platform_assets().is_empty()
 }
 
 /// 扫描系统 PATH 寻找 yt-dlp 可执行文件。
@@ -184,6 +186,8 @@ pub async fn uninstall_ytdlp(db: &Db, data_dir: &Path) -> Result<(), ComponentEr
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(ComponentError::Io(e.to_string())),
     }
+    #[cfg(all(target_os = "android", feature = "components"))]
+    super::android::install::remove_python_and_staging(data_dir).await?;
     db.delete_config(CONFIG_YTDLP_MANAGED_VERSION)
         .await
         .map_err(|e| ComponentError::Db(e.to_string()))?;
@@ -201,7 +205,7 @@ mod install {
     use serde_json::Value;
 
     use super::super::ComponentError;
-    use super::{CONFIG_YTDLP_MANAGED_VERSION, YtdlpStatus, managed_ytdlp_path, platform_asset};
+    use super::{CONFIG_YTDLP_MANAGED_VERSION, YtdlpStatus, managed_ytdlp_path, platform_assets};
     use crate::db::Db;
 
     /// yt-dlp Release 列表（分页）与指定 tag / latest 的 GitHub API 端点。
@@ -212,6 +216,10 @@ mod install {
     const UPSTREAM_DOWNLOAD_PREFIX: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
     /// yt-dlp 每个 release 附带的 sha256sum 格式校验文件。
     const CHECKSUM_ASSET: &str = "SHA2-256SUMS";
+    /// 与平台无关的 zipapp，只在 Android 上使用。
+    const ZIPAPP_ASSET: &str = "yt-dlp";
+    /// 首个有 `--js-runtimes` 的版本；Android 每次运行都带这个参数，更旧的版本不认识它。
+    const ZIPAPP_MIN_VERSION: &str = "2025.11.12";
 
     /// 可安装版本列表（近期 Release 的日期 tag，降序）。
     #[derive(Debug, Clone)]
@@ -227,7 +235,7 @@ mod install {
         db: &Db,
         egress: &crate::egress::Egress,
     ) -> Result<YtdlpVersions, ComponentError> {
-        let asset = platform_asset().ok_or(ComponentError::Unsupported)?;
+        let assets = supported_assets()?;
         let clients = super::super::egress_clients(egress).await?;
         let mirror_base = super::super::component_mirror_base(db).await;
         super::super::fetch_versions_metadata(
@@ -235,9 +243,16 @@ mod install {
             "ytdlp",
             RELEASES_API,
             &mirror_base,
-            |releases| select_versions(releases, asset),
+            |releases| select_versions(releases, assets),
         )
         .await
+    }
+
+    fn supported_assets() -> Result<&'static [&'static str], ComponentError> {
+        match platform_assets() {
+            [] => Err(ComponentError::Unsupported),
+            assets => Ok(assets),
+        }
     }
 
     fn stable_tag(release: &Value) -> Option<&str> {
@@ -252,7 +267,7 @@ mod install {
         release["tag_name"].as_str().filter(|tag| !tag.is_empty())
     }
 
-    fn select_versions(releases: &Value, asset: &str) -> Result<YtdlpVersions, ComponentError> {
+    fn select_versions(releases: &Value, assets: &[&str]) -> Result<YtdlpVersions, ComponentError> {
         let releases = releases
             .as_array()
             .ok_or_else(|| ComponentError::NotFound("yt-dlp release list".to_owned()))?;
@@ -260,13 +275,13 @@ mod install {
             .iter()
             .filter_map(|release| {
                 let tag = stable_tag(release)?;
-                release_asset_urls(release, tag, asset).ok()?;
+                release_asset_urls(release, tag, assets).ok()?;
                 Some(tag)
             })
             .map(str::to_owned)
             .collect();
         let latest_stable = versions.first().cloned().ok_or_else(|| {
-            ComponentError::NotFound(format!("stable yt-dlp releases for {asset}"))
+            ComponentError::NotFound(format!("stable yt-dlp releases for {}", assets.join(" / ")))
         })?;
         Ok(YtdlpVersions {
             versions,
@@ -285,22 +300,18 @@ mod install {
         version: Option<&str>,
         progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<YtdlpStatus, ComponentError> {
-        let asset = platform_asset().ok_or(ComponentError::Unsupported)?;
+        let assets = supported_assets()?;
         let clients = super::super::egress_clients(egress).await?;
         let mirror_base = super::super::component_mirror_base(db).await;
         let routed_clients = &clients;
         let YtdlpDownload {
             version: chosen_ver,
-            asset_url: dl_url,
+            assets: candidates,
             sums_url,
-        } = fetch_install_metadata(&mirror_base, version, asset, |url| async move {
+        } = fetch_install_metadata(&mirror_base, version, assets, |url| async move {
             super::super::fetch_github_json(routed_clients, &url).await
         })
         .await?;
-        // 校验和是完整性锚：只走代理，不交给插件改写。
-        let expected_sha256 =
-            super::super::fetch_expected_sha256(&clients, &sums_url, &mirror_base, asset).await?;
-
         // 单文件二进制：流式下载到 bin/ 下临时文件，哈希 + 探版都通过后才原子替换
         // 目标，失败不碰原有托管二进制。Windows 上临时文件须保留 `.exe` 才能探版。
         let bin_dir = data_dir.join("bin");
@@ -313,51 +324,72 @@ mod install {
         } else {
             "yt-dlp.download"
         });
-        let route = egress.route_verified(&dl_url).await;
-        super::super::download_to_file(
-            &clients,
-            &route,
-            &mirror_base,
-            &tmp,
-            &expected_sha256,
-            progress,
-        )
-        .await?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o755);
-            if let Err(e) = tokio::fs::set_permissions(&tmp, perms).await {
-                if let Err(error) = tokio::fs::remove_file(&tmp).await
-                    && error.kind() != std::io::ErrorKind::NotFound
+        // Android 还要下载 Python 运行时，两次下载合成一条进度。
+        #[cfg(target_os = "android")]
+        let runtime_len = super::super::android::install::python_download_len(data_dir).await;
+        #[cfg(target_os = "android")]
+        let asset_len = &std::sync::atomic::AtomicU64::new(0);
+        #[cfg(target_os = "android")]
+        let runtime_ready = &std::sync::atomic::AtomicBool::new(false);
+        #[cfg(target_os = "android")]
+        let report = progress;
+        #[cfg(target_os = "android")]
+        let asset_progress = |downloaded: u64, total: u64| {
+            asset_len.store(downloaded, std::sync::atomic::Ordering::Relaxed);
+            report(downloaded, if total == 0 { 0 } else { total + runtime_len });
+        };
+        #[cfg(target_os = "android")]
+        let progress: &(dyn Fn(u64, u64) + Send + Sync) = &asset_progress;
+        let (clients, mirror_base, sums_url, tmp_path) = (&clients, &mirror_base, &sums_url, &tmp);
+        let runnable = download_first_runnable(candidates, &tmp, |asset| async move {
+            // 校验和是完整性锚：只走代理，不交给插件改写。
+            let expected_sha256 =
+                super::super::fetch_expected_sha256(clients, sums_url, mirror_base, &asset.name)
+                    .await?;
+            let route = egress.route_verified(&asset.url).await;
+            super::super::download_to_file(
+                clients,
+                &route,
+                mirror_base,
+                tmp_path,
+                &expected_sha256,
+                progress,
+            )
+            .await?;
+            // 探版要靠这份 Python 运行，必须先装好。
+            #[cfg(target_os = "android")]
+            {
+                let done = asset_len.load(std::sync::atomic::Ordering::Relaxed);
+                let runtime_progress = |downloaded, total| report(done + downloaded, done + total);
+                if let Err(error) = super::super::android::install::ensure_python(
+                    data_dir,
+                    clients,
+                    egress,
+                    &runtime_progress,
+                )
+                .await
                 {
-                    crate::logger::report_warning("components", "remove_ytdlp_download", &error);
+                    remove_download(tmp_path, "remove_ytdlp_download").await;
+                    return Err(error);
                 }
-                return Err(ComponentError::Io(e.to_string()));
+                runtime_ready.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            Ok(())
+        })
+        .await;
+        // 没有装好的 yt-dlp 在用它：一并删掉，重装时才会重新下载。
+        #[cfg(target_os = "android")]
+        if runnable.is_err()
+            && runtime_ready.load(std::sync::atomic::Ordering::Relaxed)
+            && !target.exists()
+            && let Err(error) =
+                super::super::android::install::remove_python_and_staging(data_dir).await
+        {
+            crate::logger::report_warning("components", "remove_unverified_python", &error);
         }
-
-        // 安装前验证：临时文件能跑 `--version` 才算成功。
-        if super::probe_ytdlp_version(&tmp).await.is_none() {
-            if let Err(error) = tokio::fs::remove_file(&tmp).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::logger::report_warning("components", "remove_unverified_ytdlp", &error);
-            }
-            return Err(ComponentError::Verify(
-                "downloaded yt-dlp failed to run; the binary may be incompatible with \
-                 this system — install yt-dlp via your system package manager (or pip) \
-                 and set a manual path"
-                    .to_string(),
-            ));
-        }
+        runnable?;
         if let Err(e) = tokio::fs::rename(&tmp, &target).await {
-            if let Err(error) = tokio::fs::remove_file(&tmp).await
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                crate::logger::report_warning("components", "remove_ytdlp_download", &error);
-            }
+            remove_download(&tmp, "remove_ytdlp_download").await;
             return Err(ComponentError::Io(e.to_string()));
         }
         db.set_config(CONFIG_YTDLP_MANAGED_VERSION, &chosen_ver)
@@ -371,16 +403,74 @@ mod install {
         Ok(super::ytdlp_status(db, data_dir).await)
     }
 
+    /// 依次下载候选构建到 `tmp`，停在第一个能在本机跑 `--version` 的。下载或校验和失败
+    /// 直接返回；全部跑不起来时删除 `tmp` 并报错。
+    async fn download_first_runnable<Fut>(
+        candidates: Vec<ReleaseAsset>,
+        tmp: &Path,
+        mut download: impl FnMut(ReleaseAsset) -> Fut,
+    ) -> Result<(), ComponentError>
+    where
+        Fut: std::future::Future<Output = Result<(), ComponentError>>,
+    {
+        for asset in candidates {
+            let name = asset.name.clone();
+            download(asset).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o755);
+                if let Err(e) = tokio::fs::set_permissions(tmp, perms).await {
+                    remove_download(tmp, "remove_ytdlp_download").await;
+                    return Err(ComponentError::Io(e.to_string()));
+                }
+            }
+            match super::super::exec_probe(tmp, "--version", None).await {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    crate::log_info!(
+                        "[components] {} does not run on this system: {}",
+                        name,
+                        error
+                    );
+                    remove_download(tmp, "remove_unverified_ytdlp").await;
+                }
+            }
+        }
+        Err(ComponentError::Verify(
+            "downloaded yt-dlp failed to run; the binary may be incompatible with \
+             this system — install yt-dlp via your system package manager (or pip) \
+             and set a manual path"
+                .to_string(),
+        ))
+    }
+
+    async fn remove_download(tmp: &Path, operation: &'static str) {
+        if let Err(error) = tokio::fs::remove_file(tmp).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::logger::report_warning("components", operation, &error);
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct ReleaseAsset {
+        name: String,
+        url: String,
+    }
+
+    #[derive(Debug)]
     struct YtdlpDownload {
         version: String,
-        asset_url: String,
+        /// 该 Release 实际提供的候选资产，按优先级排列。
+        assets: Vec<ReleaseAsset>,
         sums_url: String,
     }
 
     async fn fetch_install_metadata<Fut>(
         mirror_base: &str,
         version: Option<&str>,
-        asset: &str,
+        assets: &[&str],
         fetch: impl FnMut(String) -> Fut,
     ) -> Result<YtdlpDownload, ComponentError>
     where
@@ -403,7 +493,7 @@ mod install {
                 &super::super::official_versions_url("ytdlp"),
             ),
             fetch,
-            |release| select_download(release, version, asset),
+            |release| select_download(release, version, assets),
         )
         .await
     }
@@ -411,23 +501,26 @@ mod install {
     fn select_download(
         metadata: &Value,
         version: Option<&str>,
-        asset: &str,
+        assets: &[&str],
     ) -> Result<YtdlpDownload, ComponentError> {
         fn matching_tag<'a>(release: &'a Value, version: Option<&str>) -> Option<&'a str> {
             stable_tag(release).filter(|tag| version.is_none_or(|v| v == *tag))
         }
         let releases = metadata.as_array();
-        let (tag, asset_url, sums_url) = if let (Some(releases), None) = (releases, version) {
+        let (tag, asset_urls, sums_url) = if let (Some(releases), None) = (releases, version) {
             // 未指定版本时，按缓存顺序找首个具备平台二进制和校验文件的稳定版。
             releases
                 .iter()
                 .find_map(|release| {
                     let tag = stable_tag(release)?;
-                    let (asset_url, sums_url) = release_asset_urls(release, tag, asset).ok()?;
-                    Some((tag, asset_url, sums_url))
+                    let (asset_urls, sums_url) = release_asset_urls(release, tag, assets).ok()?;
+                    Some((tag, asset_urls, sums_url))
                 })
                 .ok_or_else(|| {
-                    ComponentError::NotFound(format!("stable yt-dlp releases for {asset}"))
+                    ComponentError::NotFound(format!(
+                        "stable yt-dlp releases for {}",
+                        assets.join(" / ")
+                    ))
                 })?
         } else {
             let (release, tag) = if let Some(releases) = releases {
@@ -443,28 +536,49 @@ mod install {
                     None => "stable yt-dlp release".to_owned(),
                 })
             })?;
-            let (asset_url, sums_url) = release_asset_urls(release, tag, asset)?;
-            (tag, asset_url, sums_url)
+            let (asset_urls, sums_url) = release_asset_urls(release, tag, assets)?;
+            (tag, asset_urls, sums_url)
         };
         Ok(YtdlpDownload {
             version: tag.to_owned(),
-            asset_url: asset_url.to_owned(),
+            assets: asset_urls,
             sums_url: sums_url.to_owned(),
         })
     }
 
+    /// `(候选资产, 校验文件地址)`；候选一个都没有时报缺少首选资产。
     fn release_asset_urls<'a>(
         release: &'a Value,
         tag: &str,
-        asset: &str,
-    ) -> Result<(&'a str, &'a str), ComponentError> {
+        candidates: &[&str],
+    ) -> Result<(Vec<ReleaseAsset>, &'a str), ComponentError> {
         let assets = release["assets"]
             .as_array()
             .ok_or_else(|| ComponentError::NotFound(format!("yt-dlp release assets ({tag})")))?;
-        let asset_url = super::super::release_asset_url(assets, asset, UPSTREAM_DOWNLOAD_PREFIX)?;
+        let mut found = Vec::new();
+        let mut missing = None;
+        for name in candidates {
+            // 版本号是补零的日期，按文字比较即可。
+            if *name == ZIPAPP_ASSET && tag < ZIPAPP_MIN_VERSION {
+                missing = missing.or(Some(ComponentError::NotFound(format!(
+                    "yt-dlp {tag} for this device (needs {ZIPAPP_MIN_VERSION} or later)"
+                ))));
+                continue;
+            }
+            match super::super::release_asset_url(assets, name, UPSTREAM_DOWNLOAD_PREFIX) {
+                Ok(url) => found.push(ReleaseAsset {
+                    name: (*name).to_owned(),
+                    url: url.to_owned(),
+                }),
+                Err(error) => missing = missing.or(Some(error)),
+            }
+        }
+        if found.is_empty() {
+            return Err(missing.unwrap_or(ComponentError::Unsupported));
+        }
         let sums_url =
             super::super::release_asset_url(assets, CHECKSUM_ASSET, UPSTREAM_DOWNLOAD_PREFIX)?;
-        Ok((asset_url, sums_url))
+        Ok((found, sums_url))
     }
 
     #[cfg(test)]
@@ -522,7 +636,7 @@ mod install {
                         visited.push(url);
                         std::future::ready(Ok(response.clone()))
                     },
-                    |releases| select_versions(releases, ASSET),
+                    |releases| select_versions(releases, &[ASSET]),
                 )
                 .await
                 .unwrap();
@@ -538,6 +652,78 @@ mod install {
             }
         }
 
+        #[test]
+        fn candidates_keep_their_order_and_skip_assets_missing_from_the_release() {
+            let wanted = ["yt-dlp_linux", "yt-dlp_musllinux"];
+            let names = |release: &serde_json::Value| {
+                super::select_download(release, None, &wanted).map(|download| {
+                    download
+                        .assets
+                        .into_iter()
+                        .map(|asset| asset.name)
+                        .collect::<Vec<_>>()
+                })
+            };
+            let both = release(TAG, &["yt-dlp_musllinux", CHECKSUM_ASSET, "yt-dlp_linux"]);
+            assert_eq!(names(&both).unwrap(), wanted);
+            let musl_only = release(TAG, &["yt-dlp_musllinux", CHECKSUM_ASSET]);
+            assert_eq!(names(&musl_only).unwrap(), ["yt-dlp_musllinux"]);
+            let neither = release(TAG, &[ASSET, CHECKSUM_ASSET]);
+            assert!(matches!(names(&neither), Err(ComponentError::NotFound(_))));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_build_that_cannot_start_falls_back_to_the_next_candidate() {
+            // 解释器不存在：与缺少 musl 加载器时启动 musl 构建同为 spawn 失败。
+            const BROKEN: &str = "#!/nonexistent/ld-musl.so.1\n";
+            const WORKING: &str = "#!/bin/sh\necho 2026.07.04\n";
+            let dir = std::env::temp_dir().join(format!("fluxdown-ytdlp-{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            let tmp = dir.join("yt-dlp.download");
+            for (builds, attempts, installed) in [
+                ([WORKING, BROKEN], 1, true),
+                ([BROKEN, WORKING], 2, true),
+                ([BROKEN, BROKEN], 2, false),
+            ] {
+                let candidates = builds
+                    .iter()
+                    .map(|build| super::ReleaseAsset {
+                        name: "yt-dlp".to_owned(),
+                        url: (*build).to_owned(),
+                    })
+                    .collect();
+                let mut downloads = 0;
+                let result = super::download_first_runnable(candidates, &tmp, |asset| {
+                    downloads += 1;
+                    let written = std::fs::write(&tmp, asset.url);
+                    std::future::ready(written.map_err(|e| ComponentError::Io(e.to_string())))
+                })
+                .await;
+                assert_eq!(downloads, attempts);
+                assert_eq!(result.is_ok(), installed);
+                assert_eq!(tmp.exists(), installed);
+            }
+            tokio::fs::remove_dir_all(&dir).await.unwrap();
+        }
+
+        #[test]
+        fn android_lists_only_versions_that_accept_its_arguments() {
+            let releases = |asset: &str| {
+                json!([
+                    release("2025.11.12", &[asset, CHECKSUM_ASSET]),
+                    release("2025.10.22", &[asset, CHECKSUM_ASSET])
+                ])
+            };
+            let listed = |asset: &str| {
+                select_versions(&releases(asset), &[asset])
+                    .unwrap()
+                    .versions
+            };
+            assert_eq!(listed("yt-dlp"), ["2025.11.12"]);
+            assert_eq!(listed(ASSET), ["2025.11.12", "2025.10.22"]);
+        }
+
         #[tokio::test]
         async fn github_403_uses_only_the_requested_cached_ytdlp_release() {
             let cached = |tag: &str| release(tag, &[ASSET, CHECKSUM_ASSET]);
@@ -548,7 +734,7 @@ mod install {
                 };
                 let mirror = super::super::super::https_mirror_url(&github, MIRROR_BASE).unwrap();
                 let mut visited = Vec::new();
-                let result = fetch_install_metadata(MIRROR_BASE, want, ASSET, |url| {
+                let result = fetch_install_metadata(MIRROR_BASE, want, &[ASSET], |url| {
                     let response = match url.as_str() {
                         OFFICIAL => Ok(json!([
                             {"tag_name": "nightly", "prerelease": true},
@@ -585,8 +771,11 @@ mod install {
                     let download = result.unwrap();
                     assert_eq!(download.version, expected);
                     assert_eq!(
-                        download.asset_url,
-                        format!("{UPSTREAM_DOWNLOAD_PREFIX}{expected}/{ASSET}")
+                        download.assets,
+                        [super::ReleaseAsset {
+                            name: ASSET.to_owned(),
+                            url: format!("{UPSTREAM_DOWNLOAD_PREFIX}{expected}/{ASSET}")
+                        }]
                     );
                     assert_eq!(
                         download.sums_url,
@@ -601,7 +790,7 @@ mod install {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{managed_ytdlp_path, platform_asset};
+    use super::{managed_ytdlp_path, platform_assets};
     use std::path::Path;
 
     #[test]
@@ -615,6 +804,23 @@ mod tests {
         assert!(p.ends_with(Path::new("bin").join(expected)));
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn linux_prefers_the_build_matching_the_host_libc() {
+        let loader = if cfg!(target_arch = "x86_64") {
+            "/lib64/ld-linux-x86-64.so.2"
+        } else {
+            "/lib/ld-linux-aarch64.so.1"
+        };
+        let assets = platform_assets();
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].contains("musl"), !Path::new(loader).exists());
+        assert_ne!(assets[0].contains("musl"), assets[1].contains("musl"));
+    }
+
     #[test]
     fn platform_asset_present_on_supported_targets() {
         // 主流桌面/服务器目标均应有官方资产（本测试在 CI 目标上运行时命中）。
@@ -623,7 +829,7 @@ mod tests {
             target_os = "macos",
             target_os = "linux"
         )) {
-            assert!(platform_asset().is_some());
+            assert!(!platform_assets().is_empty());
         }
     }
 }

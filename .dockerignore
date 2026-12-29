@@ -11,6 +11,7 @@
 scripts/*
 !scripts/desktop-dev
 !web
+!packages/plugin-ui
 !docker
 !assets/i18n
 !assets/logo
@@ -19,3 +20,4 @@ scripts/*
 !website-v2/src/lib/gpui-theme
 web/node_modules
 web/dist
+packages/plugin-ui/.nsh

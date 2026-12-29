@@ -1,0 +1,1 @@
+../../../FluxDown/Core/PluginPackage.swift

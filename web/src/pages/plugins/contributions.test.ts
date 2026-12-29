@@ -116,7 +116,7 @@ describe('plugin contributions', () => {
     expect(derivePaletteCommands(pending)).toEqual([])
   })
 
-  test('desktop-only views are hidden from every entry', () => {
+  test('desktop-only views appear in every entry (Web runs them in the compat layer)', () => {
     const desktopOnly = plugin({
       identity: 'f@x',
       contributions: {
@@ -127,9 +127,9 @@ describe('plugin contributions', () => {
         pageScripts: [],
       },
     })
-    expect(deriveActivityEntries([desktopOnly])).toEqual([])
-    expect(deriveDetailTabs([desktopOnly])).toEqual([])
-    expect(settingsViewOf(desktopOnly)).toBeUndefined()
+    expect(deriveActivityEntries([desktopOnly]).map((entry) => entry.viewId)).toEqual(['panel'])
+    expect(deriveDetailTabs([desktopOnly]).map((tab) => tab.view.id)).toEqual(['info'])
+    expect(settingsViewOf(desktopOnly)?.id).toBe('cfg')
   })
 
   test('settings button: fields or a usable settings view', () => {
@@ -141,7 +141,7 @@ describe('plugin contributions', () => {
     expect(hasPluginSettings(plugin({ ...disabled, settings: [field] }))).toBe(true)
   })
 
-  test('auth view: portable auth location, usable plugin only', () => {
+  test('auth view: auth location, usable plugin only', () => {
     const withAuth = plugin({
       identity: 'g@x',
       contributions: { views: [view('login', 'auth'), view('deskLogin', 'auth', false)], commands: [], sniffRules: false, archiveRules: false, pageScripts: [] },
@@ -151,6 +151,5 @@ describe('plugin contributions', () => {
     expect(activeAuthViewOf(plugin({ ...withAuth, enabled: false }))).toBeUndefined()
     expect(activeAuthViewOf(plugin({ ...withAuth, consentPending: ['tasks'] }))).toBeUndefined()
     expect(authViewOf(good)).toBeUndefined()
-    expect(authViewOf(plugin({ identity: 'h@x', contributions: { views: [view('login', 'auth', false)], commands: [], sniffRules: false, archiveRules: false, pageScripts: [] } }))).toBeUndefined()
   })
 })

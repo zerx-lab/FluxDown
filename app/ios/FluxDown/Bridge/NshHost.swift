@@ -28,6 +28,10 @@ final class NshHost {
     private let shell: Shell
     private var reloads = ReloadBudget()
     private var visibilityWaiters: [CheckedContinuation<Void, Never>] = []
+    #if FULL_FLAVOR
+        /// 这个界面里现有的插件界面：跟随本设备的外观与语言。
+        private let pluginSurfaces = NSHashTable<PluginSurface>.weakObjects()
+    #endif
 
     init(shell: Shell) {
         self.shell = shell
@@ -40,6 +44,16 @@ final class NshHost {
         for control in SystemControl.allCases {
             view.register(component: control.component) { control.make($0) }
         }
+        #if FULL_FLAVOR
+            view.register(component: PluginSurface.name) { [weak self] context in
+                let surface = PluginSurface(context)
+                if let self {
+                    surface.apply(self.shell.prefs.current)
+                    pluginSurfaces.add(surface)
+                }
+                return surface
+            }
+        #endif
         apply(shell.prefs.current)
         shell.interfaces.add(self)
     }
@@ -145,6 +159,13 @@ final class NshHost {
         shell.interfaces.visibilityChanged.send(self)
     }
 
+    #if FULL_FLAVOR
+        /// 插件被卸载或主机被移除：停掉它们的界面，返回时引擎已经释放。
+        func removePlugins(scopes: [String]) async {
+            for surface in pluginSurfaces.allObjects where surface.belongs(to: scopes) { await surface.remove() }
+        }
+    #endif
+
     func markUsed() { lastUsed = .now }
 
     /// 等到界面可见；它停下或关闭时也返回，所以之后要再确认自己等的东西还在。
@@ -166,6 +187,9 @@ final class NshHost {
         view.window?.overrideUserInterfaceStyle = style
         let locale = prefs.locale.map(Locale.init(identifier:))
         if view.locale != locale { view.locale = locale }
+        #if FULL_FLAVOR
+            for surface in pluginSurfaces.allObjects { surface.apply(prefs) }
+        #endif
     }
 
     /// 弹出系统面板的控制器：所在窗口最上层。界面不在窗口里时为 nil。

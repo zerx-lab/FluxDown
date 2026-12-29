@@ -65,6 +65,7 @@ impl SyncService {
             daemon: self.rpc.as_ref(),
             policy,
             url_safe,
+            app_version: self.app_version,
             private: self
                 .private
                 .get()

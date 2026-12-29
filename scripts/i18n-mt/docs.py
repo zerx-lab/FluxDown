@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from common import (
+    BUDGET,
+    DEFERRED,
     PLACEHOLDER,
     ROOT,
     Attempt,
@@ -510,7 +512,7 @@ def render_doc(plan: DocPlan, config: LocaleConfig, translate: Translate, worker
             block_renderers.append(draft.block(block))
             fresh.append(index)
 
-    results, failures = run_units(translate, draft.units, workers)
+    results, failures = run_units(translate, draft.units, workers, finish=True)
     front = [r(results) for r in fm_renderers] + [f'sourceHash: "{source_hash(plan.en_raw)}"']
     blocks = [r(results) for r in block_renderers]
     return "---\n" + "\n".join(front) + "\n---\n\n" + "\n\n".join(blocks) + "\n", failures, fresh
@@ -548,6 +550,20 @@ def map_anchors(raw: str, fresh: List[int], own_en: str, outputs: Dict[Path, str
         if index < len(blocks):
             blocks[index] = anchor_link(lang).sub(sub, blocks[index])
     return "---\n" + "\n".join(fm_lines) + "\n---\n\n" + "\n\n".join(blocks) + "\n"
+
+
+def _remap_existing(target_dir: Path, outputs: Dict[Path, str], lang: str) -> None:
+    """一种语言的文档可能分几轮译完：先译出的页链到后译出的页时，锚点当时无从换算，新页落盘后在此补上。"""
+    for path in sorted(target_dir.rglob("*.md")):
+        en_path = DOCS / "en" / path.relative_to(target_dir)
+        if path in outputs or not en_path.is_file():
+            continue
+        raw = path.read_text(encoding="utf-8")
+        own_en = en_path.read_text(encoding="utf-8")
+        every = list(range(len(split_blocks(split_frontmatter(raw)[1]))))
+        mapped = map_anchors(raw, every, own_en, outputs, lang)
+        if mapped != map_anchors(raw, [], own_en, outputs, lang):
+            path.write_text(mapped, encoding="utf-8")
 
 
 def sync_docs(
@@ -609,8 +625,14 @@ def _sync_docs_lang(
     outputs: Dict[Path, str] = {}
     fresh_blocks: Dict[Path, List[int]] = {}
     failures: Dict[str, str] = {}
-    for plan in plans:
+    for position, plan in enumerate(plans):
+        if BUDGET.exhausted():
+            deferred += len(plans) - position
+            break
         text, failed, fresh = render_doc(plan, config, translate, workers)
+        if DEFERRED in failed.values():
+            deferred += 1
+            continue
         if failed:
             # 有片段没译成就整篇不落盘：否则 sourceHash 已刷新，英文残留不会再被重试。
             failures.update(failed)
@@ -625,5 +647,7 @@ def _sync_docs_lang(
         final = map_anchors(text, fresh_blocks[path], by_path[path].en_raw, outputs, lang)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(final, encoding="utf-8")
+    if any(by_path[path].zh_raw is None for path in outputs):
+        _remap_existing(target_dir, outputs, lang)
     report.add("docs", lang, {"translated": len(outputs), "failed": len(failures), "deferred": deferred}, failures)
     return bool(outputs)

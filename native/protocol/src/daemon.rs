@@ -334,6 +334,16 @@ pub struct DaemonCreateFromTorrentParams {
     pub task_id: String,
 }
 
+/// Create a BT task from the `.torrent` that `request.url` points to. The request's cookies,
+/// referrer, user agent and proxy are used to fetch that file.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCreateFromTorrentUrlParams {
+    pub request: CreateTaskRequest,
+    #[serde(default)]
+    pub unattended: bool,
+}
+
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
 ///
 /// Callers also send the full create parameters as `recreate`. The host then validates them,
@@ -2647,6 +2657,46 @@ pub struct PluginPageScriptSourceDto {
     pub code: String,
 }
 
+/// `daemon.plugin.ui.package` 参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiPackageParams {
+    pub identity: String,
+    pub view: String,
+}
+
+/// 运行一个视图所需的包内文件，供读不到插件目录的客户端使用（总大小有上限）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiPackageDto {
+    /// `app`（视图声明了 `nsh`）/ `gpui`（只有 `desktop`，经兼容层运行）。
+    pub mode: String,
+    /// 入口文件，与 `files[].path` 同一基准。
+    pub entry: String,
+    #[serde(default)]
+    pub network_hosts: Vec<String>,
+    /// 插件有 `desktop` 权限：界面可用 `fluxdown.call` 与系统能力。
+    #[serde(default)]
+    pub privileged: bool,
+    /// 同 [`PluginDto::package_revision`]，只做相等比较。
+    #[serde(default)]
+    pub revision: u64,
+    pub files: Vec<PluginUiFileDto>,
+}
+
+/// 界面包内的一个文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiFileDto {
+    pub path: String,
+    /// `utf8` / `base64`。
+    pub encoding: String,
+    pub data: String,
+}
+
 /// 已安装插件视图（列表/设置表单）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -2705,7 +2755,7 @@ pub struct PluginDto {
     /// 全部桌面视图声明的网络主机（排序去重）。
     #[serde(default)]
     pub network_hosts: Vec<String>,
-    /// 插件包在 daemon 主机上的绝对目录（仅已加载插件有值）；本机桌面端据此读取 `desktop.entry`。
+    /// 插件包在 daemon 主机上的绝对目录（仅已加载插件有值）；本机桌面端据此读取界面文件。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_dir: Option<String>,
     /// 插件包修订号：包代码被替换（安装 / 升级 / dev 安装 / dev 重载）后变化，只做相等比较；
@@ -2776,25 +2826,28 @@ pub struct PluginViewDeclDto {
     pub title: String,
     /// `activity` / `settings` / `taskDetail` / `window`。
     pub location: String,
-    /// 是否有可移植实现（由 main 内的 `flux.ui.view` 提供）：无 `desktop` 的视图恒为 true，
-    /// 带 `desktop` 的视图仅在 manifest 显式 `portable: true` 时为 true。
+    /// 是否有可移植实现（由 main 内的 `flux.ui.view` 提供）：没有自带界面的视图恒为 true，
+    /// 带 `nsh` / `desktop` 的视图仅在 manifest 显式 `portable: true` 时为 true。
     #[serde(default)]
     pub portable: bool,
-    /// 桌面增强实现（仅 GPUI 桌面端经 gpui-shell 运行，daemon 不执行）。
+    /// NSH 应用入口，各端同一份；客户端优先使用它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop: Option<PluginDesktopEntryDto>,
+    pub nsh: Option<PluginUiEntryDto>,
+    /// GPUI Shell 脚本入口：桌面端原生运行，其他端经兼容层运行；daemon 不执行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<PluginUiEntryDto>,
     /// 视图图标 SVG 文本（manifest `icon` 指向的包内文件，加载期读入并校验）；客户端
     /// 只把它当单色蒙版按主题着色渲染。未声明时为 `None`，客户端用默认图标。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,
 }
 
-/// 视图的桌面增强入口。
+/// 视图自带的界面入口。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PluginDesktopEntryDto {
-    /// 包内相对路径（`.js` / `.mjs`），默认导出继承 `View` 的类。
+pub struct PluginUiEntryDto {
+    /// 包内相对路径：`nsh` 为 `nsh build` 的 bundle，`desktop` 为默认导出 `View` 子类的 ES 模块。
     pub entry: String,
     /// 初始窗口宽度（逻辑像素，仅 `window` 视图）。
     #[serde(default)]
@@ -2802,7 +2855,7 @@ pub struct PluginDesktopEntryDto {
     /// 初始窗口高度（逻辑像素，仅 `window` 视图）。
     #[serde(default)]
     pub height: Option<f32>,
-    /// 界面脚本可直连的网络主机（gpui-shell 网络授权只接受逐个主机名）。
+    /// 界面可直连的网络主机（逐个主机名，无通配）。
     #[serde(default)]
     pub network_hosts: Vec<String>,
 }

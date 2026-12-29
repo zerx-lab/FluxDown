@@ -406,7 +406,7 @@ class MappingTest {
         queues = emptyList(),
         queueOrder = emptyList(),
         groups = emptyList(),
-        stats = RuntimeStatsDto(0u, 0u, 0, 0, null, "", 0u),
+        stats = RuntimeStatsDto(0u, 0u, 0, 0, null, "", 0u, 0u),
         priorityTaskId = null,
         pendingSelections = emptyList(),
         config = emptyMap(),

@@ -63,11 +63,9 @@ export function isLargeText(): boolean {
 export const DOCK_HEIGHT = 56;
 /** 自绘底部栏到屏幕两侧的距离：比列表的页边距多缩进一点，才像浮在内容上面。 */
 export const DOCK_MARGIN = 20;
-/** 手势条矮，栏直接贴着它的上沿；三键导航是一整排按钮，要隔开。 */
-const GESTURE_BAR = 32;
+/** 各家手机的手势条从十几到三十多不等，三键导航更高：一律在本机报告的高度之上再隔开一段；没有导航条时离底边至少 16。 */
 export function dockOffset(): number {
-  const bottom = bottomSafeArea();
-  return bottom > GESTURE_BAR ? bottom + 8 : Math.max(16, bottom);
+  return Math.max(16, bottomSafeArea() + 8);
 }
 
 /** 底部栏占用的高度（含安全区、上方留白，以及 iOS 的传输胶囊）；滚动内容按它留出底部空白。有侧栏时没有底部栏。 */

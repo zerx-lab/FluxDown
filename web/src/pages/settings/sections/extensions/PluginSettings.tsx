@@ -16,7 +16,7 @@ import { Button, FieldError, FormField, Icon, Input, OptionGroup, OptionRow, Seg
 import { activeSettingsViewOf } from '../../../plugins/contributions'
 import { PluginViewHost } from '../../../plugins/view/PluginViewHost'
 import { extensionErrorText } from './errors'
-import { initialFieldValue, localizedSettingField, rangeHint, validateField } from './logic'
+import { initialFieldValue, localizedSettingField, rangeHint, submitValue, validateField } from './logic'
 import type { FieldError as FieldErrorInfo } from './logic'
 
 /** 插件视图与基础设置并存时的分段。 */
@@ -169,10 +169,15 @@ function SettingsForm({
     setServerError(null)
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
+    const entries: Record<string, string> = {}
+    for (const field of plugin.settings) {
+      const value = submitValue(field, values[field.key] ?? '')
+      if (value !== null) entries[field.key] = value
+    }
     setSaving(true)
     onSavingChange(true)
     try {
-      await rpc.daemon.plugin.updateSettings({ identity: plugin.identity, entries: values })
+      await rpc.daemon.plugin.updateSettings({ identity: plugin.identity, entries })
       toast.success(t('pluginSettingsSavedToast'))
     } catch (error) {
       const message = extensionErrorText(t, error)

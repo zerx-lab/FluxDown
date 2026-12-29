@@ -7,6 +7,7 @@ import type { ReactNode } from 'react'
 import { useT } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
 import { copyText } from '../../../../lib/copy'
+import type { MarketEntryDto } from '../../../../lib/rpc'
 import { Badge, Button, Card, Icon, Input, Tooltip } from '../../../../ui'
 import { riskKeys, safeHttpUrl } from './logic'
 import type { MarketAction } from './logic'
@@ -206,10 +207,23 @@ const ACTION_KEYS: Record<MarketAction, string> = {
   update: 'marketUpdateButton',
   installed: 'marketInstalledButton',
   unavailable: 'marketUnavailableButton',
+  needsAppUpdate: 'marketNeedsAppUpdate',
 }
 
 /** 市场安装 / 更新按钮：按状态取文案与外观，不同文案保持最小同宽。 */
-export function MarketActionButton({ action, pending, disabled, onClick }: { action: MarketAction; pending: boolean; disabled: boolean; onClick: () => void }) {
+export function MarketActionButton({
+  entry,
+  action,
+  pending,
+  disabled,
+  onClick,
+}: {
+  entry: MarketEntryDto
+  action: MarketAction
+  pending: boolean
+  disabled: boolean
+  onClick: () => void
+}) {
   const t = useT()
   const actionable = action === 'install' || action === 'update'
   const key = pending && actionable ? (action === 'update' ? 'marketUpdatingButton' : 'marketInstallingButton') : ACTION_KEYS[action]
@@ -221,7 +235,7 @@ export function MarketActionButton({ action, pending, disabled, onClick }: { act
       disabled={!actionable || pending || disabled}
       onClick={onClick}
     >
-      {t(key)}
+      {t(key, { version: entry.minAppVersion })}
     </Button>
   )
 }

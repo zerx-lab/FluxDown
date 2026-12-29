@@ -47,7 +47,7 @@ struct RemoteTasksProtocolTests {
     @Test func controlMatrixMatchesDesignTable() {
         typealias Row = (RemoteTaskStatus, pause: Bool, resume: Bool, cancel: Bool, delete: Bool)
         let rows: [Row] = [
-            (.pending, true, false, true, true),
+            (.pending, false, false, true, true),
             (.accepted, true, false, true, true),
             (.downloading, true, false, true, true),
             (.paused, false, true, true, true),
@@ -86,7 +86,7 @@ struct RemoteTasksProtocolTests {
     }
 
     @Test func primaryActionIsPauseWhenActiveResumeWhenPausedElseNone() {
-        #expect(RemoteTaskRules.primaryAction(for: RemoteTaskDto(id: "1", status: .pending)) == .pause)
+        #expect(RemoteTaskRules.primaryAction(for: RemoteTaskDto(id: "1", status: .pending)) == nil)
         #expect(RemoteTaskRules.primaryAction(for: RemoteTaskDto(id: "1", status: .accepted)) == .pause)
         #expect(RemoteTaskRules.primaryAction(for: RemoteTaskDto(id: "1", status: .downloading)) == .pause)
         #expect(RemoteTaskRules.primaryAction(for: RemoteTaskDto(id: "1", status: .paused)) == .resume)

@@ -61,13 +61,19 @@ jobs:
               - 'Cargo.lock'
               - '.cargo/**'
               - 'packages/plugin-sdk/types/**'
+              - 'packages/plugin-ui/scripts/gen-icons.ts'
+              - 'packages/plugin-ui/src/gpui/icons.gen.ts'
               - 'third_party/**'
               - '.github/scripts/verify_librqbit.py'
               - 'examples/plugins/ytdlp/manifest.json'
               - '.github/workflows/ci.yml'
             web:
               - 'web/**'
+              # 插件界面运行时在 `bun run build` 里由 NSH 构建（web/scripts/plugin-runtime.ts）。
+              - 'packages/plugin-ui/**'
+              - '.github/actions/setup-nsh/**'
               - 'crates/*/tests/fixtures/**'
+              - 'native/protocol/Cargo.toml'
               - 'native/protocol/src/settings.rs'
               - 'native/protocol/src/sync_collections.rs'
               - 'assets/i18n/**'
@@ -83,6 +89,8 @@ jobs:
             app:
               - 'app/**'
               - 'web/src/**'
+              # 完整版界面包内置插件界面的运行时（app/scripts/build-ui.ts），契约类型也取自这里。
+              - 'packages/plugin-ui/**'
               # 内置浏览器的资源评分直接引用扩展的纯模块（app/src/shared/sniffing.ts）。
               - 'fluxDown/background/resource-policy.ts'
               - 'fluxDown/utils/**'
@@ -98,6 +106,7 @@ jobs:
               - 'fluxDown/page/**'
               - 'fluxDown/rules/**'
               - 'fluxDown/utils/**'
+              - 'packages/plugin-ui/**'
               - 'native/**'
               - 'crates/i18n/**'
               - 'crates/downloads/tests/fixtures/bt_selection_cases.json'
@@ -153,8 +162,13 @@ jobs:
               - '.github/workflows/ci.yml'
             sdk:
               - 'packages/plugin-sdk/**'
+              - 'packages/plugin-ui/**'
+              - '.github/actions/setup-nsh/**'
               - 'native/engine/src/plugin/fixtures/**'
               - 'native/protocol/src/plugin_view_schema.json'
+              - 'native/protocol/src/plugin_view_tones.json'
+              # packages/plugin-ui 构建出的桌面端内置产物（漂移检查的对象）。
+              - 'crates/plugin_ui/assets/portable.js'
               - 'website-v2/src/lib/gpui-theme/registry.json'
               - '.github/workflows/ci.yml'
             docker:
@@ -168,6 +182,7 @@ jobs:
               - 'third_party/**'
               - 'scripts/desktop-dev/**'
               - 'assets/**'
+              - 'packages/plugin-ui/**'
               - 'web/**'
               - 'website-v2/src/lib/gpui-theme/**'
               - 'examples/plugins/ytdlp/manifest.json'
@@ -231,11 +246,20 @@ jobs:
 
       # 测试代码同样过 clippy：测试里允许 unwrap/expect（clippy.toml），其余 lint 一视同仁。
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+        run: |
+          cargo clippy --workspace --exclude fluxdown_ui_app --exclude fluxdown_ui_plugin_ui --all-targets -- -D warnings
+          cargo clippy -p fluxdown_ui_app -p fluxdown_ui_plugin_ui --all-targets -- -D warnings
 
       # 插件桌面类型由 gpui-shell 组件目录 + fluxdown 宿主模块生成，入库副本必须与生成结果一致。
       - name: plugin desktop typings drift
         run: cargo run --locked -p fluxdown_ui_plugin_ui --example gen_plugin_typings -- --check packages/plugin-sdk/types/desktop.d.ts
+
+      # 插件界面的内置图标取自 gpui-kit 分叉与 crates/components，要已拉取的 cargo 依赖，所以放在这里
+      # （packages/plugin-ui 的其余检查在 plugin-sdk job）。
+      - uses: oven-sh/setup-bun@v2
+      - name: plugin UI icons drift
+        run: bun packages/plugin-ui/scripts/gen-icons.ts --check
 
       # 发布对齐：librqbit 必须解析自钉死 rev 的 MSE fork（release.yml verify-engine 同一脚本）。
       - name: librqbit fork source
@@ -252,7 +276,10 @@ jobs:
       # 只有这条组合能暴露。check 不做代码生成，几分钟内完成。
       - &linux-desktop-check
         name: release desktop build combination (check)
-        run: cargo check --locked -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
+        # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+        run: |
+          cargo check --locked -p fluxdown_ui_app --bins
+          cargo check --locked -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
 
   macos-compat:
     name: macOS deployment targets and imports
@@ -410,6 +437,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-nsh
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run test
@@ -465,8 +493,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
+      # QuickJS 绑定要用 NDK 自带的 libclang；runner 默认的 NDK 27 在 lib/ 下没有它。
       - name: Gradle test + assemble + lint
         run: >-
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           ./gradlew --no-daemon -Pfluxdown.abis=arm64-v8a -Pfluxdown.ciMavenCentralMirror=true
           :core:testDebugUnitTest :bridge:testDebugUnitTest :app:testDebugUnitTest
           :app:assembleDebug :app:lintDebug
@@ -526,6 +556,18 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
+      # 用构建出的 CLI 建一个 NSH 插件工程，类型检查并打包。
+      - uses: ./.github/actions/setup-nsh
+      - run: bun scripts/check-scaffold.ts
+      # 插件界面（packages/plugin-ui，NSH）：入库生成物的漂移、类型检查与无头测试。
+      # 读 cargo 依赖的 gen-icons --check 在 rust-lint job。
+      - name: Plugin UI (drift + check + test)
+        working-directory: packages/plugin-ui
+        run: |
+          bun scripts/gen-surface.ts --check
+          bun scripts/build-desktop.ts --check
+          nsh check
+          nsh test
 
   extension:
     name: Browser extension build
@@ -613,6 +655,12 @@ jobs:
           cache-on-failure: true
       - name: full flavor (sideload)
         run: cargo check --locked -p fluxdown_mobile --lib --target aarch64-apple-ios
+      # `app/ios` 的完整版另带插件运行时；QuickJS 绑定由 bindgen 生成，环境与 app/ios/scripts/build-core.sh 相同。
+      - name: full flavor with plugins (app sideload)
+        run: |
+          export LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot \"$(xcrun --sdk iphoneos --show-sdk-path)\""
+          cargo check --locked -p fluxdown_mobile --lib --target aarch64-apple-ios --features plugins
       - name: store flavor (TestFlight)
         run: cargo check --locked -p fluxdown_mobile --lib --target aarch64-apple-ios --no-default-features
 
@@ -637,3 +685,14 @@ jobs:
           push: false
           cache-from: type=gha,scope=server-check
           cache-to: type=gha,scope=server-check,mode=max
+      # 发布构建双架构镜像：web 阶段跑在构建机架构、目标是另一架构时，不能拉进目标架构的工具。
+      # 该阶段不执行目标架构程序，不需要 QEMU。
+      - name: web stage cross-platform (arm64 target)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/server.Dockerfile
+          target: web
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha,scope=server-check

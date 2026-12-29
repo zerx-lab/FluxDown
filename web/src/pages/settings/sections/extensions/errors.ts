@@ -3,19 +3,8 @@
 import type { TFunction } from '../../../../i18n'
 import { RpcError } from '../../../../lib/rpc'
 import { describeUploadError } from '../../../../lib/rpcErrorText'
-import type { ErrorReason, PluginFailureDetail } from '../../../../lib/rpc'
-
-const REASON_KEYS: Partial<Record<ErrorReason, string>> = {
-  marketUnreachable: 'pluginErrorMarketUnreachable',
-  marketIndexInvalid: 'pluginErrorMarketIndexInvalid',
-  marketIndexRollback: 'pluginErrorMarketIndexRollback',
-  pluginNotInMarket: 'pluginErrorNotInMarket',
-  pluginYanked: 'pluginErrorYanked',
-  pluginDownloadFailed: 'pluginErrorDownloadFailed',
-  pluginPackageTooLarge: 'pluginErrorPackageTooLarge',
-  pluginPackageInvalid: 'pluginErrorPackageInvalid',
-  marketVersionChanged: 'pluginErrorMarketVersionChanged',
-}
+import type { PluginFailureDetail } from '../../../../lib/rpc'
+import { marketReasonKey, pluginDiagnostic } from './logic'
 
 /**
  * agent 端口不透传服务端 message：有细分原因时按原因给出可操作文案，否则按码映射通用文案。
@@ -23,8 +12,8 @@ const REASON_KEYS: Partial<Record<ErrorReason, string>> = {
  */
 export function extensionErrorText(t: TFunction, error: unknown): string {
   if (!(error instanceof RpcError)) return describeUploadError(error, t)
-  const reason = error.reason
-  const reasonKey = reason ? REASON_KEYS[reason] : undefined
+  if (error.scriptMessage !== undefined) return error.scriptMessage
+  const reasonKey = marketReasonKey(error.reason)
   if (reasonKey) return t(reasonKey)
   // unavailable / timeout 与其余码同走通用文案（`localServiceDisconnected` 带倒计时占位符，不适合行内错误）。
   switch (error.appCode) {
@@ -51,36 +40,6 @@ export function pluginLoadFailureText(t: TFunction, detail?: PluginFailureDetail
 }
 
 function pluginDetailText(t: TFunction, detail?: PluginFailureDetail): string | undefined {
-  switch (detail?.kind) {
-    case 'manifestUnreadable':
-      return t('pluginDiagnosticManifestUnreadable')
-    case 'manifestUnknownField':
-      return t('pluginDiagnosticManifestUnknownField')
-    case 'manifestJsonInvalid':
-      return t('pluginDiagnosticManifestJsonInvalid')
-    case 'manifestIdentityInvalid':
-      return t('pluginDiagnosticManifestIdentityInvalid')
-    case 'manifestNameMissing':
-      return t('pluginDiagnosticManifestNameMissing')
-    case 'manifestVersionInvalid':
-      return t('pluginDiagnosticManifestVersionInvalid')
-    case 'manifestMinAppVersionInvalid':
-      return t('pluginDiagnosticManifestMinAppVersionInvalid')
-    case 'manifestUnknownPermission':
-      return t('pluginDiagnosticManifestUnknownPermission')
-    case 'manifestAuthPermissionMissing':
-      return t('pluginDiagnosticManifestAuthPermissionMissing')
-    case 'scriptCompileFailed':
-      return t('pluginDiagnosticScriptCompileFailed')
-    case 'scriptCompileFailedAt':
-      return t('pluginDiagnosticScriptCompileFailedAt', { line: detail.line, column: detail.column })
-    case 'missingFile':
-      return t('pluginDiagnosticMissingFile', { path: detail.path })
-    case 'loadFailed':
-      return t('pluginDiagnosticLoadFailed')
-    case 'notDevPlugin':
-      return t('pluginDiagnosticNotDevPlugin')
-    default:
-      return undefined
-  }
+  const diagnostic = pluginDiagnostic(detail)
+  return diagnostic === null ? undefined : t(diagnostic.key, diagnostic.params)
 }

@@ -359,7 +359,7 @@ fn market_sort_shape_churn_has_bounded_deopts() {
     context.with(|ctx| {
         ctx.eval::<(), _>(
             r#"
-            function compareQuotes(left, right) { return right.score - left.score; }
+            function compareQuotes(left, right) { const r = right.score; const l = left.score; const d = r - l; return d; }
             globalThis.quotes = Array.from({length: 96}, (_, index) => ({index, score: index}));
             function sortQuotes() {
                 quotes.reverse();

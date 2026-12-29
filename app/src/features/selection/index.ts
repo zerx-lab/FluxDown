@@ -1,5 +1,4 @@
-// 引擎等用户选择的请求：画质与同名文件。种子的文件清单由 `features/p2p` 登记。
-// 插件类请求（`variant`、`plugin`）没有界面，由主机按默认处理（CONTRACT §3.9）。
+// 引擎等用户选择的请求：画质与同名文件。其他种类由各自的域登记；没有登记的由主机按默认处理。
 import { registerSelection } from "../../shell";
 import { ConflictSheet } from "./ConflictSheet";
 import { QualitySheet } from "./QualitySheet";

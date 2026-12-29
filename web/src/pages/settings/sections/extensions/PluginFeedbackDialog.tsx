@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useI18n } from '../../../../i18n'
 import { rpc, useRpcSelector } from '../../../../lib/rpc'
 import { Button, CheckRow, ConfirmFooter, Dialog, FormField, Input, Textarea } from '../../../../ui'
+import { parseFeedbackRepository } from './logic'
 
 const WEBSITE = 'https://fluxdown.com'
 const TITLE_LIMIT = 200
@@ -19,11 +20,6 @@ export interface FeedbackPlugin {
 type Route = { kind: 'loading' | 'unavailable' | 'failed' | 'limited' } | { kind: 'ready'; repository: string }
 type SendStatus = 'idle' | 'sending' | 'failed' | 'unconfirmed' | 'limited' | 'changed' | { issueNumber: number }
 type AuditSummary = { error: number; denied: number } | 'loading' | 'unavailable'
-
-function parseRepository(value: unknown): string | null {
-  return typeof value === 'string' && value === value.trim() &&
-    /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?\/[a-z\d_.-]{1,100}$/i.test(value) && !/\/\.{1,2}$/.test(value) ? value : null
-}
 
 function version(value: string, limit: number): string | undefined {
   const normalized = value.trim().replace(/\s+/g, ' ')
@@ -71,7 +67,7 @@ export function PluginFeedbackDialog({ plugin, onClose }: { plugin: FeedbackPlug
         else if (res.status === 429) setRoute({ kind: 'limited' })
         else if (res.status === 200) {
           const body = (await res.json()) as { repository?: unknown } | null
-          const repository = parseRepository(body?.repository)
+          const repository = parseFeedbackRepository(body?.repository)
           if (active) setRoute(repository ? { kind: 'ready', repository } : { kind: 'failed' })
         } else setRoute({ kind: 'failed' })
       } catch {

@@ -148,6 +148,7 @@
   先建新目录 → 删本任务 librqbit 条目与旧 staging → `set_task_location` + 保存选择并发布位置 →
   `run_bt_download` 以新目录、Path A/S 重跑一轮（不再弹窗）。建目录失败 / 新目录落在旧 staging 内
   均报错、库内位置不变，重试会重新询问。
+- **BT 子文件规则**（用户 2026-12-19 决定）：交互预选和共享目录投递共用同一设备上的免费规则，默认关闭，不同步。规则按最终后缀和最小 MiB 筛选，字幕例外不越过排除项。交互多文件可手选，零命中空选、取消暂停，不超时全选。BT 投递须显式启用且规则开启，单文件同样筛选；零命中或决定时规则失效、变化均记录拒绝，只有显式重试才重取规则。已确认的选择不随规则改变。RSS 仍全选，HTTP 的 `.torrent` 直链仍下载文件。升级前备份；旧引擎不理解待决状态，降级须停机还原备份。
 - **规则选择与普通选择分开处理**：仅规则能力宿主或显式 `bt_rule_import` 建单时保存规则快照。`download_manager/bt_rules.rs` 在启动、恢复和重新做种前检查决定；`bt_downloader/rule_discovery.rs` 只取元数据，已验证磁力种子存入 `torrent_files`。磁力探测前持久化 `Discovering` 防护；探测尚未完成的正常取消恢复 Pending，已验证结果即使暂停也先落库。写入失败或中断后缺失元数据则拒绝裸磁力恢复，避免已知私种向追加 tracker 泄露。由 actor 在 `BtRuleDecision` 核对代次、持久化决定及非空选择后才允许载荷。规则取消暂停；普通选择仍按下述约定。
 - **BT 规则格式**：`bt_file_rule_policy` 和 `tasks.bt_rule_state` 各有独立 `formatVersion`（缺省兼容旧版 1）；`revision` 只用于显式重试。空配置串代表未设置。遇到未知版本保留原文，不以全选或默认值代替。交互与目录投递通过 `bt_rules::select_policy` 共用同一策略，已经确认的选择不重新匹配。
 - **普通 BT 文件选择窗的「取消」按钮 = 删除任务**（GPUI / Web / Android / iOS 四端同语义）：客户端发 `daemon.task.delete`（`deleteFiles: true`，
@@ -372,6 +373,10 @@
 外部二进制 **ffmpeg + yt-dlp** 的按需安装器/解析器（**不打包**，合规边界——用户在设置「组件」页触发下载）。解析优先级 `manual`（config path）→ `managed`（`<data_dir>/bin/`）→ `system` PATH，wire 为 `ComponentSource{Manual,Managed,System,None}`。ffmpeg = FFmpeg-Builds/FFmpeg-Builds（原 BtbN/FFmpeg-Builds，2026-11 整仓迁移，#1152）静态归档（取单文件，macOS 不支持受管）；yt-dlp = 单平台二进制（全平台）。资产与校验文件 URL 须落在 `UPSTREAM_DOWNLOAD_PREFIX`（按原始上游地址校验，在用户镜像 / 插件改写之前）；上游再迁仓必须同改 `ffmpeg.rs` 的 `RELEASE_API` / `UPSTREAM_DOWNLOAD_PREFIX` 与官网 `api/components/[name].ts`。两个组件的版本列表及 FFmpeg 安装元数据按「用户配置的 HTTPS 镜像 → 官网 `fluxdown.com/api/components` → 直连 GitHub」获取；yt-dlp 安装优先使用用户配置的镜像请求指定 tag 或 latest，再尝试直连 GitHub，最后从官网近期列表中匹配。**被两处消费**：插件 `flux.ffmpeg`/`flux.ytdlp` 能力面 + 设置「组件」UI。载荷下载（`components/segmented.rs`，#453）：`Range: bytes=0-0` 探测 → 206 且总长已知、未压缩时预分配并按 `SEGMENT_POLICY`（≤4 段、每段 ≥2MiB）并发 Range 写入，单段断流 / 30s 停滞 / 5xx·408·429 从断点退避重试（3 次，2s 起倍增），任一段最终失败整体回退单流；探测回 200 则直接把该响应当单流消费。哈希对落盘文件读回计算，多来源（用户镜像 → 插件改写 → 原址）回退与「不符即删」不变。不进任务列表、不跨安装续传。
 
 `fetch_release_metadata` 只在当前操作的元数据选择成功时停止回退，即使来源返回 HTTP 200。FFmpeg 安装按当前平台及精确指定版本选择归档，且同一 Release 必须提供校验文件；两个组件的列表拒绝错误结构或无可用版本的响应。yt-dlp 官网回退只匹配精确指定的稳定 tag；未指定时按缓存顺序选首个同时提供平台二进制和校验文件的稳定版。
+
+**Android**（用户 2026-12-28 要求手机支持组件，`components/android/`）：官方都没有 Android 构建，取 Maven Central 上 `youtubedl-android` 的 AAR，只下载本机架构连续的那一段字节（`segmented.rs::ByteWindow`），偏移、长度、SHA-256 写死在 `install.rs`，所以镜像可以随意换；升级版本时用新 AAR 重算全部常量。FFmpeg 按内存页大小选：4 KB 用 7.0.1（自成一套、小一半），16 KB 用 7.1.1（前者的库没有按 16 KB 对齐）。7.1.1 的 WebP 库同样没对齐（上游 yausername/youtubedl-android#365 未修），安装时由 `elf.rs` 去掉 libavcodec 对它的依赖，16 KB 设备因此不能输出 WebP；上游修好后换新包并删掉 `elf.rs`。yt-dlp 是官方 zipapp 加一份 Python 与 QuickJS 运行时，yt-dlp 本体仍可单独更新。Android 10 起不能直接执行数据目录里的文件，一律经系统链接器启动；所有启动点都走 `components::tool_command`，新增启动点不得直接 `Command::new`，yt-dlp 自己拉起的 ffmpeg / qjs 由 `bootstrap.py` 改写。iOS 不允许启动别的程序，`managedSupported` 为 false，界面说明改用远端主机。
+
+**插件在 `main` 里用 ffmpeg / ffprobe**：`run({ taskId, … })` 与 `recordArtifact(name, { taskId })`，要同时有 `ffmpeg` 与 `tasks` 权限，目录只来自已完成任务的 `save_dir`（`host_manager.rs::FinishedTaskFiles`）。`main` 单次调用上限 30 秒，长转换不等待；工具运行期间计入 `inflight`，宿主不会被空闲回收。示例 `packages/plugin-sdk/examples/media-tools`。
 
 ---
 

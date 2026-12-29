@@ -2,7 +2,8 @@
 //! 整数字典序，忽略预发布/构建元数据，
 //! 格式非法视为不满足。
 //!
-//! 不跨 crate 抽取（几十行工具函数共享收益不成比例），不引入 semver crate。
+//! 引擎不依赖 wire 层，agent / 客户端用 `fluxdown_protocol::version` 的同规则实现；
+//! `fluxdown_engine_protocol` 的对照测试锁住两边，改一侧须同步另一侧。不引入 semver crate。
 
 /// 解析 `"MAJOR.MINOR.PATCH"`（可带前导 `v`）为三段整数。
 ///
@@ -53,6 +54,20 @@ pub fn satisfies_min(have: &str, min: &str) -> bool {
         (Some(h), Some(m)) => h >= m,
         _ => false,
     }
+}
+
+/// 未注入发布版本时 `build.rs` 回退出的产品版本（本 crate 版本）。规则与缘由见
+/// `fluxdown_protocol::version::UNRELEASED_APP_VERSION`，两值须相同。
+pub const UNRELEASED_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 版本为 `app_version` 的宿主能否运行要求 `min_app_version` 的插件版本：插件未声明或宿主
+/// 版本未知（空串或 [`UNRELEASED_APP_VERSION`]）时放行。加载门槛与市场选版共用。
+#[must_use]
+pub fn supports_min_app_version(app_version: &str, min_app_version: &str) -> bool {
+    min_app_version.is_empty()
+        || app_version.is_empty()
+        || app_version == UNRELEASED_APP_VERSION
+        || satisfies_min(app_version, min_app_version)
 }
 
 #[cfg(test)]

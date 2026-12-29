@@ -271,6 +271,9 @@ val buildNshUi = tasks.register<BuildNshUi>("buildNshUi") {
             include("app/*.tsx", "app/*.json", "app/src/**", "app/assets/**", "app/scripts/**")
             include("web/src/**/*.ts", "web/src/**/*.json", "assets/i18n/*.json", "assets/icon-packs/**")
             include("fluxDown/page/*.ts", "fluxDown/rules/*", "fluxDown/utils/*.ts")
+            // 随包的插件界面运行时（`assets/nsh/plugins/`）。
+            include("packages/plugin-ui/*.tsx", "packages/plugin-ui/nsh.json", "packages/plugin-ui/src/**")
+            include("packages/plugin-ui/scripts/build-runtime.ts")
             // 生成的词典与测试不参与输入。
             exclude("app/assets/i18n/**", "app/src/i18n/tables.gen.ts", "**/*.test.ts", "**/*.test.tsx")
         },

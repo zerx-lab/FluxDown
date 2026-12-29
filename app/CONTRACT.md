@@ -18,7 +18,7 @@ native/mobile（Rust）：会话、游标、重同步、重连、内嵌 daemon +
 - 嵌入 SDK：`bun app/scripts/fetch-sdk.ts <android|ios>...` 把 NSH 0.11.0 发行包解到 `app/.sdk/<平台>/`（不入库）。版本与哈希只写在这个脚本里；NSH 命令行必须与 SDK 同版本。
 - 词典：`bun app/scripts/sync-i18n.ts` 由仓库 `assets/i18n` 生成 `app/assets/i18n/<语言>.json` 和 `app/src/i18n/tables.gen.ts`（都不入库）。首次检出和改动词条后要跑一次；外壳的原生文案也取自 `app/assets/i18n`。
 - 界面能直接联网的只有图片（头像、订阅配图），`nsh.json` 只放行 GET。其余请求都经 `core.invoke` 或外壳调用。远程图片一律准备加载失败时的样子：地址可能失效，iOS 也不加载公网的 http 图片。
-- 界面包：`bun app/scripts/build-ui.ts --flavor full|store --out <目录>` 先同步词典再构建，输出 `bundle.nshc`、`app.json`、`capabilities.json`、`assets/`。两个外壳的构建都调它。
+- 界面包：`bun app/scripts/build-ui.ts --flavor full|store --out <目录>` 先同步词典再构建，输出 `bundle.nshc`、`app.json`、`capabilities.json`、`assets/`；`full` 另有 `plugins/{portable,gpui}/`，是旧插件界面的运行时（JS 源码）。两个外壳的构建都调它。
 - `full` 的入口是 `App.tsx`，`store` 的入口是 `App.store.tsx`。只属于完整版的域（`src/features/` 下的 `p2p`、`plugins`、`browser`、`account/purchase`）只由 `App.tsx` 引入。商店版构建核对源文件、标识，以及用到的词条的键名与显示出来的文字，混入就失败。确实该留下的在 `build-ui.ts` 的 `ALLOWED_MESSAGES` 写明原因。给这些域加词条时沿用已有的键名开头（如 `appPeer`、`appBt`），另起名字而文字又看不出来的不会被拦。
 
 ## 2. 目录
@@ -227,7 +227,7 @@ interface CaptureRequest {
 - 需要确认时 `text` 是没有改动过的完整原文，`links` 只是外壳取到的部分；两者不一致时界面以 `text` 为准重新识别。这时即使各链接命中不同设备也只发一个 `capture`，命中的设备不止一个时 `suggestedTarget` 为 `null`。
 - 链接都已取全、只因命中不同设备而分成几个 `capture` 时，`text` 为 `null`，每个只管自己的 `links`。
 
-点单个任务的完成通知：iOS 进任务详情（`task`）。Android 上，成品是本机的单个文件且有应用能打开时，外壳直接打开它，不发 `open`；其余情况，以及点按时文件已不在，进任务详情，后者由外壳用系统 Toast 说明。汇总通知点开后是 `downloads`。完成后复制失败时，外壳按原因各发一条通知（仅 Android），点开后是 `export`，即「完成后复制」页；重试或存好后自动撤回。插件类选择（`variant`、`plugin`）本轮没有界面：两端都不发通知，也不代为答复，由主机按默认处理。任务重试或重新下载后，外壳撤回它之前的完成与失败通知。任务记录被删后，失败通知撤回；完成通知只在成品也已从这部手机上删除时撤回：自动清理只删记录，用户那时可能还没看到通知。成品在其他主机上、完成后会被移走，或所在存储卡没有挂载时无从判断，完成通知保留。
+点单个任务的完成通知：iOS 进任务详情（`task`）。Android 上，成品是本机的单个文件且有应用能打开时，外壳直接打开它，不发 `open`；其余情况，以及点按时文件已不在，进任务详情，后者由外壳用系统 Toast 说明。汇总通知点开后是 `downloads`。完成后复制失败时，外壳按原因各发一条通知（仅 Android），点开后是 `export`，即「完成后复制」页；重试或存好后自动撤回。插件类选择（`variant`、`plugin`）只在界面里答复（仅完整版登记）：应用在前台时由选择面板处理；两端都不发通知，也不代为答复，不在前台期间到时间的由主机按默认处理。任务重试或重新下载后，外壳撤回它之前的完成与失败通知。任务记录被删后，失败通知撤回；完成通知只在成品也已从这部手机上删除时撤回：自动清理只删记录，用户那时可能还没看到通知。成品在其他主机上、完成后会被移走，或所在存储卡没有挂载时无从判断，完成通知保留。
 
 `capture.done` 的 `uncertain`：请求已经发出，没有等到答复，用户先关了窗口。只有独立的外部确认窗（Android）会发：窗口关掉后界面随之结束，由外壳说明可能已经送到。应用内的面板（含内置浏览器触发的，以及 iOS）这时发 `failed`，结果由界面自己提示，外壳不另外说。两种结果都不释放种子文件。界面把没有答复的请求编号存在本机，再提交同一个链接时先问清，不会重复建。
 
@@ -388,6 +388,39 @@ interface BrowserResource {
 - 读屏：`switch`、`slider`、`stepper` 的名称、状态与增减由界面写在外层，合成一项；`segmented` 的各段与 `time` 的时刻由系统读，界面只给这一组的名称。
 - 系统分段控件放不下文字时只会截断。`measure` 报告各段都写全要多宽，界面据此换成竖排，页内分段换成横向滚动的标签。
 
+### 3.13 插件界面（仅完整版）
+
+插件自带的界面是一份 NSH bundle，PC、Web、手机运行同一份。手机上每个界面是一个独立的 NSH 引擎，由外壳注册的原生组件 `fluxdown.plugin` 承载；协议、权限、跳转等规则全在 TSX（与 Web 共用 `web/src/pages/plugins/nsh/bridge.ts`），外壳只负责落盘、授权和转发。应用与宿主之间的契约是 `packages/plugin-ui/src/protocol.ts`。
+
+```ts
+interface StagedFile { path: string; encoding: "utf8" | "base64"; data: string }  // 相对路径，"/" 分隔
+
+// 把插件包写进应用缓存目录；同一 key 整个替换。base = "gpui"：运行时接在 entry 内容之后（旧桌面脚本）
+"plugins.stage"  { key: string; entry: string; base?: "gpui"; files: StagedFile[] } → null
+"plugins.staged" { key: string }                                                     → { staged: boolean }
+// 删除这些数据归属的界面存储与已落盘的包（插件卸载、主机移除之后）
+"plugins.forget" { scopes: string[] }                                                → null
+
+组件 fluxdown.plugin
+组件属性 app: string           // "portable" = 随包的可移植视图渲染器；其余是 plugins.stage 的 key
+组件属性 scope: string         // 数据归属 `<hostId>/<identity>`；空串 = 不保留存储
+组件属性 capabilities: string  // NSH 能力授权，JSON 文本；外壳只接受 §3.13 列出的键
+组件属性 params: string        // PluginParams，JSON 文本；只在载入时读取
+组件属性 active: boolean       // 在最上面那一页；false 时 Android 不让它接系统返回，iOS 不理会
+组件事件 call  { id: string; name: string; data: unknown }   // 应用的 host.call / host.post
+组件事件 error { message: string }                           // 起不来或已停止，不会再有画面
+组件命令 reply { id: string; value?: unknown; error?: string } · send { name: string; data: unknown }
+```
+
+- 属性凑齐后只载入一次，之后改 `app`、`params` 不重新载入；要重来就换 `key` 重建组件。
+- `key` 含主机、插件、视图与包修订号，由 TSX 拼；外壳把 `key` 与 `scope` 哈希成目录名，不直接当路径。`path` 含空段、`.`、`..`、反斜杠、冒号或以 `/` 开头时整次拒绝（`invalidArgument`）。单个包的内容不超过 4 MiB（同 `daemon.plugin.ui.package`）。
+- 能力只能来自外壳写在 `entry` 旁的 `capabilities.json` 与同一份授权上限；包里任意层级、不分大小写的 `capabilities.json`、`app.json`，以及 `assets/nsh-updater.json`（签名更新会替换正在运行的代码）都丢弃。允许的键：`host`（固定 `fluxdown.*`、`portable.*`）、`network.hosts`、`openUrl`、`audio`、`clipboard`、`picker`、`homeDir`。`clipboard` 放开读取，TSX 只在插件装在本机且有 `desktop` 权限时给；写入一律经 `fluxdown.copy`。不给 `fs`、`webview`、`network.sockets`：应用目录里有数据库与凭据。
+- `base: "gpui"` 时 `entry` 是 TSX 把包内全部脚本合成的一个文件（`features/plugins/legacy/link.ts`），其余资源放在 `assets/<包内路径>`。
+- 组件只转发已知的调用名（`protocol.ts` 的 `HostCalls` 与 `HostPosts`），未知的由 NSH 直接拒绝。
+- 每个组件的内存上限 256 MB。插件界面出错只影响自己，外壳不自动重载，由 TSX 显示原因与「重新打开」。引擎停机立即发 `error`；其他报错只在界面从没画出过内容、且 1 秒后仍没有时才发（入口顶层抛错时 NSH 只给文字，不给类别）。
+- 系统返回先交给正在显示的插件界面（关它自己的对话框、退它自己的页），它不处理才轮到应用。
+- 存储与主机绑定：两台主机上的同名插件互相看不到对方的数据。图片缓存同样按 `scope` 分开；`scope` 为空时存储用一次性目录，图片不缓存。
+
 ## 4. TSX 侧接口
 
 ```ts
@@ -427,6 +460,7 @@ t(key, params?)；setLanguage(tag | null)；languages；fmt.bytes / fmt.speed / 
 // shell/router.ts
 router.tab() / router.setTab(tab)
 router.showDownloads()                     // 切到下载列表，去掉盖住它的页
+router.showFeeds()                         // 同上，订阅列表
 router.open(route, tab?)                   // 从根页打开：手机推入，平板换右栏
 router.push(route) / router.pop()          // 二级页再进一层 / 返回
 router.replace(from, to)                   // 原位换掉打开着的一页，不播放转场
@@ -467,7 +501,7 @@ useClosePage()                               // 返回一个关闭本页的函�
 - 用户可见文字一律 `t()`。
 - 换主机在后台完成，用户可能正开着旧主机的页面。编辑某台主机内容的页面用 `HostScoped`，面板登记 `hostScoped`，读写都走 `usePageHost()`；在里面用 `session` 或 `settings` 提交，会写到换过去的那台主机。
 - 要按「保存」才写入的页面与面板用 `useUnsaved`，不自己写「放弃更改」确认框；内容另有草稿、关掉不丢的不登记。等到答复后关闭页面用 `useClosePage`，不用 `router.pop()`：等待期间用户可能已经打开别的页。
-- BT / eD2K 的界面与动作只放 `src/features/p2p/`，插件与外部组件的只放 `src/features/plugins/`。公共页面不提它们：它们导出注册函数（任务详情分区、任务动作、设置页、选择请求处理、新建下载的来源、队列限制、诊断项等），由这两个域反向注册；没有注册时 P2P 任务按普通任务显示。以后的 Android 插件界面走同一组注册函数。
+- BT / eD2K 的界面与动作只放 `src/features/p2p/`，插件与外部组件的只放 `src/features/plugins/`。公共页面不提它们：它们导出注册函数（任务详情分区、任务动作、设置页、选择请求处理、新建下载的来源、队列限制、诊断项等），由这两个域反向注册；没有注册时 P2P 任务按普通任务显示。插件贡献的分段、动作与命令随主机变化，用 `registerTaskSectionSource`、`registerTaskActionSource`、`registerCommandSource`。
 - 任务没有文件名时的称呼一律用 `features/task/name.ts::nameOrLink`，要显示或复制链接先问 `linkShown`：商店版连到的主机上可能有别处建的 P2P 任务，它们的链接不显示。
 - 不要在公共页面用 `launch.flavor` 把这些文字藏起来：藏起来的仍在商店版的包里。从 `web/src` 引入的共用函数也一样，带 BT 或插件说法的拆成两半，公共页面只用不带的那一半。
 - 性能：列表用 `List`；一帧内的事件合并为一次更新；10 万任务下单个进度事件不得遍历全表；不可见页面不计算派生数据。

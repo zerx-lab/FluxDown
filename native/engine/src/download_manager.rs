@@ -91,6 +91,7 @@ pub use resolve::ResolvePreviewOutcome;
 use resolve::ResolvedEgress;
 #[cfg(feature = "plugins")]
 use resolve::apply_chosen_variant;
+pub use rss::TorrentUrlFetch;
 #[cfg(feature = "bt")]
 use seeding::ReseedStart;
 #[cfg(feature = "bt")]

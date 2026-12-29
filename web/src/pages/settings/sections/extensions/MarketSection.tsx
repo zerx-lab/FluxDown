@@ -10,6 +10,7 @@ import { ExtLink, IconButton, InstallFailure, MarketActionButton, MarketSearchIn
 import { pluginGlyph } from './glyph'
 import { installedVersionYanked, localizedMarketEntry, marketAction, riskOf, yankedLabelKey } from './logic'
 import type { MarketSort } from './logic'
+import { useHostVersion } from './useHostVersion'
 import type { FavoriteControl, MarketCatalog } from './useMarketCatalog'
 import type { MarketInstall } from './useMarketInstall'
 
@@ -53,6 +54,7 @@ export function MarketSection({
   onShowDetail: (entry: MarketEntryDto) => void
 }) {
   const { t, locale } = useI18n()
+  const hostVersion = useHostVersion()
   const installedById = useMemo(() => new Map(plugins.map((plugin) => [plugin.identity, plugin])), [plugins])
   const emptyFavorites = market.favoritesOnly && market.query.trim() === ''
 
@@ -114,7 +116,8 @@ export function MarketSection({
                   <div className="ml-auto flex items-center gap-1">
                     <FavoriteButton favorite={market.favorite(entry.pluginId)} />
                     <MarketActionButton
-                      action={marketAction(entry, installed)}
+                      entry={entry}
+                      action={marketAction(entry, installed, hostVersion)}
                       pending={installs.pending.has(entry.pluginId)}
                       disabled={stale}
                       onClick={() => void installs.install(entry, installed)}

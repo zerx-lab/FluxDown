@@ -307,6 +307,15 @@ impl ExtensionsView {
 
 /// agent 端口不透传服务端 message：有细分原因时按原因给出可操作文案，否则按码映射通用文案。
 pub(crate) fn error_text(translator: &Translator, error: &RpcErrorData) -> String {
+    // 脚本自己抛出的原因是写给用户看的；被中止（超时、内存超限）时错误码是 `Internal`。
+    if let (
+        ApplicationErrorCode::InvalidArgument,
+        Some(PluginFailureDetail::ScriptError { message }),
+    ) = (error.code, &error.plugin_detail)
+        && !message.is_empty()
+    {
+        return message.clone();
+    }
     let reason_key = error.reason.and_then(|reason| match reason {
         ErrorReason::MarketUnreachable => Some("pluginErrorMarketUnreachable"),
         ErrorReason::MarketIndexInvalid => Some("pluginErrorMarketIndexInvalid"),
@@ -362,7 +371,7 @@ fn plugin_detail_text(translator: &Translator, detail: &PluginFailureDetail) -> 
         }
         Detail::LoadFailed => "pluginDiagnosticLoadFailed",
         Detail::NotDevPlugin => "pluginDiagnosticNotDevPlugin",
-        Detail::Unknown => return None,
+        Detail::ScriptError { .. } | Detail::Unknown => return None,
     };
     Some(translator.text(key).to_owned())
 }

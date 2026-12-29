@@ -4,6 +4,23 @@ use super::DownloadManager;
 use super::create::NewTaskSpec;
 use crate::logger::log_info;
 
+/// [`DownloadManager::torrent_url_fetch_future`] 的参数；空串字段跟随全局设置。
+#[derive(Debug, Clone, Default)]
+pub struct TorrentUrlFetch {
+    /// `.torrent` 的 HTTP(S) 地址。
+    pub url: String,
+    /// 请求 Cookie。
+    pub cookies: String,
+    /// 请求 Referer。
+    pub referrer: String,
+    /// 单次 User-Agent。
+    pub user_agent: String,
+    /// 单次代理。
+    pub proxy_url: String,
+    /// 目标队列，用于取队列级 User-Agent。
+    pub queue_id: String,
+}
+
 impl DownloadManager {
     /// RSS 轮询节拍：派发站点名额允许的到期订阅。
     ///
@@ -15,6 +32,46 @@ impl DownloadManager {
             &self.proxy_config,
             &self.global_user_agent,
         );
+    }
+
+    /// 抓取用户直接给出的 `.torrent` 链接，供宿主随后以 `torrent_file_bytes` 建 BT 任务。
+    ///
+    /// 请求身份与普通 HTTP 任务一致：站点凭据、站点请求头与站点 UA 规则都参与，否则原本能
+    /// 下载到种子文件的登录站点改走 BT 后反而 401。返回的 future 在 actor 之外 `await`。
+    pub async fn torrent_url_fetch_future(
+        &self,
+        request: TorrentUrlFetch,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send + use<> {
+        self.proxy_config
+            .warm_system_proxy(&request.proxy_url)
+            .await;
+        let mut spec = crate::request_spec::RequestSpec {
+            cookies: request.cookies,
+            referrer: request.referrer,
+            explicit_user_agent: !request.user_agent.trim().is_empty(),
+            site_request_headers: self.site_request_headers.clone(),
+            ..crate::request_spec::RequestSpec::empty_get()
+        };
+        if !spec.explicit_user_agent {
+            spec.site_user_agent_rules = self.site_user_agent_rules.clone();
+        }
+        self.apply_site_auth(
+            &mut super::egress::SiteAuthSession::default(),
+            &request.url,
+            &mut spec.extra_headers,
+            "",
+            "",
+            false,
+        )
+        .await;
+        let user_agent = self.resolved_task_ua(&request.user_agent, &request.queue_id);
+        crate::rss::torrent_fetch_future(
+            request.url,
+            user_agent,
+            &request.proxy_url,
+            spec,
+            &self.proxy_config,
+        )
     }
 
     /// 新建订阅并请求首轮抓取，返回新订阅 ID（`url` 为空时 `None`）。
