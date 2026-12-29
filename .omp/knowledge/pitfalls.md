@@ -13,7 +13,7 @@
 - **禁用订阅仍抓取**：`native/engine/src/download_manager.rs::create_rss_source` 不能无条件 `refresh_now`，否则禁用保存会直接连接远程目录；`rss/mod.rs` 手动刷新时也要用 `enabled` 限制自动派发。SFTP 换账号的首次指纹确认绑定原来源和旧引用，`subscription_local/remote/trust.rs` 认证前与保存时都要核对，不能只比较新草稿 ID。
 - **展示上限不等于去重窗口**：`native/engine/src/db.rs::prune_rss_items` 必须保留首轮跳过的标识，否则大订阅第二轮会把历史条目当作新增。回归 `skipped_history_survives_oversized_polls`。
 
-- **目录探测由下载进程执行**：agent 与 daemon 的目录权限可能不同。`native/daemon/src/directory_check.rs` 用一次性句柄核对确认前后目录身份；内置诊断的结构化 `Report` / `Finding` 是后续解读的扩展边界，不自带第三方服务。
+- **目录探测由下载进程执行**：agent 与 daemon 的目录权限可能不同。`native/daemon/src/directory_check.rs` 用一次性句柄核对确认前后目录身份；Windows 的 FAT32 / exFAT 卷不支持 `FileIdInfo`（返回错误 87），须由 `same_identity` 让两侧一起回退到卷序列号加文件索引，否则目录检查会误报无法写入，而 NTFS 上的 CI 测不出来；内置诊断的结构化 `Report` / `Finding` 是后续解读的扩展边界，不自带第三方服务。
 
 另见 AGENTS.md §4：anyhow 错误一律 `{e:#}`、pg 字节列必须 `BIGINT`、一个 data_dir 只有一个引擎写入者、RSS 无人值守链路、宿主下载走统一出口。
 - **RSS 恢复补检按站点排队（#1439）**：启动可读到偏旧的上次检查时间，唤醒也可能发现多条同时到期。共用站点名额并按最早到期补检，抓取结束后至少等 1 秒再派发同站请求。等待中的订阅在派发时读取当前配置 → `native/engine/src/rss/mod.rs::RssManager::tick`。
