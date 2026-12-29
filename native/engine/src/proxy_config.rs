@@ -433,6 +433,73 @@ impl ProxyConfig {
     /// 安全回退直连——引用语义，系统代理地址变了任务自动跟随。
     pub const SYSTEM_SENTINEL: &'static str = "system://";
 
+    /// 校验并规整任务级代理地址：空（跟随全局）、[`Self::DIRECT_SENTINEL`]、
+    /// [`Self::SYSTEM_SENTINEL`]，或代理 URL。
+    ///
+    /// [`Self::from_proxy_url`] 能用的写法都接受，并规整成标准 URL：省略 scheme 时按 `http://`，
+    /// scheme 转小写，省略端口时用 8080，凭据按最后一个 `@` 切出后重新编码。
+    ///
+    /// ```
+    /// use fluxdown_engine::proxy_config::ProxyConfig;
+    ///
+    /// assert_eq!(
+    ///     ProxyConfig::normalize_task_url("HTTP://u:a#b@host").as_deref(),
+    ///     Ok("http://u:a%23b@host:8080")
+    /// );
+    /// assert!(ProxyConfig::normalize_task_url("http://host:0").is_err());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// 地址不能用作代理时返回稳定错误码 `invalid-proxy`。
+    pub fn normalize_task_url(proxy_url: &str) -> Result<String, String> {
+        let proxy_url = proxy_url.trim();
+        if matches!(
+            proxy_url,
+            "" | Self::DIRECT_SENTINEL | Self::SYSTEM_SENTINEL
+        ) {
+            return Ok(proxy_url.to_owned());
+        }
+        let invalid = || "invalid-proxy".to_owned();
+        let (scheme, rest) = proxy_url.split_once("://").unwrap_or(("http", proxy_url));
+        let scheme = scheme.to_ascii_lowercase();
+        let (auth, address) = rest.rsplit_once('@').unwrap_or(("", rest));
+        let address = address.strip_suffix('/').unwrap_or(address);
+        if address.is_empty() {
+            return Err(invalid());
+        }
+        let encode = |part: &str| percent_encode_userinfo(&percent_decode(part));
+        let auth = match auth.split_once(':') {
+            _ if auth.is_empty() => String::new(),
+            Some((user, password)) => format!("{}:{}@", encode(user), encode(password)),
+            None => format!("{}@", encode(auth)),
+        };
+        // IPv6 字面量自身带冒号，端口只看 `]` 之后。
+        let after_host = address.rsplit(']').next().unwrap_or(address);
+        let port = if after_host.contains(':') {
+            ""
+        } else {
+            ":8080"
+        };
+        let proxy_url = format!("{scheme}://{auth}{address}{port}");
+        let parsed = url::Url::parse(&proxy_url).map_err(|_| invalid())?;
+        if ProxyType::parse_str(parsed.scheme()).is_none()
+            || parsed.host_str().is_none()
+            || proxy_url
+                .rsplit(':')
+                .next()
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_none_or(|port| port == 0)
+            || !matches!(parsed.path(), "" | "/")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        reqwest::Proxy::all(&proxy_url).map_err(|_| invalid())?;
+        Ok(proxy_url)
+    }
+
     /// Parse a proxy URL string like `socks5://user:pass@host:port` into a ProxyConfig.
     ///
     /// Used for per-task proxy override where the user provides a single URL.
@@ -2527,6 +2594,71 @@ mod tests {
     // -----------------------------------------------------------------------
     // parse_host_port
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn task_proxy_url_is_normalized_or_rejected() {
+        for (raw, normalized) in [
+            ("", ""),
+            (" direct:// ", "direct://"),
+            ("system://", "system://"),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("socks5://u:p@host:1080", "socks5://u:p@host:1080"),
+            ("127.0.0.1:7890", "http://127.0.0.1:7890"),
+            ("localhost:7890", "http://localhost:7890"),
+            ("http://host", "http://host:8080"),
+            ("http://host/", "http://host:8080"),
+            ("socks5://[::1]", "socks5://[::1]:8080"),
+            ("socks5://[::1]:1080", "socks5://[::1]:1080"),
+            ("HTTP://host:3128", "http://host:3128"),
+            ("Socks5h://u@host:1080", "socks5h://u@host:1080"),
+            ("http://u:a#b/c?d@host:80", "http://u:a%23b%2Fc%3Fd@host:80"),
+            ("http://u:p@ss@host:80", "http://u:p%40ss@host:80"),
+            ("http://u:p%40ss@host:80", "http://u:p%40ss@host:80"),
+            ("http://u:100%@host", "http://u:100%25@host:8080"),
+        ] {
+            assert_eq!(
+                ProxyConfig::normalize_task_url(raw).as_deref(),
+                Ok(normalized),
+                "{raw}"
+            );
+            assert_eq!(
+                ProxyConfig::normalize_task_url(normalized).as_deref(),
+                Ok(normalized),
+                "{raw}: a normalized address must stay unchanged"
+            );
+            let (before, after) = (
+                ProxyConfig::from_proxy_url(raw.trim()),
+                ProxyConfig::from_proxy_url(normalized),
+            );
+            assert_eq!(
+                (before.username, before.password),
+                (after.username, after.password),
+                "{raw}: credentials changed"
+            );
+        }
+        for raw in [
+            "http://bad host:80",
+            "socks5://:1080",
+            "http://",
+            "http://u:p@",
+            "DIRECT://",
+            "http://host:0",
+            "http://host:",
+            "http://host:bad",
+            "http://host:8080/path",
+            "http://host/path",
+            "http://host?query",
+            "http://host#fragment",
+            "http://::1",
+            "file://host:8080",
+        ] {
+            assert_eq!(
+                ProxyConfig::normalize_task_url(raw),
+                Err("invalid-proxy".to_owned()),
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn parse_host_port_standard() {

@@ -334,36 +334,8 @@ impl DownloadManager {
         if self.edit_jobs.is_running(task_id) {
             return Err("edit-busy".into());
         }
-        let proxy_url = proxy_url.trim();
-        let proxy_url = if matches!(
-            proxy_url,
-            ProxyConfig::DIRECT_SENTINEL | ProxyConfig::SYSTEM_SENTINEL
-        ) {
-            proxy_url
-        } else {
-            proxy_url.strip_suffix('/').unwrap_or(proxy_url)
-        };
-        if !proxy_url.is_empty()
-            && proxy_url != ProxyConfig::DIRECT_SENTINEL
-            && proxy_url != ProxyConfig::SYSTEM_SENTINEL
-        {
-            let parsed = url::Url::parse(proxy_url).map_err(|_| "invalid-proxy".to_owned())?;
-            if crate::proxy_config::ProxyType::parse_str(parsed.scheme()).is_none()
-                || parsed.host_str().is_none()
-                || proxy_url
-                    .rsplit(':')
-                    .next()
-                    .and_then(|port| port.parse::<u16>().ok())
-                    .is_none_or(|port| port == 0)
-                || !proxy_url.starts_with(parsed.scheme())
-                || !matches!(parsed.path(), "" | "/")
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-            {
-                return Err("invalid-proxy".to_owned());
-            }
-            reqwest::Proxy::all(proxy_url).map_err(|_| "invalid-proxy".to_owned())?;
-        }
+        let proxy_url = ProxyConfig::normalize_task_url(proxy_url)?;
+        let proxy_url = proxy_url.as_str();
         let task = self
             .db
             .load_task_by_id(task_id)

@@ -121,6 +121,28 @@ async fn task_level_proxy_ignores_rules_entirely() {
     assert_eq!(egress.route, crate::route::TASK_DIRECT);
 }
 
+/// 用不了的单次代理没有出口：既不退回全局出口，也不直连。
+#[tokio::test]
+async fn unusable_task_proxy_has_no_egress() {
+    let (_db, manager) = fixture(&[("proxy_mode", "none")]).await;
+    for bad in [
+        "http://bad host:80",
+        "socks5://:1080",
+        "http://",
+        "http://host:0",
+    ] {
+        let egress = manager.task_http_context(
+            ("https://a.test/x", DownloadProtocol::Http, None),
+            bad,
+            "",
+            MAIN_QUEUE_ID,
+            false,
+            None,
+        );
+        assert!(egress.is_err(), "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn protocol_fallback_respects_task_and_site_precedence() {
     let (_db, manager) = fixture(&[
@@ -323,7 +345,10 @@ async fn torrent_url_fetch_uses_the_http_protocol_proxy() {
         ("proxy_protocol_http", dead),
     ])
     .await;
-    assert!(fetch_torrent_url(&manager, remote, "").await.is_err());
+    let error = fetch_torrent_url(&manager, remote, "")
+        .await
+        .expect_err("the proxy is unreachable");
+    assert!(error.contains(" → "), "names the root cause: {error}");
     assert_eq!((count(&direct), count(&relayed)), (0, 1), "no failover");
 
     let (_db, manager) = fixture(&[("proxy_mode", "none"), ("proxy_protocol_http", "bad")]).await;
