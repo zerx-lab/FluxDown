@@ -23,7 +23,8 @@ use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::quickjs::{
-    CpuBudget, FLUX_PRELUDE, QUICKJS_STACK_SIZE, info_json, inject_bridge, set_json_global,
+    CpuBudget, FLUX_PRELUDE, QUICKJS_STACK_SIZE, Settled, info_json, inject_bridge,
+    set_json_global, settle, watch_promise,
 };
 use super::runtime::{
     HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginBridge, PluginError,
@@ -244,7 +245,7 @@ async fn actor_main(
                 }
                 break;
             }
-            outcome = run_call(&ctx, &budget, &scope, call) => outcome,
+            outcome = run_call(&rt, &ctx, &budget, &scope, call) => outcome,
         };
         let fatal = matches!(
             outcome,
@@ -339,6 +340,7 @@ fn decode(kind: &str, value: serde_json::Value, started: StartedTasks) -> HostRe
 
 /// 执行一次调用（含预算与墙钟超时）。
 async fn run_call(
+    rt: &AsyncRuntime,
     ctx: &AsyncContext,
     budget: &CpuBudget,
     scope: &StartScope,
@@ -354,7 +356,7 @@ async fn run_call(
     );
     *scope_lock(scope) = page_call.then(StartedTasks::default);
     budget.arm();
-    let exec = ctx.async_with(async move |ctx| -> Result<String, PluginError> {
+    let entered = ctx.async_with(async move |ctx| -> Result<Settled, PluginError> {
         // 后台任务被打断时异常留在上下文里没人取，不清掉会算到这次调用头上。
         ctx.catch();
         let host_obj: Object = ctx
@@ -368,12 +370,16 @@ async fn run_call(
             .call((kind, payload))
             .catch(&ctx)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        promise
-            .into_future::<String>()
-            .await
+        watch_promise(&ctx, promise, |e| PluginError::Runtime(e.to_string()))
             .catch(&ctx)
             .map_err(|e| PluginError::Runtime(e.to_string()))
     });
+    let exec = async {
+        settle(rt, budget, entered.await?, |e| {
+            PluginError::Runtime(e.to_string())
+        })
+        .await
+    };
     let raced = tokio::time::timeout(HOST_WALL_TIMEOUT, exec).await;
     budget.disarm();
     // 无论成败都结束本次归属：之后的 `flux.tasks.*` 不再记到这次页面调用上。

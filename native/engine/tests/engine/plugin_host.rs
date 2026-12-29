@@ -684,6 +684,47 @@ flux.rpc.handle("ping", () => "pong");
     .expect("a new host answers");
 }
 
+/// 调用还没返回时开始的同类死循环：这次调用按超时结束，之后的调用用新宿主照常应答。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_a_call_that_requeues_a_busy_loop() {
+    let main_js = r#"
+const spin = () => { Promise.resolve().then(spin); while (true) {} };
+flux.commands.register("convert", () => new Promise(() => { Promise.resolve().then(spin); }));
+flux.rpc.handle("ping", () => "pong");
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+    )
+    .await
+    .expect("the call ends")
+    .expect_err("the call timed out");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while fx.pm.invoke(IDENTITY, "ping", Value::Null).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a new host answers");
+}
+
+/// 等待之后的死循环没有重新排队：用尽 CPU 预算（2 秒）就结束，不等到 30 秒墙钟超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_a_busy_loop_after_an_await() {
+    let main_js = r#"
+flux.commands.register("convert", async () => { await null; while (true) {} });
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+    )
+    .await
+    .expect("the call ends")
+    .expect_err("the call timed out");
+}
+
 /// 停用再启用后，旧宿主还没停下的死循环不会把新宿主一起停掉。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_main_runaway_of_an_old_host_leaves_the_new_one() {
