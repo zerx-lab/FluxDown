@@ -844,6 +844,9 @@ function applyDaemonEventTo(draft: DaemonDraft, event: DaemonEvent): void {
       if (draft.snapshot.webhookDeliveries.length !== 0) draft.set('webhookDeliveries', [])
       return
     case 'runtimeStatsChanged':
+      if ((draft.snapshot.runtimeStats.downloadPolicyEpoch ?? 0) !== (event.data.downloadPolicyEpoch ?? 0)) {
+        draft.clearWindows()
+      }
       draft.set('runtimeStats', event.data)
       return
     case 'selectionPending':

@@ -78,6 +78,28 @@ describe('diagnostic windows', () => {
     properties: { downloadLimitBps: 100, userAgent: '', authRef: '', category: '', tags: [], scheduledAt: 0 },
   }
 
+  test('跨连接限速再解除时按代次清窗，常规统计更新保留证据', () => {
+    const stats = (downloadPolicyEpoch?: number) => ({ ...base.runtimeStats, downloadPolicyEpoch })
+    const initial = { ...base, runtimeStats: stats() }
+    const update = (epoch: number): DaemonEvent => ({ type: 'runtimeStatsChanged', data: stats(epoch) })
+    expect(applyDaemonEvent(initial, update(0)).taskRuntime).toBe(base.taskRuntime)
+    const limited = applyDaemonEvent(initial, update(1))
+    const sampled = { ...limited, taskRuntime: { t: sample } }
+    expect(applyDaemonEvent(sampled, update(1)).taskRuntime.t).toBe(sample)
+    for (const next of [limited, applyDaemonEvent(sampled, update(2)), applyDaemonEvents(initial, [update(1), update(2)])]) {
+      expect(next.taskRuntime.t).toEqual({
+        ...sample,
+        diagnosticRates: null,
+        diagnosticReceived: false,
+        diagnosticWriteStalled: false,
+        diagnosticNoProgress: false,
+        diagnosticNearLimitBps: 0,
+      })
+      expect(next.taskRuntime.t?.segments).toBe(sample.segments)
+    }
+    expect(sample.diagnosticRates).toEqual([100, 100, 100])
+  })
+
   test('策略或线路切换清除全部窗口，不动分段、采样序号和原快照', () => {
     const unchanged = applyDaemonEvent(base, { type: 'taskChanged', data: { ...current, downloadedBytes: 9 } })
     expect(unchanged.taskRuntime).toBe(base.taskRuntime)
