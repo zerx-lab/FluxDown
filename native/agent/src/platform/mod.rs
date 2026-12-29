@@ -25,6 +25,7 @@ mod clipboard_seq;
 pub mod elevation;
 mod file_association;
 mod file_icon;
+pub(crate) mod file_manager;
 #[cfg(feature = "desktop")]
 pub(crate) mod hotkey;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -165,14 +166,39 @@ fn open_task_file(save_dir: &Path, file_name: &str) -> Result<(), PlatformError>
     launch_path(&path, false)
 }
 
-/// 在文件管理器中定位任务；目标见 [`reveal_target`]。
-pub fn reveal_task(task: &fluxdown_protocol::TaskDto) -> Result<(), PlatformError> {
-    reveal_task_file(Path::new(&task.save_dir), &task.file_name)
+/// 在文件管理器中定位任务；目标见 [`reveal_target`]。`custom_manager` 为 false 时忽略用户设置的
+/// 文件管理器命令，只用平台默认。
+pub fn reveal_task(
+    task: &fluxdown_protocol::TaskDto,
+    custom_manager: bool,
+) -> Result<(), PlatformError> {
+    reveal_task_file(Path::new(&task.save_dir), &task.file_name, custom_manager)
 }
 
-fn reveal_task_file(save_dir: &Path, file_name: &str) -> Result<(), PlatformError> {
+fn reveal_task_file(
+    save_dir: &Path,
+    file_name: &str,
+    custom_manager: bool,
+) -> Result<(), PlatformError> {
     let (path, reveal) = reveal_target(save_dir, file_name)?;
-    launch_path(&path, reveal)
+    if custom_manager {
+        show_in_file_manager(&path, reveal)
+    } else {
+        launch_path(&path, reveal)
+    }
+}
+
+/// 打开目录或定位文件：优先用户设置的文件管理器命令，未设置或启动失败时走平台默认。
+fn show_in_file_manager(path: &Path, reveal: bool) -> Result<(), PlatformError> {
+    if LAUNCHES_PATHS && let Some(command) = file_manager::configured() {
+        match file_manager::launch(&command, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error, "custom file manager command failed; using the platform default");
+            }
+        }
+    }
+    launch_path(path, reveal)
 }
 
 /// 任务状态码「已完成」（`TaskDto::status`：0=pending, 1=downloading, 2=paused, 3=completed …）。
@@ -234,7 +260,7 @@ fn open_dir(dir: &Path) -> Result<(), PlatformError> {
     if !dir.is_dir() {
         return Err(PlatformError::NotFound(dir.to_path_buf()));
     }
-    launch_path(dir, false)
+    show_in_file_manager(dir, false)
 }
 
 /// 一次性系统打开模式（见 [`fluxdown_protocol::shell_open`]）。`args` 不含 argv[0]；首个参数
@@ -252,7 +278,7 @@ pub fn run_shell_open(args: &[String]) -> Option<i32> {
     let outcome = match (flag.as_str(), rest) {
         (OPEN_TASK_ARG, [save_dir, file_name]) => open_task_file(Path::new(save_dir), file_name),
         (REVEAL_TASK_ARG, [save_dir, file_name]) => {
-            reveal_task_file(Path::new(save_dir), file_name)
+            reveal_task_file(Path::new(save_dir), file_name, true)
         }
         (OPEN_DIR_ARG, [dir]) => open_dir(Path::new(dir)),
         (INSTALL_BROWSER_EXTENSION_ARG, [browser]) => {
@@ -305,9 +331,18 @@ fn reveal_target(save_dir: &Path, file_name: &str) -> Result<(PathBuf, bool), Pl
     Err(PlatformError::NotFound(save_dir.to_path_buf()))
 }
 
-/// 用系统默认程序打开 `path`；`reveal` 为 true 时改为在文件管理器中定位。
+/// 用系统默认程序打开下载产物；产物是目录（多文件种子）时也不经自定义文件管理器，与 [`open_task`] 一致。
+#[cfg(any(windows, all(target_os = "macos", feature = "desktop")))]
+pub(crate) fn open_file(path: &Path) -> Result<(), PlatformError> {
+    launch_path(path, false)
+}
+
+/// 用系统默认程序打开 `path`；`path` 是目录或 `reveal` 为 true 时改用文件管理器。
 pub fn open_path(path: &Path, reveal: bool) -> Result<(), PlatformError> {
-    launch_path(path, reveal)
+    if reveal || path.is_dir() {
+        return show_in_file_manager(path, reveal);
+    }
+    launch_path(path, false)
 }
 
 /// 拉起同级桌面程序；桌面已在运行时新进程经单实例通道转发激活/链接后立即退出。

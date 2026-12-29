@@ -22,7 +22,12 @@ impl CompletionActions {
     #[cfg(any(windows, all(target_os = "macos", feature = "desktop")))]
     pub(super) fn try_activate(&self, action: &str) -> Result<(), String> {
         let (path, reveal) = action_target(&self.path, action)?;
-        crate::platform::open_path(&path, reveal).map_err(|error| error.to_string())
+        let opened = if action == "open-file" {
+            crate::platform::open_file(&path)
+        } else {
+            crate::platform::open_path(&path, reveal)
+        };
+        opened.map_err(|error| error.to_string())
     }
 }
 

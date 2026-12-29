@@ -719,8 +719,18 @@ impl GatewayService {
                     .await
             }
             method::AGENT_PREFERENCES_PATCH => {
-                self.preferences_patch(params_or_empty(request.params))
-                    .await
+                let params = params_or_empty(request.params);
+                // 该偏好是会在本机启动的程序：配对设备 / 访问密钥会话不得改写。server 模式一律拒绝：
+                // 那里的 `allow_local_platform` 只放行打开 / 定位任务产物，远端客户端也可能为 `true`。
+                let command = crate::platform::file_manager::REVEAL_FILE_CMD_PREF;
+                if (self.server_mode || !session.allow_local_platform)
+                    && params
+                        .get("values")
+                        .is_some_and(|values| values.get(command).is_some())
+                {
+                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                }
+                self.preferences_patch(params).await
             }
             method::AGENT_CLOUD_NOTIFY_GET => to_value(self.notify.get().await),
             method::AGENT_CLOUD_NOTIFY_REFRESH => cloud_value(self.notify.refresh().await),
@@ -2132,9 +2142,11 @@ impl GatewayService {
     ) -> Result<serde_json::Value, RpcErrorData> {
         let task_id = required_string(&params, "taskId")?;
         let task = self.persisted_artifact_task(task_id).await?;
+        // server 模式的客户端可能在远端：不启动状态文件里留下的自定义命令。
+        let custom_manager = !self.server_mode;
         platform_blocking(move || {
             if reveal {
-                crate::platform::reveal_task(&task)
+                crate::platform::reveal_task(&task, custom_manager)
             } else {
                 crate::platform::open_task(&task)
             }
