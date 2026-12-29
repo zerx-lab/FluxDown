@@ -1391,7 +1391,7 @@ impl DownloadManager {
             admission
                 .indices
                 .into_iter()
-                .map(|i| i as usize)
+                .map(|i| i.max(0) as usize)
                 .collect::<Vec<_>>()
         });
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
