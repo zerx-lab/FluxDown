@@ -15,6 +15,7 @@
 #[cfg(feature = "desktop")]
 pub(crate) mod app_icon;
 mod autostart;
+mod battery;
 pub mod browser_extension;
 #[cfg(feature = "desktop")]
 mod clipboard_files;
@@ -32,6 +33,7 @@ mod macos_cf;
 mod macos_default_app;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 pub(crate) mod macos_tray;
+mod network_cost;
 #[cfg(windows)]
 pub mod pipe_security;
 mod protocol_registry;
@@ -44,9 +46,11 @@ use std::process::Stdio;
 
 use fluxdown_protocol::PlatformIntegrationDto;
 
+pub(crate) use battery::on_battery;
 #[cfg(feature = "desktop")]
 pub use clipboard_seq::clipboard_change_count;
 pub use file_icon::file_icon_png;
+pub(crate) use network_cost::{is_network_metered, known_network_metered};
 
 /// 自启动条目传给 agent 的参数。
 pub const AUTOSTART_ARG: &str = "--autostart";

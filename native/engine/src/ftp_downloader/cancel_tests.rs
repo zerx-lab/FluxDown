@@ -24,7 +24,7 @@ const TASK: &str = "cancel-task";
 const BODY: usize = 1024;
 
 /// 假服务器停住的位置。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Stall {
     /// 连接后一个字节也不发。
     Welcome,
@@ -86,7 +86,7 @@ impl FakeFtp {
     }
 
     /// 客户端没有关闭控制连接：worker 仍阻塞在读上。空转要求读到 EOF，此时不可能发生。
-    async fn assert_control_still_open(&mut self) {
+    async fn control_stays_open(&mut self) -> bool {
         let closed = tokio::time::timeout(Duration::from_millis(300), async {
             while let Some(event) = self.events.recv().await {
                 if event == Event::ControlClosed {
@@ -95,7 +95,7 @@ impl FakeFtp {
             }
         })
         .await;
-        assert!(closed.is_err(), "control connection must stay open");
+        closed.is_err()
     }
 }
 
@@ -484,16 +484,22 @@ fn cancel_reaches_the_connection_opened_by_the_epsv_fallback() -> TestResult {
 
 #[test]
 fn cancel_returns_without_closing_control_where_replies_may_be_multi_line() -> TestResult {
-    for stall in [
-        Stall::Welcome,
-        Stall::PartialWelcome,
-        Stall::Command("PASS"),
-        Stall::FinalReply,
+    // 停在欢迎语时服务器看不到客户端是否已开始读：取消若赶在读之前，worker 会正常关闭连接
+    // 并退出，因此重试几次。读期间被错误关闭则每次都会复现。其余两处由客户端的动作触发。
+    for (stall, attempts) in [
+        (Stall::Welcome, 5),
+        (Stall::PartialWelcome, 5),
+        (Stall::Command("PASS"), 1),
+        (Stall::FinalReply, 1),
     ] {
         run(async {
-            let (_fixture, mut server) = cancel_single_at(stall, false).await?;
-            server.assert_control_still_open().await;
-            Ok(())
+            for _ in 0..attempts {
+                let (_fixture, mut server) = cancel_single_at(stall, false).await?;
+                if server.control_stays_open().await {
+                    return Ok(());
+                }
+            }
+            Err(format!("control connection must stay open at {stall:?}").into())
         })?;
     }
     Ok(())

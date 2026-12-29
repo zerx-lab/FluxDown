@@ -18,10 +18,26 @@ mod segmented;
 mod windows_path;
 mod ytdlp;
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android;
+
 pub use ffmpeg::*;
 pub use ytdlp::*;
 
 use std::path::PathBuf;
+
+/// 运行外部组件（ffmpeg / ffprobe / yt-dlp）的命令；引擎内拉起它们都从这里开始。
+///
+/// Android 不允许直接执行应用数据目录里的文件，由 [`android`] 换成可行的启动方式；
+/// 其余平台直接运行 `program`。已处理 [`crate::proc::no_console_window`]。
+pub(crate) fn tool_command(program: &std::path::Path) -> tokio::process::Command {
+    #[cfg(target_os = "android")]
+    let mut cmd = android::command(program);
+    #[cfg(not(target_os = "android"))]
+    let mut cmd = tokio::process::Command::new(program);
+    crate::proc::no_console_window(&mut cmd);
+    cmd
+}
 
 /// 组件下载镜像基址的 config 键（675#1）：GitHub Release API 未认证匿名限流
 /// 60 请求/小时，公司网络/部分地区直连 `github.com`/`api.github.com` 也可能
@@ -181,8 +197,7 @@ pub async fn exec_probe(
     arg: &str,
     timeout: Option<std::time::Duration>,
 ) -> Result<String, ExecProbeError> {
-    let mut cmd = tokio::process::Command::new(path);
-    crate::proc::no_console_window(&mut cmd);
+    let mut cmd = tool_command(path);
     cmd.arg(arg)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -469,9 +484,22 @@ pub(crate) async fn download_to_file(
         });
     }
     attempts.extend(route.attempts());
+    download_first_verified(clients, &attempts, None, dest, expected_sha256, progress).await
+}
+
+/// 依次尝试 `attempts`，内容哈希相符即返回；全部失败则删除 `dest`。`window` 非空时只取其中一段。
+#[cfg(feature = "components")]
+async fn download_first_verified(
+    clients: &crate::egress::RoutedClients,
+    attempts: &[crate::egress::EgressAttempt],
+    window: Option<segmented::ByteWindow>,
+    dest: &std::path::Path,
+    expected_sha256: &str,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+) -> Result<(), ComponentError> {
     let mut last_error = ComponentError::NotFound("download source".to_string());
-    for attempt in &attempts {
-        match download_to_file_from(clients, attempt, dest, progress).await {
+    for attempt in attempts {
+        match download_to_file_from(clients, attempt, window, dest, progress).await {
             Ok(actual) if actual.eq_ignore_ascii_case(expected_sha256) => return Ok(()),
             Ok(actual) => {
                 crate::log_info!(
@@ -504,11 +532,19 @@ pub(crate) async fn download_to_file(
 async fn download_to_file_from(
     clients: &crate::egress::RoutedClients,
     attempt: &crate::egress::EgressAttempt,
+    window: Option<segmented::ByteWindow>,
     dest: &std::path::Path,
     progress: &(dyn Fn(u64, u64) + Send + Sync),
 ) -> Result<String, ComponentError> {
     let client = client_for(clients, &attempt.url).await?;
-    segmented::fetch_to_file(&client, attempt, dest, progress, &segmented::SEGMENT_POLICY).await
+    let policy = &segmented::SEGMENT_POLICY;
+    match window {
+        #[cfg(any(target_os = "android", test))]
+        Some(window) => {
+            segmented::fetch_window_to_file(&client, attempt, window, dest, progress, policy).await
+        }
+        _ => segmented::fetch_to_file(&client, attempt, dest, progress, policy).await,
+    }
 }
 
 /// 组件安装的 HTTP 客户端集合：统一出口按当前全局代理与站点规则装配。

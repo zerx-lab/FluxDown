@@ -109,6 +109,13 @@ function AuthBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void 
     return rpc.daemon.plugin.auth(request)
   }
 
+  /** 让引擎丢掉没走完的会话；与在途 poll 并存无害。 */
+  const cancel = (sessionId: string, authRef: string) => {
+    void rpc.daemon.plugin
+      .auth({ identity: plugin.identity, action: 'cancel', site: latest.current.site, authRef, sessionId, input: '' })
+      .catch(() => undefined)
+  }
+
   const apply = (response: PluginAuthResponse, options: { notifySuccess: boolean; wasLogout: boolean }) => {
     setAuth((previous) => applyPluginAuthResponse(previous, response, options.wasLogout))
     if (options.notifySuccess && response.status === 'success') toast.success(t('pluginAuthSuccess'))
@@ -121,7 +128,11 @@ function AuthBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void 
     if (action !== 'poll') setAuth((previous) => ({ ...previous, message: null }))
     try {
       const response = await send(action, options.siteValue ?? latest.current.site)
-      if (!alive.current) return
+      if (!alive.current) {
+        // 等应答时已关闭：关闭那一刻还不知道会话号。
+        if (action === 'begin' && response?.sessionId) cancel(response.sessionId, response.authRef ?? '')
+        return
+      }
       if (typeof response?.status !== 'string') {
         setAuth((previous) => ({ ...previous, status: 'error', message: t('pluginAuthInvalidResponse') }))
       } else {
@@ -144,6 +155,8 @@ function AuthBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void 
   }
   const runRef = useRef(run)
   runRef.current = run
+  const cancelRef = useRef(cancel)
+  cancelRef.current = cancel
 
   // 打开即查询登录状态；卸载（面板关闭 / 取消按钮）时向引擎释放悬空会话。
   useEffect(() => {
@@ -152,19 +165,8 @@ function AuthBody({ plugin, onClose }: { plugin: PluginDto; onClose: () => void 
     void runRef.current('status', { siteValue: '' })
     return () => {
       alive.current = false
-      const { auth: current, site: siteValue } = latest.current
-      if (current.sessionId === '') return
-      // fire-and-forget：与在途 poll 并存无害。
-      void rpc.daemon.plugin
-        .auth({
-          identity: plugin.identity,
-          action: 'cancel',
-          site: siteValue,
-          authRef: current.authRef,
-          sessionId: current.sessionId,
-          input: '',
-        })
-        .catch(() => undefined)
+      const { sessionId, authRef } = latest.current.auth
+      if (sessionId !== '') cancelRef.current(sessionId, authRef)
     }
   }, [plugin.identity])
 

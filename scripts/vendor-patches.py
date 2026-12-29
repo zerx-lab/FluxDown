@@ -69,7 +69,8 @@ def fetch_pristine(crate: str, version: str, dest: Path) -> None:
     """优先用本机 cargo 缓存，没有就从 static.crates.io 下载 .crate 包。"""
     cached = sorted((Path.home() / ".cargo" / "registry" / "src").glob(f"*/{crate}-{version}"))
     if cached:
-        shutil.copytree(cached[0], dest, ignore=shutil.ignore_patterns(*IGNORED))
+        # crate 包里的文件时间统一是 2006 年：保留它，升级后大小没变的文件会被 git 当成未改动而漏提交。
+        shutil.copytree(cached[0], dest, ignore=shutil.ignore_patterns(*IGNORED), copy_function=shutil.copy)
         return
     url = f"https://static.crates.io/crates/{crate}/{crate}-{version}.crate"
     with urllib.request.urlopen(url, timeout=60) as response:

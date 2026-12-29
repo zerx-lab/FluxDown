@@ -1,7 +1,8 @@
 // 文件类型图标：列表里 32 见方、不加底色；详情页头部是 64 的着色图标块（DESIGN §2.4）。
 import type { JSX } from "nsh";
-import { colorScheme, computed, Image, View } from "nsh";
+import { colorScheme, computed, createMotion, Image, untracked, View } from "nsh";
 import { type FileKind, fileKindOf, iconVariant } from "../shared/files";
+import { duration } from "../theme/tokens";
 import { resolveFileIcon } from "./filePacks";
 import { Icon } from "./Icon";
 import { ICONS, type IconName } from "./icons.gen";
@@ -76,19 +77,37 @@ export interface FileTileProps extends Pick<FileIconProps, "name" | "kind"> {
 
 /** 着色图标块，底色按文件大类。放在卡片上，一页最多一个。 */
 export function FileTile(props: FileTileProps): JSX.Element {
+  // 打开页面时就有的角标直接在位，之后换上的才弹出来。
+  const opened = untracked(() => props.badge);
+  let changed = false;
   return (
     <View class="shrink-0" accessibilityElementsHidden>
       <View class={`size-16 items-center justify-center rounded-control ${KIND_COLORS[props.kind ?? fileKindOf(props.name)].tile}`}>
         <FileIcon name={props.name} kind={props.kind} colored />
       </View>
-      <If when={props.badge}>
-        {(badge) => (
-          // 与卡片同色的边把角标和图标块隔开。
-          <View class={`absolute -bottom-1.5 -end-1.5 size-7 items-center justify-center rounded-full border-3 border-card ${BADGES[badge()].look}`}>
-            <Icon name={BADGES[badge()].icon} size={14} weight={BADGES[badge()].weight} />
-          </View>
-        )}
-      </If>
+      <Each of={props.badge === undefined ? [] : [props.badge]} key={(badge) => badge}>
+        {(badge) => {
+          const shown = untracked(badge);
+          changed ||= shown !== opened;
+          return <Mark badge={shown} pops={changed} />;
+        }}
+      </Each>
+    </View>
+  );
+}
+
+function Mark(props: { badge: TileBadge; pops: boolean }): JSX.Element {
+  const { icon, weight, look } = untracked(() => BADGES[props.badge]);
+  const motion = untracked(() => props.pops)
+    ? createMotion({ enter: { keyframes: { opacity: [0, 1, 1], scale: [0.4, 1.12, 1] } }, duration: duration.slow, easing: "easeOut" })
+    : null;
+  return (
+    // 与卡片同色的边把角标和图标块隔开。
+    <View
+      class={`absolute -bottom-1.5 -end-1.5 size-7 items-center justify-center rounded-full border-3 border-card ${look}`}
+      style={motion?.style}
+    >
+      <Icon name={icon} size={14} weight={weight} />
     </View>
   );
 }

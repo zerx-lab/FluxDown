@@ -42,6 +42,16 @@ export class RpcError extends Error {
     return this.data?.retryable ?? false
   }
 
+  /**
+   * 插件脚本自己抛出的原因：写给用户看的，可直接显示。
+   * 脚本被中止（超时、内存超限）时错误码是 `internal`，不算。
+   */
+  get scriptMessage(): string | undefined {
+    const detail = this.data?.pluginDetail
+    if (this.appCode !== 'invalidArgument' || detail?.kind !== 'scriptError') return undefined
+    return detail.message || undefined
+  }
+
   get reason(): ErrorReason | undefined {
     return this.data?.reason ?? undefined
   }

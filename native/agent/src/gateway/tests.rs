@@ -181,6 +181,79 @@ async fn cloud_dispatch_distinguishes_refusal_from_an_uncertain_write() {
     server.abort();
 }
 
+/// 云端先推送 `session.revoked`、后答 204：注销仍算成功，本机记录照样排队删除；云端拒绝时什么都不删。
+#[tokio::test]
+async fn deleting_an_account_survives_the_revocation_push_arriving_first() {
+    use axum::http::StatusCode;
+    use axum::routing::post;
+    use serde_json::json;
+
+    for (answer, deleted) in [
+        (StatusCode::NO_CONTENT, true),
+        (StatusCode::BAD_REQUEST, false),
+    ] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (entered, go) = (started.clone(), release.clone());
+        let app = axum::Router::new()
+            .route("/api/v1/me/delete", post(move || {
+                let (entered, go) = (entered.clone(), go.clone());
+                async move {
+                    entered.notify_one();
+                    go.notified().await;
+                    answer
+                }
+            }))
+            .route("/api/v1/auth/login", post(|| async {
+                axum::Json(json!({
+                    "accessToken": "access", "refreshToken": "refresh", "expiresIn": 3600,
+                    "user": {"id": "A", "email": "", "nickname": "", "plan": "free", "status": "active", "createdAt": ""},
+                    "entitlements": {},
+                    "device": {"id": "row", "deviceId": "device", "name": "", "createdAt": "", "lastSeenAt": ""}
+                }))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let gateway = TestGateway::new("delete_account_push").await;
+        let service = &gateway.service;
+        service
+            .cloud
+            .set_endpoint(&format!("http://{address}"))
+            .await
+            .expect("endpoint");
+        service
+            .auth
+            .login(&json!({"account": "A"}))
+            .await
+            .expect("login");
+        let epoch = service.cloud.request_epoch();
+        let push = async {
+            started.notified().await;
+            service
+                .cloud
+                .revoke_session_epoch(fluxdown_protocol::ErrorReason::SessionExpired, epoch)
+                .await
+                .expect("revoked by the push");
+            release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(service.delete_account(json!({})), push)
+        })
+        .await
+        .expect("deletion answers");
+        assert_eq!(result.is_ok(), deleted);
+        assert_eq!(
+            gateway.state.lock().await.community.forgotten.contains("A"),
+            deleted
+        );
+        gateway.finish().await;
+        server.abort();
+    }
+}
+
 #[tokio::test]
 async fn independent_connections_discard_profile_and_dispatch_from_previous_account() {
     use axum::routing::{get, post};
@@ -572,6 +645,11 @@ impl TestGateway {
             state.clone(),
             store.clone(),
         ));
+        let community = Arc::new(crate::community::CommunityService::new(
+            cloud_api.clone(),
+            state.clone(),
+            store.clone(),
+        ));
         let mut gateway = GatewayService::new(
             daemon,
             events.clone(),
@@ -592,7 +670,8 @@ impl TestGateway {
         )
         .with_server_mode(server_mode)
         .with_assistant(assistant)
-        .with_offline(offline);
+        .with_offline(offline)
+        .with_community(community);
         if attach_link {
             gateway = gateway.with_link(link.clone());
         }
@@ -2863,6 +2942,9 @@ async fn internal_daemon_methods_are_denied_to_every_session_kind() {
         method::DAEMON_CDN_REPORTS_PEEK,
         method::DAEMON_CDN_REPORTS_ACK,
         method::DAEMON_CDN_CONFIG_APPLY,
+        method::DAEMON_COMMUNITY_CONFIGURE,
+        method::DAEMON_COMMUNITY_CALLS,
+        method::DAEMON_COMMUNITY_ANSWER,
         method::DAEMON_DIAGNOSTICS_PROBE,
         method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
         method::DAEMON_THROTTLE_SET,
@@ -5336,6 +5418,44 @@ async fn plain_pairing_yields_no_usable_rpc_credential() {
     }
 
     host.finish().await;
+}
+
+/// 网关先于互联服务开始监听（要等 daemon 就绪）。这段时间里设备凭据无从判断，答 503 让手机继续重连；
+/// 答 401 会被当成控制权限已撤销，要求重新配对。
+#[tokio::test]
+async fn device_credentials_are_not_refused_before_the_link_service_starts() {
+    for server_mode in [false, true] {
+        let host = TestGateway::new_mode("device_early", server_mode).await;
+        let address = host.address().await;
+        let credential = format!("fdl1.{}.{}", "a".repeat(64), "A".repeat(43));
+        let status =
+            |attempt: Result<TestSocket, tokio_tungstenite::tungstenite::Error>| match attempt {
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    Some(response.status().as_u16())
+                }
+                _ => None,
+            };
+
+        assert_eq!(
+            status(connect_rpc(address, &credential).await),
+            Some(503),
+            "server_mode={server_mode}"
+        );
+        // 不是设备凭据的照常拒绝并计入节流，不给猜访问密钥留空子。
+        assert_eq!(
+            status(connect_rpc(address, "wrong-key").await),
+            Some(401),
+            "server_mode={server_mode}"
+        );
+
+        start_host_link(&host).await;
+        assert_eq!(
+            status(connect_rpc(address, &credential).await),
+            Some(401),
+            "server_mode={server_mode}"
+        );
+        host.finish().await;
+    }
 }
 
 #[tokio::test]

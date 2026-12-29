@@ -23,7 +23,7 @@ impl DownloadView {
                 sidebar.set_layout(width, collapsed, cx);
             });
         }
-        let content = self.render_main(cx);
+        let content = self.render_main(window, cx);
         let mut panel = SidebarPanel::new("downloads-content", &self.sidebar, content, window, cx);
         if panel.is_sidebar_visible() {
             panel = panel.sidebar(self.render_sidebar(window, cx));

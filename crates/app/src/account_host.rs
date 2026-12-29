@@ -57,6 +57,16 @@ pub(crate) fn install(
     })
     .detach();
     attach(session, &host, cx);
+    {
+        let host = host.clone();
+        cx.observe(session, move |session, cx| {
+            let supported = session
+                .read(cx)
+                .supports(fluxdown_protocol::method::CAPABILITY_AGENT_COMMUNITY);
+            host.update(cx, |host, cx| host.set_community_supported(supported, cx));
+        })
+        .detach();
+    }
     host
 }
 

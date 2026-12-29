@@ -105,6 +105,8 @@ pub struct GatewayService {
     /// FluxCloud 离线下载（`agent.offline.*`）；未装配的宿主（嵌入式移动端）返回 Unsupported，
     /// 也不宣告 `agent.offline` 能力。
     offline: Option<Arc<crate::offline::OfflineService>>,
+    /// 社区加速（`agent.community.*`）；没有数据面的宿主返回 Unsupported，也不宣告能力。
+    community: Option<Arc<crate::community::CommunityService>>,
     /// 访问密钥被改时递增：以旧密钥认证的 `/rpc` 会话据此重新校验，失效即断开。
     access_key_epoch: tokio::sync::watch::Sender<u64>,
     gateway_patch_lock: tokio::sync::Mutex<()>,
@@ -186,6 +188,7 @@ impl GatewayService {
             local_log_export: false,
             link: None,
             offline: None,
+            community: None,
             access_key_epoch: tokio::sync::watch::Sender::new(0),
             gateway_patch_lock: tokio::sync::Mutex::new(()),
             listener_control: restart::GatewayControl::new(),
@@ -232,6 +235,26 @@ impl GatewayService {
             self.hello.capabilities.push(capability);
         }
         self
+    }
+
+    /// 装配社区加速（`agent.community.*`），并宣告 `agent.community` 能力。
+    #[must_use]
+    pub(crate) fn with_community(
+        mut self,
+        community: Arc<crate::community::CommunityService>,
+    ) -> Self {
+        self.community = Some(community);
+        let capability = method::CAPABILITY_AGENT_COMMUNITY.to_owned();
+        if !self.hello.capabilities.contains(&capability) {
+            self.hello.capabilities.push(capability);
+        }
+        self
+    }
+
+    fn community(&self) -> Result<&Arc<crate::community::CommunityService>, RpcErrorData> {
+        self.community
+            .as_ref()
+            .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))
     }
 
     fn offline(&self) -> Result<&Arc<crate::offline::OfflineService>, RpcErrorData> {
@@ -445,12 +468,17 @@ impl GatewayService {
                     .await
                     .map(|()| serde_json::json!({ "ok": true })),
             ),
-            method::AGENT_AUTH_LOGOUT => cloud_value(
-                self.auth
-                    .logout()
-                    .await
-                    .map(|()| serde_json::json!({ "ok": true })),
-            ),
+            method::AGENT_AUTH_LOGOUT => {
+                if let Some(community) = &self.community {
+                    community.leave().await;
+                }
+                cloud_value(
+                    self.auth
+                        .logout()
+                        .await
+                        .map(|()| serde_json::json!({ "ok": true })),
+                )
+            }
             method::AGENT_AUTH_REFRESH_PROFILE => {
                 self.profile_request(Method::GET, "", None, true).await
             }
@@ -625,6 +653,42 @@ impl GatewayService {
             method::AGENT_OFFLINE_FETCH => {
                 let params = parse_params::<fluxdown_protocol::OfflineFetchParams>(request.params)?;
                 self.offline()?.fetch(params).await.and_then(to_value)
+            }
+            method::AGENT_COMMUNITY_GET => self.community()?.get().await.and_then(to_value),
+            method::AGENT_COMMUNITY_REFRESH => self.community()?.refresh().await.and_then(to_value),
+            method::AGENT_COMMUNITY_SET_SHARING => {
+                let params =
+                    parse_params::<fluxdown_protocol::CommunitySharingParams>(request.params)?;
+                self.community()?
+                    .set_sharing(params.enabled)
+                    .await
+                    .and_then(to_value)
+            }
+            method::AGENT_COMMUNITY_SET_LIMITS => {
+                let params =
+                    parse_params::<fluxdown_protocol::CommunityLimitsParams>(request.params)?;
+                self.community()?
+                    .set_limits(params)
+                    .await
+                    .and_then(to_value)
+            }
+            method::AGENT_COMMUNITY_FILES => {
+                self.community()?;
+                let Some(user_id) = self.cloud.current_user_id().await else {
+                    return to_value(fluxdown_protocol::CommunityFilesDto::default());
+                };
+                self.daemon
+                    .call(
+                        method::DAEMON_COMMUNITY_FILES,
+                        Some(fluxdown_protocol::CommunityFilesParams { user_id }),
+                    )
+                    .await
+            }
+            method::AGENT_COMMUNITY_REPORT => {
+                let params =
+                    parse_params::<fluxdown_protocol::CommunityReportParams>(request.params)?;
+                self.community()?.report(&params).await?;
+                Ok(serde_json::json!({ "ok": true }))
             }
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
@@ -1109,15 +1173,26 @@ impl GatewayService {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, RpcErrorData> {
         let epoch = self.cloud.request_epoch();
-        self.cloud
-            .at_epoch(epoch)
+        let cloud = self.cloud.at_epoch(epoch);
+        let user_id = cloud.current_user_id().await;
+        let session_changed = |error: &CloudError| error.code.as_deref() == Some("session_changed");
+        match cloud
             .profile_call(Method::POST, "/delete", Some(&body))
             .await
-            .map_err(cloud_error_data)?;
-        match self.cloud.clear_session_epoch(epoch).await {
-            Ok(()) => {}
-            Err(error) if error.code.as_deref() == Some("session_changed") => {}
+        {
+            Ok(_) => {}
+            // 有状态码 = 云端已答成功，只是推送先清掉了会话。
+            Err(error) if session_changed(&error) && error.status.is_some() => {}
             Err(error) => return Err(cloud_error_data(error)),
+        }
+        let cleared = self.cloud.clear_session_epoch(epoch).await;
+        // 账号已经不在了：会话没有清干净也要删除它的本机记录。
+        if let (Some(community), Some(user_id)) = (&self.community, user_id) {
+            community.forget(&user_id).await;
+        }
+        match cleared {
+            Err(error) if !session_changed(&error) => return Err(cloud_error_data(error)),
+            _ => {}
         }
         Ok(serde_json::json!({ "ok": true }))
     }
@@ -1634,6 +1709,7 @@ impl GatewayService {
             };
             revision = revision.max(result.map_err(sync_error_data)?);
         }
+        self.update.preferences_changed();
         to_value(fluxdown_protocol::AgentPreferencesPatchResult { ok: true, revision })
     }
 
@@ -2928,7 +3004,10 @@ async fn authorize_desktop_rpc(
     } else if crate::server_mode::key_matches(&service.api_token, presented) {
         Some(RpcCredential::AccessKey(presented.to_owned()))
     } else {
-        authorize_device(service, presented).await
+        match &service.link {
+            Some(link) => crate::server_mode::device_credential(link, presented).await?,
+            None => None,
+        }
     };
     match credential {
         Some(credential) => {
@@ -2940,19 +3019,6 @@ async fn authorize_desktop_rpc(
             Err(StatusCode::UNAUTHORIZED)
         }
     }
-}
-
-/// 设备控制凭据：互联服务存在且按名册校验通过才接受。
-async fn authorize_device(service: &GatewayService, token: &str) -> Option<RpcCredential> {
-    let fingerprint = service
-        .link
-        .as_ref()?
-        .verify_control_credential(token)
-        .await?;
-    Some(RpcCredential::Device {
-        token: token.to_owned(),
-        fingerprint,
-    })
 }
 
 /// 连接循环只读套接字、受理请求，并把应答 / 控制帧放进有序出站通道；套接字写端由
@@ -3513,10 +3579,10 @@ impl GatewayService {
             RpcCredential::Agent => true,
             RpcCredential::AccessKey(key) => crate::server_mode::key_matches(&self.api_token, &key),
             RpcCredential::Device { token, fingerprint } => match &self.link {
-                Some(link) => {
-                    link.verify_control_credential(&token).await.as_deref()
-                        == Some(fingerprint.as_str())
-                }
+                Some(link) => link
+                    .verify_control_credential(&token)
+                    .await
+                    .is_ok_and(|current| current.as_deref() == Some(fingerprint.as_str())),
                 None => false,
             },
         }
@@ -3570,6 +3636,8 @@ impl GatewayService {
 ///   下载目录，放开它等于让远端会话搬走主机上的任意文件。
 /// - `daemon.migration.*`：导出旧版设备身份私钥、配对密钥与网关令牌，或抢先确认让迁移不再进行。
 /// - `daemon.cdnReports.*` / `daemon.cdnConfig.apply`：取走待上报数据，或改写 agent 下发的解析配置。
+/// - `daemon.community.*`：以当前账号的名义收发社区请求，由 `community` 模块按用户的同意配置；
+///   客户端走 `agent.community.*`。
 /// - `daemon.diagnostics.{probe,fixComponent}`：`probe` 会在参数给出的任意目录试写；客户端走
 ///   `agent.diagnostics.*`。
 /// - `daemon.throttle.set`：游戏模式的临时限速，由 agent 设置与撤销。
@@ -3589,6 +3657,10 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_CDN_REPORTS_PEEK
             | method::DAEMON_CDN_REPORTS_ACK
             | method::DAEMON_CDN_CONFIG_APPLY
+            | method::DAEMON_COMMUNITY_CONFIGURE
+            | method::DAEMON_COMMUNITY_CALLS
+            | method::DAEMON_COMMUNITY_ANSWER
+            | method::DAEMON_COMMUNITY_FILES
             | method::DAEMON_DIAGNOSTICS_PROBE
             | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
             | method::DAEMON_THROTTLE_SET
@@ -3721,7 +3793,7 @@ fn lane_for(method_name: &str) -> Lane {
     ) {
         return Lane::Icon;
     }
-    const CLOUD_PREFIXES: [&str; 12] = [
+    const CLOUD_PREFIXES: [&str; 13] = [
         "agent.auth.",
         "agent.profile.",
         "agent.device.",
@@ -3731,6 +3803,7 @@ fn lane_for(method_name: &str) -> Lane {
         "agent.pluginFavorite.",
         "agent.privatePlugin.",
         "agent.cloudTheme.",
+        "agent.community.",
         "agent.remote.",
         "agent.sync.",
         "agent.update.",

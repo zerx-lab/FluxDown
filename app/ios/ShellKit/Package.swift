@@ -11,6 +11,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "ShellKit"),
-        .testTarget(name: "ShellKitTests", dependencies: ["ShellKit"]),
+        // `PluginPackage.swift` 只编入应用的完整版，这里是指向它的链接：不进商店版，单测照样在 macOS 上跑。
+        .testTarget(name: "ShellKitTests", dependencies: ["ShellKit"], swiftSettings: [.define("FULL_FLAVOR")]),
     ]
 )

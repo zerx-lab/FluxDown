@@ -81,9 +81,10 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphic
 # Win32_Storage_FileSystem = MoveFileExW。
 # 提权降级（platform/elevation.rs）：Win32_Security = GetTokenInformation(TokenElevationType)；
 # Win32_System_Ole / Win32_System_Variant = IShellWindows::FindWindowSW / IShellDispatch2::ShellExecute。
+# 按流量计费判定（platform/network_cost.rs）：Networking_Connectivity = NetworkInformation / ConnectionCost。
 # 本机 IPC 管道权限（platform/pipe_security.rs）：Win32_Security = GetTokenInformation(TokenUser)；
 # Win32_Security_Authorization = ConvertSidToStringSidW / ConvertStringSecurityDescriptorToSecurityDescriptorW。
-windows = { version = "0.61.3", features = ["Data_Xml_Dom", "Foundation", "Media_Core", "Media_Playback", "UI_Notifications", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61.3", features = ["Data_Xml_Dom", "Foundation", "Media_Core", "Media_Playback", "Networking_Connectivity", "System_Power", "UI_Notifications", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
@@ -114,7 +115,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger"], optional = true }
 
 [features]
-default = []
+default = ["community"]
+# 社区加速（FluxLink）的账户页与「帮助其他用户」开关，须与带 `community` 特性的 fluxdownd 一起
+# 发布。移动端不带。关闭时不宣告 `agent.community` 能力，各端不显示入口。
+community = []
 # 桌面外壳集成：托盘（tao 事件循环 + tray-icon）、剪贴板监听、全局快捷键、托盘文案 i18n。
 # 官方桌面包（desktop-dev / GPUI 打包流水线）开启；headless 构建关闭，此时关闭全部 UI
 # 后后台恒驻留。Linux 开启后运行期需要 GTK3 与 (ayatana-)appindicator。
@@ -138,3 +142,6 @@ desktop = [
 # 见 build.rs / src/web_assets.rs。未启用时 `--server` 仍可用 `FLUXDOWN_WEBROOT` 磁盘托管，
 # 否则对前端请求回 503 提示页。
 web-ui = []
+
+[build-dependencies]
+flate2 = "1"

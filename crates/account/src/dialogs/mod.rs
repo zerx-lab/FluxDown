@@ -3,6 +3,7 @@
 pub(crate) mod add_device;
 pub(crate) mod avatar_crop;
 pub(crate) mod code_step;
+pub(crate) mod community_report;
 pub(crate) mod device;
 pub(crate) mod email;
 pub(crate) mod login;

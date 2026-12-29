@@ -3,7 +3,7 @@ title: 插件系统概览
 description: FluxDown 插件能做什么、如何选择开发路线（纯 JavaScript 或 TypeScript SDK）、怎么运行、怎么安装，以及各客户端的支持情况。
 section: plugins
 order: 1
-sourceHash: "0ba3efbf5395"
+sourceHash: "9a414944188f"
 ---
 
 FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip 包），里面有一份 `manifest.json` 和若干 JavaScript 文件。manifest 声明插件贡献了什么，脚本则由 FluxDown 在后台服务的沙箱里，于合适的时机调用。
@@ -28,8 +28,8 @@ FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip �
 | **拦截下载**——读取并修改任务的请求（URL、请求头、Cookie、请求体）、连接数、流媒体分片、下载中途的凭据以及完成后的文件；决定失败任务是否重试 | `interceptors` | `intercept` | [拦截器指南](/docs/zh/plugins/interceptors-guide/) | [API 参考](/docs/zh/plugins/api-reference/) |
 | **账号登录**（扫码、验证码等）与带凭据的请求 | `auth` | `auth` | [账号登录与认证指南](/docs/zh/plugins/auth-guide/) | [API 参考](/docs/zh/plugins/api-reference/) |
 | **订阅源 provider** | `subscriptions` | 无 | [订阅源指南](/docs/zh/plugins/subscription-guide/) | [API 参考](/docs/zh/plugins/api-reference/) |
-| **可移植界面**——页面、设置页签、任务详情页签、命令、定时器；同一份代码在桌面端和 Web 端都能渲染 | `main`、`contributes.views`、`contributes.commands`、`settings` | 管理任务用 `tasks`，常驻用 `background` | [可移植界面指南](/docs/zh/plugins/ui-guide/) | [视图](/docs/zh/plugins/views/) |
-| **桌面原生界面**——拥有完整桌面权限的 GPUI 脚本 | `contributes.views[].desktop` | `desktop` | [桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/) | [视图](/docs/zh/plugins/views/) |
+| **插件界面**——页面、设置页签、任务详情页签、命令、定时器；一份 TSX（NSH）在桌面端、Web 端和移动应用里运行 | `main`、`contributes.views[].nsh`、`contributes.commands`、`settings` | 管理任务用 `tasks`，常驻用 `background`，直接调用 FluxDown 或读写本机用 `desktop` | [插件界面](/docs/zh/plugins/interface/) | [视图](/docs/zh/plugins/views/) |
+| 旧写法：可移植视图（节点树）与桌面原生脚本 | `contributes.views`、`contributes.views[].desktop` | 桌面脚本需 `desktop` | [可移植界面](/docs/zh/plugins/ui-guide/)、[桌面原生界面](/docs/zh/plugins/desktop-ui-guide/) | [视图](/docs/zh/plugins/views/) |
 | **浏览器嗅探规则** | `contributes.sniffRules` | `browserRules` | [Manifest 参考](/docs/zh/plugins/manifest/) | [Manifest 参考](/docs/zh/plugins/manifest/) |
 | **浏览器页面脚本**——通过浏览器扩展在列出的网站中运行你的 JavaScript，并与插件互通 | `contributes.pageScripts` | `pageScripts` | [页面脚本](/docs/zh/plugins/page-scripts-guide/) | [Manifest 参考](/docs/zh/plugins/manifest/#pagescripts) |
 | **插件设置表单** | `settings` | 无 | [写第一个插件](/docs/zh/plugins/your-first-plugin/#6-添加设置项可选) | [Manifest 参考](/docs/zh/plugins/manifest/) |
@@ -38,7 +38,7 @@ FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip �
 
 ## 选择开发路线
 
-同一种插件格式有两种写法。两者产出的都是「`manifest.json` 加经典脚本 `.js`」的文件夹，引擎无法区分。
+同一种插件格式有两种写法。两者产出的都是「`manifest.json` 加 `.js` 文件」的文件夹，引擎无法区分。
 
 | | 纯 JavaScript | SDK + TypeScript |
 |---|---|---|
@@ -46,7 +46,7 @@ FluxDown 插件是一个文件夹（或这个文件夹打成的 `.fxplug` zip �
 | 构建步骤 | 无 | `npm run build` 把 `src/` 打包进 `dist/` |
 | `flux.*` 的类型与自动补全 | 无 | 有 |
 | 多个源文件与 import | 不支持——每个入口一个脚本 | 支持——每个入口打包成一个脚本 |
-| 用 JSX 写视图 | 不支持——用 `flux.ui.h` 拼节点 | 支持 |
+| 插件界面（NSH，TSX） | 不支持——需要构建 | 支持（另需 `nsh` 命令行） |
 | 安装前的 manifest 校验 | 安装时在应用内进行 | 本地 `npm run validate`，规则与应用、插件索引一致 |
 | 适合 | 单个 resolver 或 hook、快速试验 | 带界面、多入口，或需要长期维护的代码 |
 
@@ -60,7 +60,7 @@ FluxDown 有两种执行模型，取决于入口类型。
 |---|---|---|
 | 入口 | `resolvers[].entry`、`hooks.entry`、`interceptors.entry`、`auth.entry`、`subscriptions[].entry` | `main.entry` |
 | 生命周期 | 每次调用都是**全新的** JavaScript 上下文（QuickJS），调用之间什么都不保留，要持久化请用 `flux.storage` | **每个插件一个长期存活的上下文**，全局变量在调用之间保留 |
-| 由谁调用 | 下载（resolve、hooks、interceptors）、登录对话框、订阅刷新 | 视图、命令、定时器、`flux.events` 订阅 |
+| 由谁调用 | 下载（resolve、hooks、interceptors）、登录对话框、订阅刷新 | 插件界面的 `invoke`、旧可移植视图、命令、定时器、`flux.events` 订阅 |
 | 何时启动 | 每次调用按需启动 | 打开视图或收到事件时按需启动；没有会话、定时器和进行中调用满 5 分钟后回收，除非 `main.background` 为 `true`（需要 `background` 权限） |
 | 并发 | 各次调用互相独立 | 同一插件的调用**逐个串行**：一个慢 `await` 会拖住该插件所有视图、命令和定时器 |
 | 额外接口 | `flux.*` 核心接口 | 核心接口，加上 `flux.ui`、`flux.commands`、`flux.rpc`、`flux.events`、`flux.timers`，以及声明 `tasks` 权限后的 `flux.tasks` |
@@ -126,7 +126,7 @@ hooks 是发出即不管的通知：
 |---|---|
 | resolver、hooks、interceptors、auth、订阅脚本 | 什么都不用做——开发模式插件每次调用都重新读这些文件 |
 | `main` 脚本、`manifest.json`，或新增入口 | 点插件行上的**重新加载**（提示文字为「重新加载（重读 manifest 与脚本）」）——它会重读 manifest 和全部脚本，并像安装时一样重新检查；失败时保留开发模式登记并显示错误 |
-| 桌面界面脚本（`desktop.entry`） | **重新加载**，然后重新打开视图 |
+| 插件界面（`nsh.entry`）或桌面界面脚本（`desktop.entry`） | **重新加载**，然后重新打开视图 |
 
 包含日志与报错的完整对照表见[调试与排错](/docs/zh/plugins/debugging/)。
 
@@ -134,21 +134,22 @@ hooks 是发出即不管的通知：
 
 插件逻辑始终在 FluxDown 的后台服务（daemon）里运行。各客户端的差别在于能**展示**什么：
 
-| | 桌面应用 | Web 端 | 移动端 |
+| | 桌面应用 | Web 端 | Android 与 iOS（完整版） |
 |---|---|---|---|
 | resolver、hooks、interceptors、auth、订阅 | 在 daemon 中运行，对所有客户端生效 | 同左 | 同左 |
 | 安装：zip、市场、目录（开发模式） | 支持 | 支持——目录路径是宿主上的路径 | 在已连接的宿主上支持 zip 与市场；不支持目录安装 |
-| 可移植视图与命令（`main`） | 支持 | 支持 | 不渲染 |
-| 桌面原生视图（`desktop`） | 支持 | 不显示 | 不显示 |
-| `window` 视图 | 支持（插件行按钮） | 不显示 | 不显示 |
-| `auth` 插件的登录对话框 | 支持 | 支持 | 支持 |
+| 插件界面（`nsh`） | 支持 | 支持 | 支持 |
+| 命令与旧可移植视图（`main`） | 支持 | 支持 | 支持 |
+| 旧桌面脚本视图（`desktop`） | 支持 | 经兼容层运行，文件与进程等本机接口不可用 | 经同一兼容层运行，窄屏上横向滚动 |
+| `window` 视图 | 支持（插件行按钮） | 不显示 | 支持（插件详情页） |
+| `auth` 插件的登录 | 支持 | 支持 | 支持，在插件详情页 |
 
-同时带 `desktop` 入口和 `"portable": true` 的视图，桌面端用原生实现，Web 端用可移植实现。详情见[视图](/docs/zh/plugins/views/#客户端支持)。
+一个视图声明了多种实现时，各端都优先用 `nsh`。只有 `desktop` 和 `"portable": true` 的视图，桌面端用脚本，Web 端和移动应用用节点树。详情见[视图](/docs/zh/plugins/views/#客户端支持)。
 
 ## 接下来
 
 1. [写第一个插件](/docs/zh/plugins/your-first-plugin/)——用纯 JavaScript 写出能跑的 resolver。
-2. [TypeScript 项目](/docs/zh/plugins/typescript-project/)——用 SDK 写 resolver、hook、视图和设置，直到打出 `.fxplug`。
-3. 指南：[事件钩子](/docs/zh/plugins/hooks-guide/)、[拦截器](/docs/zh/plugins/interceptors-guide/)、[页面脚本](/docs/zh/plugins/page-scripts-guide/)、[账号登录与认证](/docs/zh/plugins/auth-guide/)、[订阅源](/docs/zh/plugins/subscription-guide/)、[可移植界面](/docs/zh/plugins/ui-guide/)、[桌面原生界面](/docs/zh/plugins/desktop-ui-guide/)。
+2. [TypeScript 项目](/docs/zh/plugins/typescript-project/)——用 SDK 写 resolver、hook、界面和设置，直到打出 `.fxplug`。
+3. 指南：[插件界面](/docs/zh/plugins/interface/)、[事件钩子](/docs/zh/plugins/hooks-guide/)、[拦截器](/docs/zh/plugins/interceptors-guide/)、[页面脚本](/docs/zh/plugins/page-scripts-guide/)、[账号登录与认证](/docs/zh/plugins/auth-guide/)、[订阅源](/docs/zh/plugins/subscription-guide/)。
 4. [调试与排错](/docs/zh/plugins/debugging/)——日志、重新加载语义、报错信息与解决办法。
 5. 参考：[Manifest](/docs/zh/plugins/manifest/)、[API](/docs/zh/plugins/api-reference/)、[视图](/docs/zh/plugins/views/)、[SDK 与 CLI](/docs/zh/plugins/sdk/)、[权限](/docs/zh/plugins/permissions/)、[打包与市场](/docs/zh/plugins/packaging/)。

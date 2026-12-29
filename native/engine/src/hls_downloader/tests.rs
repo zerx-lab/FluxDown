@@ -2220,6 +2220,7 @@ fn vod_params(
         run_meta: crate::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         task_id: task_id.to_string(),
         url: url.to_string(),
         save_dir: dir.to_string_lossy().to_string(),

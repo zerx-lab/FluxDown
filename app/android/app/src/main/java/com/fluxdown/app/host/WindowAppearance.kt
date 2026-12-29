@@ -11,7 +11,9 @@ import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.fluxdown.app.R
 
 /**
@@ -32,6 +34,7 @@ internal class WindowAppearance(private val activity: ComponentActivity, private
             setIcons(dark)
             return
         }
+        if (previous == null) scrimOnlyBehindButtons()
         if (previous?.second != dark) {
             // 系统在配置变化时用最初传入的样式再设一次，所以样式要读现在的值。
             val current = { _: Resources -> applied?.second == true }
@@ -54,6 +57,21 @@ internal class WindowAppearance(private val activity: ComponentActivity, private
                     else -> Resources.ID_NULL
                 },
             )
+        }
+    }
+
+    /**
+     * `enableEdgeToEdge` 总让系统给导航栏垫底色，部分厂商在手势导航下也照垫，页面底部多出一条白边并盖住底部栏的投影。
+     * 只有三键导航的按钮需要它。`enableEdgeToEdge` 每次重设都会再派发一次 insets，所以在这里改就够。
+     */
+    private fun scrimOnlyBehindButtons() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val window = activity.window
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            val buttons = insets.getInsets(WindowInsetsCompat.Type.tappableElement())
+            val hasButtons = buttons.bottom > 0 || buttons.left > 0 || buttons.right > 0
+            if (window.isNavigationBarContrastEnforced != hasButtons) window.isNavigationBarContrastEnforced = hasButtons
+            ViewCompat.onApplyWindowInsets(view, insets)
         }
     }
 

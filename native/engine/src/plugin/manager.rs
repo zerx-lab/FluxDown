@@ -414,17 +414,16 @@ struct PreparedResolve {
 /// 计划内所有路径都断在网络层：错误文案附上已尝试的出口，便于用户判断是网络问题。
 /// 只改写插件运行时错误的文案；`Timeout` 等变体保持原样（调用方按变体分支）。
 fn with_tried_routes(error: PluginError, failed: &[crate::route::RoutePath]) -> PluginError {
+    let explain = |message: String| {
+        let tried: Vec<&str> = failed
+            .iter()
+            .map(|route| route_name(Some(*route)))
+            .collect();
+        format!("{message}（已依次尝试{}，均断在网络层）", tried.join(" → "))
+    };
     match error {
-        PluginError::Runtime(message) if failed.len() > 1 => {
-            let tried: Vec<&str> = failed
-                .iter()
-                .map(|route| route_name(Some(*route)))
-                .collect();
-            PluginError::Runtime(format!(
-                "{message}（已依次尝试{}，均断在网络层）",
-                tried.join(" → ")
-            ))
-        }
+        PluginError::Runtime(message) if failed.len() > 1 => PluginError::Runtime(explain(message)),
+        PluginError::Thrown(message) if failed.len() > 1 => PluginError::Thrown(explain(message)),
         other => other,
     }
 }
@@ -737,10 +736,7 @@ impl PluginManager {
         };
 
         // minAppVersion 门槛（app_version 未知或 manifest 未声明时从宽放行）。
-        if !manifest.min_app_version.is_empty()
-            && !self.app_version.is_empty()
-            && !super::semver::satisfies_min(&self.app_version, &manifest.min_app_version)
-        {
+        if !super::semver::supports_min_app_version(&self.app_version, &manifest.min_app_version) {
             let required_version = manifest.min_app_version.clone();
             log_info!(
                 "[plugin] 跳过 {}: 需 App ≥ {}，当前 {}",
@@ -1679,6 +1675,8 @@ impl PluginManager {
                 private_network_allowed: p.dev,
                 // 通知钩子 fire-and-forget、不重跑：按全局规则 + 全局模式选出口。
                 egress: None,
+                finished_tasks: None,
+                inflight: None,
             };
             // 授权外部工具（ffmpeg 有产物牢笼 / yt-dlp 任意上下文）→ 抬升墙钟预算。
             let budget = if (ffmpeg_permitted && host.ffmpeg_root.is_some()) || ytdlp_permitted {
@@ -2528,8 +2526,13 @@ impl PluginManager {
         Ok(())
     }
 
+    /// 宿主 App 版本（市场选版与加载门槛同一来源）；未知为空串。
+    pub(crate) fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
     /// 当前已装版本：已加载插件优先，其次是带 manifest 的失败插件。
-    async fn installed_version(&self, identity: &str) -> Option<String> {
+    pub(crate) async fn installed_version(&self, identity: &str) -> Option<String> {
         let loaded = self.plugins.read().await.clone();
         if let Some(p) = loaded.iter().find(|p| p.manifest.identity == identity) {
             return Some(p.manifest.version.clone());

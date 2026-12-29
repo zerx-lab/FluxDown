@@ -348,7 +348,7 @@ fn steady_sort_comparator_uses_granted_entries_with_exact_metrics() {
     context
         .with(|ctx| {
             ctx.eval::<(), _>(
-                "function compare(left, right) { return left.score - right.score; }\
+                "function compare(left, right) { const l = left.score; const r = right.score; const d = l - r; return d; }\
                  function run(count, text) {\
                    const items = [];\
                    for (let i = 0; i < count; i += 1) {\
@@ -404,4 +404,74 @@ fn steady_sort_comparator_uses_granted_entries_with_exact_metrics() {
     let last = jit.metrics();
     assert!(last.deopts > after.deopts, "{last:?}");
     assert_eq!(last.native_entries, last.native_exits, "{last:?}");
+}
+
+/// Production tiering: a comparator as short as `(a, b) => a.score - b.score`
+/// costs less in the interpreter than a native entry from `Array.prototype.sort`,
+/// so host calls keep it interpreted, while a compiled loop that calls the
+/// same leaf still installs and runs natively.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn entry_dominated_comparator_stays_interpreted_for_host_calls() {
+    use rquickjs_jit::{Jit, JitConfig};
+
+    let runtime = Runtime::new().unwrap();
+    let jit = Jit::attach(&runtime, JitConfig::default()).unwrap();
+    let context = Context::full(&runtime).unwrap();
+    context
+        .with(|ctx| {
+            ctx.eval::<(), _>(
+                "function compare(left, right) { return left.score - right.score; }\
+                 function run(count) {\
+                   const items = [];\
+                   for (let i = 0; i < count; i += 1) items.push({ score: (i * 7919) % 1000 });\
+                   items.sort(compare);\
+                   return items[0].score + items[count - 1].score * 1000;\
+                 }\
+                 function loop(count) {\
+                   const a = { score: 3 }, b = { score: 1 };\
+                   let n = 0;\
+                   for (let i = 0; i < count; i += 1) n += compare(a, b);\
+                   return n;\
+                 }",
+            )
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        jit.poll();
+        let result = context.with(|ctx| {
+            let run: Function = ctx.globals().get("run").unwrap();
+            let loop_fn: Function = ctx.globals().get("loop").unwrap();
+            (
+                run.call::<_, i32>((1_000,)).unwrap(),
+                loop_fn.call::<_, i32>((10_000,)).unwrap(),
+            )
+        });
+        assert_eq!(result, (999_000, 20_000));
+        if jit.metrics().installed >= 2 && jit.metrics().native_entries > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    let warm = jit.metrics();
+    assert!(warm.installed >= 2, "{warm:?}");
+    // Host sort calls of the leaf no longer enter native code: one sort makes
+    // about 10k comparator calls, so per-call entries would dwarf this bound.
+    let before = jit.metrics();
+    let sorted = context.with(|ctx| {
+        let run: Function = ctx.globals().get("run").unwrap();
+        run.call::<_, i32>((1_000,)).unwrap()
+    });
+    assert_eq!(sorted, 999_000);
+    let after = jit.metrics();
+    assert!(
+        after.native_entries - before.native_entries < 100,
+        "before={before:?}, after={after:?}"
+    );
+    assert_eq!(after.native_entries, after.native_exits, "{after:?}");
 }

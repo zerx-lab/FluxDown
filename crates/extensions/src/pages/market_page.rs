@@ -39,6 +39,7 @@ const DESCRIPTION_LINES: usize = 3;
 /// 市场安装按钮（未绑定点击）：按状态取文案与外观。
 pub(crate) fn market_action_button(
     id: impl Into<ElementId>,
+    entry: &MarketEntryDto,
     action: MarketAction,
     pending: bool,
     frame: Frame<'_>,
@@ -51,23 +52,21 @@ pub(crate) fn market_action_button(
         (MarketAction::Update, true) => "marketUpdatingButton",
         (MarketAction::Installed, _) => "marketInstalledButton",
         (MarketAction::Unavailable, _) => "marketUnavailableButton",
+        (MarketAction::NeedsAppUpdate, _) => "marketNeedsAppUpdate",
     };
+    let label = frame
+        .translator
+        .text_with(key, &[("version", &entry.min_app_version)]);
     let actionable = matches!(action, MarketAction::Install | MarketAction::Update);
     let variant = if action == MarketAction::Install {
         ButtonVariant::Primary
     } else {
         ButtonVariant::Secondary
     };
-    loading_button(
-        id,
-        frame.translator.text(key).to_owned(),
-        variant,
-        pending,
-        cx,
-    )
-    .flex_none()
-    .min_w(active_theme(cx).text_extent(ACTION_MIN_WIDTH))
-    .disabled(!actionable || pending || frame.stale)
+    loading_button(id, label, variant, pending, cx)
+        .flex_none()
+        .min_w(active_theme(cx).text_extent(ACTION_MIN_WIDTH))
+        .disabled(!actionable || pending || frame.stale)
 }
 
 /// 条目展示名：索引缺名时回退插件 id。
@@ -212,9 +211,10 @@ impl ExtensionsView {
         } = frame;
         let theme = active_theme(cx);
         let installed = installed_by_id.get(entry.plugin_id.as_str()).copied();
-        let action = market_action(entry, installed);
+        let action = market_action(entry, installed, self.controller.host_version());
         let pending = self.plugins.market.pending.contains(&entry.plugin_id);
-        let name = entry_name(entry);
+        let display = entry.localized(translator.locale());
+        let name = entry_name(&display);
         let byline = if entry.author.is_empty() {
             format!("v{}", entry.version)
         } else {
@@ -245,7 +245,7 @@ impl ExtensionsView {
                     .child(ui::tile(
                         ui::plugin_glyph(
                             name,
-                            &entry.description,
+                            &display.description,
                             &entry.tags,
                             &entry.permissions,
                             false,
@@ -272,7 +272,7 @@ impl ExtensionsView {
             // 长简介收成三行，全文在详情面板。
             .child(
                 div().w_full().flex_1().child(
-                    ui::meta_text(entry.description.clone(), frame)
+                    ui::meta_text(display.description.clone(), frame)
                         .text_ellipsis()
                         .line_clamp(DESCRIPTION_LINES),
                 ),
@@ -292,11 +292,10 @@ impl ExtensionsView {
                     .child(div().flex_1())
                     .child(self.render_favorite_button(&entry.plugin_id, frame, cx))
                     .child(
-                        market_action_button("install", action, pending, frame, cx).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        market_action_button("install", entry, action, pending, frame, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_market_install(target.clone(), window, cx);
-                            }),
-                        ),
+                            })),
                     ),
             )
             .into_any_element()
@@ -365,7 +364,8 @@ impl ExtensionsView {
         let Frame {
             translator, tokens, ..
         } = frame;
-        let name = entry_name(entry);
+        let display = entry.localized(translator.locale());
+        let name = entry_name(&display);
         let private = is_private_entry(entry);
         let expiry = private
             .then(|| expiry_date(entry.expires_at.as_deref()))
@@ -386,7 +386,7 @@ impl ExtensionsView {
             .child(ui::tile(
                 ui::plugin_glyph(
                     name,
-                    &entry.description,
+                    &display.description,
                     &entry.tags,
                     &entry.permissions,
                     false,
@@ -422,7 +422,7 @@ impl ExtensionsView {
                                 ui::tone_pill(label, tokens.colors.destructive, frame)
                             })),
                     )
-                    .child(ui::meta_text(entry.description.clone(), frame))
+                    .child(ui::meta_text(display.description.clone(), frame))
                     .child(
                         div()
                             .flex()
@@ -445,11 +445,10 @@ impl ExtensionsView {
                     .gap(tokens.spacing.xs)
                     .child(self.detail_icon(entry, frame, cx))
                     .child(
-                        market_action_button("install", action, pending, frame, cx).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        market_action_button("install", entry, action, pending, frame, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_market_install(target.clone(), window, cx);
-                            }),
-                        ),
+                            })),
                     ),
             )
             .into_any_element()

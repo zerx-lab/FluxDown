@@ -170,7 +170,7 @@ impl NetObserver {
     pub fn transport_suspect(&self, error: &PluginError, retry_timeouts: bool) -> bool {
         let failures = self.fallback_failures.load(Ordering::Acquire);
         match error {
-            PluginError::Runtime(_) => failures > 0,
+            PluginError::Runtime(_) | PluginError::Thrown(_) => failures > 0,
             PluginError::Timeout if retry_timeouts => {
                 failures > 0 || self.fallback_abandoned.load(Ordering::Acquire) > 0
             }

@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from 'react'
-import { t } from '../i18n'
+import { useT } from '../i18n'
 import { readConfirm, settleConfirm, subscribeConfirm } from './confirm'
 import { ConfirmFooter, Dialog } from './Dialog'
 
 export function ConfirmHost() {
+  const t = useT()
   const current = useSyncExternalStore(subscribeConfirm, readConfirm, readConfirm)
   return (
     <Dialog

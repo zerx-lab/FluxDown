@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .clamp(2, MAX_WORKER_THREADS);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .thread_stack_size(fluxdown_engine::WORKER_STACK_SIZE)
         .enable_all()
         .build()?;
     let result = runtime.block_on(run());

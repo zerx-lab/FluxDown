@@ -39,7 +39,7 @@
 
 UI 维护边界：PC 默认指 GPUI（`crates/*` 包 `fluxdown_ui_*` + `native/{agent,daemon,protocol}`）；headless Web SPA `web/` 同走 agent `/rpc`。移动端为 `mobile/Android` 与 `mobile/FluxDown`，经 `native/mobile` 的 UniFFI 共享核心。旧 Flutter 工程及 hub 已退役，不要求维护或恢复；共享 assets、当前客户端的旧数据/主题/升级兼容与官网旧主题编辑器保留。Android 正式发布沿用 `ANDROID_NATIVE_*` 原生签名，不能覆盖旧 Flutter APK。
 
-移动端：用户 2026-12-24 决定用 NSH 重写，工程放 `app/`，界面用 TSX，核心仍是 `native/mobile`。界面与交互是全新设计（`app/DESIGN.md`），取代同日较早的「共用 iOS 设计」决定；`mobile/FluxDown` 与 `mobile/Android` 只作功能参考。Android 独有功能和交互必须保留。iOS 的玻璃效果必须是原生组件与原生交互（用户 2026-12-24 晚）：导航层用 NSH 提供的系统组件（`UINavigationBar`、`UITabBar`、`UIMenu`、page sheet、可交互的 `UIGlassEffect`），页面两端共用，分工见 `app/DESIGN.md` §2.5。插件部分本轮两端都不做，Android 后续需要实现；iOS 商店版不含 P2P 与插件的约束不变。分层与桥接协议见 `app/CONTRACT.md`。切换发布前，`mobile/` 仍是线上版本，修复照常进行。Android 内置浏览器：用户 2026-12-24 决定做，排在页面重写之后，取代 #31 里「不做」的建议；决定只涉及 Android；用户 2026-12-26 要求任何内容都能下载，并能设为默认浏览器、有单独的桌面入口；方案见 `app/DESIGN.md` §16 与 `app/CONTRACT.md` §3.11。
+移动端：用户 2026-12-24 决定用 NSH 重写，工程放 `app/`，界面用 TSX，核心仍是 `native/mobile`。界面与交互是全新设计（`app/DESIGN.md`），取代同日较早的「共用 iOS 设计」决定；`mobile/FluxDown` 与 `mobile/Android` 只作功能参考。Android 独有功能和交互必须保留。iOS 的玻璃效果必须是原生组件与原生交互（用户 2026-12-24 晚）：导航层用 NSH 提供的系统组件（`UINavigationBar`、`UITabBar`、`UIMenu`、page sheet、可交互的 `UIGlassEffect`），页面两端共用，分工见 `app/DESIGN.md` §2.5。插件部分在 Android 与 iOS 完整版实现（用户 2026-12-28 要求 SDK 一份代码全端适配）；iOS 商店版不含 P2P 与插件的约束不变。分层与桥接协议见 `app/CONTRACT.md`。切换发布前，`mobile/` 仍是线上版本，修复照常进行。Android 内置浏览器：用户 2026-12-24 决定做，排在页面重写之后，取代 #31 里「不做」的建议；决定只涉及 Android；用户 2026-12-26 要求任何内容都能下载，并能设为默认浏览器、有单独的桌面入口；方案见 `app/DESIGN.md` §16 与 `app/CONTRACT.md` §3.11。
 
 ### 下载侧栏
 
@@ -71,6 +71,10 @@ BT 防吸血名字规则（用户 2026-11-12 决定）：按客户端名 / Peer 
 
 插件国际化（用户 2026-11-15 决定）：客户端安装／加载不强制要求国际化；插件市场首次发布与版本更新必须满足国际化准入，已有版本不追溯。历史豁免按可信发布基线的 identity/version/contentHash 判定，不接受作者自报旧版本。
 
+### 插件界面
+
+插件界面（用户 2026-12-28 决定）：默认使用 NSH，取代 PC 与 Web 原先各自渲染的插件专用界面层；同一份 `bundle.js` 须在 PC、Web、Android 与 iOS 完整版直接可用，触屏与窄屏差异由 SDK 控件内部处理，不为手机另出包；旧版插件（可移植视图、GPUI Shell 桌面脚本）必须继续可用。兼容层以 gpui-shell 源码支持的接口为准，不以现有插件用到的为限；做不到的行为逐条登记，不静默忽略。实现见 `clients.md`「插件界面」。
+
 ### 静默更新
 
 静默自动更新（用户 2026-11-15 决定，#326）：默认关、设备本地显式开启；仅全部桌面窗口关闭、无下载 / 做种活动且无需提权时自动安装并重启后台服务，不主动开窗。Android 仍须系统确认，系统包授权不绕过。
@@ -86,6 +90,19 @@ AI 助手对话（用户 2026-11-28 决定）：用户主动提问时发给 Flux
 ### CDN 加速
 
 CDN 加速网络（用户 2026-11-30 决定，遥测红线第二个例外）：config `cdn_crowd_enabled` 默认开、设备本地、设置可关；直连 HTTPS（无代理、未忽略 TLS）下载上报 `(host, 节点 IP, connect_ms, 吞吐, ok, IP 来源标签, 路径角色 sys/node/hint)`（路径角色用户 2026-12-03 批准，供 FluxCloud 统计加速收益），不含 URL path/query/文件名/账号；查推荐节点会把域名发给 FluxCloud（未登录可查，上报须登录）；关闭即停采样 / 上报 / 查询并清空待上报数据；官网隐私政策 `#cdn-network` 披露。
+
+### 社区加速
+
+社区加速（FluxLink，用户 2026-12-29 决定）：
+- 「加速我的下载」由 FluxCloud 按账号权益（会员 `p2pAcceleration`，或共享换取，换取倍率 `exchangePercent` 后台可调）决定，用户不能自行开关，首次使用也不弹说明；「帮助其他用户」默认关，按账号保存同意，换账号后默认关，不参加云同步。
+- 只做直连，不部署中继。不知道用户的上行带宽，因此不按百分比限速：上传自动让路，另有默认总速 2 MB/s、每日 10 GB 的上限。
+- 查询把公开下载的地址、大小与 ETag 发给 FluxCloud。私有地址、带凭据或疑似一次性的地址、经代理的下载不查询也不上报；上报的文件名取自源站地址，不用本机文件名。
+- 贡献按 UTC+8 自然月统计，每月 1 日重新计，账户页显示本月与上月。
+- 上传速度与每日上传量只由用户决定（可选不限），FluxCloud 不下发上限；它仍可设暂停条件、时段与会话数，以及多快才算「正在共享」。
+- 社区数据与源站不一致时（含人工核验过的文件）丢弃社区数据、改从源站下完，并上报 FluxCloud；同一记录被足够多账号报告后自动冻结（`mismatchFreezeAccounts`，后台可调）。
+- 用到社区的下载与每次对端连接都上报结果，用来改进调度；官网隐私政策 `#community` 已披露，改上报内容须同改它。
+
+实现见 `hosts-and-api.md` 社区加速条。
 
 ### 主题市场
 

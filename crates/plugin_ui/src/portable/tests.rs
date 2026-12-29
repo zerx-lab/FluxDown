@@ -1,18 +1,18 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
-use fluxdown_protocol::{PluginViewFrameDto, VIEW_CLOSE_REASON_REQUESTED, ViewEffect, ViewOp};
+use fluxdown_protocol::{
+    PluginViewFrameDto, VIEW_CLOSE_REASON_REQUESTED, ViewEffect, ViewEventDto, ViewOp,
+};
 use fluxdown_ui_i18n::I18nCatalog;
 use gpui::{AppContext as _, Entity, TestApp};
 use serde_json::{Value, json};
 
-use super::{PluginViewHost, dispatch_closed, dispatch_frame, install, render, resync_all};
-use crate::{PluginUiPort, PortFuture, ViewContainer, set_navigator};
+use super::{PluginViewHost, dispatch_closed, dispatch_frame, install, resync_all};
+use crate::{PluginUiPort, PortFuture, ViewContainer, nsh::SurfaceEvent, set_navigator};
 
 fn tree(text: &str) -> Value {
     json!({
@@ -39,7 +39,7 @@ struct MockPort {
     session_exists: Mutex<bool>,
     /// `view.open` 的应答晚一拍（先让出一次执行权），用来模拟事件先于应答到达。
     slow_open: Mutex<bool>,
-    image_calls: Mutex<usize>,
+    event_fails: Mutex<bool>,
     image_failures_before_success: Mutex<usize>,
     image_tree: Mutex<bool>,
     image_ids: Mutex<Vec<String>>,
@@ -76,12 +76,6 @@ impl MockPort {
         self.methods().iter().filter(|m| *m == method).count()
     }
 
-    fn image_count(&self) -> usize {
-        self.image_calls
-            .lock()
-            .map(|calls| *calls)
-            .unwrap_or_default()
-    }
     fn image_ids(&self) -> Vec<String> {
         self.image_ids
             .lock()
@@ -113,6 +107,12 @@ impl PluginUiPort for MockPort {
                 fluxdown_protocol::ApplicationErrorCode::InvalidArgument,
                 false,
             )),
+            "daemon.plugin.view.event" if self.event_fails.lock().is_ok_and(|fails| *fails) => {
+                Err(fluxdown_protocol::RpcErrorData::new(
+                    fluxdown_protocol::ApplicationErrorCode::Unavailable,
+                    true,
+                ))
+            }
             _ => Ok(json!({})),
         };
         Box::pin(async move {
@@ -130,9 +130,6 @@ impl PluginUiPort for MockPort {
             .image_failures_before_success
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Ok(mut calls) = self.image_calls.lock() {
-            *calls += 1;
-        }
         if *failures > 0 {
             *failures -= 1;
             Box::pin(async {
@@ -215,86 +212,95 @@ fn unopened_with_port(
     (app, port, host)
 }
 
-#[test]
-fn transient_image_failure_retries_the_same_reference_until_it_loads() {
+/// 打开一个带图片的会话并取一次图。
+fn image_request(failures: usize, id: &str) -> (Arc<MockPort>, Result<String, String>) {
     let port = Arc::new(MockPort {
         session_exists: Mutex::new(true),
-        image_failures_before_success: Mutex::new(1),
+        image_failures_before_success: Mutex::new(failures),
         image_tree: Mutex::new(true),
         ..MockPort::default()
     });
     let (mut app, port, host) = unopened_with_port(ViewContainer::default(), port);
     app.update(|cx| host.update(cx, |host, cx| host.activate(cx)));
     app.run_until_parked();
-    assert_eq!(port.image_count(), 1);
-    app.update(|cx| assert!(!host.read(cx).has_loaded_image(IMAGE_ID)));
-
-    app.advance_clock(Duration::from_secs(2));
-    app.run_until_parked();
-    assert_eq!(port.image_count(), 2);
-    assert_eq!(
-        port.image_ids(),
-        vec![IMAGE_ID.to_owned(), IMAGE_ID.to_owned()]
-    );
-    app.update(|cx| assert!(host.read(cx).has_loaded_image(IMAGE_ID)));
-}
-
-#[test]
-fn removing_an_image_cancels_its_pending_retry() {
-    let port = Arc::new(MockPort {
-        session_exists: Mutex::new(true),
-        image_failures_before_success: Mutex::new(usize::MAX),
-        image_tree: Mutex::new(true),
-        ..MockPort::default()
-    });
-    let (mut app, port, host) = unopened_with_port(ViewContainer::default(), port);
-    app.update(|cx| host.update(cx, |host, cx| host.activate(cx)));
-    app.run_until_parked();
-    assert_eq!(port.image_count(), 1);
-
-    let mut set = serde_json::Map::new();
-    set.insert("src".to_owned(), json!("data:image/png;base64,AA=="));
+    let result = Rc::new(RefCell::new(None));
+    let slot = result.clone();
     app.update(|cx| {
-        dispatch_frame(
-            PluginViewFrameDto {
-                session: "s1".to_owned(),
-                seq: 1,
-                ops: vec![ViewOp::Props {
-                    id: "root".to_owned(),
-                    set,
-                    unset: Vec::new(),
-                }],
-                effects: Vec::new(),
-            },
-            cx,
-        )
+        let image = host.update(cx, |host, cx| host.load_image(id.to_owned(), cx));
+        cx.spawn(async move |_| {
+            slot.replace(Some(image.await));
+        })
+        .detach();
     });
-    app.advance_clock(Duration::from_secs(2));
     app.run_until_parked();
-    assert_eq!(port.image_count(), 1);
-    app.update(|cx| assert!(!host.read(cx).has_loaded_image(IMAGE_ID)));
+    let result = result.borrow_mut().take().expect("finished");
+    (port, result)
 }
 
 #[test]
-fn image_retries_stop_after_three_attempts() {
-    let port = Arc::new(MockPort {
-        session_exists: Mutex::new(true),
-        image_failures_before_success: Mutex::new(usize::MAX),
-        image_tree: Mutex::new(true),
-        ..MockPort::default()
+fn an_image_shown_by_the_view_is_returned_as_a_data_url() {
+    let (port, result) = image_request(0, IMAGE_ID);
+    assert_eq!(port.image_ids(), [IMAGE_ID]);
+    let url = result.expect("loaded");
+    assert!(
+        url.starts_with("data:image/png;base64,iVBORw0KGgo"),
+        "{url}"
+    );
+}
+
+#[test]
+fn image_failures_go_back_to_the_renderer_without_a_host_retry() {
+    let (port, result) = image_request(usize::MAX, IMAGE_ID);
+    assert!(result.is_err());
+    assert_eq!(port.image_ids().len(), 1);
+}
+
+#[test]
+fn images_the_view_does_not_show_are_never_requested() {
+    let (port, result) = image_request(0, "ffffffff-1234-1234-1234-123456789abc");
+    assert!(result.is_err());
+    assert!(port.image_ids().is_empty());
+}
+
+#[test]
+fn a_failed_event_keeps_the_tree_revision_and_shows_a_banner() {
+    let (mut app, port, host) = setup();
+    let before = app.update(|cx| host.read(cx).frame(cx)).expect("frame");
+    *port.event_fails.lock().expect("flag") = true;
+    app.update(|cx| {
+        host.update(cx, |host, cx| {
+            let press = ViewEventDto {
+                kind: "press".to_owned(),
+                value: None,
+                key: None,
+                action: None,
+            };
+            host.send_event("root/0", press, cx);
+        })
     });
-    let (mut app, port, host) = unopened_with_port(ViewContainer::default(), port);
-    app.update(|cx| host.update(cx, |host, cx| host.activate(cx)));
     app.run_until_parked();
-    for delay in [2, 4, 8] {
-        app.advance_clock(Duration::from_secs(delay));
-        app.run_until_parked();
-    }
-    assert_eq!(port.image_count(), 4);
-    app.advance_clock(Duration::from_secs(30));
+    let after = app.update(|cx| host.read(cx).frame(cx)).expect("frame");
+    assert!(before["banner"].is_null());
+    assert!(after["banner"].is_string(), "{after}");
+    assert_eq!(after["revision"], before["revision"]);
+
+    app.update(|cx| dispatch_frame(frame(1, "1"), cx));
+    let next = app.update(|cx| host.read(cx).frame(cx)).expect("frame");
+    assert!(next["banner"].is_null());
+    assert_ne!(next["revision"], before["revision"]);
+}
+
+#[test]
+fn a_crashed_renderer_closes_its_daemon_session() {
+    let (mut app, port, host) = setup();
+    app.update(|cx| {
+        host.update(cx, |host, cx| {
+            host.on_surface_event(SurfaceEvent::Failed("trap".to_owned()), cx);
+        })
+    });
     app.run_until_parked();
-    assert_eq!(port.image_count(), 4);
-    app.update(|cx| assert!(!host.read(cx).has_loaded_image(IMAGE_ID)));
+    assert_eq!(port.count("daemon.plugin.view.close"), 1);
+    app.update(|cx| assert_eq!(host.read(cx).session(), None));
 }
 
 #[test]
@@ -537,19 +543,4 @@ fn releasing_the_host_closes_the_session() {
     app.update(|_| ());
     app.run_until_parked();
     assert_eq!(port.count("daemon.plugin.view.close"), 1);
-}
-
-#[test]
-fn tone_table_matches_the_shared_fixture() {
-    let fixture: BTreeMap<String, String> = serde_json::from_str(include_str!(
-        "../../../../native/protocol/src/plugin_view_tones.json"
-    ))
-    .expect("tones fixture");
-    let table: BTreeMap<String, String> = render::TONES
-        .iter()
-        .map(|(tone, path)| ((*tone).to_owned(), (*path).to_owned()))
-        .collect();
-    assert_eq!(table, fixture);
-    assert_eq!(render::tone_path("danger"), Some("colors.destructive"));
-    assert_eq!(render::tone_path("nope"), None);
 }

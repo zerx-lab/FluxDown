@@ -8,6 +8,7 @@ import com.fluxdown.app.export.ExportDomain
 import com.fluxdown.app.files.FilesDomain
 import com.fluxdown.app.image.ImageDomain
 import com.fluxdown.app.lan.LanDomain
+import com.fluxdown.app.plugins.PluginDomain
 import com.fluxdown.app.service.NotificationDomain
 import com.fluxdown.app.system.SystemDomain
 import com.fluxdown.app.update.UpdateDomain
@@ -29,4 +30,5 @@ internal fun hostDomains(context: HostContext, links: HostLinks, roster: SavedHo
     ImageDomain(context),
     LanDomain(context),
     BrowserDomain(context),
+    PluginDomain(context),
 )

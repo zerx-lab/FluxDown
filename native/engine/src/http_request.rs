@@ -18,6 +18,7 @@
 //!   把该 3xx 原样交给调用方。
 
 use std::borrow::Cow;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, LOCATION, REFERER, SET_COOKIE, USER_AGENT};
@@ -33,6 +34,9 @@ use crate::request_spec::{RequestBodyDecoded, RequestSpec};
 /// 单个请求最多跟随的重定向跳数（与此前 reqwest `Policy::limited(30)` 一致）。
 pub(crate) const MAX_REDIRECTS: usize = 30;
 
+/// 请求过的一个地址与实际连接的对端。
+pub(crate) type RequestHop = (Url, Option<SocketAddr>);
+
 /// Observations for one request chain, including redirects back to the same URL.
 #[derive(Default)]
 pub(crate) struct RequestTrace {
@@ -42,6 +46,8 @@ pub(crate) struct RequestTrace {
     pub(crate) last_site_browser_ua: bool,
     pub(crate) last_origin_user_agent: bool,
     pub(crate) last_has_referrer: bool,
+    /// 依次请求过的地址与实际连接的对端；代理或测试替身可能给不出后者。
+    pub(crate) hops: Vec<RequestHop>,
 }
 
 /// 一个待发送的下载请求。构造见 [`crate::http_exchange::build_request`]；`header` /
@@ -212,6 +218,9 @@ impl<'s> HttpRequest<'s> {
             } else {
                 client.execute(request).await?
             };
+            if let Some(trace) = &mut trace {
+                trace.hops.push((url.clone(), resp.remote_addr()));
+            }
             let status = resp.status();
             if !is_redirect(status) {
                 return Ok(resp);

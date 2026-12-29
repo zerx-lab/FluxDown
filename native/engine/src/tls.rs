@@ -68,6 +68,7 @@ pub(crate) fn client_config(
     Ok(config)
 }
 
+#[expect(deprecated, reason = "全工程只链接 ring")]
 fn builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, String> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()

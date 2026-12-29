@@ -13,6 +13,7 @@ import {
   filterPrivate,
   installedVersionYanked,
   latestPerPlugin,
+  localizedMarketEntry,
   marketAction,
   pageOf,
   privateExpiryText,
@@ -22,6 +23,7 @@ import {
   shortDate,
   yankedLabelKey,
 } from './logic'
+import { useHostVersion } from './useHostVersion'
 import type { MarketInstall } from './useMarketInstall'
 import type { PrivateCatalog } from './usePrivateCatalog'
 import type { MarketEntryDto } from '../../../../lib/rpc'
@@ -41,6 +43,7 @@ export function PrivateSection({
 }) {
   const { t, locale } = useI18n()
   const [loginOpen, setLoginOpen] = useState(false)
+  const hostVersion = useHostVersion()
   const installedById = useMemo(() => new Map(plugins.map((plugin) => [plugin.identity, plugin])), [plugins])
   const entries = useMemo(() => latestPerPlugin(catalog.state.entries), [catalog.state.entries])
   const view = privateSectionView(catalog.state)
@@ -89,11 +92,12 @@ export function PrivateSection({
               const installedYanked = installed ? installedVersionYanked(catalog.state.entries, installed) : null
               const installedYankedKey = installedYanked ? yankedLabelKey(installedYanked) : null
               const yankedKey = yankedLabelKey(entry.yanked)
-              const name = entry.name === '' ? entry.pluginId : entry.name
+              const display = localizedMarketEntry(entry, locale)
+              const name = display.name || entry.pluginId
               const expires = privateExpiryText(entry.expiresAt, (date) => shortDate(locale, date))
               return (
                 <div key={entry.pluginId} className="flex flex-wrap items-start gap-3 p-3 hover:bg-row-hover">
-                  <Tile icon={pluginGlyph(name, entry.description, entry.tags, entry.permissions, false)} className="size-10" />
+                  <Tile icon={pluginGlyph(name, display.description, entry.tags, entry.permissions, false)} className="size-10" />
                   <div className="flex min-w-0 flex-[1_1_180px] flex-col gap-0.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <button type="button" className="min-w-0 truncate text-left text-sm font-medium text-foreground hover:text-accent-text" onClick={() => onShowDetail(entry)}>
@@ -104,7 +108,7 @@ export function PrivateSection({
                       {yankedKey ? <Badge tone="destructive">{t(yankedKey)}</Badge> : null}
                       {installedYankedKey ? <Badge tone="destructive">{t('pluginInstalledVersionYanked', { label: t(installedYankedKey) })}</Badge> : null}
                     </div>
-                    {entry.description ? <div className="break-words text-xs text-muted-foreground">{entry.description}</div> : null}
+                    {display.description ? <div className="break-words text-xs text-muted-foreground">{display.description}</div> : null}
                     <div className="flex min-w-0 flex-wrap items-center gap-2 pt-0.5">
                       <RiskBadge risk={riskOf(entry.permissions)} />
                       {entry.author ? <span className="min-w-0 truncate text-xs text-muted-foreground">{entry.author}</span> : null}
@@ -115,7 +119,8 @@ export function PrivateSection({
                   <div className="ml-auto flex shrink-0 items-center gap-1">
                     <IconButton icon={Info} label={t('pluginViewDetail')} onClick={() => onShowDetail(entry)} />
                     <MarketActionButton
-                      action={marketAction(entry, installed)}
+                      entry={entry}
+                      action={marketAction(entry, installed, hostVersion)}
                       pending={installs.pending.has(entry.pluginId)}
                       disabled={stale}
                       onClick={() => void installs.install(entry, installed)}

@@ -23,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import com.fluxdown.app.R
 import com.fluxdown.app.feature.settings.LocalSettingsFocus
@@ -583,19 +584,21 @@ private fun goToComponents(nav: com.fluxdown.app.nav.AppNavigator, model: Extens
 private fun PermissionConfirmSheet(model: ExtensionsModel, env: ExtensionsEnv) {
     val request = model.permissionRequest
     val shown = rememberLastNonNull(request)
+    val locale = LocalConfiguration.current.locales[0].toLanguageTag()
+    val displayName = shown?.entry?.localized(locale)?.displayName
     val dismiss = { model.permissionRequest = null }
     FluxPortal {
         FluxSheet(
             visible = request != null,
             onDismissRequest = dismiss,
             detent = FluxSheetDetent.Wrap,
-            title = shown?.let { str(if (it.isUpdate) R.string.pluginPermConfirmUpdateTitle else R.string.pluginPermConfirmInstallTitle, "name" to it.entry.displayName) },
+            title = shown?.let { str(if (it.isUpdate) R.string.pluginPermConfirmUpdateTitle else R.string.pluginPermConfirmInstallTitle, "name" to displayName) },
             header = {
                 if (shown != null) {
                     FluxSheetHeader(
                         title = str(
                             if (shown.isUpdate) R.string.pluginPermConfirmUpdateTitle else R.string.pluginPermConfirmInstallTitle,
-                            "name" to shown.entry.displayName,
+                            "name" to displayName,
                         ),
                         subtitle = str(
                             if (shown.isUpdate) R.string.pluginPermConfirmUpdateBody else R.string.pluginPermConfirmInstallBody,

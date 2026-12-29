@@ -3,8 +3,12 @@
 //! 本 crate 只承载本地下载、任务管理与下载功能装配；账户、云同步和 UI 状态属于
 //! `fluxdown_agent` 或具体客户端。
 
+/// 进程内嵌入本服务的宿主建运行时用的线程栈大小。
+pub use fluxdown_engine::WORKER_STACK_SIZE;
+
 pub mod actor;
 pub mod blob_store;
+pub mod community;
 pub mod config;
 mod disk_free;
 mod doctor_probe;

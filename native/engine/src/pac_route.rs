@@ -374,6 +374,9 @@ fn route_through_proxy_if_needed(params: &mut DownloadParams, start: RoutePath, 
 fn restrict_direct_routes(params: &mut DownloadParams, direct: bool, multipath: bool) {
     let cdn = &mut params.cdn;
     (cdn.enabled, cdn.crowd) = crate::cdn::task_routes(cdn.enabled, cdn.crowd, direct, false);
+    if !direct || multipath {
+        params.peer_source = None;
+    }
     if (!direct || multipath)
         && let Some(input) = params.multi_nic.as_ref().filter(|i| !i.blocked_by_proxy)
     {

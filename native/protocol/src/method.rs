@@ -34,6 +34,9 @@ pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
 /// Create an interactive BT task from a completed `.torrent` task (`{taskId}` → `{taskId}`).
 pub const DAEMON_TASK_CREATE_FROM_TORRENT: &str = "daemon.task.createFromTorrent";
+/// Fetch a `.torrent` over HTTP(S) and create a BT task from its content
+/// (`DaemonCreateFromTorrentUrlParams` → `{taskId}`).
+pub const DAEMON_TASK_CREATE_FROM_TORRENT_URL: &str = "daemon.task.createFromTorrentUrl";
 /// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
 pub const DAEMON_TASK_BROWSER_START: &str = "daemon.task.browserStart";
 pub const DAEMON_TASK_BROWSER_PROGRESS: &str = "daemon.task.browserProgress";
@@ -195,6 +198,8 @@ pub const DAEMON_PLUGIN_SNIFF_RULES: &str = "daemon.plugin.sniffRules";
 pub const DAEMON_PLUGIN_PAGE_SCRIPTS: &str = "daemon.plugin.pageScripts";
 /// 读取单个页面脚本源码（`PluginPageScriptSourceParams` → `PluginPageScriptSourceDto`）。
 pub const DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE: &str = "daemon.plugin.pageScriptSource";
+/// 读取视图的界面文件（`PluginUiPackageParams` → `PluginUiPackageDto`）。
+pub const DAEMON_PLUGIN_UI_PACKAGE: &str = "daemon.plugin.ui.package";
 pub const DAEMON_PLUGIN_AUTH: &str = "daemon.plugin.auth";
 pub const DAEMON_PLUGIN_SET_ENABLED: &str = "daemon.plugin.setEnabled";
 pub const DAEMON_PLUGIN_UPDATE_SETTINGS: &str = "daemon.plugin.updateSettings";
@@ -235,6 +240,8 @@ pub const DAEMON_PLUGIN_VIEW_EVENT: &str = "daemon.plugin.view.event";
 pub const DAEMON_PLUGIN_VIEW_CLOSE: &str = "daemon.plugin.view.close";
 /// 取会话当前 `{seq, tree}`（序号断档 / 重连后重新同步）。
 pub const DAEMON_PLUGIN_VIEW_SNAPSHOT: &str = "daemon.plugin.view.snapshot";
+/// 取会话内 `flux-image:` 引用的图片（`{session, id}` → `{pngBase64}`）；没有 HTTP 通道的客户端用。
+pub const DAEMON_PLUGIN_VIEW_IMAGE: &str = "daemon.plugin.view.image";
 /// Update one view session's client locale and re-render without resetting its state.
 pub const DAEMON_PLUGIN_VIEW_SET_LOCALE: &str = "daemon.plugin.view.setLocale";
 /// 会话续期（`{sessions: [...]}`）；90 s 无续期的会话会被关闭。
@@ -269,6 +276,15 @@ pub const DAEMON_CDN_CONFIG_APPLY: &str = "daemon.cdnConfig.apply";
 /// 代理；`verifiedPayload` 为真时再按下载任务的 resolver 规则交给插件改写（如 GitHub 加速）。agent
 /// 的自更新、规则包下载经它与 daemon 内的组件 / 插件包下载走同一出口。慢方法：插件改写可能实测加速源。
 pub const DAEMON_EGRESS_PLAN: &str = "daemon.egress.plan";
+/// 社区加速数据面的账号与设置（`CommunityConfigureParams`）。`daemon.community.*` 只供本机 agent 使用。
+/// 慢方法：换账号或退出登录时先撤回公告、送出回执。
+pub const DAEMON_COMMUNITY_CONFIGURE: &str = "daemon.community.configure";
+/// 取走待代发的控制面请求（无参 → `CommunityCallsDto`）。慢方法：长轮询。
+pub const DAEMON_COMMUNITY_CALLS: &str = "daemon.community.calls";
+/// 送回一个控制面请求的应答（`CommunityAnswerParams`）。
+pub const DAEMON_COMMUNITY_ANSWER: &str = "daemon.community.answer";
+/// `CommunityFilesParams` -> `CommunityFilesDto`；只供本机 agent 使用。
+pub const DAEMON_COMMUNITY_FILES: &str = "daemon.community.files";
 
 pub const DAEMON_BT_TRACKER_SUBSCRIPTION_REFRESH: &str = "daemon.bt.trackerSubscription.refresh";
 /// BT 监听端口与端口映射实况（无参 → `BtPortStatusDto`），供设置页轮询。
@@ -462,6 +478,18 @@ pub const AGENT_OFFLINE_DELETE: &str = "agent.offline.delete";
 /// `OfflineFetchParams` → `OfflineFetchResultDto`：把已完成任务的文件取回本机（建本机 HTTP 任务；
 /// 下载地址过期 / 交付域名故障时 agent 自动换发续传）。
 pub const AGENT_OFFLINE_FETCH: &str = "agent.offline.fetch";
+/// `{}` -> `CommunityStateDto`：社区加速的本月贡献、加速资格与本机设置（未登录不发云请求）。
+pub const AGENT_COMMUNITY_GET: &str = "agent.community.get";
+/// `{}` -> `CommunityStateDto`：跳过短期缓存重新读取。
+pub const AGENT_COMMUNITY_REFRESH: &str = "agent.community.refresh";
+/// `CommunitySharingParams` -> `CommunityStateDto`：开关「帮助其他用户」，须已登录。
+pub const AGENT_COMMUNITY_SET_SHARING: &str = "agent.community.setSharing";
+/// `CommunityLimitsParams` -> `CommunityStateDto`：上传速度与每日上限（设备本地）。
+pub const AGENT_COMMUNITY_SET_LIMITS: &str = "agent.community.setLimits";
+/// `{}` -> `CommunityFilesDto`：最近含有社区数据的下载。
+pub const AGENT_COMMUNITY_FILES: &str = "agent.community.files";
+/// `CommunityReportParams` -> `{ ok }`：举报其中一个。
+pub const AGENT_COMMUNITY_REPORT: &str = "agent.community.report";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -621,6 +649,8 @@ pub const CAPABILITY_AGENT_OPEN_TASK_FILES: &str = "agent.openTaskFiles";
 pub const CAPABILITY_AGENT_COPY_TASK_FILES: &str = "agent.copyTaskFiles";
 /// 宿主支持 FluxCloud 离线下载（`agent.offline.*`）；旧宿主没有，客户端据此隐藏入口。
 pub const CAPABILITY_AGENT_OFFLINE: &str = "agent.offline";
+/// 宿主带社区加速的数据面（`agent.community.*`）；没有时客户端隐藏整张卡片。
+pub const CAPABILITY_AGENT_COMMUNITY: &str = "agent.community";
 pub const CAPABILITY_CLIENT_SELECTIONS: &str = "client.selections";
 /// Desktop acknowledges completed bootstrap paging with [`SYSTEM_PING`].
 /// The gateway echoes this capability only when it negotiated the acknowledgement.
@@ -641,6 +671,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
@@ -737,6 +768,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_ARCHIVE_RULES,
     DAEMON_PLUGIN_PAGE_SCRIPTS,
     DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE,
+    DAEMON_PLUGIN_UI_PACKAGE,
     DAEMON_PLUGIN_AUTH,
     DAEMON_PLUGIN_SET_ENABLED,
     DAEMON_PLUGIN_UPDATE_SETTINGS,
@@ -760,6 +792,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_EVENT,
     DAEMON_PLUGIN_VIEW_CLOSE,
     DAEMON_PLUGIN_VIEW_SNAPSHOT,
+    DAEMON_PLUGIN_VIEW_IMAGE,
     DAEMON_PLUGIN_VIEW_SET_LOCALE,
     DAEMON_PLUGIN_VIEW_KEEPALIVE,
     DAEMON_PLUGIN_COMMAND,
@@ -781,6 +814,10 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_CDN_REPORTS_ACK,
     DAEMON_CDN_CONFIG_APPLY,
     DAEMON_EGRESS_PLAN,
+    DAEMON_COMMUNITY_CONFIGURE,
+    DAEMON_COMMUNITY_CALLS,
+    DAEMON_COMMUNITY_ANSWER,
+    DAEMON_COMMUNITY_FILES,
     DAEMON_BT_GUARD_STATE,
     DAEMON_BT_GUARD_ENTRIES_LIST,
     DAEMON_BT_GUARD_ENTRIES_ADD,
@@ -895,6 +932,12 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_OFFLINE_GET,
     AGENT_OFFLINE_DELETE,
     AGENT_OFFLINE_FETCH,
+    AGENT_COMMUNITY_GET,
+    AGENT_COMMUNITY_REFRESH,
+    AGENT_COMMUNITY_SET_SHARING,
+    AGENT_COMMUNITY_SET_LIMITS,
+    AGENT_COMMUNITY_FILES,
+    AGENT_COMMUNITY_REPORT,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,
@@ -973,6 +1016,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_MARKET_LIST,
     DAEMON_PLUGIN_MARKET_INSTALL,
     DAEMON_PLUGIN_INSTALL_PRIVATE,
+    DAEMON_PLUGIN_UI_PACKAGE,
     DAEMON_PLUGIN_VIEW_OPEN,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
@@ -1005,8 +1049,11 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_EDIT,
     DAEMON_TASK_BROWSER_COMPLETE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,
+    DAEMON_COMMUNITY_CONFIGURE,
+    DAEMON_COMMUNITY_CALLS,
     DAEMON_NET_INTERFACES,
     DAEMON_NET_MEASURE_ROUTES,
 ];
@@ -1065,6 +1112,7 @@ pub const AGENT_CAPABILITIES: &[&str] = &[
     CAPABILITY_AGENT_OPEN_TASK_FILES,
     CAPABILITY_AGENT_COPY_TASK_FILES,
     CAPABILITY_AGENT_OFFLINE,
+    CAPABILITY_AGENT_COMMUNITY,
 ];
 
 /// 规范CLIENT_CAPABILITIES。

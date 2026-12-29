@@ -6,8 +6,9 @@
 #
 # 用法：app/ios/scripts/build-core.sh [--release] [--flavor store|full] [--cloud-url URL] [--run]
 #   --release        发布 / 性能测试用；默认 debug（编译快，引擎 BT 数据面 crate 仍按 profile.dev.package 开 O3）。
-#   --flavor         full（默认，侧载 / 开发）= 引擎含 BitTorrent 与 eD2K；store（App Store / TestFlight）= iOS 目标追加
-#                    --no-default-features，编译期剔除 P2P（fluxdown_mobile 的 `p2p` feature，默认开启）。
+#   --flavor         full（默认，侧载 / 开发）= 引擎含 BitTorrent、eD2K 与插件（iOS 目标追加 --features plugins）；
+#                    store（App Store / TestFlight）= iOS 目标追加 --no-default-features，编译期剔除 P2P
+#                    与外部组件（fluxdown_mobile 的 `p2p`、`components`，默认开启），插件（`plugins`，默认关闭）也不带。
 #                    产物旁写 CoreBindings/Artifacts/flavor 标记；store 的 App 另需 xcodebuild 传 FLUX_FLAVOR_CONDITIONS=（置空）。
 #   --cloud-url URL  FluxCloud 地址，编译期写入核心（等价于导出 FLUXCLOUD_BASE_URL；参数优先）。
 #                    都未提供时核心回退到 http://127.0.0.1:8720（本机 FluxCloud 开发服务），脚本会提示。
@@ -40,7 +41,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$FLAVOR" in
-  full) CARGO_FLAVOR_ARGS=(); XCODE_FLAVOR_ARGS=() ;;
+  full) CARGO_FLAVOR_ARGS=(--features plugins); XCODE_FLAVOR_ARGS=() ;;
   store) CARGO_FLAVOR_ARGS=(--no-default-features); XCODE_FLAVOR_ARGS=("FLUX_FLAVOR_CONDITIONS=") ;;
   *) echo "--flavor must be store or full (got '$FLAVOR')" >&2; exit 64 ;;
 esac
@@ -63,6 +64,17 @@ if [ -n "${FLUXCLOUD_BASE_URL:-}" ]; then
 else
   unset FLUXCLOUD_BASE_URL
   echo "==> FluxCloud: http://127.0.0.1:8720 (default; pass --cloud-url URL for a real server)"
+fi
+
+# 插件的 quickjs-jit 没有 iOS 的预生成绑定，编译时由 bindgen 生成：用 Xcode 自带的 libclang，并按目标指给它 SDK
+# （离开 Xcode 时它找不到系统头文件）。
+if [ "$FLAVOR" = full ]; then
+  DEVELOPER="$(xcode-select -p)"
+  DEVICE_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+  SIMULATOR_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+  export LIBCLANG_PATH="$DEVELOPER/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot \"$DEVICE_SDK\""
+  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="-isysroot \"$SIMULATOR_SDK\""
 fi
 
 cd "$REPO_ROOT"

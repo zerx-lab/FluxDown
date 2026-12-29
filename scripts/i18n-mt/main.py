@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 from catalogs import app_surface, extension_surface, sync_surface, website_surface
-from common import ConfigError, FatalApiError, Report, configure_batching
+from common import BUDGET, ConfigError, Report, configure_batching
 from docs import sync_docs
 from qwen import DEFAULT_BASE_URL, DEFAULT_MODEL, QwenMt
 
@@ -29,12 +29,13 @@ def main() -> int:
     parser.add_argument("--locales", default="", help="逗号分隔，只处理这些语言（不分大小写：zh-TW 即 zh-tw）")
     parser.add_argument("--limit", type=int, default=1500, help="每种语言每轮最多翻译的条数 / 文档篇数")
     parser.add_argument("--workers", type=int, default=6, help="并发请求数（实际速率由 QWEN_MT_RPM / QWEN_MT_TPM 匀速控制）")
-    parser.add_argument("--batch", type=int, default=10, help="每次请求最多合并的单行文案条数（1 = 不合并）")
+    parser.add_argument("--batch", type=int, default=20, help="每次请求最多合并的单行文案条数（1 = 不合并）")
+    parser.add_argument("--minutes", type=float, default=0, help="时间预算：到点不再送新请求，已译部分照常落盘（0 = 不限）")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--summary", type=Path, help="把 Markdown 汇总追加到该文件（$GITHUB_STEP_SUMMARY）")
     args = parser.parse_args()
 
-    translate = None
+    client = None
     if not args.dry_run:
         api_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
         if not api_key:
@@ -47,8 +48,9 @@ def main() -> int:
             rpm=int(os.environ.get("QWEN_MT_RPM", "").strip() or 0),
             tpm=int(os.environ.get("QWEN_MT_TPM", "").strip() or 0),
         )
-        translate = client.translate
-    configure_batching(args.batch, 1200)
+    translate = client.translate if client else None
+    configure_batching(args.batch, 2400)
+    BUDGET.start(args.minutes)
 
     wanted = [code.strip().lower() for code in args.locales.split(",") if code.strip()] or None
     report = Report()
@@ -62,10 +64,18 @@ def main() -> int:
             sync_surface(website_surface(), translate, report, wanted, args.limit, args.workers)
         if args.target in ("all", "docs"):
             sync_docs(translate, report, args.limit, args.workers, wanted)
-    except (ConfigError, FatalApiError) as exc:
+    except ConfigError as exc:
         report.note(f"中止：{exc}")
         print(f"::error::{exc}", file=sys.stderr)
         status = 1
+    if BUDGET.fatal is not None:
+        report.note(f"接口不可用，提前结束（已译部分已保存）：{BUDGET.fatal}")
+        print(f"::error::{BUDGET.fatal}", file=sys.stderr)
+        status = 1
+    elif client and BUDGET.exhausted():
+        report.note(f"时间预算 {args.minutes:g} 分钟用尽，剩余条目顺延到下一轮")
+    if client:
+        report.note(f"{client.model} 用量：输入 {client.input_tokens:,} token，输出 {client.output_tokens:,} token")
 
     summary = report.markdown()
     print(summary)

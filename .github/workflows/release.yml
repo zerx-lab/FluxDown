@@ -328,6 +328,8 @@ jobs:
                 # 官网不走 release（本机手动 task -g deploy:website）；gpui-theme 例外已在上方先匹配。
                 # website/ 是已删除的 v1 旧站：删除提交与历史 tag 区间的 diff 仍会列出它，同样不触发构建
                 website-v2/*|website/*) ;;
+                # 插件界面运行时内嵌进桌面端与 Web SPA
+                packages/plugin-ui/*) APP=true; SERVER=true ;;
                 # 插件 SDK 走独立的 plugin-sdk-release.yml，不触发桌面/服务器重建
                 packages/*) ;;
                 .github/workflows/plugin-sdk-release.yml) ;;
@@ -515,8 +517,11 @@ jobs:
           FLUXDOWN_ANALYTICS_APP_KEY: ${{ secrets.ANALYTICS_APP_KEY }}
         run: |
           if ($env:FLUXCLOUD_BASE_URL_SECRET) { $env:FLUXCLOUD_BASE_URL = $env:FLUXCLOUD_BASE_URL_SECRET }
+          # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+          cargo build --locked --release --target ${{ matrix.target }} -p fluxdown_ui_app --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release --target ${{ matrix.target }} `
-            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh `
+            -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh `
             --features fluxdown_agent/desktop --bins
 
       # MSVC CRT 随应用目录分发：干净系统（无 VCRedist）上否则 STATUS_DLL_NOT_FOUND。
@@ -1003,8 +1008,10 @@ jobs:
           FLUXDOWN_ANALYTICS_APP_KEY: ${{ secrets.ANALYTICS_APP_KEY }}
         run: |
           if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
+          # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+          cargo build --locked --release -p fluxdown_ui_app --bins
           cargo build --locked --release \
-            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
+            -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
             --features fluxdown_agent/desktop --bins
 
       - name: Download appimagetool
@@ -1329,6 +1336,12 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+
+      # `bun run build` 先用 NSH 构建插件界面运行时。补发旧 tag 时源码可能还没有 packages/plugin-ui
+      # （也没有这个 action，两者同时引入）；跳过的步骤不会加载本地 action。
+      - name: Setup NSH
+        if: hashFiles('packages/plugin-ui/**') != ''
+        uses: ./.github/actions/setup-nsh
 
       - name: Install web dependencies
         working-directory: web
@@ -1895,12 +1908,17 @@ jobs:
           ref: ${{ needs.changes.outputs.source }}
 
       # 源码取 tag 本身的补发：仅 Docker 构建配置取本次 workflow 提交的修复（修打包不动源码）。
-      # 指定了 source_ref 时修复已在源码里，不再覆盖。
+      # 指定了 source_ref 时修复已在源码里，不再覆盖。现行 Dockerfile 要 COPY packages/plugin-ui，
+      # 没有它的旧 tag 沿用自带的构建配置。
       - name: Apply Docker build configuration for manual re-release
         if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.source_is_tag == 'true' && needs.changes.outputs.rehearsal == 'false'
         env:
           WORKFLOW_SHA: ${{ github.sha }}
         run: |
+          if [ ! -d packages/plugin-ui ]; then
+            echo "源码没有 packages/plugin-ui，沿用其自带的 Docker 构建配置"
+            exit 0
+          fi
           git fetch --no-tags origin "$WORKFLOW_SHA"
           git restore --source="$WORKFLOW_SHA" -- .dockerignore docker/server.Dockerfile
 

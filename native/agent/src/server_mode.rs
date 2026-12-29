@@ -1096,7 +1096,10 @@ impl ServerHandle {
         }
         let credential = match static_credential(&self.token) {
             Some(credential) => Some(credential),
-            None => self.device_credential(device_bearer).await,
+            None => match device_bearer.zip(self.link.as_ref()) {
+                Some((token, link)) => device_credential(link, token).await?,
+                None => None,
+            },
         };
         match credential {
             Some(credential) => {
@@ -1111,15 +1114,23 @@ impl ServerHandle {
             }
         }
     }
+}
 
-    /// 设备控制凭据：互联服务存在且按名册校验通过（授权控制本机、未撤销、HMAC 一致）。
-    async fn device_credential(&self, bearer: Option<&str>) -> Option<RpcCredential> {
-        let token = bearer?;
-        let fingerprint = self.link.as_ref()?.verify_control_credential(token).await?;
-        Some(RpcCredential::Device {
+/// 设备控制凭据：按名册校验通过（授权控制本机、未撤销、HMAC 一致）才接受。互联服务还没启动时
+/// 返回 503，不计失败：客户端照常重连，不会误认为控制权限已被撤销。
+pub(crate) async fn device_credential(
+    link: &LinkService,
+    token: &str,
+) -> Result<Option<RpcCredential>, StatusCode> {
+    match link.verify_control_credential(token).await {
+        Ok(fingerprint) => Ok(fingerprint.map(|fingerprint| RpcCredential::Device {
             token: token.to_owned(),
             fingerprint,
-        })
+        })),
+        Err(error) => {
+            tracing::debug!(error = %error, "device credential cannot be checked yet");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
     }
 }
 
@@ -1244,10 +1255,14 @@ pub fn router(handle: Arc<ServerHandle>) -> Router {
     router.fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
         let webroot = webroot.clone();
         async move {
-            let response = match webroot {
+            let plugin_ui = crate::web_assets::is_plugin_ui(uri.path());
+            let mut response = match webroot {
                 Some(root) => crate::web_assets::disk_handler(root, method, uri).await,
                 None => crate::web_assets::handler(method, uri, headers).await,
             };
+            if plugin_ui {
+                crate::web_assets::allow_any_origin(&mut response);
+            }
             crate::web_assets::with_security_headers(response)
         }
     })

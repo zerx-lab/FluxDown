@@ -2,7 +2,7 @@
 // 语义与 crates/extensions（plugin_settings.rs / plugins.rs / plugin_auth.rs / managed_components.rs）逐条对齐。
 
 import { byteUnit, type FileSizeUnits } from '../../../../lib/fileSizeUnits'
-import type { MarketEntryDto, PluginAuthResponse, PluginDto, PluginRisk, PluginSiteDefaultDto, SettingFieldDto } from '../../../../lib/rpc/protocol'
+import type { ErrorReason, MarketEntryDto, PluginAuthResponse, PluginDto, PluginFailureDetail, PluginRisk, PluginSiteDefaultDto, SettingFieldDto } from '../../../../lib/rpc/protocol'
 
 // ── 插件设置校验 ────────────────────────────────────────────
 
@@ -35,6 +35,18 @@ export function validateField(field: SettingFieldDto, raw: string): FieldError |
     return { kind: 'select' }
   }
   return null
+}
+
+/**
+ * 实际发给引擎的值，`null` 表示不发：引擎对数字按原串解析、对 select 要求成员、对 pattern 做正则匹配，
+ * 可选且留空的这三类字段会被拒绝。与 PC `components/plugin_settings.rs` 的 `submit_value` 同规则。
+ */
+export function submitValue(field: SettingFieldDto, raw: string): string | null {
+  const trimmed = raw.trim()
+  if (field.type === 'number') return trimmed === '' ? null : trimmed
+  const rejectsEmpty =
+    Boolean(field.pattern) || (field.widget === 'select' && !field.options.some((option) => option.value === ''))
+  return trimmed === '' && !field.required && rejectsEmpty ? null : raw
 }
 
 /** 字段初始值：已保存值优先，否则 manifest 默认值（toggle 默认 `false`）。 */
@@ -79,6 +91,16 @@ function settingLocaleCandidates(locale: string): string[] {
   }
   add('en')
   return candidates
+}
+
+/** Resolve marketplace display text without changing the plugin identity. */
+export function localizedMarketEntry(entry: MarketEntryDto, locale: string): MarketEntryDto {
+  const translations = settingLocaleCandidates(locale).map((candidate) =>
+    Object.entries(entry.localizations ?? {}).find(([key]) => key.toLowerCase() === candidate)?.[1],
+  )
+  const text = (key: 'name' | 'description') =>
+    translations.map((translation) => translation?.[key]).find((value) => value?.trim()) ?? entry[key]
+  return { ...entry, name: text('name'), description: text('description') }
 }
 
 /** Derive presentation-only field text; setting keys, defaults and option values stay untouched. */
@@ -140,7 +162,8 @@ export function filterMarket(entries: readonly MarketEntryDto[], query: string):
   const hit = (value: string) => value.toLowerCase().includes(needle)
   return entries.filter(
     (entry) =>
-      hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit),
+      hit(entry.name) || hit(entry.pluginId) || hit(entry.description) || hit(entry.author) || entry.tags.some(hit)
+      || Object.values(entry.localizations ?? {}).some((text) => hit(text.name ?? '') || hit(text.description ?? '')),
   )
 }
 
@@ -200,20 +223,35 @@ function parseSemver(version: string): [number, number, number] | null {
   return [Number(parts[0]), Number(parts[1]), Number(parts[2])]
 }
 
+/** 三段版本逐位比较：正数表示 `a` 更新。 */
+function compareSemver(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+}
+
 /** `candidate` 严格新于 `current` 时为真；任一侧无法解析视为不可比较。 */
 export function versionNewer(candidate: string, current: string): boolean {
   const a = parseSemver(candidate)
   const b = parseSemver(current)
-  if (a === null || b === null) return false
-  for (let i = 0; i < 3; i += 1) {
-    const x = a[i] as number
-    const y = b[i] as number
-    if (x !== y) return x > y
-  }
-  return false
+  return a !== null && b !== null && compareSemver(a, b) > 0
 }
 
-export type MarketAction = 'install' | 'update' | 'installed' | 'unavailable'
+/** 镜像 `fluxdown_protocol::version::UNRELEASED_APP_VERSION`（本地构建所报版本），缘由见该处。 */
+const UNRELEASED_APP_VERSION = '0.1.0'
+
+/**
+ * 版本为 `hostVersion` 的宿主能否运行要求 `minAppVersion` 的插件版本（镜像
+ * `fluxdown_protocol::version::supports_min_app_version`）：插件未声明或宿主版本未知时放行，
+ * 预发布版按同号正式版计。
+ */
+export function supportsMinAppVersion(hostVersion: string, minAppVersion: string): boolean {
+  if (minAppVersion === '' || hostVersion === '' || hostVersion === UNRELEASED_APP_VERSION) return true
+  const host = parseSemver(hostVersion)
+  const min = parseSemver(minAppVersion)
+  return host !== null && min !== null && compareSemver(host, min) >= 0
+}
+
+/** `needsAppUpdate`：没有宿主装得上的版本（目录来源已把可装版本排在唯一可选位置）。 */
+export type MarketAction = 'install' | 'update' | 'installed' | 'unavailable' | 'needsAppUpdate'
 
 /** 私有商店条目（`agent.privatePlugin.list`）；公开市场条目无 `channel`。 */
 export function isPrivateEntry(entry: MarketEntryDto): boolean {
@@ -232,11 +270,16 @@ export function replacesLocalPlugin(entry: MarketEntryDto, installed: PluginDto 
  * 市场条目相对本机安装状态的动作；开发模式插件不被市场覆盖。
  * 私有隔离（镜像 crates/extensions/src/market.rs `market_action`）：`source === 'private'` 的已装插件
  * 只受私有条目更新，公开条目对它一律按「已安装」处理（不给公开 Update / Install）。
+ * 宿主装不上的版本（`minAppVersion`）：未装提示升级，已装按「已安装」处理。
  */
-export function marketAction(entry: MarketEntryDto, installed: PluginDto | undefined): MarketAction {
-  if (installed === undefined) return installable(entry) ? 'install' : 'unavailable'
+export function marketAction(entry: MarketEntryDto, installed: PluginDto | undefined, hostVersion: string): MarketAction {
+  const supported = supportsMinAppVersion(hostVersion, entry.minAppVersion)
+  if (installed === undefined) {
+    if (!installable(entry)) return 'unavailable'
+    return supported ? 'install' : 'needsAppUpdate'
+  }
   if (installed.source === 'private' && !isPrivateEntry(entry)) return 'installed'
-  if (!installed.devMode && installable(entry) && versionNewer(entry.version, installed.version)) return 'update'
+  if (!installed.devMode && installable(entry) && supported && versionNewer(entry.version, installed.version)) return 'update'
   return 'installed'
 }
 
@@ -245,9 +288,10 @@ export function availableUpdate(
   plugin: PluginDto,
   publicEntry: MarketEntryDto | undefined,
   privateEntry: MarketEntryDto | undefined,
+  hostVersion: string,
 ): MarketEntryDto | undefined {
   const candidate = plugin.source === 'private' ? privateEntry : publicEntry
-  return candidate !== undefined && marketAction(candidate, plugin) === 'update' ? candidate : undefined
+  return candidate !== undefined && marketAction(candidate, plugin, hostVersion) === 'update' ? candidate : undefined
 }
 
 /** 本地化短日期；locale 不被 Intl 接受时退回浏览器默认。 */
@@ -365,6 +409,76 @@ export function permissionKeys(permission: string): { name: string; desc: string
     default:
       return null
   }
+}
+
+// ── 失败原因与图标（errors.ts / glyph.ts 与移动端共用）────────
+
+const MARKET_REASON_KEYS: Partial<Record<ErrorReason, string>> = {
+  marketUnreachable: 'pluginErrorMarketUnreachable',
+  marketIndexInvalid: 'pluginErrorMarketIndexInvalid',
+  marketIndexRollback: 'pluginErrorMarketIndexRollback',
+  pluginNotInMarket: 'pluginErrorNotInMarket',
+  pluginYanked: 'pluginErrorYanked',
+  pluginDownloadFailed: 'pluginErrorDownloadFailed',
+  pluginPackageTooLarge: 'pluginErrorPackageTooLarge',
+  pluginPackageInvalid: 'pluginErrorPackageInvalid',
+  marketVersionChanged: 'pluginErrorMarketVersionChanged',
+}
+
+/** 市场 / 安装失败的细分原因 → 词条；没有细分原因为 null。 */
+export function marketReasonKey(reason: ErrorReason | undefined): string | null {
+  return (reason && MARKET_REASON_KEYS[reason]) ?? null
+}
+
+/** 插件的结构化诊断 → 词条与参数；缺省或不认识为 null。 */
+export function pluginDiagnostic(detail: PluginFailureDetail | undefined): { key: string; params?: Record<string, string | number> } | null {
+  switch (detail?.kind) {
+    case 'manifestUnreadable':
+      return { key: 'pluginDiagnosticManifestUnreadable' }
+    case 'manifestUnknownField':
+      return { key: 'pluginDiagnosticManifestUnknownField' }
+    case 'manifestJsonInvalid':
+      return { key: 'pluginDiagnosticManifestJsonInvalid' }
+    case 'manifestIdentityInvalid':
+      return { key: 'pluginDiagnosticManifestIdentityInvalid' }
+    case 'manifestNameMissing':
+      return { key: 'pluginDiagnosticManifestNameMissing' }
+    case 'manifestVersionInvalid':
+      return { key: 'pluginDiagnosticManifestVersionInvalid' }
+    case 'manifestMinAppVersionInvalid':
+      return { key: 'pluginDiagnosticManifestMinAppVersionInvalid' }
+    case 'manifestUnknownPermission':
+      return { key: 'pluginDiagnosticManifestUnknownPermission' }
+    case 'manifestAuthPermissionMissing':
+      return { key: 'pluginDiagnosticManifestAuthPermissionMissing' }
+    case 'scriptCompileFailed':
+      return { key: 'pluginDiagnosticScriptCompileFailed' }
+    case 'scriptCompileFailedAt':
+      return { key: 'pluginDiagnosticScriptCompileFailedAt', params: { line: detail.line, column: detail.column } }
+    case 'missingFile':
+      return { key: 'pluginDiagnosticMissingFile', params: { path: detail.path } }
+    case 'loadFailed':
+      return { key: 'pluginDiagnosticLoadFailed' }
+    case 'notDevPlugin':
+      return { key: 'pluginDiagnosticNotDevPlugin' }
+    default:
+      return null
+  }
+}
+
+export type PluginGlyphKind = 'dev' | 'archive' | 'music' | 'cloud' | 'video' | 'image' | 'package'
+
+/** 按用途推断插件图标（标签、权限、名称与描述关键字）；推断不出用包裹图标。 */
+export function pluginGlyphKind(name: string, description: string, tags: readonly string[], permissions: readonly string[], devMode: boolean): PluginGlyphKind {
+  if (devMode) return 'dev'
+  if (permissions.includes('archive')) return 'archive'
+  const haystack = [name, description, ...tags].map((text) => text.toLowerCase())
+  const mentions = (words: readonly string[]) => haystack.some((text) => words.some((word) => text.includes(word)))
+  if (mentions(['music', '音乐', '歌曲'])) return 'music'
+  if (mentions(['网盘', '云盘', 'cloud drive', 'netdisk'])) return 'cloud'
+  if (mentions(['video', '视频', 'youtube', 'bilibili', '番剧'])) return 'video'
+  if (mentions(['图片', '图集', 'image', 'gallery'])) return 'image'
+  return 'package'
 }
 
 // ── 授权与风险（镜像 crates/extensions market.rs；夹具 crates/extensions/tests/fixtures/consent_cases.json）──
@@ -706,4 +820,12 @@ export function arrangeMarket(
     return comparePublishDesc(x.entry.publishTime, y.entry.publishTime) || x.index - y.index
   })
   return indexed.map((item) => item.entry)
+}
+
+// -- 插件反馈 ---------------------------------------------------------------
+
+/** 反馈接口返回的插件仓库名;不是合法的 `owner/name` 时为 null。 */
+export function parseFeedbackRepository(value: unknown): string | null {
+  return typeof value === 'string' && value === value.trim() &&
+    /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?\/[a-z\d_.-]{1,100}$/i.test(value) && !/\/\.{1,2}$/.test(value) ? value : null
 }

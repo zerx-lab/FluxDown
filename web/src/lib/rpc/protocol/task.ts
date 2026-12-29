@@ -95,11 +95,13 @@ export const SEEDING_STATUS = {
 export const SEED_LIMIT_INHERIT = -2; // 跟随全局
 export const SEED_LIMIT_UNLIMITED = -1; // 不限制（0 也视同不限制）
 
-/** 加速路径累计字节（仅 CDN 多节点 / Auto 代理候选 / 多网卡；源站字节 = 已下载 − 三者之和）。 */
+/** 加速路径累计字节（CDN 多节点 / Auto 代理候选 / 多网卡 / 社区；源站字节 = 已下载 − 各项之和）。 */
 export interface TaskSourceBytesDto {
   cdnBytes: number;
   proxyBytes: number;
   nicBytes: number;
+  /** 社区加速：其他用户的设备；旧主机不发送。 */
+  peerBytes?: number;
 }
 
 /** 任务信息。 */

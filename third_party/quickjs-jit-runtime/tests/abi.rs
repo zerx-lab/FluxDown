@@ -915,7 +915,7 @@ fn exported_property_layout_tracks_descriptor_mutation_and_preserves_value_only_
             let properties = unsafe {
                 object_ptr.add(layout.object_properties_offset as usize).cast::<*const qjs::JSValue>().read()
             };
-            assert_eq!(unsafe { properties.read().u.int32 }, 9);
+            assert_eq!(unsafe { properties.read().u.uint64 as i32 }, 9);
             ctx.eval::<(), _>(mutation).unwrap();
             let current_shape = unsafe {
                 object_ptr.add(layout.object_shape_offset as usize).cast::<*mut u8>().read()

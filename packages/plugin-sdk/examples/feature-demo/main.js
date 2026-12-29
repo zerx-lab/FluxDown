@@ -115,6 +115,27 @@ flux.rpc.handle(
 );
 
 // ---------------------------------------------------------------------------
+// NSH 界面（`src/ui/panel.tsx`）的清单：存在插件存储里，每个客户端看到同一份。
+// ---------------------------------------------------------------------------
+const readNotes = async () => JSON.parse((await flux.storage.get("notes")) ?? "[]");
+const writeNotes = async (notes) => {
+  await flux.storage.set("notes", JSON.stringify(notes));
+  return notes;
+};
+flux.rpc.handle("notesList", readNotes);
+flux.rpc.handle("notesAdd", async (note) => {
+  const notes = await readNotes();
+  return writeNotes([
+    ...notes,
+    { id: `${now()}-${notes.length}`, title: String(note.title), tag: note.tag === "life" ? "life" : "work", pinned: note.pinned === true },
+  ]);
+});
+flux.rpc.handle("notesRename", async ({ id, title }) =>
+  writeNotes((await readNotes()).map((note) => (note.id === id ? { ...note, title: String(title) } : note))),
+);
+flux.rpc.handle("notesRemove", async (id) => writeNotes((await readNotes()).filter((note) => note.id !== id)));
+
+// ---------------------------------------------------------------------------
 // 视图：演示面板（活动栏）
 // ---------------------------------------------------------------------------
 // TaskDto.status: 0=pending 1=downloading 2=paused 3=completed 4=error 5=preparing.

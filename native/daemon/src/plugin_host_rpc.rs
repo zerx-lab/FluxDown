@@ -2,23 +2,84 @@
 //! 命令与 invoke。作为 `service` 的子模块编译，复用其私有辅助函数。
 
 use super::{DaemonService, internal_error, invalid_argument, parse_params, to_value};
+use base64::Engine as _;
 use fluxdown_engine::plugin::PluginError;
 use fluxdown_protocol::{
-    PluginArchiveRulesParams, PluginCommandParams, PluginInvokeParams, PluginPageInvokeParams,
-    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewKeepaliveParams,
-    PluginViewOpenParams, PluginViewOpenedDto, PluginViewSessionParams, PluginViewSnapshotDto,
-    RpcErrorObject, method, normalize_view,
+    PluginArchiveRulesParams, PluginCommandParams, PluginFailureDetail, PluginInvokeParams,
+    PluginPageInvokeParams, PluginPageInvokeResultDto, PluginUiFileDto, PluginUiPackageDto,
+    PluginViewEventParams, PluginViewImageParams, PluginViewKeepaliveParams, PluginViewOpenParams,
+    PluginViewOpenedDto, PluginViewSessionParams, PluginViewSnapshotDto, RpcErrorObject, method,
+    normalize_view,
 };
 use serde_json::{Map, Value, json};
 
-/// 宿主可预期的失败（插件不存在 / 未启用 / 视图未声明 / 脚本抛错）按参数错误返回；
-/// 超时、内存超限、并发过载等运行时故障按内部错误返回。
-fn host_error(field: &str, error: &PluginError) -> RpcErrorObject {
+/// 宿主可预期的失败（插件不存在 / 未启用 / 视图未声明 / 缺设置 / 脚本抛错）按参数错误返回，
+/// 其中只有脚本自己抛出的原因带给用户看；超时、内存超限、并发过载等运行时故障按内部错误返回。
+pub(super) fn host_error(field: &str, error: &PluginError) -> RpcErrorObject {
     match error {
-        PluginError::Runtime(message) | PluginError::ManifestInvalid(message) => {
-            invalid_argument(field, message)
+        PluginError::Runtime(message)
+        | PluginError::ManifestInvalid(message)
+        | PluginError::MissingRequiredSetting(message) => invalid_argument(field, message),
+        PluginError::Thrown(message) => {
+            with_script_error(invalid_argument(field, message), message)
         }
-        other => internal_error(other.to_string()),
+        other => {
+            let message = other.to_string();
+            with_script_error(internal_error(message.clone()), &message)
+        }
+    }
+}
+
+/// 只留抛出的那句话：一次性脚本（如登录）的异常文字带类型前缀与调用栈，`flux.*` 的错误带宿主前缀，
+/// 网络错误带分类标签。
+fn thrown_message(text: &str) -> String {
+    let text = text.split_once("\n    at ").map_or(text, |(head, _)| head);
+    let text = text.strip_prefix("Error: ").unwrap_or(text).trim_end();
+    let host_prefix = PluginError::Runtime(String::new()).to_string();
+    let text = text.strip_prefix(&host_prefix).unwrap_or(text);
+    fluxdown_engine::net_failure::without_tag(text.to_owned())
+}
+
+/// agent 只转发错误详情，不转发 `message`：给插件界面看的原因放进详情里。
+fn with_script_error(mut response: RpcErrorObject, message: &str) -> RpcErrorObject {
+    /// 异常文字由插件决定，长度不可信。
+    const MAX_CHARS: usize = 1000;
+    if let Some(data) = response.data.as_mut() {
+        data.plugin_detail = Some(PluginFailureDetail::ScriptError {
+            message: thrown_message(message).chars().take(MAX_CHARS).collect(),
+        });
+    }
+    response
+}
+
+/// 文本按 UTF-8 原样下发，其余（图片、字体）用 Base64。
+pub(super) fn ui_package_to_dto(
+    package: fluxdown_engine::plugin::ui_package::UiPackage,
+) -> PluginUiPackageDto {
+    PluginUiPackageDto {
+        mode: package.mode.as_str().to_owned(),
+        entry: package.entry,
+        network_hosts: package.network_hosts,
+        privileged: package.privileged,
+        revision: package.revision,
+        files: package
+            .files
+            .into_iter()
+            .map(|file| {
+                let (encoding, data) = match String::from_utf8(file.bytes) {
+                    Ok(text) => ("utf8", text),
+                    Err(error) => (
+                        "base64",
+                        base64::engine::general_purpose::STANDARD.encode(error.as_bytes()),
+                    ),
+                };
+                PluginUiFileDto {
+                    path: file.path,
+                    encoding: encoding.to_owned(),
+                    data,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -62,7 +123,8 @@ impl DaemonService {
                     Err(error) => {
                         // 插件交出了非法的树：会话没有意义，直接结束它。
                         manager.close_view(&session);
-                        return Err(internal_error(error.to_string()));
+                        let message = error.to_string();
+                        return Err(with_script_error(internal_error(message.clone()), &message));
                     }
                 };
                 self.events.plugin_views().open(&session, tree.clone());
@@ -110,6 +172,15 @@ impl DaemonService {
                     .snapshot(&params.session)
                     .ok_or_else(unknown_session)?;
                 to_value(PluginViewSnapshotDto { seq, tree })
+            }
+            method::DAEMON_PLUGIN_VIEW_IMAGE => {
+                let params = parse_params::<PluginViewImageParams>(params)?;
+                let png = self
+                    .plugin_image(&params.session, &params.id)
+                    .ok_or_else(|| invalid_argument("id", "unknown image"))?;
+                Ok(json!({
+                    "pngBase64": base64::engine::general_purpose::STANDARD.encode(&png)
+                }))
             }
             method::DAEMON_PLUGIN_VIEW_SET_LOCALE => {
                 let params = parse_params::<fluxdown_protocol::PluginViewLocaleParams>(params)?;
@@ -199,7 +270,27 @@ flux.ui.view("counter", {
 });
 flux.commands.register("noop", async () => {});
 flux.rpc.handle("sum", async (a) => a.x + a.y);
+flux.rpc.handle("refuse", async () => { throw new Error("链接已过期"); });
 "#;
+
+    #[test]
+    fn script_errors_keep_only_the_thrown_sentence() {
+        let message = |text: &str| {
+            let error = super::host_error("auth", &PluginError::Thrown(text.to_owned()));
+            serde_json::to_value(error).unwrap()["data"]["pluginDetail"]["message"].clone()
+        };
+        assert_eq!(
+            message("Error: 链接已过期\n    at <anonymous> (eval_script:9:42)\n"),
+            "链接已过期"
+        );
+        assert_eq!(message("TypeError: a\nb"), "TypeError: a\nb");
+        assert_eq!(
+            message(
+                "Error: 插件运行时错误: fetch 失败: timed out (https://a.example) [net:timeout]\n    at f (a:1:1)\n"
+            ),
+            "fetch 失败: timed out (https://a.example)"
+        );
+    }
 
     #[derive(Default)]
     struct NullBridge {
@@ -573,6 +664,7 @@ flux.ui.view("counter", {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn image_resources_cross_js_and_authenticated_http_and_expire_on_close() {
+        use base64::Engine as _;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut f = fixture_with(
@@ -635,7 +727,29 @@ flux.ui.view("counter", {
         let width = u32::from_be_bytes(bytes.get(16..20).unwrap().try_into().unwrap());
         let height = u32::from_be_bytes(bytes.get(20..24).unwrap().try_into().unwrap());
         assert_eq!((width, height), (16, 8));
+        let over_rpc = call(
+            &f,
+            "daemon.plugin.view.image",
+            json!({ "session": session, "id": id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(over_rpc["pngBase64"].as_str().unwrap())
+                .unwrap(),
+            bytes.as_ref()
+        );
         let other = call(&f, "daemon.plugin.view.open", request).await.unwrap();
+        assert!(
+            call(
+                &f,
+                "daemon.plugin.view.image",
+                json!({ "session": other["session"], "id": id }),
+            )
+            .await
+            .is_err()
+        );
         assert!(
             f.service
                 .plugin_image(other["session"].as_str().unwrap(), id)
@@ -830,6 +944,20 @@ flux.ui.view("counter", {
         .await
         .unwrap();
         assert_eq!(sum, json!(5));
+        // agent 只转发 `data`：脚本抛出的原因必须在里面。
+        let refused = call(
+            &f,
+            "daemon.plugin.invoke",
+            json!({ "identity": ID, "name": "refuse" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.data.and_then(|data| data.plugin_detail),
+            Some(fluxdown_protocol::PluginFailureDetail::ScriptError {
+                message: "链接已过期".to_owned()
+            })
+        );
         let error = call(
             &f,
             "daemon.plugin.command",

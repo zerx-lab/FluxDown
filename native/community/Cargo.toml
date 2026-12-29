@@ -1,0 +1,35 @@
+# 社区加速的数据面：用 FluxLink 与其他用户的设备直连，实现引擎的 `PeerSource`。
+# 四个 fluxlink-* 须同一 rev。
+[package]
+name = "fluxdown_community"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+ed25519-dalek = "3"
+fluxdown_engine = { path = "../engine", default-features = false }
+getrandom = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+fluxlink-path = { git = "https://github.com/zerx-lab/FluxLink", rev = "5f3bb677ccd1fe1b659e70372a8a574181a54d00", features = ["portmap"] }
+fluxlink-proto = { git = "https://github.com/zerx-lab/FluxLink", rev = "5f3bb677ccd1fe1b659e70372a8a574181a54d00" }
+fluxlink-sock = { git = "https://github.com/zerx-lab/FluxLink", rev = "5f3bb677ccd1fe1b659e70372a8a574181a54d00" }
+fluxlink-xfer = { git = "https://github.com/zerx-lab/FluxLink", rev = "5f3bb677ccd1fe1b659e70372a8a574181a54d00" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }

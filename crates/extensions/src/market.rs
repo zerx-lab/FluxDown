@@ -1,13 +1,16 @@
 //! 插件市场目录的纯逻辑：按插件归并版本条目、判定安装 / 更新动作、权限增量与撤回标记。
 //!
 //! 版本选择与引擎 `MarketClient::latest_entry` 同一规则（`yanked == "none"` 中 sequence
-//! 最大者），保证列表展示的版本就是 `daemon.plugin.marketInstall` 实际装上的版本。
+//! 最大者），保证列表展示的版本就是 `daemon.plugin.marketInstall` 实际装上的版本。条目来源
+//! （daemon `marketList` / agent 私有目录）已剔除宿主装不上而另有可装版本的条目；剩下装不上的
+//! 按 `minAppVersion` 提示升级。
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
+use fluxdown_protocol::version::{parse_semver, supports_min_app_version};
 use fluxdown_protocol::{MarketEntryDto, PluginDto};
 
 /// 引擎只安装 `yanked == "none"` 的条目（`MarketClient::install_latest` 不放行任何撤回版本）。
@@ -93,6 +96,10 @@ pub fn filter_market<'a>(entries: &'a [MarketEntryDto], query: &str) -> Vec<&'a 
             hit(&entry.name)
                 || hit(&entry.plugin_id)
                 || hit(&entry.description)
+                || entry.localizations.values().any(|text| {
+                    text.name.as_deref().is_some_and(hit)
+                        || text.description.as_deref().is_some_and(hit)
+                })
                 || hit(&entry.author)
                 || entry.tags.iter().any(|tag| hit(tag))
         })
@@ -186,22 +193,6 @@ pub fn arrange_market<'a>(
     entries
 }
 
-/// 解析 `MAJOR.MINOR.PATCH`（可带前导 `v`，忽略预发布 / 构建后缀），与引擎
-/// `plugin::semver::parse_semver` 同语义；UI crate 不依赖引擎，故本地保留一份。
-fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
-    let version = version.trim();
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let core = version.split(['-', '+']).next().unwrap_or(version);
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch))
-}
-
 /// `candidate` 严格新于 `current` 时为真；任一侧无法解析视为不可比较（不提示更新）。
 pub fn version_newer(candidate: &str, current: &str) -> bool {
     match (parse_semver(candidate), parse_semver(current)) {
@@ -218,20 +209,30 @@ pub enum MarketAction {
     Installed,
     /// 市场只剩撤回版本：引擎会拒绝安装。
     Unavailable,
+    /// 没有宿主装得上的版本（`minAppVersion`）：提示升级，不给安装按钮。
+    NeedsAppUpdate,
 }
 
 /// 开发模式插件的源码由本地目录管理，不从市场覆盖；私有商店安装的插件不被公开市场条目
-/// 覆盖（公开行按「已安装」处理），其更新只取自私有条目。
-pub fn market_action(entry: &MarketEntryDto, installed: Option<&PluginDto>) -> MarketAction {
+/// 覆盖（公开行按「已安装」处理），其更新只取自私有条目。`host_version` = 插件宿主版本
+/// （见 [`supports_min_app_version`]）；已装插件遇到装不上的版本按「已安装」处理。
+pub fn market_action(
+    entry: &MarketEntryDto,
+    installed: Option<&PluginDto>,
+    host_version: &str,
+) -> MarketAction {
+    let supported = supports_min_app_version(host_version, &entry.min_app_version);
     match installed {
-        None if installable(entry) => MarketAction::Install,
-        None => MarketAction::Unavailable,
+        None if !installable(entry) => MarketAction::Unavailable,
+        None if !supported => MarketAction::NeedsAppUpdate,
+        None => MarketAction::Install,
         Some(plugin) if is_private_install(plugin) && !is_private_entry(entry) => {
             MarketAction::Installed
         }
         Some(plugin)
             if !plugin.dev_mode
                 && installable(entry)
+                && supported
                 && version_newer(&entry.version, &plugin.version) =>
         {
             MarketAction::Update
@@ -252,13 +253,15 @@ pub fn available_update<'a>(
     plugin: &PluginDto,
     public: Option<&'a MarketEntryDto>,
     private: Option<&'a MarketEntryDto>,
+    host_version: &str,
 ) -> Option<&'a MarketEntryDto> {
     let candidate = if is_private_install(plugin) {
         private
     } else {
         public
     };
-    candidate.filter(|entry| market_action(entry, Some(plugin)) == MarketAction::Update)
+    candidate
+        .filter(|entry| market_action(entry, Some(plugin), host_version) == MarketAction::Update)
 }
 
 /// 需要用户确认的权限：新装取条目全部权限，更新只取已安装版本没有的新增权限。
@@ -429,6 +432,8 @@ mod tests {
         market_needs_load, permissions_to_confirm, replaces_local_plugin, version_newer,
     };
 
+    const HOST: &str = "1.0.0";
+
     #[test]
     fn market_reloads_when_never_requested_retrying_or_expired() {
         use std::time::{Duration, Instant};
@@ -564,6 +569,7 @@ mod tests {
             min_app_version: String::new(),
             name: String::new(),
             description: String::new(),
+            localizations: Default::default(),
             author: String::new(),
             homepage: String::new(),
             mirrors: Vec::new(),
@@ -651,22 +657,22 @@ mod tests {
     #[test]
     fn action_offers_update_only_for_newer_non_dev_installs() {
         let latest = entry("a@x", "1.2.0", 3, "none");
-        assert_eq!(market_action(&latest, None), MarketAction::Install);
+        assert_eq!(market_action(&latest, None, HOST), MarketAction::Install);
         assert_eq!(
-            market_action(&latest, Some(&plugin("a@x", "1.0.0", false, &[]))),
+            market_action(&latest, Some(&plugin("a@x", "1.0.0", false, &[])), HOST),
             MarketAction::Update
         );
         assert_eq!(
-            market_action(&latest, Some(&plugin("a@x", "1.2.0", false, &[]))),
+            market_action(&latest, Some(&plugin("a@x", "1.2.0", false, &[])), HOST),
             MarketAction::Installed
         );
         // 本地比市场新（如作者本地调试版）不降级。
         assert_eq!(
-            market_action(&latest, Some(&plugin("a@x", "2.0.0", false, &[]))),
+            market_action(&latest, Some(&plugin("a@x", "2.0.0", false, &[])), HOST),
             MarketAction::Installed
         );
         assert_eq!(
-            market_action(&latest, Some(&plugin("a@x", "1.0.0", true, &[]))),
+            market_action(&latest, Some(&plugin("a@x", "1.0.0", true, &[])), HOST),
             MarketAction::Installed
         );
     }
@@ -741,22 +747,22 @@ mod tests {
     #[test]
     fn private_entries_follow_the_public_action_rules() {
         let latest = private_entry("a@acme", "1.2.0", 3, "none");
-        assert_eq!(market_action(&latest, None), MarketAction::Install);
+        assert_eq!(market_action(&latest, None, HOST), MarketAction::Install);
         assert_eq!(
-            market_action(&latest, Some(&private_plugin("a@acme", "1.0.0"))),
+            market_action(&latest, Some(&private_plugin("a@acme", "1.0.0")), HOST),
             MarketAction::Update
         );
         assert_eq!(
-            market_action(&latest, Some(&private_plugin("a@acme", "1.2.0"))),
+            market_action(&latest, Some(&private_plugin("a@acme", "1.2.0")), HOST),
             MarketAction::Installed
         );
         // 私有条目替换同名的公开 / 本机安装：照常给出更新。
         assert_eq!(
-            market_action(&latest, Some(&plugin("a@acme", "1.0.0", false, &[]))),
+            market_action(&latest, Some(&plugin("a@acme", "1.0.0", false, &[])), HOST),
             MarketAction::Update
         );
         assert_eq!(
-            market_action(&latest, Some(&plugin("a@acme", "1.0.0", true, &[]))),
+            market_action(&latest, Some(&plugin("a@acme", "1.0.0", true, &[])), HOST),
             MarketAction::Installed
         );
     }
@@ -765,15 +771,47 @@ mod tests {
     fn public_rows_never_update_a_private_install() {
         let public = entry("a@acme", "9.0.0", 9, "none");
         assert_eq!(
-            market_action(&public, Some(&private_plugin("a@acme", "1.0.0"))),
+            market_action(&public, Some(&private_plugin("a@acme", "1.0.0")), HOST),
             MarketAction::Installed
         );
         // 公开条目对非私有安装的行为不变。
         assert_eq!(
-            market_action(&public, Some(&plugin("a@acme", "1.0.0", false, &[]))),
+            market_action(&public, Some(&plugin("a@acme", "1.0.0", false, &[])), HOST),
             MarketAction::Update
         );
-        assert_eq!(market_action(&public, None), MarketAction::Install);
+        assert_eq!(market_action(&public, None, HOST), MarketAction::Install);
+    }
+
+    #[test]
+    fn versions_needing_a_newer_app_are_never_offered() {
+        let mut latest = entry("a@x", "2.0.0", 2, "none");
+        latest.min_app_version = "0.7.0".to_owned();
+        let installed = plugin("a@x", "1.0.0", false, &[]);
+        // 目录里只剩装不上的版本：新装提示升级，已装旧版不提示更新。
+        assert_eq!(
+            market_action(&latest, None, "0.6.15"),
+            MarketAction::NeedsAppUpdate
+        );
+        assert_eq!(
+            market_action(&latest, Some(&installed), "0.6.15"),
+            MarketAction::Installed
+        );
+        assert!(available_update(&installed, Some(&latest), None, "0.6.15").is_none());
+        // 预览版按同号正式版计。
+        assert_eq!(
+            market_action(&latest, None, "0.7.0-rc.1"),
+            MarketAction::Install
+        );
+        assert_eq!(
+            market_action(&latest, Some(&installed), "0.7.0-rc.1"),
+            MarketAction::Update
+        );
+        // 撤回优先于版本门槛。
+        latest.yanked = "deprecated".to_owned();
+        assert_eq!(
+            market_action(&latest, None, "0.6.15"),
+            MarketAction::Unavailable
+        );
     }
 
     #[test]
@@ -782,18 +820,19 @@ mod tests {
         let private = private_entry("a@acme", "2.0.0", 2, "none");
         let installed_private = private_plugin("a@acme", "1.0.0");
         let installed_public = plugin("a@acme", "1.0.0", false, &[]);
-        let picked = available_update(&installed_private, Some(&public), Some(&private));
+        let picked = available_update(&installed_private, Some(&public), Some(&private), HOST);
         assert_eq!(picked.map(|e| e.version.as_str()), Some("2.0.0"));
-        let picked = available_update(&installed_public, Some(&public), Some(&private));
+        let picked = available_update(&installed_public, Some(&public), Some(&private), HOST);
         assert_eq!(picked.map(|e| e.version.as_str()), Some("9.0.0"));
         // 私有目录没有该插件（授权被收回 / 尚未加载）：不回落到公开版本。
-        assert!(available_update(&installed_private, Some(&public), None).is_none());
+        assert!(available_update(&installed_private, Some(&public), None, HOST).is_none());
         // 已是最新：无更新。
         assert!(
             available_update(
                 &private_plugin("a@acme", "2.0.0"),
                 Some(&public),
-                Some(&private)
+                Some(&private),
+                HOST
             )
             .is_none()
         );

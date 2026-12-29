@@ -440,7 +440,7 @@ impl ExtensionsView {
             .iter()
             .map(|entry| {
                 let installed = installed_by_id.get(entry.plugin_id.as_str()).copied();
-                let action = market_action(entry, installed);
+                let action = market_action(entry, installed, self.controller.host_version());
                 let pending = self.plugins.market.pending.contains(&entry.plugin_id);
                 self.render_catalog_row(entry, action, pending, frame, cx)
             })
@@ -518,6 +518,7 @@ mod tests {
             min_app_version: String::new(),
             name: String::new(),
             description: String::new(),
+            localizations: Default::default(),
             author: String::new(),
             homepage: String::new(),
             mirrors: Vec::new(),

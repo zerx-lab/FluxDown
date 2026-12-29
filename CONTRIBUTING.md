@@ -6,8 +6,8 @@
 
 1. Fork 本仓库并从 `main` 创建分支，PR 也提交到 `main`（`main` 是开发分支；`stable` 是稳定分支，只由维护者从 `main` 合并前进，请勿直接对其提 PR）。
    Fork the repository and branch off `main`, then target `main` with your PR (`main` is the development branch; `stable` is the stable branch that maintainers advance from `main` — do not open PRs against it).
-2. 遵循仓库根目录 `AGENTS.md` 中的代码风格与规范（Rust: `cargo fmt --check && cargo clippy -- -D warnings`；移动端见 `mobile/Android` 与 `mobile/FluxDown`）。clone 后执行一次 `git config core.hooksPath .githooks`，提交时自动拒收未格式化的 Rust 文件。
-   Follow the code style and conventions in `AGENTS.md` at the repository root (Rust: `cargo fmt --check && cargo clippy -- -D warnings`; native mobile projects: `mobile/Android` and `mobile/FluxDown`). After cloning, run `git config core.hooksPath .githooks` once so commits with unformatted Rust files are rejected locally.
+2. 遵循仓库根目录 `AGENTS.md` 中的代码风格与规范（Rust: `cargo fmt --check && task lint:rust`；移动端见 `mobile/Android` 与 `mobile/FluxDown`）。clone 后执行一次 `git config core.hooksPath .githooks`，提交时自动拒收未格式化的 Rust 文件。
+   Follow the code style and conventions in `AGENTS.md` at the repository root (Rust: `cargo fmt --check && task lint:rust`; native mobile projects: `mobile/Android` and `mobile/FluxDown`). After cloning, run `git config core.hooksPath .githooks` once so commits with unformatted Rust files are rejected locally.
 3. 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org/)（Release Notes 由 AI 依据提交标题与正文撰写，请在正文写清用户可感知的变化）。
    Write commit messages following [Conventional Commits](https://www.conventionalcommits.org/) — release notes are written by AI from commit subjects and bodies, so describe user-visible changes in the body.
 4. 提交 PR 前确保相关 crate 的测试通过（例如 `cargo nextest run -p fluxdown_engine`），并运行 `python3 scripts/lint-changed.py`：它只检查你改动的行（字符边界切片、`panic!`、`dbg!` 阻断，裸索引、`as` 截断提示），存量代码不受影响。集成测试每个 crate 只有一个二进制（如 `native/engine/tests/engine/main.rs`），新增测试请加模块，不要新建 `tests/*.rs`。默认 PR 模板要求列出跨端契约变化与实际跑过的验证命令。
@@ -15,14 +15,11 @@
 
 ## 自动审查与合并 / Automated Review & Merge
 
-PR 由维护机器人 [@ZerxLabBot](https://github.com/ZerxLabBot) 自动审查：新开或从草稿转为可审查时审查一次；之后推送新提交**不会**自动重审，修改完成后在 PR 下评论 `@ZerxLabBot review` 即可请求复审（同一 PR 15 分钟内一次、每天最多 5 次）。
-PRs are reviewed automatically by [@ZerxLabBot](https://github.com/ZerxLabBot): once when opened or marked ready for review. New pushes do **not** trigger another review — comment `@ZerxLabBot review` on the PR when you are ready (at most once per 15 minutes and 5 times per day per PR).
+PR 由维护机器人 [@ZerxLabBot](https://github.com/ZerxLabBot) 自动审查：可审查的 PR 每次有新提交都会重新审查，草稿不审查，不需要评论触发。需要修改时，意见会以 review 形式发在 PR 下。
+PRs are reviewed automatically by [@ZerxLabBot](https://github.com/ZerxLabBot): every new commit on a ready PR is reviewed again, drafts are skipped, and no comment is needed to trigger it. Requested changes are posted as a review on the PR.
 
-不涉及 UI、改动规模适中且 CI 全绿的 PR，在审查与独立复核都通过后会进入短暂的等待期，然后自动合并；涉及界面、构建 / 发布流程、依赖或 CI 覆盖不到的平台代码时，交由维护者人工审查。勾选 PR 侧栏的 “Allow edits by maintainers” 后，与 `main` 的合并冲突可由机器人代为解决。
-Non-UI PRs of moderate size with green CI are merged automatically after the review and an independent second check pass, following a short waiting period. Changes touching the UI, build/release tooling, dependencies, or platform code that CI cannot build go to a maintainer. Enabling “Allow edits by maintainers” lets the bot resolve merge conflicts with `main` for you.
-
-`PR Review Title` 每 10 分钟同步已有 `roost-bot[bot]` 有效审核的开放 PR。最近一次审核有阻塞问题、有合并冲突，或 PR 当前提交的 CI 有失败，任一成立即标 `【待处理】`；否则，审核只有非阻塞问题或没有问题时标 `【待合并】`。自动修订通知不算审核。CI 仍在跑不算失败，`【待合并】` 不代表 CI 已通过或 PR 已获准合并。
-Every 10 minutes, `PR Review Title` updates open PRs that have a substantive `roost-bot[bot]` review. A blocking review finding, a merge conflict, or a CI failure on the current head means `【待处理】`. Otherwise, a review with only non-blocking findings or none means `【待合并】`. Automation notices are not reviews. Running checks are not failures, and `【待合并】` does not imply passing CI or approval to merge.
+改动小、不涉及界面和敏感代码的 PR，在审查与独立复核都通过、CI 全绿后可能自动合并；其他 PR 由维护者决定是否合并。勾选 PR 侧栏的 “Allow edits by maintainers” 后，机器人可以直接修复小问题和与 `main` 的冲突。
+Small PRs that do not touch the UI or sensitive code may be merged automatically once the review, an independent second check and CI all pass; a maintainer decides on everything else. Enabling “Allow edits by maintainers” lets the bot fix small issues and conflicts with `main` for you.
 
 ## GPUI 桌面开发 / GPUI Desktop Development
 

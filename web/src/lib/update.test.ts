@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { UpdateStatusDto } from './rpc'
-import { bannerVisible, canCancel, canInstall, downloadPercent, manualLine, manualUrl, statusLine, versionBadge } from './updateView'
+import { bannerVisible, canCancel, canInstall, downloadPercent, manualLine, manualUrl, pausedLine, statusLine, versionBadge } from './updateView'
 
 function status(patch: Partial<UpdateStatusDto>): UpdateStatusDto {
   return {
@@ -15,6 +15,7 @@ function status(patch: Partial<UpdateStatusDto>): UpdateStatusDto {
     assetSize: 0,
     downloadedBytes: 0,
     installPending: false,
+    autoDownloadPaused: false,
     downloadUrl: '',
     releasePageUrl: '',
     notes: [],
@@ -34,6 +35,17 @@ describe('update view rules', () => {
     expect(statusLine(status({ phase: 'ready' }))?.key).toBe('updateReadyToast')
     expect(statusLine(status({ phase: 'failed', failure: 'verify' }))?.key).toBe('updateFailedVerify')
     expect(statusLine(status({ phase: 'failed' }))?.key).toBe('updateFailedUnknown')
+  })
+
+  test('计费网络暂停自动下载只在可用阶段说明', () => {
+    const paused = (phase: UpdateStatusDto['phase']) => status({ phase, autoDownloadPaused: true })
+    expect(pausedLine(paused('available'))?.key).toBe('updatePausedMetered')
+    expect(statusLine(paused('available'))?.key).toBe('newVersionFound')
+    expect(canInstall(paused('available'))).toBe(true)
+    for (const phase of ['checking', 'downloading', 'ready', 'failed'] as const) {
+      expect(pausedLine(paused(phase))).toBeNull()
+    }
+    expect(pausedLine(status({ phase: 'available' }))).toBeNull()
   })
 
   test('下载进度', () => {

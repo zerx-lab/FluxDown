@@ -1,6 +1,7 @@
 // 界面图标：在 24 × 24 网格上描边的 Lucide 路径。颜色取画布的文字色，换主题不必重画。
 import type { JSX } from "nsh";
-import { Canvas, Path2D } from "nsh";
+import { Canvas, createMotion, Path2D, untracked, View } from "nsh";
+import { duration } from "../theme/tokens";
 import { ICONS, type IconName } from "./icons.gen";
 import { TONES, type TextTone } from "./Text";
 
@@ -56,5 +57,27 @@ export function Icon(props: IconProps): JSX.Element {
         cx.fill(pathOf(props.name));
       }}
     />
+  );
+}
+
+/** 换图形时新的那个长出来，如「暂停」变「继续」。列表的行会复用给别的任务，那里用 `Icon`。 */
+export function SwapIcon(props: Pick<IconProps, "name" | "size" | "tone"> & { weight?: (name: IconName) => IconProps["weight"] }): JSX.Element {
+  const opened = untracked(() => props.name);
+  let changed = false;
+  return (
+    <Each of={[props.name]} key={(name) => name}>
+      {(name) => {
+        const shown = untracked(name);
+        changed ||= shown !== opened;
+        const motion = changed
+          ? createMotion({ enter: { keyframes: { opacity: [0, 1], scale: [0.5, 1] } }, duration: duration.base, easing: "easeOut" })
+          : null;
+        return (
+          <View style={motion?.style}>
+            <Icon name={shown} size={props.size} tone={props.tone} weight={props.weight?.(shown)} />
+          </View>
+        );
+      }}
+    </Each>
   );
 }

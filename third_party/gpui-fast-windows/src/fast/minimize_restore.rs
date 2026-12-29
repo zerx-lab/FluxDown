@@ -29,6 +29,11 @@ use crate::WindowsWindowInner;
 /// Saves `request_frame` only when one is present, so a second `SIZE_MINIMIZED`
 /// before restore cannot overwrite it with `None`.
 pub(crate) fn on_minimized(window: &WindowsWindowInner) {
+    // WM_SIZE can re-enter a draw. In that case the idle timer still runs.
+    #[cfg(feature = "d3d11")]
+    if let Ok(mut renderer) = window.state.renderer.try_borrow_mut() {
+        gpui_renderer_d3d11::fast::release_tiles(&mut renderer);
+    }
     if let Some(request_frame) = window.state.callbacks.request_frame.take() {
         window.state.restore_from_minimized.set(Some(request_frame));
     }
@@ -60,6 +65,7 @@ pub(crate) fn on_restored(window: &WindowsWindowInner, wparam: WPARAM) -> Option
             .request_frame
             .set(current.or(Some(saved)));
     }
+    window.state.fast_frame_request.resume_deferred();
     Some(true)
 }
 

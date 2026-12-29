@@ -2,14 +2,15 @@
 
 import { Info, Package, RotateCw, Search, Star } from 'lucide-react'
 import { useMemo } from 'react'
-import { useT } from '../../../../i18n'
+import { useI18n } from '../../../../i18n'
 import { cn } from '../../../../lib/cn'
 import type { MarketEntryDto, PluginDto } from '../../../../lib/rpc'
 import { Badge, Button, Card, EmptyState, Icon, Select, Spinner, Tooltip } from '../../../../ui'
 import { ExtLink, IconButton, InstallFailure, MarketActionButton, MarketSearchInput, RiskBadge, StatusLine, Tile } from './common'
 import { pluginGlyph } from './glyph'
-import { installedVersionYanked, marketAction, riskOf, yankedLabelKey } from './logic'
+import { installedVersionYanked, localizedMarketEntry, marketAction, riskOf, yankedLabelKey } from './logic'
 import type { MarketSort } from './logic'
+import { useHostVersion } from './useHostVersion'
 import type { FavoriteControl, MarketCatalog } from './useMarketCatalog'
 import type { MarketInstall } from './useMarketInstall'
 
@@ -52,7 +53,8 @@ export function MarketSection({
   onRefresh: () => void
   onShowDetail: (entry: MarketEntryDto) => void
 }) {
-  const t = useT()
+  const { t, locale } = useI18n()
+  const hostVersion = useHostVersion()
   const installedById = useMemo(() => new Map(plugins.map((plugin) => [plugin.identity, plugin])), [plugins])
   const emptyFavorites = market.favoritesOnly && market.query.trim() === ''
 
@@ -79,11 +81,12 @@ export function MarketSection({
             const installedYanked = installed ? installedVersionYanked(market.entries, installed) : null
             const installedYankedKey = installedYanked ? yankedLabelKey(installedYanked) : null
             const yankedKey = yankedLabelKey(entry.yanked)
-            const name = entry.name === '' ? entry.pluginId : entry.name
+            const display = localizedMarketEntry(entry, locale)
+            const name = display.name || entry.pluginId
             return (
               <Card key={entry.pluginId} className="flex min-w-0 flex-col gap-2 p-3">
                 <div className="flex w-full items-center gap-2">
-                  <Tile icon={pluginGlyph(name, entry.description, entry.tags, entry.permissions, false)} className="size-10" />
+                  <Tile icon={pluginGlyph(name, display.description, entry.tags, entry.permissions, false)} className="size-10" />
                   <div className="flex min-w-0 flex-1 flex-col">
                     <button
                       type="button"
@@ -99,7 +102,7 @@ export function MarketSection({
                 </div>
                 {/* 长简介收成三行，全文在详情面板。 */}
                 <div className="flex-1">
-                  <div className="line-clamp-3 break-words text-xs text-muted-foreground">{entry.description}</div>
+                  <div className="line-clamp-3 break-words text-xs text-muted-foreground">{display.description}</div>
                 </div>
                 {entry.homepage ? (
                   <div className="flex min-w-0">
@@ -113,7 +116,8 @@ export function MarketSection({
                   <div className="ml-auto flex items-center gap-1">
                     <FavoriteButton favorite={market.favorite(entry.pluginId)} />
                     <MarketActionButton
-                      action={marketAction(entry, installed)}
+                      entry={entry}
+                      action={marketAction(entry, installed, hostVersion)}
                       pending={installs.pending.has(entry.pluginId)}
                       disabled={stale}
                       onClick={() => void installs.install(entry, installed)}

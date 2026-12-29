@@ -106,6 +106,7 @@ pub fn source_bytes_to_dto(bytes: SourceBytes) -> fluxdown_protocol::TaskSourceB
         cdn_bytes: bytes.cdn,
         proxy_bytes: bytes.proxy,
         nic_bytes: bytes.nic,
+        peer_bytes: bytes.peer,
     }
 }
 
@@ -724,8 +725,14 @@ fn plugin_contributions_to_dto(
     mut view_icons: Vec<(String, String)>,
 ) -> fluxdown_protocol::daemon::PluginContributionsDto {
     use fluxdown_protocol::daemon::{
-        PluginCommandDeclDto, PluginContributionsDto, PluginDesktopEntryDto,
-        PluginPageScriptDeclDto, PluginViewDeclDto,
+        PluginCommandDeclDto, PluginContributionsDto, PluginPageScriptDeclDto, PluginUiEntryDto,
+        PluginViewDeclDto,
+    };
+    let entry = |decl: &fluxdown_engine::model::UiEntryDecl| PluginUiEntryDto {
+        entry: decl.entry.clone(),
+        width: decl.width,
+        height: decl.height,
+        network_hosts: decl.network_hosts.clone(),
     };
     PluginContributionsDto {
         views: contributes
@@ -736,12 +743,8 @@ fn plugin_contributions_to_dto(
                 title: view.title.clone(),
                 location: view.location.as_str().to_owned(),
                 portable: view.is_portable(),
-                desktop: view.desktop.as_ref().map(|d| PluginDesktopEntryDto {
-                    entry: d.entry.clone(),
-                    width: d.width,
-                    height: d.height,
-                    network_hosts: d.network_hosts.clone(),
-                }),
+                nsh: view.nsh.as_ref().map(entry),
+                desktop: view.desktop.as_ref().map(entry),
                 icon_svg: view_icons
                     .iter()
                     .position(|(id, _)| *id == view.id)
@@ -787,6 +790,19 @@ pub fn market_entry_to_dto(
         min_app_version: entry.min_app_version,
         name: entry.name,
         description: entry.description,
+        localizations: entry
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_protocol::plugin_i18n::MarketLocalizationDto {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: entry.author,
         homepage: entry.homepage,
         mirrors: entry.mirrors,
@@ -815,6 +831,19 @@ pub fn market_entry_from_dto(
         min_app_version: dto.min_app_version,
         name: dto.name,
         description: dto.description,
+        localizations: dto
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_engine::plugin::market::MarketLocalization {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: dto.author,
         homepage: dto.homepage,
         mirrors: Vec::new(),
@@ -952,6 +981,114 @@ mod tests {
             serde_json::json!({"widget": "password", "sync": true})
         )?);
         assert!(!sync_of(serde_json::json!({"widget": "folder"}))?);
+        Ok(())
+    }
+
+    /// 引擎不依赖 wire 层，版本门槛两边各一份（`engine::plugin::semver` 与
+    /// `protocol::version`）：同一组输入结果须一致。
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn version_gate_matches_between_engine_and_protocol() {
+        use fluxdown_engine::plugin::semver;
+        use fluxdown_protocol::version;
+
+        assert_eq!(
+            semver::UNRELEASED_APP_VERSION,
+            version::UNRELEASED_APP_VERSION
+        );
+        let inputs = [
+            "",
+            version::UNRELEASED_APP_VERSION,
+            "0.6.15",
+            "0.6.15-rc.1",
+            "v0.6.15",
+            "v0.6.15-rc.2",
+            "0.6.15+build.7",
+            " 0.6.15 ",
+            "0.6.14",
+            "0.7.0",
+            "1.0.0",
+            "10.0.0",
+            "0.6",
+            "0.6.15.1",
+            "1.2.x",
+            "vv1.0.0",
+            "abc",
+        ];
+        for have in inputs {
+            assert_eq!(
+                semver::parse_semver(have),
+                version::parse_semver(have),
+                "parse {have:?}"
+            );
+            for min in inputs {
+                assert_eq!(
+                    semver::satisfies_min(have, min),
+                    version::satisfies_min(have, min),
+                    "{have:?} >= {min:?}"
+                );
+                assert_eq!(
+                    semver::supports_min_app_version(have, min),
+                    version::supports_min_app_version(have, min),
+                    "{have:?} supports {min:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn market_selection_matches_between_engine_and_protocol() -> Result<(), serde_json::Error> {
+        use fluxdown_engine::plugin::MarketEntry;
+        use fluxdown_engine::plugin::market::{preferred_entry, retain_installable};
+        use fluxdown_protocol::version::{
+            preferred_market_entry, retain_installable_market_entries,
+        };
+
+        let catalog = [
+            ("a@b", 1, "", "none"),
+            ("a@b", 2, "0.6.0", "none"),
+            ("a@b", 3, "0.6.15", "none"),
+            ("a@b", 4, "0.7.0", "none"),
+            ("a@b", 5, "", "deprecated"),
+            ("c@d", 6, "0.7.0", "none"),
+            ("c@d", 7, "0.8.0", "none"),
+            ("e@f", 8, "broken", "none"),
+            ("e@f", 9, "", "malicious"),
+        ];
+        let engine: Vec<MarketEntry> = catalog
+            .into_iter()
+            .map(|(id, sequence, min, yanked)| {
+                serde_json::from_value(serde_json::json!({
+                    "pluginId": id, "version": format!("{sequence}.0.0"), "sequence": sequence,
+                    "contentHash": "", "minAppVersion": min, "yanked": yanked,
+                }))
+            })
+            .collect::<Result<_, _>>()?;
+        let wire: Vec<_> = engine
+            .iter()
+            .cloned()
+            .map(super::market_entry_to_dto)
+            .collect();
+
+        for app in ["", "0.5.0", "0.6.15-rc.1", "0.7.0", "9.0.0"] {
+            for id in ["a@b", "c@d", "e@f", "missing@x"] {
+                assert_eq!(
+                    preferred_entry(&engine, id, app).map(|e| e.sequence),
+                    preferred_market_entry(&wire, id, app).map(|e| e.sequence),
+                    "{id} on {app:?}"
+                );
+            }
+            let mut from_engine = engine.clone();
+            retain_installable(&mut from_engine, app);
+            let mut from_wire = wire.clone();
+            retain_installable_market_entries(&mut from_wire, app);
+            assert_eq!(
+                from_engine.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                from_wire.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                "{app:?}"
+            );
+        }
         Ok(())
     }
 }

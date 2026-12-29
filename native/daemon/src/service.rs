@@ -126,6 +126,8 @@ pub struct DaemonService {
     /// BT 防吸血宿主（`daemon.bt.guard.*`）；未接线时这些方法答 `unavailable`。
     #[cfg(feature = "bt")]
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
+    /// 社区加速的数据面；没有注入时 `daemon.community.*` 答 `unsupported`。
+    community: Option<crate::community::Community>,
     /// 各连接施加的纯内存临时限速租约（连接断开时自动清除）。
     throttle_overrides: Mutex<HashMap<String, ThrottleOverrideParams>>,
 }
@@ -172,8 +174,25 @@ impl DaemonService {
             demo_url: None,
             #[cfg(feature = "bt")]
             bt_guard: None,
+            community: None,
             throttle_overrides: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_community(mut self, community: Option<crate::community::Community>) -> Self {
+        self.community = community;
+        self
+    }
+
+    fn community(
+        &self,
+        is_local_agent: bool,
+    ) -> Result<&crate::community::Community, RpcErrorObject> {
+        require_local_agent(is_local_agent)?;
+        self.community
+            .as_ref()
+            .ok_or_else(|| unsupported_error("this daemon has no community data plane"))
     }
 
     /// 启用演示模式：任务 / 任务组创建只放行 `demo_url`（见 [`demo_allows`]）。
@@ -399,6 +418,18 @@ impl DaemonService {
                 #[cfg(feature = "bt")]
                 {
                     self.create_from_torrent(params).await
+                }
+                #[cfg(not(feature = "bt"))]
+                {
+                    Err(unsupported_error(
+                        "torrent import requires BitTorrent support",
+                    ))
+                }
+            }
+            method::DAEMON_TASK_CREATE_FROM_TORRENT_URL => {
+                #[cfg(feature = "bt")]
+                {
+                    self.create_from_torrent_url(params).await
                 }
                 #[cfg(not(feature = "bt"))]
                 {
@@ -1591,6 +1622,19 @@ impl DaemonService {
                 })
             }
             #[cfg(feature = "plugins")]
+            method::DAEMON_PLUGIN_UI_PACKAGE => {
+                let params = parse_params::<fluxdown_protocol::PluginUiPackageParams>(params)?;
+                let plugins = self.plugin_manager()?.list().await;
+                let package = fluxdown_engine::plugin::ui_package::load(
+                    &plugins,
+                    &params.identity,
+                    &params.view,
+                )
+                .await
+                .map_err(|error| invalid_argument("view", &error.to_string()))?;
+                to_value(plugin_host_rpc::ui_package_to_dto(package))
+            }
+            #[cfg(feature = "plugins")]
             method::DAEMON_PLUGIN_AUTH => {
                 let request = parse_params::<fluxdown_protocol::PluginAuthRequest>(params)?;
                 let result = self
@@ -1606,7 +1650,7 @@ impl DaemonService {
                         },
                     )
                     .await
-                    .map_err(|error| invalid_argument("auth", &error.to_string()))?;
+                    .map_err(|error| plugin_host_rpc::host_error("auth", &error))?;
                 to_value(fluxdown_protocol::PluginAuthResponse {
                     status: result.status,
                     session_id: result.session_id,
@@ -1955,6 +1999,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_VIEW_EVENT
             | method::DAEMON_PLUGIN_VIEW_CLOSE
             | method::DAEMON_PLUGIN_VIEW_SNAPSHOT
+            | method::DAEMON_PLUGIN_VIEW_IMAGE
             | method::DAEMON_PLUGIN_VIEW_SET_LOCALE
             | method::DAEMON_PLUGIN_VIEW_KEEPALIVE
             | method::DAEMON_PLUGIN_COMMAND
@@ -1965,6 +2010,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_VIEW_EVENT
             | method::DAEMON_PLUGIN_VIEW_CLOSE
             | method::DAEMON_PLUGIN_VIEW_SNAPSHOT
+            | method::DAEMON_PLUGIN_VIEW_IMAGE
             | method::DAEMON_PLUGIN_VIEW_SET_LOCALE
             | method::DAEMON_PLUGIN_VIEW_KEEPALIVE
             | method::DAEMON_PLUGIN_COMMAND
@@ -1977,6 +2023,7 @@ impl DaemonService {
             | method::DAEMON_PLUGIN_SNIFF_RULES
             | method::DAEMON_PLUGIN_PAGE_SCRIPTS
             | method::DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE
+            | method::DAEMON_PLUGIN_UI_PACKAGE
             | method::DAEMON_PLUGIN_SET_ENABLED
             | method::DAEMON_PLUGIN_UPDATE_SETTINGS
             | method::DAEMON_PLUGIN_INSTALL
@@ -2112,6 +2159,28 @@ impl DaemonService {
                     values: params.values,
                 })
                 .await
+            }
+            method::DAEMON_COMMUNITY_CONFIGURE => {
+                let community = self.community(is_local_agent)?;
+                let params = parse_params::<fluxdown_protocol::CommunityConfigureParams>(params)?;
+                community.configure(params.session, params.forget).await?;
+                Ok(json!({ "ok": true }))
+            }
+            method::DAEMON_COMMUNITY_CALLS => {
+                let calls = self.community(is_local_agent)?.calls.take().await;
+                to_value(fluxdown_protocol::CommunityCallsDto { calls })
+            }
+            method::DAEMON_COMMUNITY_FILES => {
+                let community = self.community(is_local_agent)?;
+                let params = parse_params::<fluxdown_protocol::CommunityFilesParams>(params)?;
+                let files = community.received(&params.user_id).await?;
+                to_value(fluxdown_protocol::CommunityFilesDto { files })
+            }
+            method::DAEMON_COMMUNITY_ANSWER => {
+                let community = self.community(is_local_agent)?;
+                let params = parse_params::<fluxdown_protocol::CommunityAnswerParams>(params)?;
+                community.calls.answer(params.id, params.answer);
+                Ok(json!({ "ok": true }))
             }
             method::DAEMON_EGRESS_PLAN => {
                 let params = parse_params::<fluxdown_protocol::EgressPlanParams>(params)?;
@@ -2411,6 +2480,55 @@ impl DaemonService {
             .execute(ActorOperation::CreateTask(Box::new(NewTask::new(
                 request, bytes,
             ))))
+            .await
+        {
+            Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
+                Ok(json!({ "taskId": task_id }))
+            }
+            Ok(_) => Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => Err(actor_error(error)),
+        }
+    }
+
+    /// `daemon.task.createFromTorrentUrl`：先在 actor 之外取回种子字节并校验，再建 BT 任务。
+    /// 取不到有效种子时报错，不退化成把 `.torrent` 当普通文件下载。
+    #[cfg(feature = "bt")]
+    async fn create_from_torrent_url(
+        &self,
+        params: Option<Value>,
+    ) -> Result<Value, RpcErrorObject> {
+        self.demo_forbid("torrent attachments")?;
+        let params = parse_params::<fluxdown_protocol::DaemonCreateFromTorrentUrlParams>(params)?;
+        let request = params.request;
+        let fetch = fluxdown_engine::download_manager::TorrentUrlFetch {
+            url: request.url.clone(),
+            cookies: request.cookies.clone(),
+            referrer: request.referrer.clone(),
+            user_agent: request.user_agent.clone(),
+            proxy_url: request.proxy_url.clone(),
+            queue_id: request.queue_id.clone(),
+        };
+        let bytes = match self
+            .actor
+            .execute(ActorOperation::FetchTorrentUrl(fetch))
+            .await
+        {
+            Ok(ActorResult::TorrentBytes(Ok(bytes))) => bytes,
+            Ok(ActorResult::TorrentBytes(Err(error))) => {
+                return Err(invalid_argument(
+                    "url",
+                    &format!("could not fetch the torrent file: {error}"),
+                ));
+            }
+            Ok(_) => return Err(internal_error("unexpected actor result".to_owned())),
+            Err(error) => return Err(actor_error(error)),
+        };
+        let bytes = crate::torrent_import::validated_metainfo(bytes, "url").await?;
+        let mut task = NewTask::new(request, bytes);
+        task.unattended = params.unattended;
+        match self
+            .actor
+            .execute(ActorOperation::CreateTask(Box::new(task)))
             .await
         {
             Ok(ActorResult::Created(task_id) | ActorResult::ExistingTask(task_id)) => {
@@ -2951,7 +3069,10 @@ impl DaemonService {
         if flag.swap(true, Ordering::SeqCst) {
             return Err(conflict_error("component install already in progress"));
         }
-        let _guard = ComponentInstallGuard(flag);
+        let _guard = ComponentInstallGuard::new(
+            flag,
+            crate::event_hub::DaemonEngineEventSink(self.events.clone()),
+        );
         let component_name = component_name(component);
         let progress_events = self.events.clone();
         let progress = move |downloaded: u64, total: u64| {
@@ -3054,12 +3175,28 @@ impl DaemonService {
 }
 
 #[cfg(feature = "components")]
-struct ComponentInstallGuard<'a>(&'a AtomicBool);
+struct ComponentInstallGuard<'a> {
+    flag: &'a AtomicBool,
+    sink: crate::event_hub::DaemonEngineEventSink,
+}
+
+/// 安装期间计为本机仍在工作：完成后关机会等它，手机据此保活。
+#[cfg(feature = "components")]
+impl<'a> ComponentInstallGuard<'a> {
+    fn new(flag: &'a AtomicBool, sink: crate::event_hub::DaemonEngineEventSink) -> Self {
+        use fluxdown_engine::events::{EngineEvent, EventSink as _};
+        sink.emit(EngineEvent::LocalWorkChanged { active: true });
+        Self { flag, sink }
+    }
+}
 
 #[cfg(feature = "components")]
 impl Drop for ComponentInstallGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        use fluxdown_engine::events::{EngineEvent, EventSink as _};
+        self.sink
+            .emit(EngineEvent::LocalWorkChanged { active: false });
+        self.flag.store(false, Ordering::SeqCst);
     }
 }
 
@@ -3809,7 +3946,7 @@ fn not_found() -> RpcErrorObject {
     )
 }
 
-fn internal_error(message: String) -> RpcErrorObject {
+pub(crate) fn internal_error(message: String) -> RpcErrorObject {
     RpcErrorObject::application(
         message,
         RpcErrorData::new(ApplicationErrorCode::Internal, false),
@@ -4832,11 +4969,14 @@ mod tests {
 
     fn optional_feature_method(method_name: &str) -> bool {
         method_name == fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW
+            || method_name.starts_with("daemon.community.")
             || method_name.starts_with("daemon.plugin.")
             || method_name.starts_with("daemon.component.")
             || (cfg!(not(feature = "bt"))
                 && (method_name.starts_with("daemon.bt.guard.")
-                    || method_name == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT))
+                    || method_name == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT
+                    || method_name
+                        == fluxdown_protocol::method::DAEMON_TASK_CREATE_FROM_TORRENT_URL))
     }
 }
 

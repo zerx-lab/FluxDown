@@ -17,10 +17,12 @@ globs:
   - '**/web/src/lib/{saveDirHistory,speedLimitRecent,rescanThrottle,fileHash}.ts'
   - '**/mobile/Android/core/src/main/java/com/fluxdown/core/model/Models.kt'
   - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/Devices.kt'
+  - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/RemoteTasks.kt'
   - '**/mobile/Android/app/src/main/java/com/fluxdown/app/feature/downloads/DownloadsModel.kt'
   - '**/mobile/Android/app/src/main/java/com/fluxdown/app/actions/TaskActions.kt'
   - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Model/Models.swift'
   - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/Devices.swift'
+  - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/RemoteTasks.swift'
   - '**/mobile/FluxDown/FluxDown/Features/Downloads/DownloadsModel.swift'
   - '**/mobile/FluxDown/FluxDown/Actions/TaskMenu.swift'
   - '**/fluxDown/utils/android-intent{,.test}.ts'
@@ -69,7 +71,9 @@ interruptMode: never
 
 ## `crates/downloads/src/model/dispatch.rs::remote_action_applies`（远程命令适用状态）
 
-→ `web/src/pages/downloads/model/batchPlan.ts::remoteCan`；未知状态一律不可控制
+→ `web/src/pages/downloads/model/batchPlan.ts::remoteCan`、Android `core/.../protocol/RemoteTasks.kt::allows`、iOS `FluxDomain/Protocol/RemoteTasks.swift::allows`；未知状态一律不可控制；待接单（`pending`）不能暂停，可取消 / 删除
+
+「连文件一起删」送不到设备的判断（任务已结束，或设备没连上账号）：`crates/downloads/src/controller.rs::remote_files_kept` ↔ `web/src/pages/downloads/model/batchPlan.ts::remoteFilesKept` ↔ `app/src/features/remote/removal.ts::removalOf`；在线与否未知时不断言离线
 
 ## `crates/downloads/src/model/mod.rs::DownloadTaskView::{is_seeding, can_resume_seeding, is_resume_all_seed}` + `DownloadStatusFilter::Seeding`（做种交互对齐 qBittorrent：做种中 = 完成且 `seeding_status` ∈ {1, 8}，侧栏「做种中」紧随「已完成」且同时计入后者；可恢复做种 = 完成且 2..=7 且文件在；仅本机任务；做种行可暂停、可恢复行可继续，其余完成态继续仍禁止 #935；引擎侧见 `.omp/knowledge/engine.md`「做种交互」）
 
@@ -97,7 +101,7 @@ interruptMode: never
 
 ## `crates/downloads/src/model/source_composition.rs`（详情常规页「来源构成」区块：P2P 判定 / 超额按比例缩放 / 行纳入规则 / 百分比格式；常规页信息列 300 + 来源区块 360 按可用宽度折行）
 
-→ `web/src/pages/downloads/model/sourceComposition.ts` + `detail/GeneralTab.tsx` / `SourcesSection.tsx`（逐条对齐，`sourceComposition.test.ts` 复用同一组用例）；数据源 `tasks.src_{cdn,proxy,nic}_bytes` 只记加速路径，源站 = 已下载 − 三者之和，进度复位时同步清零
+→ `web/src/pages/downloads/model/sourceComposition.ts` + `detail/GeneralTab.tsx` / `SourcesSection.tsx`（逐条对齐，`sourceComposition.test.ts` 复用同一组用例）；数据源 `tasks.src_{cdn,proxy,nic,peer}_bytes` 只记加速路径（peer = 社区加速），源站 = 已下载 − 各项之和，进度复位时同步清零。旧移动工程不显示 peer，算在源站里
 
 ## `crates/downloads/src/model/devices.rs::other_devices`（云设备 + 直连设备合并：`cloud_device_id` 命中云名册即挂接为一条、在线取任一、直连在线优先走直连下发、revoked 排除、合并后同名消歧；侧栏云条目可选中筛选，独立直连条目排在其后、点击打开新建下载并预选该设备、右键下发 / 重命名 / 解除配对；设备区默认可见性按其他设备总数含独立直连）
 

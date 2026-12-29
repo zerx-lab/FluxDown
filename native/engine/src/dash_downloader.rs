@@ -1328,6 +1328,7 @@ async fn download_track_coordinated(
         // 轨对是大文件 HTTP 分段流，额外网卡链路直接增益；规划与挂载全在
         // coordinator 内完成，与 mux 时序无关。
         p.multi_nic.clone(),
+        None,
     )
     .await;
 
@@ -4014,6 +4015,7 @@ mod tests {
             run_meta: crate::intercept_port::RunMeta::default(),
             auto_proxy: None,
             multi_nic: None,
+            peer_source: None,
             task_id: "t-dash".to_string(),
             url: url.to_string(),
             save_dir: dir.to_string_lossy().to_string(),

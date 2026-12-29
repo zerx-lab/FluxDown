@@ -12,6 +12,7 @@ pub mod cloud_notify;
 pub mod cloud_offline;
 pub mod cloud_theme;
 pub mod coalesce;
+pub mod community;
 pub mod daemon;
 pub mod daemon_config;
 mod digest;
@@ -39,6 +40,7 @@ pub mod task_edit;
 pub use task_edit::{EditTaskParams, TaskEditCapabilities, TaskEditSnapshot, TaskPropertiesDto};
 pub mod update_prompt;
 pub mod user_agent_presets;
+pub mod version;
 pub use assistant::{
     ASSISTANT_CLIENT_TOOL_PROTOCOL, ASSISTANT_MAX_RUNS, ASSISTANT_MAX_TITLE_CHARS,
     ASSISTANT_PREVIEW_MAX_ITEMS, AssistantAskParams, AssistantAskResult, AssistantAttachmentParams,
@@ -118,6 +120,14 @@ pub use cloud_theme::{
     CloudThemeContentDto, CloudThemeDto, CloudThemeGetParams, CloudThemeListDto, CloudThemeMineDto,
     CloudThemeReviewStatus, CloudThemeShareParams, CloudThemeSubmissionDto,
 };
+pub use community::{
+    COMMUNITY_CALLS_WAIT_SECS, COMMUNITY_DAILY_UPLOAD_RANGE, COMMUNITY_DEFAULT_DAILY_UPLOAD,
+    COMMUNITY_DEFAULT_UPLOAD_LIMIT, COMMUNITY_UPLOAD_LIMIT_RANGE, CommunityAccelerationDto,
+    CommunityAccountDto, CommunityAnswerDto, CommunityAnswerParams, CommunityBlockDto,
+    CommunityCallDto, CommunityCallsDto, CommunityConfigureParams, CommunityFileDto,
+    CommunityFilesDto, CommunityFilesParams, CommunityLimitsParams, CommunityMonthDto,
+    CommunityReportParams, CommunitySessionDto, CommunitySharingParams, CommunityStateDto,
+};
 pub use daemon::{
     AddTaskWebSeedParams, BT_FILE_PRIORITY_HIGH, BT_FILE_PRIORITY_MAXIMUM, BT_FILE_PRIORITY_NORMAL,
     BT_FILE_PRIORITY_SKIP, BtFilePriorityDto, BtFilesDto, BtPortMappingDto, BtPortStatusDto,
@@ -143,33 +153,34 @@ pub use daemon::{
     DaemonBrowserDownloadCompleteParams, DaemonBrowserDownloadFailParams,
     DaemonBrowserDownloadProgressParams, DaemonBrowserDownloadProgressResult,
     DaemonBrowserDownloadStartParams, DaemonBtStatusParams, DaemonConfigPatch,
-    DaemonConfigSnapshot, DaemonCreateFromTorrentParams, DaemonCreateTaskParams,
-    DaemonCreateTasksParams, DaemonCreateTasksResult, DaemonDeleteTasksParams,
-    DaemonEd2kStatusParams, DaemonRuntimeStatsDto, DaemonSeedLocalParams, DaemonTaskHashParams,
-    DaemonTaskIdsParams, DaemonTorrentShareParams, DiagnosticsProbeParams, DiagnosticsProbeResult,
-    DownloadRequest, Ed2kIdCheckParams, Ed2kIdCheckTarget, Ed2kIdKind, Ed2kKadBootstrapDto,
-    Ed2kKadBootstrapParams, Ed2kKadBootstrapSource, Ed2kKadDto, Ed2kKadNodeDto, Ed2kKadNodeOrigin,
-    Ed2kKadNodeState, Ed2kKadPhase, Ed2kNetworkDto, Ed2kNodesSubRefreshResponse, Ed2kPeerCountsDto,
-    Ed2kPeerDto, Ed2kPeerOrigin, Ed2kPeerState, Ed2kServerDto, Ed2kServerSource, Ed2kServerStatus,
-    Ed2kServerSubRefreshResponse, Ed2kStatusDto, Ed2kTaskPhase, Ed2kUpnpStatus, EgressPlanDto,
-    EgressPlanParams, EgressProxyDto, FileExistsAction, FileMissingUpdateDto, FsEntry,
-    FsListResponse, GatewayMigrationExport, GroupDto, GroupItemRequest, HlsQualityOptionDto,
-    InstallFfmpegRequest, InstallPluginDevRequest, InstalledPlugin, LATER_QUEUE_ID, LinkAuth,
-    LinkCodeResponse, LinkDeviceInfo, LinkDeviceTaskRequest, LinkDevicesResponse,
-    LinkDiscoveredPeer, LinkDiscoveredResponse, LinkDiscoveryRequest, LinkMigrationExport,
-    LinkOkResponse, LinkPairApproveRequest, LinkPairBeginRequest, LinkPairBeginResponse,
-    LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairFinishRequest, LinkPairFinishResponse,
-    LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest, LinkPairRevealResponse,
-    LinkPingInfo, LinkProbeParams, LinkProbeRequest, LinkProbeResult, LinkProbeVerdict,
-    LinkTaskRequest, LogFileDto, LogsResponse, MAIN_QUEUE_ID, MarketEntryDto, MarketInstallRequest,
-    MigrationAckParams, MoveQueueRequest, PluginArchiveRulesDto, PluginArchiveRulesParams,
-    PluginAuditClearParams, PluginAuditEntryDto, PluginAuditListDto, PluginAuditListParams,
-    PluginAuditRecordEntry, PluginAuditRecordParams, PluginAuthRequest, PluginAuthResponse,
-    PluginCandidateDto, PluginCommandDeclDto, PluginConsentParams, PluginContributionsDto,
-    PluginDesktopEntryDto, PluginDto, PluginInstallPrivateParams, PluginPageScriptDeclDto,
-    PluginPageScriptDto, PluginPageScriptSourceDto, PluginPageScriptSourceParams,
-    PluginPageScriptsDto, PluginRevokePrivateParams, PluginSetSiteDefaultParams,
-    PluginSiteDefaultDto, PluginSniffRulesDto, PluginViewDeclDto, PreviewItemDto,
+    DaemonConfigSnapshot, DaemonCreateFromTorrentParams, DaemonCreateFromTorrentUrlParams,
+    DaemonCreateTaskParams, DaemonCreateTasksParams, DaemonCreateTasksResult,
+    DaemonDeleteTasksParams, DaemonEd2kStatusParams, DaemonRuntimeStatsDto, DaemonSeedLocalParams,
+    DaemonTaskHashParams, DaemonTaskIdsParams, DaemonTorrentShareParams, DiagnosticsProbeParams,
+    DiagnosticsProbeResult, DownloadRequest, Ed2kIdCheckParams, Ed2kIdCheckTarget, Ed2kIdKind,
+    Ed2kKadBootstrapDto, Ed2kKadBootstrapParams, Ed2kKadBootstrapSource, Ed2kKadDto,
+    Ed2kKadNodeDto, Ed2kKadNodeOrigin, Ed2kKadNodeState, Ed2kKadPhase, Ed2kNetworkDto,
+    Ed2kNodesSubRefreshResponse, Ed2kPeerCountsDto, Ed2kPeerDto, Ed2kPeerOrigin, Ed2kPeerState,
+    Ed2kServerDto, Ed2kServerSource, Ed2kServerStatus, Ed2kServerSubRefreshResponse, Ed2kStatusDto,
+    Ed2kTaskPhase, Ed2kUpnpStatus, EgressPlanDto, EgressPlanParams, EgressProxyDto,
+    FileExistsAction, FileMissingUpdateDto, FsEntry, FsListResponse, GatewayMigrationExport,
+    GroupDto, GroupItemRequest, HlsQualityOptionDto, InstallFfmpegRequest, InstallPluginDevRequest,
+    InstalledPlugin, LATER_QUEUE_ID, LinkAuth, LinkCodeResponse, LinkDeviceInfo,
+    LinkDeviceTaskRequest, LinkDevicesResponse, LinkDiscoveredPeer, LinkDiscoveredResponse,
+    LinkDiscoveryRequest, LinkMigrationExport, LinkOkResponse, LinkPairApproveRequest,
+    LinkPairBeginRequest, LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest,
+    LinkPairFinishRequest, LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse,
+    LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, LinkProbeParams, LinkProbeRequest,
+    LinkProbeResult, LinkProbeVerdict, LinkTaskRequest, LogFileDto, LogsResponse, MAIN_QUEUE_ID,
+    MarketEntryDto, MarketInstallRequest, MigrationAckParams, MoveQueueRequest,
+    PluginArchiveRulesDto, PluginArchiveRulesParams, PluginAuditClearParams, PluginAuditEntryDto,
+    PluginAuditListDto, PluginAuditListParams, PluginAuditRecordEntry, PluginAuditRecordParams,
+    PluginAuthRequest, PluginAuthResponse, PluginCandidateDto, PluginCommandDeclDto,
+    PluginConsentParams, PluginContributionsDto, PluginDto, PluginInstallPrivateParams,
+    PluginPageScriptDeclDto, PluginPageScriptDto, PluginPageScriptSourceDto,
+    PluginPageScriptSourceParams, PluginPageScriptsDto, PluginRevokePrivateParams,
+    PluginSetSiteDefaultParams, PluginSiteDefaultDto, PluginSniffRulesDto, PluginUiEntryDto,
+    PluginUiFileDto, PluginUiPackageDto, PluginUiPackageParams, PluginViewDeclDto, PreviewItemDto,
     PreviewVariantDto, PrivateRevocationDto, ProxyRouteMatchDto, ProxyRouteRequest,
     ProxyRouteResponse, ProxyRuleIssueDto, ProxyTestRequest, ProxyTestResponse, QueueDto,
     QueueOrderEntryDto, QueuePositionDto, QueueScheduleRequest, RenameTaskRequest,
@@ -210,7 +221,7 @@ pub use event::{
 };
 pub use plugin_view::{
     NAV_BUILTIN_TARGETS, PluginCommandParams, PluginInvokeParams, PluginPageInvokeParams,
-    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewFrameDto,
+    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewFrameDto, PluginViewImageParams,
     PluginViewKeepaliveParams, PluginViewLocaleParams, PluginViewOpenParams, PluginViewOpenedDto,
     PluginViewSessionParams, PluginViewSnapshotDto, VIEW_CLOSE_REASON_REQUESTED, VIEW_ERROR_PROP,
     VIEW_ROOT_ID, VIEW_SCHEMA_JSON, VIEW_TONES_JSON, ViewEffect, ViewError, ViewEventDto,

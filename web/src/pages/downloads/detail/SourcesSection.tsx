@@ -7,12 +7,13 @@ import { composeSources, formatPercent } from '../model/sourceComposition'
 import type { SourceKind } from '../model/sourceComposition'
 import { Note } from './DetailRow'
 
-/** 与 GPUI 常规页同色：多网卡取 info 色相 +60°（蓝→紫），与源站的主色蓝区分。 */
+/** 与 GPUI 常规页同色：多网卡取 info 色相 +60°（蓝→紫），社区 +120°（蓝→粉），与源站的主色蓝区分。 */
 const COLOR: Record<SourceKind, { className?: string; style?: CSSProperties }> = {
   origin: { className: 'text-primary' },
   cdn: { className: 'text-success' },
   proxy: { className: 'text-warning' },
   nic: { style: { color: 'hsl(from var(--color-info) calc(h + 60) s l)' } },
+  community: { style: { color: 'hsl(from var(--color-info) calc(h + 120) s l)' } },
   p2p: { className: 'text-primary' },
 }
 const LABEL_KEY = {
@@ -20,6 +21,7 @@ const LABEL_KEY = {
   cdn: 'sourceCdn',
   proxy: 'sourceProxy',
   nic: 'sourceNic',
+  community: 'sourceCommunity',
   p2p: 'sourceP2p',
 } as const
 

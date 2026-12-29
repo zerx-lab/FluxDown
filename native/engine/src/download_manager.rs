@@ -91,6 +91,7 @@ pub use resolve::ResolvePreviewOutcome;
 use resolve::ResolvedEgress;
 #[cfg(feature = "plugins")]
 use resolve::apply_chosen_variant;
+pub use rss::TorrentUrlFetch;
 #[cfg(feature = "bt")]
 use seeding::ReseedStart;
 #[cfg(feature = "bt")]
@@ -892,6 +893,8 @@ pub struct DownloadManager {
     sink: Arc<dyn EventSink>,
     /// 需要宿主介入决策的选择接口(HLS 画质/BT 文件选择)——由宿主注入。
     selector: Arc<dyn HostSelection>,
+    /// 对端数据源（社区加速）；`None` = 宿主未装配。
+    peer_source: Option<Arc<dyn crate::peer_source::PeerSource>>,
     /// RSS 订阅子系统（轮询调度 + 条目状态机）。任务创建仍收敛在
     /// [`DownloadManager::create_task`]，`RssManager` 只产出建任务指令。
     pub rss: crate::rss::RssManager,
@@ -947,6 +950,11 @@ pub struct DownloadManagerConfig {
 }
 
 impl DownloadManager {
+    /// 装配或撤下对端数据源；只影响之后起跑的任务。
+    pub fn set_peer_source(&mut self, source: Option<Arc<dyn crate::peer_source::PeerSource>>) {
+        self.peer_source = source;
+    }
+
     pub fn new(
         mut db: Db,
         config: DownloadManagerConfig,
@@ -1073,6 +1081,7 @@ impl DownloadManager {
             checksum_preludes: HashMap::new(),
             sink,
             selector,
+            peer_source: None,
             rss: crate::rss::RssManager::new(rss_db, rss_sink),
             webhook,
             restoring_on_start: false,

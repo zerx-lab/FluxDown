@@ -1,4 +1,4 @@
-// 连接：线程、代理与请求头，来源构成，参与的节点，逐段进度。
+// 连接：先看此刻每条连接走到哪，再是线程、代理与请求头，最后是来源构成与参与的节点。
 import type { JSX } from "nsh";
 import { computed, List, signal, View } from "nsh";
 import { fmt, type MessageKey, t, translate } from "../../i18n";
@@ -7,7 +7,7 @@ import { manualProxyUrl, PROXY_CHOICES, type ProxyChoice, proxyWire } from "../.
 import { TASK_STATUS, type TaskEditCapabilities, type TaskSegmentDto } from "../../shared/protocol";
 import { displayEndpoint } from "../../shared/settings";
 import { usePageHost, usePageState } from "../../shell";
-import { Disclosure, ProgressLine, Section, SelectSheet, Text } from "../../ui";
+import { Card, Disclosure, ProgressLine, Section, SegmentMap, SelectSheet, Text } from "../../ui";
 import { type EditKey, useSaving } from "./editing";
 import { ProxyEditor, RequestEditor, ThreadsEditor } from "./editors";
 import { FieldRow, SettingsFailure } from "./fields";
@@ -21,11 +21,11 @@ export function Connections(props: { taskId: string }): JSX.Element {
     <If when={facts()}>
       {(current) => (
         <View class="gap-6 self-stretch">
+          <Segments taskId={props.taskId} />
           <SettingsFailure />
           <Settings facts={current()} />
           <Sources taskId={props.taskId} />
           <Nodes taskId={props.taskId} />
-          <Segments taskId={props.taskId} />
         </View>
       )}
     </If>
@@ -55,9 +55,12 @@ function Settings(props: { facts: TaskFacts }): JSX.Element {
     const count = editable.snapshot()?.segments;
     return count === undefined ? undefined : count === 0 ? t("auto") : String(count);
   };
-  const active = computed(() =>
-    props.facts.status === TASK_STATUS.downloading ? (data.taskRuntime(props.facts.taskId)?.activeTransfers ?? null) : null,
-  );
+  /** 有分段时，活跃的条数已经写在连接图下面。 */
+  const active = computed(() => {
+    const runtime = data.taskRuntime(props.facts.taskId);
+    if (props.facts.status !== TASK_STATUS.downloading || runtime === undefined || (runtime.segments?.length ?? 0) > 0) return null;
+    return runtime.activeTransfers ?? null;
+  });
   const request = () => {
     const snapshot = editable.snapshot();
     if (snapshot === null) return undefined;
@@ -169,6 +172,7 @@ const SOURCES: Readonly<Partial<Record<SourceKind, { label: MessageKey; fill: st
   cdn: { label: "sourceCdn", fill: "bg-success" },
   proxy: { label: "sourceProxy", fill: "bg-warning" },
   nic: { label: "sourceNic", fill: "bg-muted-foreground" },
+  community: { label: "sourceCommunity", fill: "bg-primary-soft" },
 };
 
 /** 已下载的数据各来自哪里。只有源站时一句话说完，不画图。 */
@@ -242,7 +246,7 @@ function Nodes(props: { taskId: string }): JSX.Element {
   );
 }
 
-/** 逐段进度：分段可能有几百个，收起时不创建，展开后只创建看得见的行。 */
+/** 连接图与逐段进度：分段可能有几百个，逐段的行收起时不创建，展开后只创建看得见的。 */
 function Segments(props: { taskId: string }): JSX.Element {
   const { data } = usePageHost();
   const open = usePageState("segments", () => false);
@@ -260,11 +264,19 @@ function Segments(props: { taskId: string }): JSX.Element {
   };
   return (
     <If when={segments().length > 0}>
-      <Disclosure title={t("appTaskSegments")} summary={summary()} open={open()} onOpenChange={(next) => open.set(next)} testID="task-segments">
-        <List viewport="parent" each={segments()} keyExtractor={(segment) => String(segment.index)} estimatedItemSize={52}>
-          {(segment) => <SegmentRow segment={segment()} running={running()} sized={sized()} />}
-        </List>
-      </Disclosure>
+      <View class="gap-1 self-stretch">
+        {/* 大小未知时每段有多长也不知道，没有比例可画。 */}
+        <If when={sized()}>
+          <Card padding="md">
+            <SegmentMap segments={segments()} running={running()} accessibilityLabel={summary()} testID="task-segment-map" />
+          </Card>
+        </If>
+        <Disclosure title={t("appTaskSegments")} summary={summary()} open={open()} onOpenChange={(next) => open.set(next)} testID="task-segments">
+          <List viewport="parent" each={segments()} keyExtractor={(segment) => String(segment.index)} estimatedItemSize={52}>
+            {(segment) => <SegmentRow segment={segment()} running={running()} sized={sized()} />}
+          </List>
+        </Disclosure>
+      </View>
     </If>
   );
 }

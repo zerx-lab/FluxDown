@@ -302,6 +302,7 @@ async fn run(tag: &str, server: &TestServer, sc: Scenario) -> RunOutcome {
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 0,
         task_id: task_id.clone(),
         url,

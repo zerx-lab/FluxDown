@@ -8,6 +8,7 @@ import { buildLocalView } from "../shared/downloads";
 import type {
   AgentEvent,
   AgentSnapshot,
+  DaemonEvent,
   DaemonSnapshot,
   ErrorReason,
   QueuePositionDto,
@@ -41,6 +42,11 @@ export interface SessionRevoked {
 
 const NONE: ReadonlySet<string> = new Set();
 
+/** 不进快照的插件事件；`resync`：换过快照，期间的视图帧可能丢了。 */
+export type PluginEvent =
+  | Extract<DaemonEvent, { type: "pluginViewFrame" | "pluginViewClosed" | "pluginToast" }>
+  | { type: "resync" };
+
 export class Projection {
   readonly phase = signal<SessionPhase>("connecting");
   /** 会话结束的原因；仅 `failed`。 */
@@ -64,6 +70,7 @@ export class Projection {
   /** 正在接收的新表；收满之前界面沿用旧表。 */
   private reload: TableReload | null = null;
   private readonly tables: boolean;
+  private readonly pluginListeners = new Set<(event: PluginEvent) => void>();
 
   private readonly agentFields = new KeyedSignal<keyof AgentSnapshot, unknown>((key) => this.state?.[key]);
   private readonly daemonFields = new KeyedSignal<keyof DaemonSnapshot, unknown>((key) => this.state?.daemon[key]);
@@ -157,7 +164,31 @@ export class Projection {
       }
       this.publish(before, this.reduce(events), resynced);
       this.journal.deliver(this.journalOf(events), resynced);
+      this.deliverPluginEvents(events, resynced);
     });
+  }
+
+  /** 插件界面的帧、会话结束与提示，按到达顺序；返回停止函数。 */
+  onPluginEvent(listener: (event: PluginEvent) => void): () => void {
+    this.pluginListeners.add(listener);
+    return () => {
+      this.pluginListeners.delete(listener);
+    };
+  }
+
+  private deliverPluginEvents(events: readonly AgentEvent[], resynced: boolean): void {
+    if (this.pluginListeners.size === 0) return;
+    const emit = (event: PluginEvent): void => {
+      for (const listener of [...this.pluginListeners]) listener(event);
+    };
+    if (resynced) emit({ type: "resync" });
+    for (const event of events) {
+      if (event.type === "daemonSnapshotReplaced") emit({ type: "resync" });
+      else if (event.type === "daemon") {
+        const change = event.data;
+        if (change.type === "pluginViewFrame" || change.type === "pluginViewClosed" || change.type === "pluginToast") emit(change);
+      }
+    }
   }
 
   /** 会话结束；数据保留。已有原因时不覆盖。 */

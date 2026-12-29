@@ -1,11 +1,10 @@
-//! 可移植插件视图：daemon 里的插件 JS 产出数据树，这里用 GPUI 原生控件渲染。
+//! 可移植插件视图：daemon 里的插件 JS 产出数据树，由内置的 NSH 应用渲染（与 Web 端同一份）。
 //!
 //! 数据流：`PluginViewHost.activate` → `daemon.plugin.view.open` 拿到整棵树；之后 daemon 推
 //! `PluginViewFrame`（增量 ops），由 app 转给 [`dispatch_frame`]；用户操作经
 //! `daemon.plugin.view.event` 回到插件。
 
 mod host;
-mod render;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +16,7 @@ use gpui::{App, Entity, Global, Task, WeakEntity};
 use serde_json::json;
 
 pub use host::PluginViewHost;
-pub use render::{TONES, format_bytes, format_percent, format_speed, format_time_local, tone_path};
+pub(crate) use host::error_text;
 
 use crate::PluginUiPort;
 
@@ -146,22 +145,10 @@ impl PortableSessions {
     }
 }
 
-/// 安装渲染器依赖。须在创建第一个 [`PluginViewHost`] 之前调用（app 启动期，`init` 之后）。
-///
-/// 同时挂上主题与语言变化的重绘：主题 token 变化后所有存活视图重新渲染。
+/// 安装会话依赖。须在创建第一个 [`PluginViewHost`] 之前调用（app 启动期，`init` 之后）。
 pub fn install(cx: &mut App, port: Arc<dyn PluginUiPort>, translator: Entity<Translator>) {
-    cx.observe_global::<fluxdown_ui_theme::FluxThemeState>(notify_all)
-        .detach();
-    cx.observe(&translator, |_, cx| notify_all(cx)).detach();
     cx.set_global(PortableEnv { port, translator });
     cx.set_global(PortableSessions::default());
-}
-
-/// 让所有存活的可移植视图重绘（主题 / 语言变化）。
-pub fn notify_all(cx: &mut App) {
-    for (_, host) in PortableSessions::live(cx) {
-        host.update(cx, |_, cx| cx.notify());
-    }
 }
 
 /// daemon 推来的增量帧。未知会话（别的窗口 / 已关闭）忽略；open 进行中则先缓存其动作。
@@ -216,6 +203,13 @@ fn ensure_keepalive(cx: &mut App) {
         }
     });
     cx.global_mut::<PortableSessions>().keepalive = Some(task);
+}
+
+/// 「文件大小单位」设置变化：给已打开的视图重发画面。
+pub fn refresh_size_units(cx: &mut App) {
+    for (_, host) in PortableSessions::live(cx) {
+        host.update(cx, |host, cx| host.publish(cx));
+    }
 }
 
 /// 返回本轮保活调用；没有存活会话时返回 `None` 并复位，下一个会话注册时重新启动。

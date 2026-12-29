@@ -9,7 +9,10 @@
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
-use fluxdown_protocol::{AgentEvent, DaemonEvent, RpcErrorData, ServiceEvent, method};
+use fluxdown_protocol::{
+    AgentEvent, ApplicationErrorCode, DaemonEvent, PluginFailureDetail, RpcErrorData, ServiceEvent,
+    method,
+};
 use fluxdown_ui_command_palette::{PaletteItem, PaletteItemKind};
 use fluxdown_ui_components::FluxIcon;
 use fluxdown_ui_components::toast::{self, ToastTone};
@@ -19,7 +22,7 @@ use fluxdown_ui_downloads::{
 };
 use fluxdown_ui_extensions::{PluginViewFactory, PluginViewSlot};
 use fluxdown_ui_plugin_ui::{
-    ViewContainer,
+    PluginWindowSpec, ViewContainer,
     contrib::{CommandRef, Contributions, ViewRef, view_for},
 };
 use fluxdown_ui_shell::{RouteId, ShellRoute};
@@ -197,6 +200,7 @@ pub(crate) fn install(cx: &mut App) {
     }
     cx.set_global(state);
     fluxdown_ui_plugin_ui::set_navigator(cx, Rc::new(navigate_for_plugin));
+    fluxdown_ui_plugin_ui::set_notice_window(cx, WindowRegistry::overlay_window);
     cx.subscribe(&session, |_, signal, cx| match signal {
         SessionSignal::Snapshot(snapshot) => {
             if let Some(body) = agent_body(snapshot) {
@@ -443,7 +447,7 @@ pub(crate) fn dialog_view_factory() -> PluginViewFactory {
             identity: plugin.identity.clone(),
             plugin_name: plugin.name.clone(),
             view: view.clone(),
-            package_dir: plugin.package_dir.clone(),
+            ui: PluginWindowSpec::from_view(plugin, view),
             package_revision: plugin.package_revision,
         };
         let container = match slot {
@@ -494,7 +498,14 @@ fn run_command(identity: String, command: String, task_ids: Vec<String>, cx: &mu
 }
 
 fn command_failed(error: &RpcErrorData, cx: &mut App) {
-    let message = format!("{:?}", error.code);
+    // 脚本自己抛出的原因是写给用户看的；被中止（超时、内存超限）时错误码是 `Internal`。
+    let message = match (error.code, &error.plugin_detail) {
+        (
+            ApplicationErrorCode::InvalidArgument,
+            Some(PluginFailureDetail::ScriptError { message }),
+        ) if !message.is_empty() => message.clone(),
+        (code, _) => format!("{code:?}"),
+    };
     let text = Desktop::global(cx)
         .translator
         .read(cx)

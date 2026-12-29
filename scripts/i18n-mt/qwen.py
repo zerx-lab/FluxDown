@@ -96,6 +96,9 @@ class QwenMt:
         self._cooldown_until = 0.0
         self._cooldown_streak = 0
         self._spent: Deque[List[float]] = deque()
+        # 本轮累计计费用量（输入 / 输出 token），写进汇总便于对账。
+        self.input_tokens = 0
+        self.output_tokens = 0
 
     def _acquire(self, estimate: int) -> List[float]:
         """匀速发请求(间隔 60/RPM 秒),并保证最近 60 秒的 token 用量不超 TPM;返回本次用量记录(响应后改为实际值)。"""
@@ -135,11 +138,15 @@ class QwenMt:
 
     def _succeeded(self, entry: List[float], payload: object) -> None:
         usage = payload.get("usage") if isinstance(payload, dict) else None
-        total = usage.get("total_tokens") if isinstance(usage, dict) else None
+        usage = usage if isinstance(usage, dict) else {}
+        total, sent, received = (usage.get(k) for k in ("total_tokens", "prompt_tokens", "completion_tokens"))
         with self._lock:
             self._cooldown_streak = 0
             if isinstance(total, int):
                 entry[1] = float(total)
+            if isinstance(sent, int) and isinstance(received, int):
+                self.input_tokens += sent
+                self.output_tokens += received
 
     def translate(
         self,

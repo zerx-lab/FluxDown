@@ -5,8 +5,10 @@ import {
   availableUpdate,
   beginPrivateLoad,
   failedPrivateLoad,
+  filterMarket,
   installedVersionYanked,
   latestPerPlugin,
+  localizedMarketEntry,
   marketAction,
   marketNeedsLoad,
   permissionsToConfirm,
@@ -14,11 +16,16 @@ import {
   privateExpiryText,
   privateSectionView,
   replacesLocalPlugin,
+  supportsMinAppVersion,
   versionNewer,
 } from './logic'
 
+declare const Bun: { file(path: URL): { text(): Promise<string> } }
+
+const HOST = '1.0.0'
+
 function entry(pluginId: string, version: string, sequence: number, yanked = 'none', permissions: string[] = []): MarketEntryDto {
-  return { pluginId, version, sequence, yanked, permissions, name: pluginId, tags: [] } as unknown as MarketEntryDto
+  return { pluginId, version, sequence, yanked, permissions, name: pluginId, tags: [], minAppVersion: '' } as unknown as MarketEntryDto
 }
 
 function plugin(identity: string, version: string, devMode = false, permissions: string[] = []): PluginDto {
@@ -34,6 +41,20 @@ function pluginFrom(identity: string, version: string, source: string): PluginDt
 }
 
 describe('market logic', () => {
+  test('市场按字段回退，保留与原名相同的译名，跨语言搜索不改变安装身份', () => {
+    const item = {
+      ...entry('author@plugin', '1.0.0', 1), name: 'Original', description: '', author: '',
+      localizations: {
+        'zh-TW': { name: 'Original', description: '  ' },
+        zh: { name: '中文', description: '说明' },
+        ru: { name: 'Название' },
+      },
+    }
+    expect(localizedMarketEntry(item, 'zh_Hant_HK')).toMatchObject({ name: 'Original', description: '说明' })
+    expect(localizedMarketEntry({ ...item, name: '' }, 'ru-RU').name).toBe('Название')
+    expect(filterMarket([item], 'НАЗВАНИЕ')[0]).toBe(item)
+  })
+
   test('latestPerPlugin：取最新可安装版本，撤回版本让位，保持首次出现顺序', () => {
     const list = latestPerPlugin([
       entry('a', '1.0.0', 1),
@@ -58,18 +79,40 @@ describe('market logic', () => {
   test('availableUpdate：专属插件只看专属目录，公开安装只看公开目录', () => {
     const publicNewer = entry('a', '2.0.0', 2)
     const privateNewer = privateEntry('a', '1.5.0', 3)
-    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, undefined)).toBeUndefined()
-    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, privateNewer)).toBe(privateNewer)
-    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), undefined, privateNewer)).toBeUndefined()
-    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), publicNewer, privateNewer)).toBe(publicNewer)
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, undefined, HOST)).toBeUndefined()
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'private'), publicNewer, privateNewer, HOST)).toBe(privateNewer)
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), undefined, privateNewer, HOST)).toBeUndefined()
+    expect(availableUpdate(pluginFrom('a', '1.0.0', 'market'), publicNewer, privateNewer, HOST)).toBe(publicNewer)
   })
 
   test('marketAction', () => {
-    expect(marketAction(entry('a', '1.0.0', 1), undefined)).toBe('install')
-    expect(marketAction(entry('a', '1.0.0', 1, 'deprecated'), undefined)).toBe('unavailable')
-    expect(marketAction(entry('a', '1.1.0', 2), plugin('a', '1.0.0'))).toBe('update')
-    expect(marketAction(entry('a', '1.1.0', 2), plugin('a', '1.0.0', true))).toBe('installed')
-    expect(marketAction(entry('a', '1.1.0', 2, 'malicious'), plugin('a', '1.0.0'))).toBe('installed')
+    expect(marketAction(entry('a', '1.0.0', 1), undefined, HOST)).toBe('install')
+    expect(marketAction(entry('a', '1.0.0', 1, 'deprecated'), undefined, HOST)).toBe('unavailable')
+    expect(marketAction(entry('a', '1.1.0', 2), plugin('a', '1.0.0'), HOST)).toBe('update')
+    expect(marketAction(entry('a', '1.1.0', 2), plugin('a', '1.0.0', true), HOST)).toBe('installed')
+    expect(marketAction(entry('a', '1.1.0', 2, 'malicious'), plugin('a', '1.0.0'), HOST)).toBe('installed')
+  })
+
+  test('装不上的版本：新装提示升级、已装旧版不提示更新，预发布版按同号正式版计', () => {
+    const latest = { ...entry('a', '2.0.0', 2), minAppVersion: '0.7.0' }
+    const installed = plugin('a', '1.0.0')
+    expect(marketAction(latest, undefined, '0.6.15')).toBe('needsAppUpdate')
+    expect(marketAction(latest, installed, '0.6.15')).toBe('installed')
+    expect(availableUpdate(installed, latest, undefined, '0.6.15')).toBeUndefined()
+    expect(marketAction(latest, undefined, '0.7.0-rc.1')).toBe('install')
+    expect(marketAction(latest, installed, '0.7.0-rc.1')).toBe('update')
+    expect(marketAction({ ...latest, yanked: 'deprecated' }, undefined, '0.6.15')).toBe('unavailable')
+    expect(supportsMinAppVersion('', '9.0.0')).toBe(true)
+    expect(supportsMinAppVersion('0.6.15', 'broken')).toBe(false)
+  })
+
+  test('本地构建（回退到协议 crate 版本）按版本未知放行', async () => {
+    const manifest = await Bun.file(new URL('../../../../../../native/protocol/Cargo.toml', import.meta.url)).text()
+    const unreleased = /^version = "([^"]+)"/m.exec(manifest)?.[1] ?? ''
+    expect(unreleased).not.toBe('')
+    expect(marketAction({ ...entry('a', '2.0.0', 2), minAppVersion: '0.6.0' }, undefined, unreleased)).toBe('install')
+    // 低版本的发布版照常受门槛约束。
+    expect(supportsMinAppVersion('0.1.44', '0.6.0')).toBe(false)
   })
 
   test('permissionsToConfirm：更新只取新增权限', () => {
@@ -98,18 +141,18 @@ describe('market logic', () => {
   test('私有隔离：marketAction 对 source=private 的已装插件不给公开 Update，私有条目照常', () => {
     const installedPrivate = pluginFrom('a', '1.0.0', 'private')
     // 公开行（无 channel）：不给 Update / Install，一律按已安装
-    expect(marketAction(entry('a', '2.0.0', 2), installedPrivate)).toBe('installed')
-    expect(marketAction(entry('a', '2.0.0', 2, 'deprecated'), installedPrivate)).toBe('installed')
+    expect(marketAction(entry('a', '2.0.0', 2), installedPrivate, HOST)).toBe('installed')
+    expect(marketAction(entry('a', '2.0.0', 2, 'deprecated'), installedPrivate, HOST)).toBe('installed')
     // 私有行：照常 install / update / installed / unavailable
-    expect(marketAction(privateEntry('a', '2.0.0', 2), installedPrivate)).toBe('update')
-    expect(marketAction(privateEntry('a', '1.0.0', 1), installedPrivate)).toBe('installed')
-    expect(marketAction(privateEntry('a', '2.0.0', 2), undefined)).toBe('install')
-    expect(marketAction(privateEntry('a', '2.0.0', 2, 'deprecated'), undefined)).toBe('unavailable')
+    expect(marketAction(privateEntry('a', '2.0.0', 2), installedPrivate, HOST)).toBe('update')
+    expect(marketAction(privateEntry('a', '1.0.0', 1), installedPrivate, HOST)).toBe('installed')
+    expect(marketAction(privateEntry('a', '2.0.0', 2), undefined, HOST)).toBe('install')
+    expect(marketAction(privateEntry('a', '2.0.0', 2, 'deprecated'), undefined, HOST)).toBe('unavailable')
     // 非私有来源的已装插件：公开行照常更新（空 source 与缺省同义）
-    expect(marketAction(entry('a', '2.0.0', 2), pluginFrom('a', '1.0.0', ''))).toBe('update')
-    expect(marketAction(entry('a', '2.0.0', 2), plugin('a', '1.0.0'))).toBe('update')
+    expect(marketAction(entry('a', '2.0.0', 2), pluginFrom('a', '1.0.0', ''), HOST)).toBe('update')
+    expect(marketAction(entry('a', '2.0.0', 2), plugin('a', '1.0.0'), HOST)).toBe('update')
     // 开发模式的私有插件不被覆盖
-    expect(marketAction(privateEntry('a', '2.0.0', 2), { ...installedPrivate, devMode: true })).toBe('installed')
+    expect(marketAction(privateEntry('a', '2.0.0', 2), { ...installedPrivate, devMode: true }, HOST)).toBe('installed')
   })
 
   test('私有隔离：installedVersionYanked 私有来源只认私有条目，其余只认公开条目', () => {

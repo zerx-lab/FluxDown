@@ -5762,6 +5762,15 @@
           "homepage": {
             "type": "string"
           },
+          "localizations": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MarketLocalizationDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "minAppVersion": {
             "type": "string"
           },
@@ -5829,6 +5838,24 @@
               "null"
             ],
             "description": "用户确认权限时看到的版本；最新可装版本与之不一致时拒绝安装（`Conflict`），\n由客户端刷新目录后重新确认。缺省 = 不钉版本。"
+          }
+        }
+      },
+      "MarketLocalizationDto": {
+        "type": "object",
+        "description": "Optional translated marketplace card text for one locale.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -5964,42 +5991,6 @@
           }
         }
       },
-      "PluginDesktopEntryDto": {
-        "type": "object",
-        "description": "视图的桌面增强入口。",
-        "required": [
-          "entry"
-        ],
-        "properties": {
-          "entry": {
-            "type": "string",
-            "description": "包内相对路径（`.js` / `.mjs`），默认导出继承 `View` 的类。"
-          },
-          "height": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "float",
-            "description": "初始窗口高度（逻辑像素，仅 `window` 视图）。"
-          },
-          "networkHosts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "界面脚本可直连的网络主机（gpui-shell 网络授权只接受逐个主机名）。"
-          },
-          "width": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "float",
-            "description": "初始窗口宽度（逻辑像素，仅 `window` 视图）。"
-          }
-        }
-      },
       "PluginDto": {
         "type": "object",
         "description": "已安装插件视图（列表/设置表单）。",
@@ -6093,7 +6084,7 @@
               "string",
               "null"
             ],
-            "description": "插件包在 daemon 主机上的绝对目录（仅已加载插件有值）；本机桌面端据此读取 `desktop.entry`。"
+            "description": "插件包在 daemon 主机上的绝对目录（仅已加载插件有值）；本机桌面端据此读取界面文件。"
           },
           "packageRevision": {
             "type": "integer",
@@ -6374,6 +6365,25 @@
           },
           {
             "type": "object",
+            "description": "插件脚本抛出的原文，或对它交出的内容的说明。只显示在该插件自己的界面里。",
+            "required": [
+              "message",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "scriptError"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "kind"
             ],
@@ -6443,6 +6453,42 @@
           }
         }
       },
+      "PluginUiEntryDto": {
+        "type": "object",
+        "description": "视图自带的界面入口。",
+        "required": [
+          "entry"
+        ],
+        "properties": {
+          "entry": {
+            "type": "string",
+            "description": "包内相对路径：`nsh` 为 `nsh build` 的 bundle，`desktop` 为默认导出 `View` 子类的 ES 模块。"
+          },
+          "height": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "初始窗口高度（逻辑像素，仅 `window` 视图）。"
+          },
+          "networkHosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "界面可直连的网络主机（逐个主机名，无通配）。"
+          },
+          "width": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "初始窗口宽度（逻辑像素，仅 `window` 视图）。"
+          }
+        }
+      },
       "PluginViewDeclDto": {
         "type": "object",
         "description": "视图贡献声明。",
@@ -6458,8 +6504,8 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/PluginDesktopEntryDto",
-                "description": "桌面增强实现（仅 GPUI 桌面端经 gpui-shell 运行，daemon 不执行）。"
+                "$ref": "#/components/schemas/PluginUiEntryDto",
+                "description": "GPUI Shell 脚本入口：桌面端原生运行，其他端经兼容层运行；daemon 不执行。"
               }
             ]
           },
@@ -6477,9 +6523,20 @@
             "type": "string",
             "description": "`activity` / `settings` / `taskDetail` / `window`。"
           },
+          "nsh": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PluginUiEntryDto",
+                "description": "NSH 应用入口，各端同一份；客户端优先使用它。"
+              }
+            ]
+          },
           "portable": {
             "type": "boolean",
-            "description": "是否有可移植实现（由 main 内的 `flux.ui.view` 提供）：无 `desktop` 的视图恒为 true，\n带 `desktop` 的视图仅在 manifest 显式 `portable: true` 时为 true。"
+            "description": "是否有可移植实现（由 main 内的 `flux.ui.view` 提供）：没有自带界面的视图恒为 true，\n带 `nsh` / `desktop` 的视图仅在 manifest 显式 `portable: true` 时为 true。"
           },
           "title": {
             "type": "string"
@@ -7465,7 +7522,7 @@
           },
           "sourceBytes": {
             "$ref": "#/components/schemas/TaskSourceBytesDto",
-            "description": "加速来源累计字节（多 CDN / 智能代理 / 多网卡）；源站 = 已下载 − 三者之和。"
+            "description": "加速来源累计字节（多 CDN / 智能代理 / 多网卡 / 社区）；源站 = 已下载 − 各项之和。"
           },
           "status": {
             "type": "integer",
@@ -7532,7 +7589,7 @@
       },
       "TaskSourceBytesDto": {
         "type": "object",
-        "description": "任务按加速来源累计的已写入字节：跨运行累加，重下 / 清盘时随进度一并复位。\n\n只记录源站主链路之外的路径；源站字节 = `downloaded_bytes` − 三者之和\n（BT / ED2K 等 P2P 协议由客户端按协议整体归入 P2P）。",
+        "description": "任务按加速来源累计的已写入字节：跨运行累加，重下 / 清盘时随进度一并复位。\n\n只记录源站主链路之外的路径；源站字节 = `downloaded_bytes` − 各项之和\n（BT / ED2K 等 P2P 协议由客户端按协议整体归入 P2P）。",
         "properties": {
           "cdnBytes": {
             "type": "integer",
@@ -7543,6 +7600,11 @@
             "type": "integer",
             "format": "int64",
             "description": "多网卡聚合挂入的额外网卡链路。"
+          },
+          "peerBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "社区加速：其他用户的设备。"
           },
           "proxyBytes": {
             "type": "integer",

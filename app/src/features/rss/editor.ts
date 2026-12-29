@@ -14,6 +14,8 @@ const CONFIRM_MS = 2000;
 
 /** 可以修改的各项与它们的名称。 */
 const LABELS = {
+  providerId: "rssProviderLabel",
+  providerConfig: "rssProviderConfigLabel",
   name: "rssNameLabel",
   url: "appRssUrl",
   saveDir: "rssSaveDirLabel",
@@ -56,17 +58,17 @@ export function useSourceEditor(host: PageHost, sourceId: string): SourceEditor 
   const errors = signal<Partial<Record<keyof SourceForm, string>>>({});
   const stored = () => host.data.daemonField("rssSources")?.find((source) => source.sourceId === sourceId);
   const read = (): SourceForm => ({ ...initialSourceForm(stored() ?? null), ...edits() });
+  /** 每一项最后由哪次改动写入。 */
+  const owners = new Map<string, SourcePatch>();
   let tail: Promise<unknown> = Promise.resolve();
   let left = false;
   usePageLeave(`editor:${sourceId}`, () => {
     left = true;
   });
 
-  /** 去掉这次改动；期间又改过的项留给后一次。 */
+  /** 去掉这次改动；期间又改过的项留给后一次，值相同也算。 */
   const drop = (patch: SourcePatch) =>
-    edits.update((all) =>
-      Object.fromEntries(Object.entries(all).filter(([key, value]) => !(key in patch) || patch[key as SourceKey] !== value)),
-    );
+    edits.update((all) => Object.fromEntries(Object.entries(all).filter(([key]) => owners.get(key) !== patch)));
   const reject = (patch: SourcePatch, source: RssSourceDto, reason: string, lost = false) => {
     batch(() => {
       drop(patch);
@@ -102,7 +104,9 @@ export function useSourceEditor(host: PageHost, sourceId: string): SourceEditor 
     source: stored,
     form: computed(read),
     error: (key) => errors()[key] ?? null,
-    save(patch) {
+    save(change) {
+      const patch = { ...change };
+      for (const key of Object.keys(patch)) owners.set(key, patch);
       batch(() => {
         edits.update((all) => ({ ...all, ...patch }));
         errors.update((all) => Object.fromEntries(Object.entries(all).filter(([key]) => !(key in patch))));

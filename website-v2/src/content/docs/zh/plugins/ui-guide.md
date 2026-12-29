@@ -1,16 +1,44 @@
 ---
-title: 构建可移植界面
-description: 一步步教程：编写能同时在桌面端与 Web 端运行的插件界面——常驻 main 脚本、视图、事件、表单、实时任务数据、命令、设置页与任务详情页签。
+title: 构建可移植界面（旧）
+description: 旧写法：用 main 脚本的节点树做插件界面，含视图、事件、表单、命令、设置页与任务详情页签，以及到 NSH 的迁移对照。
 section: plugins
 order: 7
-sourceHash: "09467dc673a9"
+sourceHash: "eeda5be1298b"
 ---
 
-插件无需携带任何界面代码就能提供真正的 UI。常驻的 **`main` 脚本**返回一棵由纯数据节点（`stack`、`button`、`table` 等）组成的树；桌面端与 Web 端用各自的原生控件和当前主题渲染这棵树。树只是数据，所以同一份实现可以在所有会渲染插件视图的客户端上运行。本文一步步构建这样的界面，最后给出完整插件：实时任务表格、快速添加表单、两个命令、一个设置页和一个任务详情页签。
+> **这是旧写法。** 新插件请用[插件界面](/docs/zh/plugins/interface/)（NSH）。可移植视图继续可用，本页供维护它们时查阅；要改用新写法，见[迁移到 NSH](#迁移到-nsh)。第 1 节关于 `main` 的内容对 NSH 插件同样适用。
 
-这是**可移植**路线。如果需要完全原生的桌面控件、独立窗口，或要使用桌面端的本机资源，请接着阅读[构建桌面原生界面](/docs/zh/plugins/desktop-ui-guide/)——同一个视图可以同时提供两种实现。完整的节点种类与属性请查阅[视图参考](/docs/zh/plugins/views/)。如果想用 TypeScript 和 JSX 编写同样的代码，见 [TypeScript 项目](/docs/zh/plugins/typescript-project/)。
+插件无需携带任何界面代码就能提供真正的 UI。常驻的 **`main` 脚本**返回一棵由纯数据节点（`stack`、`button`、`table` 等）组成的树；桌面端、Web 端和移动应用用 FluxDown 的控件和当前主题渲染这棵树。树只是数据，所以同一份实现可以在所有会渲染插件视图的客户端上运行。本文一步步构建这样的界面，最后给出完整插件：实时任务表格、快速添加表单、两个命令、一个设置页和一个任务详情页签。
+
+这是**可移植**路线。完整的节点种类与属性请查阅[视图参考](/docs/zh/plugins/views/)。如果想用 TypeScript 和 JSX 编写同样的代码，见 [SDK 参考](/docs/zh/plugins/sdk/#jsx)。
 
 **准备工作：**带插件开发模式的 FluxDown（以开发模式安装文件夹的方法见[编写第一个插件](/docs/zh/plugins/your-first-plugin/)）和一个文本编辑器。示例是纯 JavaScript，无需构建。
+
+## 迁移到 NSH
+
+先按[给现有工程加 NSH 界面](/docs/zh/plugins/interface/#给现有工程加-nsh-界面)配置工程（含 `src/ui/nsh.json`、`src/ui/tsconfig.json`、根 `tsconfig.json` 的 `exclude`，以及旧版本应用的提醒）。然后给视图加上 `nsh`（见[插件界面](/docs/zh/plugins/interface/#2-manifest-与构建配置)），把 `minAppVersion` 设为 `0.6.15` 或更高，用 TSX 重写 `render`，把事件里用到 `flux.*` 的逻辑改成 `flux.rpc.handle` 函数。声明 `nsh` 后客户端只显示 NSH 界面，之后可以删掉 `flux.ui.view`。
+
+| 可移植视图 | NSH 写法 |
+|---|---|
+| 视图不写实现，由 `flux.ui.view` 渲染 | `views[].nsh.entry` 加 `src/ui/*.tsx` |
+| `init` 返回的 `state` | 组件里的 `signal()` |
+| `render(state)` | JSX |
+| `event(state, ev)` 按 `ev.node` 分发 | 控件的 `onPress` / `onChange` |
+| 事件里调用 `flux.*` | `flux.rpc.handle` 加界面里的 `invoke` |
+| `ctx.refresh()`（定时器、事件推送） | 界面用 `setInterval` 定时 `invoke`；`main` 不能推送 |
+| `ctx.taskId`、`ctx.locale` | `taskId()`、`locale()` |
+| `ctx.close()`、`ctx.navigate()` | `close()`、`navigate()` |
+| `ctx.images.load` | `<Image src="https://…">`，主机写进 `nsh.networkHosts` |
+| `stack`、`scroll` | `View`、`Scroll` |
+| `text`、`heading`、`markdown` | `Text`；Markdown 用 `nsh/base` 的 `TextView` |
+| `button`、`link` | `Button`；链接配 `openUrl` |
+| `switch`、`checkbox`、`select`、`tabs` | 同名控件 |
+| `input`、`textarea` | `Input`（多行设 `rows`） |
+| `table`、`list` | `DataTable`、`nsh` 的 `List` |
+| `badge`、`callout`、`progress`、`spinner` | `Badge`、`Alert`、`Progress`、`Spinner` |
+| `card`、`section`、`divider`、`kv`、`empty`、`code` | 用 `View`、`Text` 和 `theme()` 自己排 |
+
+`commands`、`settings` 和 `main` 里的 `flux.*` 不用改。
 
 ## 1. `main` 脚本如何运行
 
@@ -406,7 +434,7 @@ flux.commands.register("pause-selected", async ({ taskIds }) => {
   - *桌面命令面板*（`palette: true`）：主窗口下载页当前选中的任务；面板条目的标题是 `<插件名>: <命令标题>`。
   - *Web 端*没有命令面板：`palette` 命令会变成插件活动页页头的按钮，执行时 `taskIds` 为 `[]`。因此如果插件的唯一界面是 `palette` 命令，又没有活动视图，它在 Web 端就没有入口。
 - 如果处理函数抛出异常，客户端会用错误 toast 显示错误信息。成功时正常返回即可。
-- `flux.ui.toast(level, text)` 会在所有已连接的桌面端与 Web 客户端显示通知。`level` 取 `info`、`success`、`warning` 或 `error`，其他值按 `info` 处理。
+- `flux.ui.toast(level, text)` 会在所有已连接的客户端（桌面端、Web 端和移动应用）显示通知。`level` 取 `info`、`success`、`warning` 或 `error`，其他值按 `info` 处理。
 - manifest 中声明了、却没有注册的命令会以 `command not registered: <id>` 失败。
 
 ## 7. 设置页
@@ -484,19 +512,19 @@ flux.ui.view("detail", {
 
 ## 9. 各内容出现在哪里
 
-| 贡献 | 桌面应用 (GPUI) | Web 界面 | 移动应用 |
+| 贡献 | 桌面应用 (GPUI) | Web 界面 | Android 与 iOS（完整版） |
 |---|---|---|---|
-| `activity` 视图 | 活动栏中的一个条目，标题为视图标题；其图标为清单 `icon` 中声明的 SVG（未声明时使用默认图标）。 | 活动栏中的一个条目，使用相同的 `icon` SVG（未声明时的默认图标）；页面位于 `/plugins/<identity>/<viewId>`（每个分段都进行了 URL 编码，因此 `@` 会变为 `%40`）。页面标题显示插件名称、视图标题以及作为按钮的 `palette` 命令。 | 未渲染 |
-| `taskDetail` 视图 | 任务详情面板和独立任务详情窗口中的一个页签。 | 任务详情面板中的一个页签。 | 未渲染 |
-| `settings` 视图 | 插件设置对话框中的“**插件设置**”选项卡。 | 一样。 | 未渲染 |
-| `palette` 命令 | 命令面板，如 `<plugin name>: <title>`。 | 活动页面标题栏中的按钮。 | — |
-| `taskMenu` 命令 | 任务上下文菜单。 | 任务上下文菜单。 | — |
-| `window` 视图 | 仅限桌面版；请参阅 [桌面 UI](/docs/zh/plugins/desktop-ui-guide/)。 | 未显示。 | 未渲染 |
-| `auth` 视图 | 插件的**登录**对话框内容（见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)）。 | 相同（仅便携版）。 | 未渲染 |
+| `activity` 视图 | 活动栏中的一个条目，标题为视图标题；其图标为清单 `icon` 中声明的 SVG（未声明时使用默认图标）。 | 活动栏中的一个条目，使用相同的 `icon` SVG（未声明时的默认图标）；页面位于 `/plugins/<identity>/<viewId>`（每个分段都进行了 URL 编码，因此 `@` 会变为 `%40`）。页面标题显示插件名称、视图标题以及作为按钮的 `palette` 命令。 | 一个页面，列在设置的「插件」页和全局搜索里。 |
+| `taskDetail` 视图 | 任务详情面板和独立任务详情窗口中的一个页签。 | 任务详情面板中的一个页签。 | 任务详情的一个分段。 |
+| `settings` 视图 | 插件设置对话框中的“**插件设置**”选项卡。 | 一样。 | 插件详情页里的一行。 |
+| `palette` 命令 | 命令面板，如 `<plugin name>: <title>`。 | 活动页面标题栏中的按钮。 | 插件视图的**更多**；没有可打开的视图时在插件详情页。 |
+| `taskMenu` 命令 | 任务上下文菜单。 | 任务上下文菜单。 | 任务菜单。 |
+| `window` 视图 | 仅限桌面版；请参阅 [桌面 UI](/docs/zh/plugins/desktop-ui-guide/)。 | 未显示。 | 插件详情页的**打开**。 |
+| `auth` 视图 | 插件的**登录**对话框内容（见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)）。 | 相同。 | 插件详情页里的一行，代替内置登录流程。 |
 
-移动端保留了协议，但目前不渲染插件视图。只有已启用、加载成功并且已获用户完整批准的插件，其贡献内容才会出现。
+移动应用用和 Web 端相同的控件绘制可移植视图，见[手机与平板](/docs/zh/plugins/interface/#手机与平板)。只有已启用、加载成功并且已获用户完整批准的插件，其贡献内容才会出现。
 
-如果一个视图同时声明了 `desktop` 入口和 `"portable": true`，它会在能运行桌面实现的地方使用桌面实现，在其他地方回退到你的 `main` 视图；没有 `portable: true` 时，Web 端根本不会显示它。见[构建桌面原生界面](/docs/zh/plugins/desktop-ui-guide/)。
+如果一个视图同时声明了 `desktop` 入口和 `"portable": true`，桌面端能运行桌面脚本时用它，Web 端用你的 `main` 视图；没有 `portable: true` 时，Web 端经兼容层运行桌面脚本。见[构建桌面原生界面](/docs/zh/plugins/desktop-ui-guide/)。
 
 ## 10. 常见错误
 
@@ -978,8 +1006,8 @@ flux.events.on("onError", async (ev) => {
 ## 下一步
 
 - [视图参考](/docs/zh/plugins/views/) —— 全部节点种类、属性、限制与事件。
-- [构建桌面原生界面](/docs/zh/plugins/desktop-ui-guide/) —— 为桌面端提供完全原生的窗口与控件，与你的可移植视图并存。
-- [TypeScript 项目](/docs/zh/plugins/typescript-project/) —— 同一个插件，带类型、JSX 与构建步骤。
+- [插件界面](/docs/zh/plugins/interface/) —— 新插件的界面写法。
+- [TypeScript 项目](/docs/zh/plugins/typescript-project/) —— 带类型与构建步骤的完整插件。
 - [调试与排错](/docs/zh/plugins/debugging/) —— 日志、重新加载行为与错误信息。
 - [Manifest 参考](/docs/zh/plugins/manifest/)与[权限与审计](/docs/zh/plugins/permissions/)。
 - [`feature-demo` 示例](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo)在一个插件里展示了全部节点种类。

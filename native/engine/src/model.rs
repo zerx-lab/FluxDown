@@ -238,7 +238,7 @@ pub struct TaskInfo {
     /// 空 = 非 Auto 模式或任务从未启动。
     pub auto_route: String,
     /// 加速来源累计字节（跨运行累加，进度复位时随之清零）。源站字节 =
-    /// `downloaded_bytes` − 三者之和。
+    /// `downloaded_bytes` − 各项之和。
     pub source_bytes: SourceBytes,
     /// Non-secret task-level overrides; request credentials live in the credential store.
     pub properties: TaskProperties,
@@ -254,7 +254,7 @@ pub struct TaskInfo {
 /// 按加速来源累计的已写入字节。
 ///
 /// 只覆盖源站主链路之外的路径（多 CDN 钉定节点、Auto 代理候选链路、多网卡
-/// 链路）；源站字节不单独计数，由 `downloaded_bytes` 减去三者之和得到。
+/// 链路、社区里其他用户的设备）；源站字节不单独计数，由 `downloaded_bytes` 减去各项之和得到。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SourceBytes {
     /// 多 CDN 钉定节点（额外源站 IP）。
@@ -263,12 +263,14 @@ pub struct SourceBytes {
     pub proxy: i64,
     /// 多网卡聚合挂入的额外网卡链路。
     pub nic: i64,
+    /// 社区加速：其他用户的设备。
+    pub peer: i64,
 }
 
 impl SourceBytes {
-    /// 三项均为 0。
+    /// 各项均为 0。
     pub fn is_zero(&self) -> bool {
-        self.cdn == 0 && self.proxy == 0 && self.nic == 0
+        self == &Self::default()
     }
 
     /// 逐项饱和相加。
@@ -277,6 +279,7 @@ impl SourceBytes {
             cdn: self.cdn.saturating_add(other.cdn),
             proxy: self.proxy.saturating_add(other.proxy),
             nic: self.nic.saturating_add(other.nic),
+            peer: self.peer.saturating_add(other.peer),
         }
     }
 
@@ -286,6 +289,7 @@ impl SourceBytes {
             cdn: self.cdn.saturating_sub(other.cdn).max(0),
             proxy: self.proxy.saturating_sub(other.proxy).max(0),
             nic: self.nic.saturating_sub(other.nic).max(0),
+            peer: self.peer.saturating_sub(other.peer).max(0),
         }
     }
 
@@ -295,6 +299,7 @@ impl SourceBytes {
             cdn: self.cdn.max(other.cdn),
             proxy: self.proxy.max(other.proxy),
             nic: self.nic.max(other.nic),
+            peer: self.peer.max(other.peer),
         }
     }
 }
@@ -1310,13 +1315,12 @@ pub enum ViewLocation {
     Auth,
 }
 
-/// 视图的桌面增强实现。`entry` 是由 GPUI Shell 在桌面进程内执行的 ESM 脚本
-/// （`import` 自 "gpui-kit"/"gpui-base"/"gpui-component"），引擎只校验路径与存在性，
-/// 从不编译或执行它；daemon 亦不执行。需要 `desktop` 权限。
+/// 视图自带的界面入口：`nsh`（NSH 应用，各端同一份）或 `desktop`（旧的 GPUI Shell 脚本，
+/// 需要 `desktop` 权限）。引擎只校验路径与存在性，从不编译或执行它；daemon 亦不执行。
 #[cfg(feature = "plugins")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DesktopEntryDecl {
+pub struct UiEntryDecl {
     pub entry: String,
     /// 脚本允许访问的网络主机（小写 DNS 主机名或 IP 字面量）。
     #[serde(default)]
@@ -1337,10 +1341,14 @@ pub struct ViewDecl {
     pub id: String,
     pub title: String,
     pub location: ViewLocation,
+    /// NSH 应用入口：`nsh build` 产出的 bundle，所在目录即应用目录。客户端优先使用它。
     #[serde(default)]
-    pub desktop: Option<DesktopEntryDecl>,
-    /// 声明了 `desktop` 的 view 是否同时由 `main` 提供可移植实现（Web / 移动端可用）。
-    /// 仅允许与 `desktop` 同时出现；未声明 `desktop` 的 view 恒为可移植。
+    pub nsh: Option<UiEntryDecl>,
+    /// GPUI Shell 脚本入口。
+    #[serde(default)]
+    pub desktop: Option<UiEntryDecl>,
+    /// 声明了 `nsh` / `desktop` 的 view 是否同时由 `main` 提供可移植实现。
+    /// 仅允许与它们同时出现；两者都未声明的 view 恒为可移植。
     #[serde(default)]
     pub portable: bool,
     /// 视图图标：包内相对路径的 `.svg` 文件（单色，按宿主主题着色）。加载期读入并随

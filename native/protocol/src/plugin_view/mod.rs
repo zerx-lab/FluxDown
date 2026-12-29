@@ -194,6 +194,15 @@ pub struct PluginViewSessionParams {
     pub session: String,
 }
 
+/// `daemon.plugin.view.image` 参数；`id` 是 `flux-image:` 之后的部分，只在所属会话内有效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PluginViewImageParams {
+    pub session: String,
+    pub id: String,
+}
+
 /// Change the language of an existing view session without reopening it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

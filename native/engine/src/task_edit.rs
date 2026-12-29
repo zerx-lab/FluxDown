@@ -610,7 +610,8 @@ impl Db {
                              downloaded_bytes = CASE WHEN status = 3 THEN downloaded_bytes ELSE 0 END,
                              src_cdn_bytes = CASE WHEN status = 3 THEN src_cdn_bytes ELSE 0 END,
                              src_proxy_bytes = CASE WHEN status = 3 THEN src_proxy_bytes ELSE 0 END,
-                             src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END
+                             src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END,
+                             src_peer_bytes = CASE WHEN status = 3 THEN src_peer_bytes ELSE 0 END
                          WHERE id = $1 AND
                              (http_partial_name <> '' OR http_resume_identity <> '' OR http_single_resume_bytes <> 0)",
                     )
