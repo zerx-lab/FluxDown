@@ -335,13 +335,14 @@ async fn run_with_headers(
     tokio::fs::create_dir_all(&work).await.expect("mkdir work");
     let plugin_src = work.join("plugin_src");
     write_plugin(&plugin_src, page_host, headers).await;
-    let mut engine = Engine::new(
-        engine_config(&work, proxy_config),
-        Arc::new(NoopSink),
-        Arc::new(NoopSelection),
-    )
-    .await
-    .expect("engine");
+    let mut config = engine_config(&work, proxy_config);
+    if matches!(headers, Headers::Replaced) {
+        // 捕获值被拒后先用全局 UA；清空它才会走到中性 UA。
+        config.user_agent.clear();
+    }
+    let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection))
+        .await
+        .expect("engine");
     let pm = engine.manager.plugin_manager().expect("pm installed");
     pm.install_from_dir(&plugin_src).await.expect("install");
     if !matches!(headers, Headers::Default) {
