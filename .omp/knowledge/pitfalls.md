@@ -239,6 +239,7 @@
 
 - **`ffmpeg -n` 跳过已有文件时，新版退出码也是 0**：判断成败要看 stderr 的 `already exists` → `packages/plugin-sdk/examples/media-tools/src/formats.ts::convertError`。
 
+- **不能在 `async_with` 里等插件的 Promise**：rquickjs 的 `WithFuture` 把出错的微任务也算作进展，不断重新排队的死循环让一次 poll 永不返回，CPU 预算和墙钟超时都拦不住，线程一直占满。只在里面发起调用，等结果统一用 `native/engine/src/plugin/quickjs.rs::drive_until`；回归 `plugin_main_ends_a_call_whose_microtasks_never_end`、`endless_microtasks_are_reported_as_timeout`。
 - **RPC 应答可能早于事件投影**：移动端事件按 100 ms 成批，应答不等。刚装好的插件在 `host.data` 里还不存在，不能把「没找到」当成「已处理」去关面板 → `app/src/features/plugins/manage/ConsentSheet.tsx`。
 
 - **yt-dlp 的 `vcodec` / `acodec` 为 `null` 是「不知道」，`"none"` 才是「没有这一轨」**：直链与 archive.org 等站点全是 `null`，按「有编码才算」筛选会得到空列表 → `packages/plugin-sdk/examples/media-tools/src/formats.ts::pickFormats`。

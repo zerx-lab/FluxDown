@@ -684,6 +684,40 @@ flux.rpc.handle("ping", () => "pong");
     .expect("a new host answers");
 }
 
+/// 死循环排在调用自己的微任务里：调用按预算结束，之后用新宿主照常应答。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_ends_a_call_whose_microtasks_never_end() {
+    for spin in [
+        "const spin = () => { Promise.resolve().then(spin); while (true) {} };",
+        "const spin = () => { Promise.resolve().then(spin); };",
+    ] {
+        let main_js = format!(
+            r#"{spin}
+flux.commands.register("convert", () => {{
+  Promise.resolve().then(spin);
+  return new Promise(() => {{}});
+}});
+flux.rpc.handle("ping", () => "pong");
+"#
+        );
+        let fx = fixture_with(CONVERT_MANIFEST, &main_js, &["ffmpeg", "tasks"], &[]).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+        )
+        .await
+        .expect("the call ends")
+        .expect_err("the call timed out");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while fx.pm.invoke(IDENTITY, "ping", Value::Null).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a new host answers");
+    }
+}
+
 /// 停用再启用后，旧宿主还没停下的死循环不会把新宿主一起停掉。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_main_runaway_of_an_old_host_leaves_the_new_one() {
