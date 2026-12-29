@@ -855,7 +855,7 @@ async fn task_proxy_edit_preserves_paused_and_queued_states() {
     for bad in [
         "http://host:bad",
         "http://host:0",
-        "socks5://host",
+        "socks5://:1080",
         "http://host:8080/path",
         "file://host:8080",
     ] {
@@ -883,9 +883,13 @@ async fn unusable_task_proxy_fails_the_task_without_using_the_global_proxy() {
     let global = FakeProxy::start().await;
     let mut h = Harness::new("bad_task_proxy", global.config()).await;
     let mut ids = Vec::new();
-    for (index, bad) in ["http://bad host:80", "socks5://:1080", "http://"]
-        .into_iter()
-        .enumerate()
+    for (index, (bad, reason)) in [
+        ("http://bad host:80", "invalid"),
+        ("socks5://:1080", "empty host"),
+        ("http://", "no host or port"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let id = h.create(&format!("bad{index}.bin"), bad.to_owned()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -900,6 +904,15 @@ async fn unusable_task_proxy_fails_the_task_without_using_the_global_proxy() {
                 h.engine.handle(wake).await;
             }
         }
+        let error = h
+            .engine
+            .db
+            .load_task_by_id(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .error_message;
+        assert!(error.contains(reason), "{bad}: {error}");
         ids.push(id);
     }
     assert_eq!(global.origin_requests(), 0);
@@ -991,7 +1004,7 @@ async fn unified_edit_relocates_and_reconnects_with_protected_credentials() {
         expected_revision: before.revision,
         save_dir: Some(destination.to_string_lossy().into_owned()),
         file_name: Some("renamed 文档.bin".into()),
-        proxy_url: Some(format!("http://127.0.0.1:{}", new.port)),
+        proxy_url: Some(format!("127.0.0.1:{}", new.port)),
         user_agent: Some("TaskEditor/1".into()),
         auth_ref: Some(reference),
         cookies: Some("session=private-value".into()),
@@ -1038,6 +1051,8 @@ async fn unified_edit_relocates_and_reconnects_with_protected_credentials() {
     );
     assert_eq!(after.properties.tags, ["work", "任务"]);
     assert_eq!(after.properties.download_limit_bps, 512 * 1024);
+    let task = h.engine.db.load_task_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(task.proxy_url, format!("http://127.0.0.1:{}", new.port));
     let wire = serde_json::to_string(&after).unwrap();
     assert!(!wire.contains("private-value") && !wire.contains("private-token"));
     assert!(
