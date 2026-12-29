@@ -277,6 +277,15 @@ pub(crate) fn has_unlocked_non_neutral_ua(spec: &RequestSpec) -> bool {
             .is_some_and(|ua| ua != DEFAULT_UA)
 }
 
+/// 首次捕获的 UA 是否只经 client 默认值发出：插件整表替换请求头且没给 UA 时，请求头里
+/// 看不到它，但站点收到的仍是浏览器 UA。
+pub(crate) fn sends_captured_ua_from_client(spec: &RequestSpec) -> bool {
+    spec.initial_captured_user_agent
+        && spec.explicit_user_agent
+        && !spec.pins.user_agent
+        && crate::http_request::selected_user_agent(&spec.extra_headers).is_none()
+}
+
 /// The current request identity published by one active download generation.
 /// Measurement reads the request snapshot without retaining the downloader or its held response.
 #[derive(Debug)]
@@ -733,7 +742,8 @@ impl DownloadSpec {
     /// - 首个数据请求遇到普通 403：仅 GET/HEAD、无 refresh 插件、实际请求带非中性 UA；
     ///   站点规则 UA 始终允许切换（仅本次运行，不落库）；已捕获的 UA 仅在 hint 跳过探测时
     ///   生效（探测阶梯里「403 就剥浏览器 UA」不会跑），重发得到 2xx 后由
-    ///   [`Self::persist_confirmed_ua`] 落库。
+    ///   [`Self::persist_confirmed_ua`] 落库；插件替换请求头后不含 UA、捕获值只经 client
+    ///   发出时（[`sends_captured_ua_from_client`]）不要求跳过探测。
     ///
     /// `trace` 记录整条跳转链实际选用的站点 UA，不能仅依据最终响应 URL 判断。
     ///
@@ -764,6 +774,7 @@ impl DownloadSpec {
         if !challenge
             && !trace.non_neutral_site_ua
             && !(self.probe_skipped && has_unlocked_non_neutral_ua(used))
+            && !sends_captured_ua_from_client(used)
         {
             return None;
         }
@@ -987,7 +998,11 @@ pub(crate) async fn persist_adapted_spec(db: &Db, task_id: &str, adapted: &Reque
     let before_headers = headers.clone();
     let before_referrer = current_referrer.clone();
 
-    if !adapted.pins.user_agent && !adapted.temporary_adapted_user_agent {
+    // 捕获 UA 仍经 client 发出时它就是探测成功所用的身份，库里的值要留给恢复使用。
+    if !adapted.pins.user_agent
+        && !adapted.temporary_adapted_user_agent
+        && !sends_captured_ua_from_client(adapted)
+    {
         headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
         if let Some(ua) = crate::http_request::selected_user_agent(&adapted.extra_headers)
             // Exposing the configured fallback removes the capture, as on main.

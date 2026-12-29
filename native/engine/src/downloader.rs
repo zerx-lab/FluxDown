@@ -3311,6 +3311,47 @@ mod single_resume_tests {
                 .is_none()
         );
 
+        // 插件替换请求头且不含 UA：捕获的浏览器 UA 只经 client 发出，跳过探测与否都要切换。
+        let mut replaced = crate::request_spec::RequestSpec::empty_get();
+        replaced.initial_captured_user_agent = true;
+        replaced.explicit_user_agent = true;
+        for probe_skipped in [true, false] {
+            let spec = crate::http_exchange::DownloadSpec::new(replaced.clone())
+                .with_probe_skipped(probe_skipped);
+            let used = spec.current();
+            let neutral = spec
+                .escape_bot_challenge(&used, &resp, &trace, &db, "t")
+                .await
+                .expect("captured UA sent by the client switches");
+            assert!(crate::http_exchange::has_neutral_ua(&neutral));
+            assert_eq!(
+                persisted_ua().await,
+                BROWSER,
+                "not persisted before success"
+            );
+            assert!(
+                spec.escape_bot_challenge(&neutral, &resp, &trace, &db, "t")
+                    .await
+                    .is_none(),
+                "a request switches UA at most once"
+            );
+            spec.confirm(&neutral);
+            spec.persist_confirmed_ua(&neutral, &db, "t").await;
+            assert_eq!(persisted_ua().await, crate::http_client::DEFAULT_UA);
+            db.set_task_request_context("t", "", "", &format!(r#"{{"User-Agent":"{BROWSER}"}}"#))
+                .await
+                .unwrap();
+        }
+        // 插件移除了 UA（固定）时，client 不再发出捕获值，不切换。
+        let mut removed = replaced;
+        removed.pins.user_agent = true;
+        assert!(
+            hinted()
+                .escape_bot_challenge(&removed, &resp, &trace, &db, "t")
+                .await
+                .is_none()
+        );
+
         // 触发：切换只改内存，重发失败不落库；重发 2xx 才落库。
         let spec = hinted();
         let used = spec.current();
