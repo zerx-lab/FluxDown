@@ -5996,6 +5996,96 @@ mod tests {
         assert_eq!(stored, [Some(TORRENT.to_vec())]);
     }
 
+    /// 取种请求没指定队列时用默认队列的 User-Agent。
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_fetch_uses_the_default_queue() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{Router, http::HeaderMap, routing::get};
+        use fluxdown_engine::download_manager::TorrentUrlFetch;
+        use fluxdown_engine::{Engine, EngineConfig};
+
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let seen = agents.clone();
+        let app = Router::new().route(
+            "/a.torrent",
+            get(move |headers: HeaderMap| async move {
+                let agent = headers["user-agent"].to_str().unwrap().to_owned();
+                seen.lock().unwrap().push(agent);
+                "de"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.torrent", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir =
+            std::env::temp_dir().join(format!("fluxdown-torrent-queue-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        let engine = Engine::new(
+            EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            Arc::new(crate::event_hub::DaemonEngineEventSink(events.clone())),
+            Arc::new(selections.clone()),
+        )
+        .await
+        .unwrap();
+        let db = engine.db.clone();
+        let (actor, actor_task) = super::spawn_actor(
+            engine,
+            selections,
+            events,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        actor
+            .execute(ActorOperation::CreateQueue {
+                name: "preferred".to_owned(),
+                speed_limit_kbps: 0,
+                upload_limit_kbps: 0,
+                max_concurrent: 1,
+                default_save_dir: String::new(),
+                default_segments: 0,
+                default_user_agent: "queue-agent".to_owned(),
+            })
+            .await
+            .unwrap();
+        let queues = db.load_all_queues().await.unwrap();
+        let queue = queues.iter().find(|queue| queue.name == "preferred");
+        db.set_config("default_queue_id", &queue.unwrap().queue_id)
+            .await
+            .unwrap();
+        let fetched = actor
+            .execute(ActorOperation::FetchTorrentUrl(TorrentUrlFetch {
+                url,
+                ..Default::default()
+            }))
+            .await;
+        actor.shutdown().await.unwrap();
+        assert_eq!(actor_task.await.unwrap().errors, Vec::<String>::new());
+        server.abort();
+        db.close().await;
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+
+        assert!(matches!(
+            fetched,
+            Ok(super::ActorResult::TorrentBytes(Ok(_)))
+        ));
+        assert_eq!(*agents.lock().unwrap(), ["queue-agent"]);
+    }
+
     /// `daemon.task.delete`：文件删不掉时回报「任务已保留」而不是成功，任务记录与文件都在
     /// （#986：此前单任务删除吞掉清理失败，客户端误以为已删除）。
     #[tokio::test]

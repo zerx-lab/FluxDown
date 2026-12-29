@@ -323,7 +323,10 @@ async fn torrent_url_fetch_uses_the_http_protocol_proxy() {
         ("proxy_protocol_http", dead),
     ])
     .await;
-    assert!(fetch_torrent_url(&manager, remote, "").await.is_err());
+    let error = fetch_torrent_url(&manager, remote, "")
+        .await
+        .expect_err("the proxy is unreachable");
+    assert!(error.contains(" → "), "names the root cause: {error}");
     assert_eq!((count(&direct), count(&relayed)), (0, 1), "no failover");
 
     let (_db, manager) = fixture(&[("proxy_mode", "none"), ("proxy_protocol_http", "bad")]).await;
