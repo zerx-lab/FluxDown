@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
@@ -107,6 +108,14 @@ internal fun DiagnosticsPage() {
     val queues = remember(owner, selected, generation, revocation) { DiagnosticQueueWatch(taskId) }
     DisposableEffect(queues) { onDispose(container.store.watchDiagnosticQueues(queues)) }
     val queueRevision by queues.revision.collectAsStateWithLifecycle()
+    // 日志导出与诊断授权无关：配置、连接或任务变化不能取消导出、收起日志区或重置滚动，只有换主机才重建。
+    val hostRef by container.host.collectAsStateWithLifecycle()
+    val focus = LocalSettingsFocus.current
+    val gate = rememberFlowInGate()
+    val listState = key(hostRef.id) { rememberLazyListState() }
+    val logScope = key(hostRef.id) { rememberCoroutineScope() }
+    val logModel = key(hostRef.id) { rememberLogExportModel() }
+    var logs by remember(hostRef.id) { mutableStateOf(focus.pendingItemKey == LOGS_ITEM_KEY) }
     key(owner, selected, generation, revocation, queueRevision) {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
@@ -140,23 +149,18 @@ internal fun DiagnosticsPage() {
             }
         }
         DiagnosticDialogs(model, bound, current)
-        val gate = rememberFlowInGate()
         val ctx = rememberSettingsCtx { }
-        val hostRef by container.host.collectAsStateWithLifecycle()
         val overlays = LocalFluxOverlays.current
         val noSettings = str(R.string.mobileNoSettingsApp)
         val copiedText = str(R.string.doctorCopied)
         val shareTitle = str(R.string.mobileDiagShareReport)
-        val focus = LocalSettingsFocus.current
-        var logs by remember { mutableStateOf(focus.pendingItemKey == LOGS_ITEM_KEY) }
-        val logModel = rememberLogExportModel()
         val hostName = hostRef.localizedName()
         val legacyMessage = str(if (live) R.string.androidDiagLegacyPrompt else R.string.androidDiagPhonePrompt, "host" to hostName)
         val legacyTitle = str(R.string.androidDiagOther)
         fun environment() {
             if (current() && !model.isBusy) model.prompt = DiagnosticPrompt(legacyTitle, legacyMessage, model::runEnvironment)
         }
-        SettingsPageFrame(title = str(R.string.downloadDiagTitle), onBack = { nav.pop() }) {
+        SettingsPageFrame(title = str(R.string.downloadDiagTitle), onBack = { nav.pop() }, state = listState) {
             var index = 0
             flowItem(index++, gate, SUMMARY_KEY) {
                 DownloadPanel(
@@ -282,7 +286,7 @@ internal fun DiagnosticsPage() {
             flowItem(index, gate, LOGS_ITEM_KEY) {
                 if (logs) {
                     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { cleanStaleExports(context) } }
-                    LogsSection(ctx, logModel, scope)
+                    LogsSection(ctx, logModel, logScope)
                 } else {
                     GlassSection { row { FluxActionRow(str(R.string.mobileLogsTitle), { logs = true }) } }
                 }
