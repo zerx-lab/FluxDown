@@ -2883,6 +2883,58 @@ async fn every_canonical_agent_method_reaches_a_real_dispatch_branch() {
     cloud_server.await.expect("join cloud fixture");
 }
 
+#[tokio::test]
+async fn assistant_measurement_uses_only_the_typed_internal_route() {
+    use crate::daemon_client::DaemonClient;
+    use fluxdown_protocol::{NetMeasureParams, NetMeasureResultDto, method};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let daemon = DaemonClient::answering({
+        let calls = calls.clone();
+        move |name| {
+            assert_eq!(name, method::DAEMON_NET_MEASURE_ROUTES);
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(serde_json::to_value(NetMeasureResultDto::default()).expect("serialize fixture"))
+        }
+    });
+    let harness = TestGateway::new_bound_link(
+        "assistant-measurement-internal",
+        false,
+        false,
+        "127.0.0.1:0",
+        false,
+        false,
+        GatewayTestExtras {
+            daemon: Some(daemon),
+            ..Default::default()
+        },
+    )
+    .await;
+    let params = NetMeasureParams {
+        task_id: Some("task-1".to_owned()),
+        ..Default::default()
+    };
+    let error = harness
+        .service
+        .dispatch_local(
+            method::DAEMON_NET_MEASURE_ROUTES,
+            serde_json::to_value(&params).expect("serialize measurement"),
+        )
+        .await
+        .expect_err("direct RPC remains forbidden");
+    assert_eq!(error.code, ApplicationErrorCode::Unsupported);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let result = harness
+        .service
+        .measure_routes_for_assistant(params)
+        .await
+        .expect("typed assistant route");
+    assert_eq!(result, NetMeasureResultDto::default());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    harness.finish().await;
+}
+
 /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出
 /// 待上报证据、`daemon.plugin.{installPrivate,revokePrivate}` 只接受 agent 校验过的 FluxCloud 私有包 /
 /// 撤回清单，`daemon.task.browserComplete` 会搬走参数给出的任意路径：它们只有 agent 自己的模块

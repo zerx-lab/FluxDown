@@ -132,10 +132,12 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "fd_get_net_interfaces",
 ];
 
-/// 本机对工具副作用的最低判定：云端声明的等级低于它时按它处理（需要确认）。只有明确列为只读的工具
-/// 免确认，未列出的名字（含日后新增的写入类工具）一律按写入处理——宁可多确认，不可漏确认。
+/// 本机对工具副作用的最低判定：云端声明的等级低于它时按它处理（需要确认）。测速按网络副作用处理；
+/// 只有明确列为只读的工具免确认，其余名字（含日后新增的写入类工具）一律按写入处理。
 fn effect_floor(name: &str) -> AssistantToolEffect {
-    if READ_ONLY_TOOLS.contains(&name) {
+    if name == "fd_measure_routes" {
+        AssistantToolEffect::Network
+    } else if READ_ONLY_TOOLS.contains(&name) {
         AssistantToolEffect::Read
     } else {
         AssistantToolEffect::Write

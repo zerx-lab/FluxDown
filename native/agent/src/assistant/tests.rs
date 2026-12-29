@@ -209,6 +209,10 @@ fn local_effect_floor_cannot_be_downgraded_by_the_cloud() {
         effect_floor("fd_run_diagnostics"),
         AssistantToolEffect::Write
     );
+    assert_eq!(
+        effect_floor("fd_measure_routes"),
+        AssistantToolEffect::Network
+    );
     assert_eq!(effect_floor("fd_get_app_info"), AssistantToolEffect::Read);
     assert_eq!(
         stricter(AssistantToolEffect::Read, effect_floor("fd_create_tasks")),
@@ -793,8 +797,12 @@ async fn config_enables_tools_only_for_a_matching_protocol_and_catalog() {
         "available": true, "clientToolProtocol": 3,
         "clientTools": [{"name": "fd_measure_routes", "version": 1}]
     });
-    let state = harness.service.refresh().await.expect("legacy catalog");
-    assert!(!state.config.expect("config cached").tools_enabled);
+    let state = harness
+        .service
+        .refresh()
+        .await
+        .expect("measurement catalog");
+    assert!(state.config.expect("config cached").tools_enabled);
 
     *lock(&harness.mock.config) = json!({
         "available": true, "clientToolProtocol": 2,
@@ -968,7 +976,7 @@ async fn stale_cloud_tools_cannot_request_confirmation_or_execute() {
     harness.send(json!({"type": "run", "runId": "run-1", "sessionId": "sess-1"}));
     harness.send(json!({
         "type": "clientToolCall", "requestId": "legacy", "name": "fd_measure_routes",
-        "version": 1, "arguments": {}, "effect": "network", "confirmTimeoutSecs": 20,
+        "version": 999, "arguments": {}, "effect": "network", "confirmTimeoutSecs": 20,
         "timeoutSecs": 60
     }));
     harness.send(json!({
@@ -991,6 +999,96 @@ async fn stale_cloud_tools_cannot_request_confirmation_or_execute() {
     }
     assert!(lock(&harness.tools.calls).is_empty());
     assert_eq!(lock(&harness.mock.results)[0]["isError"], true);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn measurement_is_declared_and_never_executes_before_confirmation() {
+    let harness = Harness::build(
+        "measure_confirmation",
+        Setup {
+            preview: Some(("measureRoutes", false)),
+            ..Setup::default()
+        },
+    )
+    .await;
+    harness.send(json!({"type": "run", "runId": "run-1", "sessionId": "sess-1"}));
+    // Even a stale or buggy cloud declaring this as read must not skip consent.
+    harness.send(json!({
+        "type": "clientToolCall", "requestId": "measure", "name": "fd_measure_routes",
+        "version": 1, "arguments": {"taskId": "t-1"}, "effect": "read", "timeoutSecs": 60
+    }));
+    harness.ask().await;
+    harness
+        .eventually("measurement confirmation", |h| {
+            h.service.state().runs.last().is_some_and(|run| {
+                run.items.iter().any(|item| {
+                    matches!(item, AssistantRunItemDto::Tool { call }
+                if call.request_id.as_deref() == Some("measure")
+                    && call.confirmation == Some(AssistantConfirmationState::Pending))
+                })
+            })
+        })
+        .await;
+    assert!(
+        lock(&harness.mock.asks)[0]["clientTools"]
+            .as_array()
+            .expect("per-question tools")
+            .iter()
+            .any(|tool| tool["name"] == "fd_measure_routes" && tool["version"] == 1)
+    );
+    let call = harness.tool("measure");
+    assert_eq!(call.effect, AssistantToolEffect::Network);
+    assert_eq!(
+        call.preview.expect("measurement preview").action,
+        "measureRoutes"
+    );
+    assert!(harness.log().is_empty());
+    assert!(lock(&harness.tools.calls).is_empty());
+    harness
+        .service
+        .confirm(confirm("measure", true))
+        .await
+        .expect("confirm measurement");
+    harness
+        .eventually("measurement result", |h| h.has_log("result run-1 measure"))
+        .await;
+    // Fake executor only: no actual measurement or external network request.
+    assert_eq!(
+        harness.log(),
+        ["exec fd_measure_routes", "result run-1 measure"]
+    );
+    assert_eq!(lock(&harness.tools.calls).len(), 1);
+
+    // Approval belongs to this request, not the tool or the entire question.
+    harness.send(json!({
+        "type": "clientToolCall", "requestId": "measure-again", "name": "fd_measure_routes",
+        "version": 1, "arguments": {"taskId": "t-1"}, "effect": "network", "timeoutSecs": 60
+    }));
+    harness
+        .eventually("second measurement confirmation", |h| {
+            h.service.state().runs.last().is_some_and(|run| {
+                run.items.iter().any(|item| {
+                    matches!(item, AssistantRunItemDto::Tool { call }
+                    if call.request_id.as_deref() == Some("measure-again")
+                    && call.confirmation == Some(AssistantConfirmationState::Pending))
+                })
+            })
+        })
+        .await;
+    assert_eq!(lock(&harness.tools.calls).len(), 1);
+    harness
+        .service
+        .confirm(confirm("measure-again", false))
+        .await
+        .expect("decline second measurement");
+    harness
+        .eventually("declined measurement result", |h| {
+            h.has_log("result run-1 measure-again") && lock(&h.mock.results).len() == 2
+        })
+        .await;
+    assert_eq!(lock(&harness.tools.calls).len(), 1);
+    assert_eq!(lock(&harness.mock.results)[1]["isError"], true);
     harness.finish().await;
 }
 
