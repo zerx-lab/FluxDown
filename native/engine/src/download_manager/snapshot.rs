@@ -213,7 +213,6 @@ impl DownloadManager {
                                     tracing::warn!(%error, task_id = %task, "isolated unfinished recording publication");
                                 }
                             }),
-                            None,
                         );
                     }
                 }
