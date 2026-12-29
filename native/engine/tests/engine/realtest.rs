@@ -124,6 +124,15 @@ struct ServerState {
     /// 此后纯 Range 也返回 403。用于证明“403 后再降级”已经太晚。
     reject_if_range_with_403: bool,
     signature_invalid: std::sync::atomic::AtomicBool,
+    /// 200 全量响应发 `Accept-Ranges: none`（明确拒绝 Range），即使
+    /// support_range 为真。用于证明 hint 裁决见 none 直接判不支持、不探针。
+    accept_ranges_none: bool,
+    /// `bytes=0-0` 探针永不回响应（连接挂住）。用于证明首段 body 读取
+    /// 不等探针裁决。
+    hang_probe: bool,
+    /// 206 响应改发这个 ETag（与 200 首响应不一致），模拟探针打到另一个
+    /// 版本。用于证明探针后验比对 ETag、不误判升级。
+    range_etag_override: Option<String>,
     /// 200 全量分支写 body 前 sleep 的毫秒数（0 = 不延迟）。用于让 hint 首枪
     /// plain GET 的流"在跑"，给 2s ramp tick 留出放出带 Range 并发段的窗口。
     throttle_full_ms: u64,
@@ -202,6 +211,9 @@ impl ServerState {
             segment_range_rejection: None,
             reject_if_range_with_403: false,
             signature_invalid: std::sync::atomic::AtomicBool::new(false),
+            accept_ranges_none: false,
+            hang_probe: false,
+            range_etag_override: None,
             throttle_full_ms: 0,
             max_range_len: None,
             range_start_alignment: None,
@@ -371,6 +383,13 @@ async fn handle_conn(mut stream: TcpStream, st: Arc<ServerState>) -> std::io::Re
     };
     if req.range == Some((0, Some(0))) {
         st.probe_range_count.fetch_add(1, Ordering::SeqCst);
+        if st.hang_probe {
+            // 接受连接但永不回响应头，直到客户端超时/断开。
+            match stream.read(&mut [0; 1]).await {
+                Ok(_) | Err(_) => {}
+            }
+            return Ok(());
+        }
     }
     if st
         .drop_first_conns
@@ -734,7 +753,9 @@ async fn handle_conn(mut stream: TcpStream, st: Arc<ServerState>) -> std::io::Re
         } else if compressed || st.gzip_body.is_some() {
             h.push_str("Content-Encoding: gzip\r\n");
         }
-        if st.support_range && st.advertise_accept_ranges {
+        if st.accept_ranges_none {
+            h.push_str("Accept-Ranges: none\r\n");
+        } else if st.support_range && st.advertise_accept_ranges {
             h.push_str("Accept-Ranges: bytes\r\n");
         }
         h.push_str(&format!("ETag: \"{}\"\r\n", etag));
@@ -850,7 +871,8 @@ async fn handle_conn(mut stream: TcpStream, st: Arc<ServerState>) -> std::io::Re
     ));
     h.push_str("Accept-Ranges: bytes\r\n");
     if st.emit_validators_on_range {
-        h.push_str(&format!("ETag: \"{}\"\r\n", etag));
+        let range_etag = st.range_etag_override.as_deref().unwrap_or(&etag);
+        h.push_str(&format!("ETag: \"{}\"\r\n", range_etag));
         h.push_str(&format!("Last-Modified: {}\r\n", last_modified));
     }
     if is_segment_range_get && st.mislabel_segment_range {
@@ -4275,6 +4297,209 @@ async fn hint_on_non_advertising_range_server_probes_once_and_upgrades() {
         st.full_get_count.load(Ordering::SeqCst),
         1,
         "❌ 应恰好一次裸 GET"
+    );
+    drop(server);
+}
+
+/// PR #1503 review 回归：不宣告 Accept-Ranges 的一次性签名 CDN 见
+/// `If-Range` 即作废 URL。hint 探针必须发纯 Range（不带 If-Range），
+/// 206 后照常升级多段，签名不被作废（pause/resume 不受影响）。
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn hint_probe_without_if_range_upgrades_on_signed_cdn() {
+    let work_dir = unique_dir("probe-no-if-range");
+    tokio::fs::create_dir_all(&work_dir).await.unwrap();
+    let size = 3_000_017usize;
+    let body = Arc::new(gen_body(size, 1503));
+    let expected = sha256_bytes(&body);
+    let mut state = ServerState::new(body, "etag-signed-probe");
+    state.advertise_accept_ranges = false;
+    state.reject_if_range_with_403 = true;
+    state.throttle_full_ms = 2600;
+    state.throttle_range_ms = 100;
+    let state = Arc::new(state);
+    let server = start_server(state.clone()).await;
+    let url = server.url("/file");
+    let db = Db::open(&work_dir).await.expect("db");
+    insert_simple_task(
+        &db,
+        &work_dir,
+        "signedprobe",
+        &url,
+        "out.bin",
+        8,
+        size as i64,
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let (status, dest) = run_full(
+        &work_dir,
+        &db,
+        "signedprobe",
+        &url,
+        "out.bin",
+        8,
+        size as i64,
+        false,
+        "",
+        &cancel,
+    )
+    .await;
+    assert_eq!(status, 3, "探针纯 Range 后应升级并完成，实得 {status}");
+    assert_eq!(sha256_file(&dest).await, expected);
+    assert_eq!(state.probe_range_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.rejected_if_range_count.load(Ordering::SeqCst),
+        0,
+        "探针不得携带 If-Range"
+    );
+    assert!(
+        !state.signature_invalid.load(Ordering::SeqCst),
+        "签名 URL 不得被探针作废"
+    );
+    assert!(
+        state.range_get_count.load(Ordering::SeqCst) >= 2,
+        "探针 206 后 ramp 应放出带 Range 的分段"
+    );
+    drop(server);
+}
+
+/// PR #1503 review 回归：探针被服务器晾着不回时，首段 plain GET 的
+/// body 必须照常读完，下载不等探针超时（PROBE_TIMEOUT 15s）。
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn hint_download_does_not_wait_for_hanging_probe() {
+    let work_dir = unique_dir("hang-probe");
+    tokio::fs::create_dir_all(&work_dir).await.unwrap();
+    let size = 3_000_017usize;
+    let body = Arc::new(gen_body(size, 1504));
+    let expected = sha256_bytes(&body);
+    let mut state = ServerState::new(body, "etag-hang-probe");
+    state.advertise_accept_ranges = false;
+    state.hang_probe = true;
+    let state = Arc::new(state);
+    let server = start_server(state.clone()).await;
+    let url = server.url("/file");
+    let db = Db::open(&work_dir).await.expect("db");
+    insert_simple_task(&db, &work_dir, "hangprobe", &url, "out.bin", 8, size as i64).await;
+    let cancel = CancellationToken::new();
+    let started = std::time::Instant::now();
+    let (status, dest) = run_full(
+        &work_dir,
+        &db,
+        "hangprobe",
+        &url,
+        "out.bin",
+        8,
+        size as i64,
+        false,
+        "",
+        &cancel,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 3, "探针挂住时单流也应完成，实得 {status}");
+    assert_eq!(sha256_file(&dest).await, expected);
+    assert_eq!(state.probe_range_count.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "首流不得等探针裁决（探针超时 15s），实耗 {elapsed:?}"
+    );
+    drop(server);
+}
+
+/// `Accept-Ranges: none` 是明确拒绝：hint 裁决直接判不支持，
+/// 不补发探针，单流下完。
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn hint_accept_ranges_none_skips_probe() {
+    let work_dir = unique_dir("accept-none");
+    tokio::fs::create_dir_all(&work_dir).await.unwrap();
+    let size = 3_000_017usize;
+    let body = Arc::new(gen_body(size, 1505));
+    let expected = sha256_bytes(&body);
+    let mut state = ServerState::new(body, "etag-accept-none");
+    state.advertise_accept_ranges = false;
+    state.accept_ranges_none = true;
+    let state = Arc::new(state);
+    let server = start_server(state.clone()).await;
+    let url = server.url("/file");
+    let db = Db::open(&work_dir).await.expect("db");
+    insert_simple_task(
+        &db,
+        &work_dir,
+        "acceptnone",
+        &url,
+        "out.bin",
+        8,
+        size as i64,
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let (status, dest) = run_full(
+        &work_dir,
+        &db,
+        "acceptnone",
+        &url,
+        "out.bin",
+        8,
+        size as i64,
+        false,
+        "",
+        &cancel,
+    )
+    .await;
+    assert_eq!(status, 3);
+    assert_eq!(sha256_file(&dest).await, expected);
+    assert_eq!(
+        state.probe_range_count.load(Ordering::SeqCst),
+        0,
+        "Accept-Ranges: none 时不得补发探针"
+    );
+    assert_eq!(state.range_get_count.load(Ordering::SeqCst), 0);
+    drop(server);
+}
+
+/// 探针 206 的 ETag 与首响应不一致（探针打到另一个版本）时不得升级：
+/// 后验比对判不支持，维持单流，只发过那一次探针。
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "binds a local port; run with --ignored"]
+async fn hint_probe_etag_mismatch_does_not_upgrade() {
+    let work_dir = unique_dir("probe-etag-mismatch");
+    tokio::fs::create_dir_all(&work_dir).await.unwrap();
+    let size = 3_000_017usize;
+    let body = Arc::new(gen_body(size, 1506));
+    let expected = sha256_bytes(&body);
+    let mut state = ServerState::new(body, "etag-first");
+    state.advertise_accept_ranges = false;
+    state.range_etag_override = Some("etag-other-version".to_string());
+    state.throttle_full_ms = 2600;
+    let state = Arc::new(state);
+    let server = start_server(state.clone()).await;
+    let url = server.url("/file");
+    let db = Db::open(&work_dir).await.expect("db");
+    insert_simple_task(&db, &work_dir, "probeatag", &url, "out.bin", 8, size as i64).await;
+    let cancel = CancellationToken::new();
+    let (status, dest) = run_full(
+        &work_dir,
+        &db,
+        "probeatag",
+        &url,
+        "out.bin",
+        8,
+        size as i64,
+        false,
+        "",
+        &cancel,
+    )
+    .await;
+    assert_eq!(status, 3);
+    assert_eq!(sha256_file(&dest).await, expected);
+    assert_eq!(state.probe_range_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.range_get_count.load(Ordering::SeqCst),
+        1,
+        "ETag 不一致时除探针外不得再发 Range 分段"
     );
     drop(server);
 }
