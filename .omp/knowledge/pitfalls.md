@@ -10,7 +10,7 @@
 
 ## 引擎：下载与分段
 
-- **目录探测由下载进程执行**：agent 与 daemon 的目录权限可能不同。`native/daemon/src/directory_check.rs` 用一次性句柄核对确认前后目录身份；内置诊断的结构化 `Report` / `Finding` 是后续解读的扩展边界，不自带第三方服务。
+- **目录探测由下载进程执行**：agent 与 daemon 的目录权限可能不同。`native/daemon/src/directory_check.rs` 用一次性句柄核对确认前后目录身份；Windows 的 FAT32 / exFAT 卷不支持 `FileIdInfo`（返回错误 87），须由 `same_identity` 让两侧一起回退到卷序列号加文件索引，否则目录检查会误报无法写入，而 NTFS 上的 CI 测不出来；内置诊断的结构化 `Report` / `Finding` 是后续解读的扩展边界，不自带第三方服务。
 
 另见 AGENTS.md §4：anyhow 错误一律 `{e:#}`、pg 字节列必须 `BIGINT`、一个 data_dir 只有一个引擎写入者、RSS 无人值守链路、宿主下载走统一出口。
 - **RSS 恢复补检按站点排队（#1439）**：启动可读到偏旧的上次检查时间，唤醒也可能发现多条同时到期。共用站点名额并按最早到期补检，抓取结束后至少等 1 秒再派发同站请求。等待中的订阅在派发时读取当前配置 → `native/engine/src/rss/mod.rs::RssManager::tick`。

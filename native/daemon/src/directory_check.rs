@@ -121,12 +121,13 @@ fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
 
 #[cfg(windows)]
 fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
+    use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
-    fn identity(dir: &Dir) -> std::io::Result<(u64, [u8; 16])> {
-        let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    fn extended(dir: &Dir) -> std::io::Result<(u64, [u8; 16])> {
+        let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
         let size = std::mem::size_of::<FILE_ID_INFO>() as u32;
         // SAFETY: dir keeps the handle live and the aligned buffer holds a FILE_ID_INFO.
         if unsafe {
@@ -144,8 +145,56 @@ fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
         let info = unsafe { info.assume_init() };
         Ok((info.VolumeSerialNumber, info.FileId.Identifier))
     }
+    fn basic(dir: &Dir) -> std::io::Result<(u32, u32, u32)> {
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: dir keeps the handle live and the output is read only on success.
+        if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: success means the API initialized the complete output.
+        let info = unsafe { info.assume_init() };
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
     let current = Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
-    Ok(identity(dir)? == identity(&current)?)
+    same_identity(dir, &current, extended, basic)
+}
+
+/// Both sides always use the same kind of identity: if either lacks the extended one
+/// (FAT32, exFAT), both are read again with the basic one. Other errors refuse the match.
+#[cfg(any(windows, test))]
+fn same_identity<D, E: PartialEq, B: PartialEq>(
+    original: &D,
+    current: &D,
+    extended: impl Fn(&D) -> std::io::Result<E>,
+    basic: impl Fn(&D) -> std::io::Result<B>,
+) -> std::io::Result<bool> {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER
+    const UNSUPPORTED: [i32; 3] = [1, 50, 87];
+    match extended(original).and_then(|id| Ok(id == extended(current)?)) {
+        Err(error)
+            if error
+                .raw_os_error()
+                .is_some_and(|code| UNSUPPORTED.contains(&code)) =>
+        {
+            Ok(basic(original)? == basic(current)?)
+        }
+        result => result,
+    }
+}
+
+fn still_selected(dir: &Dir, path: &Path) -> bool {
+    same_directory(dir, path).unwrap_or_else(|error| {
+        tracing::warn!(
+            kind = ?error.kind(),
+            code = ?error.raw_os_error(),
+            "directory probe identity check failed"
+        );
+        false
+    })
 }
 
 fn write_probe(dir: &Dir, directory: &Path, cancel: &CancellationToken) -> Finding {
@@ -156,10 +205,7 @@ fn write_probe(dir: &Dir, directory: &Path, cancel: &CancellationToken) -> Findi
         level: "error".into(),
         ..Finding::default()
     };
-    if cancel.is_cancelled()
-        || !matches!(same_directory(dir, directory), Ok(true))
-        || cancel.is_cancelled()
-    {
+    if cancel.is_cancelled() || !still_selected(dir, directory) || cancel.is_cancelled() {
         return result;
     }
     let mut file = match dir.open_with(&path, OpenOptions::new().create_new(true).write(true)) {
@@ -183,7 +229,7 @@ fn write_probe(dir: &Dir, directory: &Path, cancel: &CancellationToken) -> Findi
         result.code = "directoryCleanup".into();
     } else if let Err(error) = written {
         tracing::debug!(kind = ?error.kind(), "directory probe write failed");
-    } else if !cancel.is_cancelled() && matches!(same_directory(dir, directory), Ok(true)) {
+    } else if !cancel.is_cancelled() && still_selected(dir, directory) {
         result.code = "directoryOk".into();
         result.level = "ok".into();
     }
@@ -214,6 +260,32 @@ mod tests {
         std::fs::remove_dir(other).expect("empty other directory");
         std::fs::remove_dir(root).expect("empty original directory");
         assert_eq!(result.code, "directoryFailed");
+    }
+
+    #[test]
+    fn volumes_without_extended_identity_compare_the_basic_one() {
+        use std::io::{Error, Result};
+        // (extended identity or OS error, basic identity)
+        type Fake = (std::result::Result<u8, i32>, u8);
+        fn compare(original: Fake, current: Fake) -> Result<bool> {
+            same_identity(
+                &original,
+                &current,
+                |dir| dir.0.map_err(Error::from_raw_os_error),
+                |dir| Ok(dir.1),
+            )
+        }
+        for code in [1, 50, 87] {
+            assert!(compare((Err(code), 7), (Err(code), 7)).expect("same directory"));
+            assert!(!compare((Err(code), 7), (Err(code), 8)).expect("replaced directory"));
+            // One side alone must not mix the two kinds.
+            assert!(compare((Ok(1), 7), (Err(code), 7)).expect("basic on both sides"));
+            assert!(!compare((Ok(1), 7), (Err(code), 1)).expect("basic on both sides"));
+        }
+        assert!(compare((Ok(1), 7), (Ok(1), 8)).expect("extended identity wins"));
+        assert!(!compare((Ok(1), 7), (Ok(2), 7)).expect("extended identity wins"));
+        let denied = compare((Err(5), 7), (Err(5), 7)).expect_err("other errors refuse");
+        assert_eq!(denied.raw_os_error(), Some(5));
     }
 
     #[test]
