@@ -591,9 +591,25 @@ fn birth_identifies_directory(filesystem: i128) -> bool {
     !matches!(filesystem, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
 }
 
+/// 同上，参数是 macOS `statfs` 的 `f_fstypename`（以 NUL 结尾）。
+///
+/// macOS 的 FAT 根目录没有卷标时，日期固定为 1980-01-01，换盘后看不出区别；
+/// exFAT 与 Linux 一致，不采用根目录的创建时间。
+#[cfg(any(target_os = "macos", test))]
+fn birth_identifies_directory_on(filesystem: &[std::ffi::c_char]) -> bool {
+    let is = |name: &[u8]| {
+        filesystem
+            .iter()
+            .map(|unit| unit.to_ne_bytes()[0])
+            .take_while(|byte| *byte != 0)
+            .eq(name.iter().copied())
+    };
+    !is(b"msdos") && !is(b"exfat")
+}
+
 /// 从已经打开的目录读取创建时间。Linux 的 musl std 元数据可能缺少 created，
 /// 直接 statx 取 BTIME；没有创建时间的文件系统不得用随子目录更新的 ctime 替代。
-/// vfat / exFAT 和无法确定文件系统时返回 `None`，由调用方改用设备号。
+/// FAT / exFAT 和无法确定文件系统时（Linux、macOS）返回 `None`，由调用方改用设备号。
 pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
     {
@@ -614,6 +630,10 @@ pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
             };
             return base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)));
         }
+    }
+    #[cfg(target_os = "macos")]
+    if !birth_identifies_directory_on(&rustix::fs::fstatfs(file).ok()?.f_fstypename) {
+        return None;
     }
     file.metadata().ok()?.created().ok()
 }
@@ -716,6 +736,24 @@ mod tests {
         // ext4、btrfs 仍使用创建时间。
         assert!(super::birth_identifies_directory(0xEF53));
         assert!(super::birth_identifies_directory(0x9123_683E));
+    }
+
+    #[test]
+    fn macos_fat_creation_time_never_identifies_a_directory() {
+        // 与 `f_fstypename` 一样定长，NUL 之后的内容不参与比较。
+        let field = |name: &[u8]| {
+            let mut field = [0; 16];
+            for (unit, byte) in field.iter_mut().zip(name) {
+                *unit = std::ffi::c_char::from_ne_bytes([*byte]);
+            }
+            field
+        };
+        for name in [&b"msdos"[..], b"exfat", b"msdos\0left"] {
+            assert!(!super::birth_identifies_directory_on(&field(name)));
+        }
+        for name in [&b"apfs"[..], b"hfs", b"smbfs", b"msdosfs"] {
+            assert!(super::birth_identifies_directory_on(&field(name)));
+        }
     }
 
     /// 测试夹具目录：随返回值释放时删除。

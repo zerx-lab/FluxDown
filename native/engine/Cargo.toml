@@ -92,10 +92,8 @@ if-addrs = "0.15"
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 cap-std = "4.0.3"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
-
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 russh = { version = "0.66.2", default-features = false, features = ["ring", "key-ecdsa", "cipher-aes-gcm"] }
 russh-sftp = { version = "4.0.0", default-features = false }
 
