@@ -121,6 +121,28 @@ async fn task_level_proxy_ignores_rules_entirely() {
     assert_eq!(egress.route, crate::route::TASK_DIRECT);
 }
 
+/// 用不了的单次代理没有出口：既不退回全局出口，也不直连。
+#[tokio::test]
+async fn unusable_task_proxy_has_no_egress() {
+    let (_db, manager) = fixture(&[("proxy_mode", "none")]).await;
+    for bad in [
+        "http://bad host:80",
+        "socks5://:1080",
+        "http://",
+        "http://host:0",
+    ] {
+        let egress = manager.task_http_context(
+            ("https://a.test/x", DownloadProtocol::Http, None),
+            bad,
+            "",
+            MAIN_QUEUE_ID,
+            false,
+            None,
+        );
+        assert!(egress.is_err(), "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn protocol_fallback_respects_task_and_site_precedence() {
     let (_db, manager) = fixture(&[

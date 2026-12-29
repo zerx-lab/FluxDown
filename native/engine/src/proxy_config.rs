@@ -433,6 +433,47 @@ impl ProxyConfig {
     /// 安全回退直连——引用语义，系统代理地址变了任务自动跟随。
     pub const SYSTEM_SENTINEL: &'static str = "system://";
 
+    /// 校验并规整任务级代理地址：空（跟随全局）、[`Self::DIRECT_SENTINEL`]、
+    /// [`Self::SYSTEM_SENTINEL`]，或带端口的代理 URL。省略 scheme 时按 `http://` 处理，与
+    /// [`Self::from_proxy_url`] 一致。
+    ///
+    /// # Errors
+    ///
+    /// 地址不能用作代理时返回稳定错误码 `invalid-proxy`。
+    pub fn normalize_task_url(proxy_url: &str) -> Result<String, String> {
+        let proxy_url = proxy_url.trim();
+        if matches!(
+            proxy_url,
+            "" | Self::DIRECT_SENTINEL | Self::SYSTEM_SENTINEL
+        ) {
+            return Ok(proxy_url.to_owned());
+        }
+        let proxy_url = proxy_url.strip_suffix('/').unwrap_or(proxy_url);
+        let proxy_url = if proxy_url.contains("://") {
+            proxy_url.to_owned()
+        } else {
+            format!("http://{proxy_url}")
+        };
+        let invalid = || "invalid-proxy".to_owned();
+        let parsed = url::Url::parse(&proxy_url).map_err(|_| invalid())?;
+        if ProxyType::parse_str(parsed.scheme()).is_none()
+            || parsed.host_str().is_none()
+            || proxy_url
+                .rsplit(':')
+                .next()
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_none_or(|port| port == 0)
+            || !proxy_url.starts_with(parsed.scheme())
+            || !matches!(parsed.path(), "" | "/")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        reqwest::Proxy::all(&proxy_url).map_err(|_| invalid())?;
+        Ok(proxy_url)
+    }
+
     /// Parse a proxy URL string like `socks5://user:pass@host:port` into a ProxyConfig.
     ///
     /// Used for per-task proxy override where the user provides a single URL.
@@ -2527,6 +2568,41 @@ mod tests {
     // -----------------------------------------------------------------------
     // parse_host_port
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn task_proxy_url_is_normalized_or_rejected() {
+        for (raw, normalized) in [
+            ("", ""),
+            (" direct:// ", "direct://"),
+            ("system://", "system://"),
+            ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+            ("socks5://u:p@host:1080", "socks5://u:p@host:1080"),
+            ("127.0.0.1:7890", "http://127.0.0.1:7890"),
+            ("localhost:7890", "http://localhost:7890"),
+        ] {
+            assert_eq!(
+                ProxyConfig::normalize_task_url(raw).as_deref(),
+                Ok(normalized),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "http://bad host:80",
+            "socks5://:1080",
+            "http://",
+            "DIRECT://",
+            "http://host",
+            "http://host:0",
+            "http://host:8080/path",
+            "file://host:8080",
+        ] {
+            assert_eq!(
+                ProxyConfig::normalize_task_url(raw),
+                Err("invalid-proxy".to_owned()),
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn parse_host_port_standard() {

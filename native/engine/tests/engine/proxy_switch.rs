@@ -877,6 +877,36 @@ async fn task_proxy_edit_preserves_paused_and_queued_states() {
     h.finish(&[&first, &queued]).await;
 }
 
+/// 单次代理写错时任务报错，不改走全局出口：请求带着 Cookie，不能从别处发出。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unusable_task_proxy_fails_the_task_without_using_the_global_proxy() {
+    let global = FakeProxy::start().await;
+    let mut h = Harness::new("bad_task_proxy", global.config()).await;
+    let mut ids = Vec::new();
+    for (index, bad) in ["http://bad host:80", "socks5://:1080", "http://"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = h.create(&format!("bad{index}.bin"), bad.to_owned()).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while h.status(&id).await != 4 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{bad}: the task must fail, status {}",
+                h.status(&id).await
+            );
+            if let Ok(wake) = tokio::time::timeout(Duration::from_millis(50), h.engine.next()).await
+            {
+                h.engine.handle(wake).await;
+            }
+        }
+        ids.push(id);
+    }
+    assert_eq!(global.origin_requests(), 0);
+    h.finish(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task_proxy_edit_retries_failed_task_without_manual_resume() {
     let old = FakeProxy::start().await;

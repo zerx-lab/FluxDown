@@ -1219,9 +1219,14 @@ async fn dispatch_operation(
         }
         #[cfg(feature = "bt")]
         ActorOperation::FetchTorrentUrl(mut request) => {
-            // 与随后的建任务同一套默认队列解析，队列级 User-Agent 才对得上。
-            request.queue_id = match resolve_queue_id(&engine.db, request.queue_id).await {
-                Ok(queue_id) => queue_id,
+            // 与随后的建任务同一套代理校验与默认队列解析，队列级 User-Agent 才对得上。
+            let resolved = async {
+                let proxy_url = checked_proxy_url(&request.proxy_url)?;
+                let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
+                Ok((proxy_url, queue_id))
+            };
+            (request.proxy_url, request.queue_id) = match resolved.await {
+                Ok(resolved) => resolved,
                 Err(error) => {
                     if ack.send(Err(error)).is_err() {
                         tracing::debug!("torrent fetch caller disconnected before result");
@@ -1447,6 +1452,12 @@ fn check_new_task_url(
     Ok(())
 }
 
+/// 单次代理与修改任务代理同一套校验：写错的地址在建任务时就报错。
+fn checked_proxy_url(proxy_url: &str) -> Result<String, ActorError> {
+    fluxdown_engine::proxy_config::ProxyConfig::normalize_task_url(proxy_url)
+        .map_err(ActorError::InvalidArgument)
+}
+
 /// 新建前的全部检查，不产生任何改动；通过之后只剩写库会失败。
 async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSpec, ActorError> {
     let NewTask {
@@ -1465,6 +1476,7 @@ async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSp
         torrent_file_bytes = decode_torrent_b64(request.torrent_b64.as_deref())?;
     }
     check_new_task_url(engine, &request.url, &torrent_file_bytes)?;
+    let proxy_url = checked_proxy_url(&request.proxy_url)?;
     let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
     let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
     Ok(NewTaskSpec {
@@ -1485,7 +1497,7 @@ async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSp
             )
         }),
         torrent_file_bytes,
-        proxy_url: request.proxy_url,
+        proxy_url,
         user_agent: request.user_agent,
         queue_id,
         checksum: request.checksum,
@@ -1928,6 +1940,7 @@ async fn execute_operation(
             category_route,
         } => {
             let common = *common;
+            let proxy_url = checked_proxy_url(&common.proxy_url)?;
             let save_dir = resolve_save_dir(&engine.db, common.save_dir).await?;
             let queue_id = resolve_queue_id(&engine.db, common.queue_id).await?;
             let extra_headers = common.headers.unwrap_or_default();
@@ -1944,7 +1957,7 @@ async fn execute_operation(
                     segments: common.segments,
                     cookies: common.cookies.clone(),
                     referrer: common.referrer.clone(),
-                    proxy_url: common.proxy_url.clone(),
+                    proxy_url: proxy_url.clone(),
                     user_agent: common.user_agent.clone(),
                     queue_id: queue_id.clone(),
                     checksum: item.checksum,
@@ -2375,6 +2388,7 @@ async fn execute_operation(
                     ));
                 }
             }
+            spec.proxy_url = checked_proxy_url(&spec.proxy_url)?;
             spec.queue_id = resolve_queue_id(&engine.db, spec.queue_id).await?;
             let created = engine
                 .manager
@@ -5996,14 +6010,15 @@ mod tests {
         assert_eq!(stored, [Some(TORRENT.to_vec())]);
     }
 
-    /// 取种请求没指定队列时用默认队列的 User-Agent。
+    /// 取种请求没指定队列时用默认队列的 User-Agent；写错的单次代理在每个建任务入口都被拒绝，
+    /// 源站收不到请求。
     #[cfg(feature = "bt")]
     #[tokio::test]
-    async fn torrent_fetch_uses_the_default_queue() {
+    async fn torrent_fetch_uses_the_default_queue_and_bad_task_proxies_are_rejected() {
         use std::sync::{Arc, Mutex};
 
         use axum::{Router, http::HeaderMap, routing::get};
-        use fluxdown_engine::download_manager::TorrentUrlFetch;
+        use fluxdown_engine::download_manager::{CreateGroupSpec, TorrentUrlFetch};
         use fluxdown_engine::{Engine, EngineConfig};
 
         let agents = Arc::new(Mutex::new(Vec::new()));
@@ -6067,12 +6082,52 @@ mod tests {
         db.set_config("default_queue_id", &queue.unwrap().queue_id)
             .await
             .unwrap();
-        let fetched = actor
-            .execute(ActorOperation::FetchTorrentUrl(TorrentUrlFetch {
-                url,
+        let fetch = |proxy_url: &str| {
+            actor.execute(ActorOperation::FetchTorrentUrl(TorrentUrlFetch {
+                url: url.clone(),
+                cookies: "session=1".to_owned(),
+                proxy_url: proxy_url.to_owned(),
                 ..Default::default()
             }))
-            .await;
+        };
+        let fetched = fetch("").await;
+        let mut rejections = Vec::new();
+        for bad in ["http://bad host:80", "socks5://:1080", "http://"] {
+            let request: fluxdown_protocol::CreateTaskRequest =
+                serde_json::from_value(serde_json::json!({ "url": url, "proxyUrl": bad })).unwrap();
+            let items = serde_json::from_value(serde_json::json!([{ "url": url }])).unwrap();
+            rejections.push(fetch(bad).await);
+            rejections.push(
+                actor
+                    .execute(ActorOperation::CreateTasks {
+                        batch_id: format!("batch {bad}"),
+                        common: Box::new(request.clone()),
+                        items,
+                        category_route: None,
+                    })
+                    .await,
+            );
+            rejections.push(
+                actor
+                    .execute(ActorOperation::CreateTask(Box::new(super::NewTask::new(
+                        request,
+                        Vec::new(),
+                    ))))
+                    .await,
+            );
+            rejections.push(
+                actor
+                    .execute(ActorOperation::CreateGroup {
+                        spec: Box::new(CreateGroupSpec {
+                            source_url: url.clone(),
+                            proxy_url: bad.to_owned(),
+                            ..Default::default()
+                        }),
+                    })
+                    .await,
+            );
+        }
+        let tasks = db.load_all_tasks().await.unwrap();
         actor.shutdown().await.unwrap();
         assert_eq!(actor_task.await.unwrap().errors, Vec::<String>::new());
         server.abort();
@@ -6083,6 +6138,17 @@ mod tests {
             fetched,
             Ok(super::ActorResult::TorrentBytes(Ok(_)))
         ));
+        for (index, rejection) in rejections.into_iter().enumerate() {
+            assert!(
+                matches!(
+                    &rejection,
+                    Err(super::ActorCallError::Operation(super::ActorError::InvalidArgument(code)))
+                        if code == "invalid-proxy"
+                ),
+                "entry {index} accepted an unusable proxy"
+            );
+        }
+        assert!(tasks.is_empty());
         assert_eq!(*agents.lock().unwrap(), ["queue-agent"]);
     }
 
