@@ -3,6 +3,7 @@ import Foundation
 import Observation
 
 /// 手动环境工具与只读快照分开。每次运行与修复都必须由用户确认，不自动复测写入或网络。
+/// 开始前核对完整的确认上下文；开始后只随主机会话切换或授权撤销失效。
 @MainActor @Observable
 final class DiagnosticsModel {
     private(set) var device: [MobileCheck] = []
@@ -45,24 +46,24 @@ final class DiagnosticsModel {
             defer { if version == revision { isRunning = false } }
             guard !Task.isCancelled, scope.matches(container) else { return }
             let local = await MobileCheckRunner.run(container: container)
-            guard !Task.isCancelled, version == revision, scope.matches(container) else { return }
+            guard !Task.isCancelled, version == revision, scope.sameSession(as: container) else { return }
             device = local
             lastRunAt = Date()
             guard scope.live else { return }
             do {
                 let report: DiagnosticsReportDto = try await session.call(HostMethod.agentDiagnosticsRun)
-                guard !Task.isCancelled, version == revision, scope.matches(container) else { return }
+                guard !Task.isCancelled, version == revision, scope.sameSession(as: container) else { return }
                 checks = DiagnosticsLogic.visibleChecks(report.checks)
                 if checks.isEmpty || !report.daemonConnected { message = L("downloadDiagUnknown") }
                 hostVersion = report.appVersion
                 platform = report.platform
                 if report.daemonConnected {
                     let info: DaemonDiagnosticsDescribe? = try? await session.call(HostMethod.daemonDiagnosticsDescribe)
-                    guard !Task.isCancelled, version == revision, scope.matches(container) else { return }
+                    guard !Task.isCancelled, version == revision, scope.sameSession(as: container) else { return }
                     environment = info
                 }
             } catch {
-                guard !Task.isCancelled, version == revision, scope.matches(container) else { return }
+                guard !Task.isCancelled, version == revision, scope.sameSession(as: container) else { return }
                 message = L("mobileDownloadDiagFailed")
             }
         }
@@ -79,12 +80,12 @@ final class DiagnosticsModel {
             guard !Task.isCancelled, scope.matches(container) else { return }
             do {
                 try await session.callVoid(HostMethod.agentDiagnosticsRepair, params: repair)
-                guard !Task.isCancelled, version == revision, scope.matches(container) else { return }
+                guard !Task.isCancelled, version == revision, scope.sameSession(as: container) else { return }
                 checks = []
                 environment = nil
                 message = L("mobileDownloadDiagRecheck")
             } catch {
-                guard !Task.isCancelled, version == revision, scope.matches(container) else { return }
+                guard !Task.isCancelled, version == revision, scope.sameSession(as: container) else { return }
                 let key = DiagnosticsLogic.repairErrorKey(reason: (error as? HostError)?.reason)
                 message = key.map { L($0) } ?? L("mobileDownloadDiagFailed")
             }

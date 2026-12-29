@@ -118,7 +118,7 @@ internal fun DownloadPanel(
             if (ready) {
                 if (report == null) row {
                     FluxActionRow(str(R.string.downloadDiagQuick), model::refresh, enabled = !model.isBusy,
-                        loading = model.busy && model.plan == null && !model.isRunning, icon = FluxIcons.Stethoscope)
+                        loading = model.busy && model.plan == null, icon = FluxIcons.Stethoscope)
                 }
                 if (report != null && report.checks.isNotEmpty()) row {
                     FluxActionRow(str(R.string.downloadDiagDeep), { deep = !deep }, enabled = !model.isBusy,
