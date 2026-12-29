@@ -406,6 +406,7 @@ async fn render_tracks(
     audio: Option<&Path>,
     total_bytes: i64,
     target: &Path,
+    recording: bool,
 ) -> Result<Rendered, DownloadError> {
     use crate::media_output::{MuxInputs, StageInput, StageOutcome};
     use crate::media_plan::{OutputPlan, SourceFormat};
@@ -415,6 +416,21 @@ async fn render_tracks(
     let file_name = crate::path_guard::file_name(target)?;
     let global = OutputPlan::load(&p.db).await;
     let source = SourceFormat::sniff(dest).await;
+    let shutdown_fallback = || async {
+        crate::media_output::record_warning(
+            p,
+            "DASH 停机时结束封装，已原样保存录制轨道".to_owned(),
+        )
+        .await;
+        if audio.is_some() {
+            Rendered::Separate
+        } else {
+            Rendered::Output(crate::media_output::Produced::Keep { ext: source.ext() })
+        }
+    };
+    if recording && p.db.closing.is_cancelled() && !p.cancel_token.is_cancelled() {
+        return Ok(shutdown_fallback().await);
+    }
     // ffmpeg 只在需要时探测：无插件参与且方案用不到 ffmpeg 时不起进程。
     let wants_stage = crate::intercept::wants(
         p.interceptor.as_ref(),
@@ -422,11 +438,23 @@ async fn render_tracks(
     );
     let mut ffmpeg: Option<Option<&Path>> = None;
     let candidate = effective_ffmpeg(p);
+    let probe = || async {
+        tokio::select! {
+            biased;
+            _ = p.cancel_token.cancelled() => false,
+            _ = p.db.closing.cancelled(), if recording => false,
+            result = ffmpeg_usable(candidate) => result,
+        }
+    };
     if wants_stage {
-        ffmpeg = Some(ffmpeg_usable(candidate).await.then_some(candidate));
+        ffmpeg = Some(probe().await.then_some(candidate));
+    }
+    if recording && p.db.closing.is_cancelled() && !p.cancel_token.is_cancelled() {
+        return Ok(shutdown_fallback().await);
     }
 
-    let (plan, workspace) = match crate::media_output::plugin_stage(
+    let stage_cancel = p.cancel_token.child_token();
+    let stage = crate::media_output::plugin_stage(
         p,
         StageInput {
             protocol: crate::url_kind::ProtocolKind::Dash,
@@ -439,12 +467,22 @@ async fn render_tracks(
             ffmpeg_available: ffmpeg.flatten().is_some(),
         },
         &global,
-        &p.cancel_token,
-    )
-    .await?
-    {
-        StageOutcome::Plan { plan, workspace } => (plan, workspace),
-        StageOutcome::Product(product) => return Ok(Rendered::Product(product)),
+        &stage_cancel,
+    );
+    let stage = if recording {
+        crate::media_output::abandon_on_shutdown(&p.db, &stage_cancel, stage).await
+    } else {
+        stage.await
+    };
+    let (plan, workspace) = match stage {
+        Err(DownloadError::Cancelled)
+            if recording && p.db.closing.is_cancelled() && !p.cancel_token.is_cancelled() =>
+        {
+            return Ok(shutdown_fallback().await);
+        }
+        Err(error) => return Err(error),
+        Ok(StageOutcome::Plan { plan, workspace }) => (plan, workspace),
+        Ok(StageOutcome::Product(product)) => return Ok(Rendered::Product(product)),
     };
 
     let mut steps = crate::media_output::plan_steps(&plan, &global, source, audio.is_some(), true);
@@ -453,32 +491,40 @@ async fn render_tracks(
         .any(|s| matches!(s, crate::media_output::Step::Ffmpeg(_)));
     let ffmpeg = match ffmpeg {
         Some(probed) => probed,
-        None if needs_ffmpeg => ffmpeg_usable(candidate).await.then_some(candidate),
+        None if needs_ffmpeg => probe().await.then_some(candidate),
         None => None,
     };
     if ffmpeg.is_none() && needs_ffmpeg {
         steps = crate::media_output::plan_steps(&plan, &global, source, audio.is_some(), false);
     }
-    let produced = crate::media_output::produce(
-        &MuxInputs {
-            task_id: &p.task_id,
-            video: dest,
-            audio,
-            work_dir: save_dir,
-            ffmpeg,
-            expected_bytes: u64::try_from(total_bytes).unwrap_or(0),
-            cancel: &p.cancel_token,
-            workspace: workspace.as_ref(),
-        },
-        &steps,
-    )
-    .await;
+    let render_cancel = p.cancel_token.child_token();
+    let inputs = MuxInputs {
+        task_id: &p.task_id,
+        video: dest,
+        audio,
+        work_dir: save_dir,
+        ffmpeg,
+        expected_bytes: u64::try_from(total_bytes).unwrap_or(0),
+        cancel: &render_cancel,
+        workspace: workspace.as_ref(),
+    };
+    let work = crate::media_output::produce(&inputs, &steps);
+    let produced = if recording {
+        crate::media_output::abandon_on_shutdown(&p.db, &render_cancel, work).await
+    } else {
+        work.await
+    };
     let produced = match produced {
         Ok((produced, fallback)) => {
             if let Some(message) = fallback {
                 crate::media_output::record_warning(p, message).await;
             }
             produced
+        }
+        Err(DownloadError::Cancelled)
+            if recording && p.db.closing.is_cancelled() && !p.cancel_token.is_cancelled() =>
+        {
+            return Ok(shutdown_fallback().await);
         }
         Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
         Err(error) if audio.is_some() => {
@@ -517,7 +563,7 @@ async fn finish_output(
         .and_then(|s| s.to_str())
         .unwrap_or("output");
     let avoid = crate::media_output::sibling_avoid(p).await;
-    let produced = match render_tracks(p, dest, audio, total_bytes, dest).await? {
+    let produced = match render_tracks(p, dest, audio, total_bytes, dest, false).await? {
         Rendered::Separate => return Ok((raw_video, false)),
         Rendered::Output(produced) => produced,
         Rendered::Product(product) => {
@@ -684,6 +730,11 @@ async fn run_dash_download_inner(
             .map(|(bytes, path)| (bytes, path, None));
     }
 
+    if saved.is_some() {
+        let (bytes, path, delivery) = live::record(p, &spec, control, saved, None).await?;
+        return Ok((bytes, path, Some(delivery)));
+    }
+
     // 相对 BaseURL/SegmentTemplate 必须以清单的最终 URL(重定向后)为基准解析。
     let task_ctx = crate::intercept::ctx::task_ctx(p, crate::url_kind::ProtocolKind::Dash);
     let notes = crate::intercept::ActivityNotes::of(p);
@@ -701,10 +752,9 @@ async fn run_dash_download_inner(
         "DASH manifest lookup finished"
     );
     let (mpd, mpd_base_url, mpd_raw) = manifest?;
-    // A resumed live task may first see the final static snapshot.
-    if live::dynamic(&mpd) || saved.is_some() {
+    if live::dynamic(&mpd) {
         let (bytes, path, delivery) =
-            live::record(p, &spec, control, saved, (mpd, mpd_base_url, mpd_raw)).await?;
+            live::record(p, &spec, control, None, Some((mpd, mpd_base_url, mpd_raw))).await?;
         return Ok((bytes, path, Some(delivery)));
     }
     if !p.is_resume {

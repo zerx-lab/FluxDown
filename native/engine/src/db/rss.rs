@@ -61,19 +61,22 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         // Completion journals and HLS checkpoints belong to this task.
-        sqlx::query("DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")
-            .bind(format!("{}{id}", super::BT_MOVE_JOURNAL_PREFIX))
-            .bind(format!("bt_completion_top_{id}"))
-            .bind(format!("{}{id}", super::LANDED_OUTPUT_PREFIX))
-            .bind(format!("{}{id}", super::BT_PENDING_ARCHIVE_PREFIX))
-            .bind(format!("bt_completion_flat_{id}"))
-            .bind(format!("hls_resume_{id}"))
-            .bind(format!("hls_audio_resume_{id}"))
-            .bind(format!("hls_filter_{id}"))
-            .bind(format!("hls_audio_filter_{id}"))
-            .bind(format!("{}{id}", super::EDIT_JOURNAL_PREFIX))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM config WHERE key IN ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(format!("{}{id}", super::BT_MOVE_JOURNAL_PREFIX))
+        .bind(format!("bt_completion_top_{id}"))
+        .bind(format!("{}{id}", super::LANDED_OUTPUT_PREFIX))
+        .bind(format!("{}{id}", super::BT_PENDING_ARCHIVE_PREFIX))
+        .bind(format!("bt_completion_flat_{id}"))
+        .bind(format!("hls_resume_{id}"))
+        .bind(format!("hls_audio_resume_{id}"))
+        .bind(format!("hls_filter_{id}"))
+        .bind(format!("hls_audio_filter_{id}"))
+        .bind(format!("{}{id}", super::EDIT_JOURNAL_PREFIX))
+        .bind(super::recording::key(id))
+        .execute(&mut *tx)
+        .await?;
         // 已下载条目变为已读，而非 New：否则下一轮抓取会自动重新派发。
         // 已忽略/过滤等状态原样保留，只清除无效任务回链；与任务删除同事务。
         let mut affected_sources: Vec<String> = sqlx::query_scalar(

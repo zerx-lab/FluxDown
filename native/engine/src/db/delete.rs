@@ -126,10 +126,10 @@ impl Db {
             }
 
             // Clean up task-owned completion journals and HLS checkpoints.
-            for keys_chunk in chunk.chunks(CONFIG_KEY_TASKS_PER_STATEMENT) {
+            for keys_chunk in chunk.chunks(CONFIG_KEY_TASKS_PER_STATEMENT.min(999 / 11)) {
                 let sql = format!(
                     "DELETE FROM config WHERE key IN ({})",
-                    numbered_placeholders(keys_chunk.len() * 10)
+                    numbered_placeholders(keys_chunk.len() * 11)
                 );
                 let mut query = sqlx::query(AssertSqlSafe(sql));
                 for id in keys_chunk {
@@ -143,7 +143,8 @@ impl Db {
                         .bind(format!("hls_audio_resume_{id}"))
                         .bind(format!("hls_filter_{id}"))
                         .bind(format!("hls_audio_filter_{id}"))
-                        .bind(format!("{}{id}", super::EDIT_JOURNAL_PREFIX));
+                        .bind(format!("{}{id}", super::EDIT_JOURNAL_PREFIX))
+                        .bind(super::recording::key(id));
                 }
                 query.execute(&mut *tx).await?;
             }

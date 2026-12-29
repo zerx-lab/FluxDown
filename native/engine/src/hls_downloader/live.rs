@@ -377,7 +377,8 @@ async fn finalize_sealed_recording(
     let avoid = sibling_avoid(p).await;
 
     // 插件 remux 阶段:暂停/取消时 temp 与续传检查点原样保留。
-    let (plan, workspace) = match crate::media_output::plugin_stage(
+    let stage_cancel = cancel.child_token();
+    let stage = crate::media_output::plugin_stage(
         p,
         StageInput {
             protocol: crate::url_kind::ProtocolKind::Hls,
@@ -390,25 +391,27 @@ async fn finalize_sealed_recording(
             ffmpeg_available: ffmpeg.is_some(),
         },
         &global,
-        cancel,
-    )
-    .await?
-    {
-        StageOutcome::Plan { plan, workspace } => (plan, workspace),
-        StageOutcome::Product(product) => {
-            let (path, size) =
-                crate::media_output::adopt_product(p, &save_dir, product, None, &avoid).await?;
-            discard_recording_temps(
-                p,
-                &temp_path,
-                audio_temp_path.as_deref(),
-                resume_seg_key.as_deref(),
-            )
-            .await;
-            send_output_frame(p, &path, size).await;
-            return Ok((size, path));
-        }
-    };
+        &stage_cancel,
+    );
+    let (plan, workspace) =
+        match crate::media_output::abandon_on_shutdown(&p.db, &stage_cancel, stage).await {
+            Err(DownloadError::Cancelled) if !cancel.is_cancelled() => (global.clone(), None),
+            Err(error) => return Err(error),
+            Ok(StageOutcome::Plan { plan, workspace }) => (plan, workspace),
+            Ok(StageOutcome::Product(product)) => {
+                let (path, size) =
+                    crate::media_output::adopt_product(p, &save_dir, product, None, &avoid).await?;
+                discard_recording_temps(
+                    p,
+                    &temp_path,
+                    audio_temp_path.as_deref(),
+                    resume_seg_key.as_deref(),
+                )
+                .await;
+                send_output_frame(p, &path, size).await;
+                return Ok((size, path));
+            }
+        };
 
     // 独立音轨:两份 temp 按输出方案直接 ffmpeg 封装,产物取代 .ts 输出。封装过程中
     // 暂停/取消时 temp 与两个续传检查点原样保留,恢复后只需重做封装。
@@ -446,6 +449,11 @@ async fn finalize_sealed_recording(
             Err(MuxFailure::Fatal(error)) => return Err(error),
             Err(MuxFailure::Unmerged(error)) => separate_audio = Some((audio_temp, error)),
         }
+    } else if let Some(audio_temp) = audio_temp_path.as_deref() {
+        separate_audio = Some((
+            audio_temp,
+            DownloadError::Other("ffmpeg is unavailable".into()),
+        ));
     }
 
     // A separately published raw track must also satisfy the main output barrier.
@@ -960,13 +968,14 @@ pub(super) async fn refetch_live_playlist(
             .fetch_small(&shared.client, &shared.playlist_url, &shared.cancel)
             .await
         {
-            Ok(response) => {
-                return response
-                    .playlist()
-                    .and_then(LivePlaylist::from_fetched)
-                    .map_err(reject_not_hls)
-                    .map_err(RequestFailure::Fatal);
-            }
+            Ok(response) => match response.playlist().and_then(LivePlaylist::from_fetched) {
+                Ok(playlist) => return Ok(playlist),
+                // 已确认是直播的刷新偶尔收到网关 HTML / 非清单内容时，沿用
+                // 拉取重试预算，耗尽后定稿已录内容；绝不退回普通 HTTP 下载。
+                Err(error @ DownloadError::NotAnHlsPlaylist(_)) => reject_not_hls(error),
+                // 语义上不支持的清单（如 EXT-X-SKIP）仍是致命错误。
+                Err(error) => return Err(RequestFailure::Fatal(error)),
+            },
             Err(RequestFailure::Retryable(error)) if !matches!(error, DownloadError::Cancelled) => {
                 error
             }
@@ -1086,9 +1095,11 @@ pub(super) async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, Download
         if plan.regressed {
             regressions += 1;
             if regressions >= MAX_RETRIES || !playlist.live {
-                return Err(DownloadError::Other(format!(
-                    "HLS {label}直播播放列表序号回退，无法确认是否为同一直播，已保留录制断点"
-                )));
+                // 不能把源站重启后复用的序号拼进旧检查点；连续回退
+                // 或落后的 ENDLIST 视为流结束，封卷可信前缀并保留警告。
+                break LiveEnd::GaveUp(format!(
+                    "HLS {label}直播播放列表序号回退，无法确认是否为同一直播"
+                ));
             }
         } else {
             regressions = 0;

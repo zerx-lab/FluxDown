@@ -1069,11 +1069,11 @@ impl DownloadManager {
                 .db
                 .load_task_by_id(task_id)
                 .await
-                .is_ok_and(|row| row.is_some_and(|t| t.status == 0))
+                .is_ok_and(|row| row.is_some_and(|t| matches!(t.status, 0 | 2 | 4)))
             {
                 super::persist_task_failure(
                     task_id,
-                    error.to_string(),
+                    format!("{error}; remove only the task record to keep all recording files"),
                     &self.db,
                     &self.progress_tx,
                 )

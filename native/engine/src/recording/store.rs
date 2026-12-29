@@ -158,7 +158,7 @@ pub(super) async fn verify_source(
     // resume, sealing may neither adopt nor truncate an uncommitted tail.
     if !matches!(current, Version::Unix { .. })
         || proof.created.is_none()
-        || !proof.version.same_after_rename(current)
+        || !(proof.version.same_after_rename(current) || proof.version.remount_candidate(current))
     {
         return Err(journal::isolated("track differs from committed watermark"));
     }
@@ -321,7 +321,7 @@ impl Track {
         if !audio && !task.http_partial_name.is_empty() && !registered {
             return Err(conflict());
         }
-        crate::path_guard::ensure_parent(path).await?;
+        journal::ensure_parent(path).await?;
         let lease = TempFileGuard::acquire(path, task_id).await?;
         let raw = db.get_config(key).await?;
         let (pos, proof) = match (mode, raw.as_deref()) {
@@ -579,7 +579,11 @@ fn open_prefix(
         return Err(conflict());
     }
     match proof {
-        Some(saved) if !same_object(&saved.version, &version) || created != saved.created => {
+        Some(saved)
+            if created != saved.created
+                || !(same_object(&saved.version, &version)
+                    || (created.is_some() && saved.version.remount_candidate(&version))) =>
+        {
             return Err(conflict());
         }
         Some(_) if bytes == 0 && version.len() > 0 && created.is_none() => return Err(conflict()),

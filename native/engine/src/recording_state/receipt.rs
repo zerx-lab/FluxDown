@@ -1,6 +1,7 @@
 //! Persisted publication receipt schema and pure path rebasing. Storage can
 //! migrate a receipt within its transaction without depending on recording I/O.
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,24 @@ use crate::file_hash::PersistentFileVersion;
 pub(crate) struct FileProof {
     pub(crate) path: PathBuf,
     pub(crate) version: PersistentFileVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created: Option<SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) digest: Option<[u8; 32]>,
+}
+
+impl FileProof {
+    pub(crate) fn verifies(&self, actual: &Self) -> bool {
+        self.path == actual.path
+            && ((self.version == actual.version
+                && self.created.is_none_or(|time| actual.created == Some(time))
+                && self.digest.is_none_or(|hash| actual.digest == Some(hash)))
+                || (self.version.remount_candidate(&actual.version)
+                    && self.created.is_some()
+                    && self.created == actual.created
+                    && self.digest.is_some()
+                    && self.digest == actual.digest))
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -19,6 +38,18 @@ pub(crate) struct FileProof {
 pub(crate) struct Receipt {
     pub(crate) primary: FileProof,
     pub(crate) artifacts: Vec<FileProof>,
+}
+
+impl Receipt {
+    pub(crate) fn verifies(&self, actual: &Self) -> bool {
+        self.primary.verifies(&actual.primary)
+            && self.artifacts.len() == actual.artifacts.len()
+            && self
+                .artifacts
+                .iter()
+                .zip(&actual.artifacts)
+                .all(|(expected, observed)| expected.verifies(observed))
+    }
 }
 
 #[derive(Serialize, Deserialize)]

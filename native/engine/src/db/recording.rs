@@ -17,7 +17,7 @@ pub(crate) enum RecordingChange<'a> {
     },
 }
 
-fn key(id: &str) -> String {
+pub(super) fn key(id: &str) -> String {
     format!("recording_seal_{id}")
 }
 

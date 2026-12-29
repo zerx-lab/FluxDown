@@ -330,8 +330,6 @@ async fn preserve_then_resume_static_uses_saved_quality_and_absolute_watermark()
         let data = match path {
             "/m.mpd" => match count.fetch_add(1, Ordering::SeqCst) {
                 0 => mpd(true, 0, 0, false, "sensitive"),
-                1 => mpd(false, 0, 1, false, "bad").replace("avc1", "hevc"),
-                2 => mpd(false, 0, 1, false, "bad").replace("t=\"0\" d=\"2\"", "t=\"1\" d=\"1\""),
                 _ => mpd(false, 0, 1, false, "new").replace(
                     "</AdaptationSet>",
                     r#"<Representation id="higher" bandwidth="999"/></AdaptationSet>"#,
@@ -367,14 +365,6 @@ async fn preserve_then_resume_static_uses_saved_quality_and_absolute_watermark()
     assert!(!raw.contains("sensitive"));
     assert_eq!(std::fs::read(f.partial()).unwrap(), b"initone");
     assert!(!f.dir.join("out.mp4").exists());
-    // An incompatible codec and a different interval ending at the exact same
-    // watermark both fail closed before the next valid (higher bitrate) MPD.
-    for _ in 0..2 {
-        run_dash_download(f.params(&url, true)).await;
-        assert_eq!(f.status().await, 4);
-        assert_eq!(f.db.get_config(PRIMARY).await.unwrap().unwrap(), raw);
-        assert_eq!(std::fs::read(f.partial()).unwrap(), b"initone");
-    }
     run_dash_download(f.params(&url, true)).await;
     f.completed(b"initonetwo").await;
     assert_eq!(
@@ -383,8 +373,6 @@ async fn preserve_then_resume_static_uses_saved_quality_and_absolute_watermark()
             "/m.mpd",
             "/v-init",
             "/v-0?sig=sensitive",
-            "/m.mpd",
-            "/m.mpd",
             "/m.mpd",
             "/v-init",
             "/v-2?sig=new"
@@ -498,7 +486,7 @@ async fn signed_init_rotation_checks_content_on_refresh_and_same_url_resume() {
 }
 
 #[tokio::test]
-async fn changed_audio_layout_rejects_refresh_and_resume_before_appending_either_track() {
+async fn changed_audio_layout_seals_before_appending_either_incompatible_track() {
     let f = Fixture::new().await;
     let count = AtomicUsize::new(0);
     let (addr, hits) = serve(Arc::new(move |req| {
@@ -525,22 +513,17 @@ async fn changed_audio_layout_rejects_refresh_and_resume_before_appending_either
         (200, body.into_bytes())
     })).await;
     let url = format!("http://{addr}/m.mpd");
-    for resume in [false, true] {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            run_dash_download(f.params(&url, resume)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(f.status().await, 4);
-        assert_eq!(std::fs::read(f.partial()).unwrap(), b"v-initv-0?sig=abc");
-        assert_eq!(
-            std::fs::read(f.dir.join(format!("out.audio.m4a{TEMP_EXT}"))).unwrap(),
-            b"aia-01"
-        );
-        assert!(!f.dir.join("out.mp4").exists());
-        assert!(f.db.recording_journal(TASK).await.unwrap().is_none());
-    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_dash_download(f.params(&url, false)),
+    )
+    .await
+    .unwrap();
+    f.completed(b"v-initv-0?sig=abc").await;
+    assert_eq!(
+        std::fs::read(f.dir.join("out.audio.m4a")).unwrap(),
+        b"aia-01"
+    );
     assert_eq!(
         hit_targets(&hits),
         [
@@ -549,7 +532,6 @@ async fn changed_audio_layout_rejects_refresh_and_resume_before_appending_either
             "/v-0?sig=abc",
             "/ai",
             "/a-01",
-            "/m.mpd",
             "/m.mpd"
         ]
     );
@@ -806,6 +788,235 @@ async fn partial_http_response_never_commits_failed_segment_or_init() {
     assert_eq!(std::fs::metadata(f.partial()).unwrap().len(), 0);
     assert!(!f.dir.join("out.mp4").exists());
     assert!(f.db.recording_journal(TASK).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn ended_or_incompatible_manifest_saves_verified_prefix_on_resume() {
+    // 404, multiple periods, incompatible codec or interval changes all leave
+    // the original verified prefix intact and never append from the new MPD.
+    for case in 0..4 {
+        let f = Fixture::new().await;
+        let count = AtomicUsize::new(0);
+        let (addr, hits) = serve(Arc::new(move |req| match request_target(req) {
+            "/m.mpd" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+                (200, mpd(true, 0, 0, false, "first").into_bytes())
+            }
+            "/m.mpd" => {
+                let xml = mpd(false, 0, 1, false, "changed");
+                match case {
+                    0 => (404, vec![]),
+                    1 => (200, xml.replace("</MPD>", "<Period/></MPD>").into_bytes()),
+                    2 => (200, xml.replace("avc1", "hevc").into_bytes()),
+                    _ => (
+                        200,
+                        xml.replace(r#"t="0" d="2""#, r#"t="1" d="1""#).into_bytes(),
+                    ),
+                }
+            }
+            "/v-init" => (200, b"init".to_vec()),
+            "/v-0?sig=first" => (200, b"one".to_vec()),
+            path => panic!("incompatible manifest requested {path}"),
+        }))
+        .await;
+        let url = format!("http://{addr}/m.mpd");
+        let mut p = f.params(&url, false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        p.progress_tx = tx.into();
+        let token = p.cancel_token.clone();
+        let control = Control::new(TASK);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(run_dash_download_with_identity(p, None, &control), async {
+                while let Some(update) = rx.recv().await {
+                    if update.status == 1 && update.downloaded_bytes == 7 {
+                        control.preserve();
+                        token.cancel();
+                    }
+                }
+            });
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(f.partial()).unwrap(), b"initone");
+        tokio::time::timeout(
+            Duration::from_secs(25),
+            run_dash_download(f.params(&url, true)),
+        )
+        .await
+        .unwrap();
+        f.completed(b"initone").await;
+        let requests = hit_targets(&hits);
+        assert_eq!(&requests[..3], ["/m.mpd", "/v-init", "/v-0?sig=first"]);
+        assert!(requests[3..].iter().all(|path| path == "/m.mpd"));
+        assert_eq!(requests.len(), if case == 0 { 7 } else { 4 });
+    }
+}
+
+#[tokio::test]
+async fn ended_manifest_does_not_publish_a_modified_local_prefix() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, hits) = serve(Arc::new(move |req| match request_target(req) {
+        "/m.mpd" if count.fetch_add(1, Ordering::SeqCst) == 0 => {
+            (200, mpd(true, 0, 0, false, "first").into_bytes())
+        }
+        "/m.mpd" => (404, vec![]),
+        "/v-init" => (200, b"init".to_vec()),
+        "/v-0?sig=first" => (200, b"one".to_vec()),
+        _ => panic!("unexpected request"),
+    }))
+    .await;
+    let url = format!("http://{addr}/m.mpd");
+    let mut p = f.params(&url, false);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    p.progress_tx = tx.into();
+    let token = p.cancel_token.clone();
+    let control = Control::new(TASK);
+    tokio::join!(run_dash_download_with_identity(p, None, &control), async {
+        while let Some(update) = rx.recv().await {
+            if update.status == 1 && update.downloaded_bytes == 7 {
+                control.preserve();
+                token.cancel();
+            }
+        }
+    });
+    std::fs::write(f.partial(), b"foreign").unwrap();
+    run_dash_download(f.params(&url, true)).await;
+    assert_eq!(f.status().await, 4);
+    assert!(!f.dir.join("out.mp4").exists());
+    assert_eq!(std::fs::read(f.partial()).unwrap(), b"foreign");
+    assert_eq!(hit_targets(&hits), ["/m.mpd", "/v-init", "/v-0?sig=first"]);
+}
+
+#[tokio::test]
+async fn one_missing_media_segment_is_retried_skipped_and_recording_continues() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, hits) = serve(Arc::new(move |req| match request_target(req) {
+        "/m.mpd" => {
+            let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+            (200, mpd(first, 0, 2, false, "live").into_bytes())
+        }
+        "/v-init" => (200, b"init".to_vec()),
+        "/v-0?sig=live" => (200, b"one".to_vec()),
+        "/v-2?sig=live" => (404, vec![]),
+        "/v-4?sig=live" => (200, b"three".to_vec()),
+        _ => panic!("unexpected request"),
+    }))
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(25),
+        run_dash_download(f.params(&format!("http://{addr}/m.mpd"), false)),
+    )
+    .await
+    .unwrap();
+    f.completed(b"initonethree").await;
+    let requests = hit_targets(&hits);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|path| path.as_str() == "/v-2?sig=live")
+            .count(),
+        4
+    );
+    let page =
+        f.db.query_task_activity(&crate::model::TaskActivityQuery {
+            task_id: TASK.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.entries
+            .iter()
+            .any(|e| e.kind == "warning" && e.message.contains("2–4") && e.message.contains("404"))
+    );
+}
+
+#[tokio::test]
+async fn consecutive_missing_segments_stop_at_verified_prefix() {
+    let f = Fixture::new().await;
+    let (addr, hits) = serve(Arc::new(|req| match request_target(req) {
+        "/m.mpd" => (200, mpd(true, 0, 4, false, "live").into_bytes()),
+        "/v-init" => (200, b"init".to_vec()),
+        "/v-0?sig=live" => (200, b"one".to_vec()),
+        "/v-2?sig=live" | "/v-4?sig=live" | "/v-6?sig=live" => (404, vec![]),
+        path => panic!("recording should stop after the third gap: {path}"),
+    }))
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(50),
+        run_dash_download(f.params(&format!("http://{addr}/m.mpd"), false)),
+    )
+    .await
+    .unwrap();
+    f.completed(b"initone").await;
+    let requests = hit_targets(&hits);
+    for path in ["/v-2?sig=live", "/v-4?sig=live", "/v-6?sig=live"] {
+        assert_eq!(
+            requests.iter().filter(|hit| hit.as_str() == path).count(),
+            4
+        );
+    }
+    let page =
+        f.db.query_task_activity(&crate::model::TaskActivityQuery {
+            task_id: TASK.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.entries
+            .iter()
+            .any(|e| e.kind == "warning" && e.message.contains("连续分片"))
+    );
+}
+
+#[tokio::test]
+async fn shutdown_saves_committed_raw_tracks_without_remux() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, _) = serve(Arc::new(move |req| match request_target(req) {
+        "/m.mpd" => (
+            200,
+            mpd(
+                count.fetch_add(1, Ordering::SeqCst) == 0,
+                0,
+                0,
+                true,
+                "live",
+            )
+            .into_bytes(),
+        ),
+        "/v-init" => (200, b"init".to_vec()),
+        "/v-0?sig=live" => (200, b"one".to_vec()),
+        "/ai" => (200, b"ai".to_vec()),
+        "/a-01" => (200, b"audio".to_vec()),
+        _ => panic!("unexpected request"),
+    }))
+    .await;
+    let mut p = f.params(&format!("http://{addr}/m.mpd"), false);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    p.progress_tx = tx.into();
+    let token = p.cancel_token.clone();
+    let control = Control::new(TASK);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run_dash_download_with_identity(p, None, &control), async {
+            while let Some(update) = rx.recv().await {
+                if update.status == 1 && update.downloaded_bytes == 14 {
+                    f.db.closing.cancel();
+                    control.save();
+                    token.cancel();
+                }
+            }
+        });
+    })
+    .await
+    .unwrap();
+    f.completed(b"initone").await;
+    assert_eq!(
+        std::fs::read(f.dir.join("out.audio.m4a")).unwrap(),
+        b"aiaudio"
+    );
 }
 
 #[tokio::test]

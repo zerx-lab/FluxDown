@@ -369,6 +369,15 @@ impl PersistentFileVersion {
         }
     }
 
+    /// A remount may change the device number, never the inode or length.
+    /// This is only a candidate; callers must also verify birthtime and bytes.
+    pub(crate) fn remount_candidate(&self, other: &Self) -> bool {
+        matches!((self, other), (
+            Self::Unix { device, inode, len, .. },
+            Self::Unix { device: other_device, inode: other_inode, len: other_len, .. }
+        ) if device != other_device && *inode != 0 && inode == other_inode && len == other_len)
+    }
+
     pub(crate) async fn capture(path: &Path) -> std::io::Result<Option<Self>> {
         let metadata = match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if metadata.is_file() => metadata,

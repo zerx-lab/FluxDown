@@ -10,24 +10,90 @@ const ID: &str = "stream";
 const VIDEO_KEY: &str = "hls_resume_stream";
 const AUDIO_KEY: &str = "hls_audio_resume_stream";
 
-#[test]
-fn android_sync_includes_package_or_volume_but_not_protected_ancestors() {
-    for root in [
-        "/storage/emulated/10/Android/data/com.fluxdown.app",
-        "/storage/ABCD-1234/Android/data/com.fluxdown.app",
-        "/storage/emulated/0",
-        "/storage/ABCD-1234",
-        "/data/user/0/com.fluxdown.app",
-        "/data/user_de/10/com.fluxdown.app",
-        "/data/data/com.fluxdown.app",
-    ] {
-        let nested = Path::new(root).join("files/Download/Android/data/nested");
-        assert_eq!(
-            nested.ancestors().find(|p| android_storage_root(p)),
-            Some(Path::new(root))
-        );
+#[tokio::test]
+async fn create_nested_recording_directory_syncs_only_new_entries() -> Result<(), DownloadError> {
+    let root = Directory::new()?;
+    let path = root.0.join("new/nested/file.ts");
+    ensure_parent(&path).await?;
+    assert!(root.0.join("new/nested").is_dir());
+    ensure_parent(&path).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_search_only_ancestor_does_not_block_recording_barrier()
+-> Result<(), DownloadError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = Directory::new()?;
+    let parent = root.0.join("writable");
+    fs::create_dir(&parent)?;
+    let original = fs::metadata(&root.0)?.permissions();
+    fs::set_permissions(&root.0, fs::Permissions::from_mode(0o111))?;
+    let result = async {
+        let file = parent.join("new/nested/stream.ts");
+        ensure_parent(&file).await?;
+        fs::write(&file, b"media")?;
+        sync_parents(&file).await?;
+        Ok::<_, DownloadError>(())
     }
-    assert!(!android_storage_root(Path::new("/storage/emulated")));
+    .await;
+    fs::set_permissions(&root.0, original)?;
+    result
+}
+
+#[tokio::test]
+async fn remount_receipt_verifies_content_and_identity_but_old_receipts_do_not()
+-> Result<(), DownloadError> {
+    let f = Fixture::new().await?;
+    f.publish().await?;
+    f.db.update_task_status(ID, 3, "").await?;
+    let mut record = Journal::decode(ID, &f.pending().await?)?;
+    let Phase::Landed(receipt) = &mut record.phase else {
+        unreachable!()
+    };
+    let actual = synced_file(&f.target).await?;
+    let PersistentFileVersion::Unix { device, .. } = &mut receipt.primary.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    let remounted = record.encode()?;
+    f.db.set_config("recording_seal_stream", &remounted).await?;
+    if actual.created.is_none() {
+        assert!(reconcile(&f.db, ID).await.is_err());
+        f.db.close().await;
+        return Ok(());
+    }
+    let mut record = Journal::decode(ID, &remounted)?;
+    let Phase::Landed(receipt) = &mut record.phase else {
+        unreachable!()
+    };
+    receipt.primary.digest = None;
+    receipt.primary.created = None;
+    f.db.set_config("recording_seal_stream", &record.encode()?)
+        .await?;
+    assert!(reconcile(&f.db, ID).await.is_err());
+    let mut record = Journal::decode(ID, &remounted)?;
+    let Phase::Landed(receipt) = &mut record.phase else {
+        unreachable!()
+    };
+    receipt.primary.digest = Some([0; 32]);
+    f.db.set_config("recording_seal_stream", &record.encode()?)
+        .await?;
+    assert!(reconcile(&f.db, ID).await.is_err());
+    let Phase::Landed(receipt) = &mut record.phase else {
+        unreachable!()
+    };
+    receipt.primary.digest = actual.digest;
+    receipt.primary.path = f.target.with_file_name("other.ts");
+    f.db.set_config("recording_seal_stream", &record.encode()?)
+        .await?;
+    assert!(reconcile(&f.db, ID).await.is_err());
+    f.db.set_config("recording_seal_stream", &remounted).await?;
+    reconcile(&f.db, ID).await?;
+    assert!(f.db.recording_journal(ID).await?.is_none());
+    assert_eq!(fs::read(&f.target)?, b"media");
+    f.db.close().await;
+    Ok(())
 }
 
 use crate::recording::fixtures::Directory;

@@ -2601,6 +2601,148 @@ async fn preserve_live_pair(
 }
 
 #[tokio::test]
+async fn sealed_hls_without_ffmpeg_publishes_both_tracks() -> Result<(), Box<dyn std::error::Error>>
+{
+    check_sealed_hls_audio(false).await
+}
+
+#[tokio::test]
+async fn sealed_hls_shutdown_abandons_plugin_but_publishes_both_tracks()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_sealed_hls_audio(true).await
+}
+
+struct StalledRemux {
+    entries: Vec<crate::intercept_port::InterceptorEntry>,
+    entered: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::intercept_port::TaskInterceptor for StalledRemux {
+    fn entries(&self) -> &[crate::intercept_port::InterceptorEntry] {
+        &self.entries
+    }
+    fn source_url(&self) -> &str {
+        "https://example.invalid/live.m3u8"
+    }
+    async fn call(
+        &self,
+        _: &str,
+        stage: InterceptStage,
+        _: String,
+        _: Option<crate::intercept_port::FileScope>,
+    ) -> Result<Option<String>, String> {
+        assert_eq!(stage, InterceptStage::Remux);
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+async fn check_sealed_hls_audio(shutdown: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(dir) = live_scratch_dir("live_no_ffmpeg_audio").await? else {
+        return Ok(());
+    };
+    let db = crate::db::Db::connect("sqlite::memory:").await?;
+    let id = "live-pair-finalize";
+    let url = "https://example.invalid/live.m3u8";
+    db.insert_task(id, url, "v.ts", &dir.to_string_lossy(), 0, 0, "", "", "", 0)
+        .await?;
+    let plugin = std::sync::Arc::new(StalledRemux {
+        entries: vec![entry("stalled", &[InterceptStage::Remux], false)],
+        entered: tokio::sync::Notify::new(),
+    });
+    let interceptor: std::sync::Arc<dyn crate::intercept_port::TaskInterceptor> = if shutdown {
+        plugin.clone()
+    } else {
+        crate::intercept::noop()
+    };
+    let params = vod_params(id, url, &dir, &db, interceptor)?;
+    let temp = dir.join("v.ts.fdownloading");
+    let audio = dir.join("v.audio.m4a.fdownloading");
+    db.record_audio_partial(id, "v.audio.m4a.fdownloading")
+        .await?;
+    let control = super::Control::new(id);
+    let mut video_track = crate::recording::store::Track::open(
+        &db,
+        &control,
+        &temp,
+        &format!("hls_resume_{id}"),
+        false,
+        "video",
+    )
+    .await?;
+    video_track.append(1, b"", b"video").await?;
+    drop(video_track);
+    let mut audio_track = crate::recording::store::Track::open(
+        &db,
+        &control,
+        &audio,
+        &format!("hls_audio_resume_{id}"),
+        false,
+        "audio",
+    )
+    .await?;
+    audio_track.append(1, b"", b"audio").await?;
+    drop(audio_track);
+    let target = dir.join("v.ts");
+    let delivery = crate::recording::journal::begin(
+        &db,
+        id,
+        control.seal(true)?,
+        &temp,
+        Some(&audio),
+        &target,
+    )
+    .await?;
+    let finalize = crate::hls_downloader::live::finalize_recording(
+        &params,
+        super::FinalizeInput {
+            temp_path: temp,
+            dest_path: target,
+            save_dir: dir.clone(),
+            audio_temp_path: Some(audio),
+            ffmpeg: None,
+            actual_name: "v.ts".into(),
+            resume_key: None,
+            is_fmp4: false,
+            downloaded_bytes: 5,
+            audio_bytes: 5,
+        },
+        &params.cancel_token,
+    );
+    let (_, landed) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let signal = async {
+            if shutdown {
+                plugin.entered.notified().await;
+                db.closing.cancel();
+            }
+        };
+        let (result, ()) = tokio::join!(finalize, signal);
+        result
+    })
+    .await??;
+    assert_eq!(std::fs::read(&landed)?, b"video");
+    let artifacts = db.load_task_artifacts(id).await?;
+    assert_eq!(artifacts.len(), 1);
+    let activity = db
+        .query_task_activity(&crate::model::TaskActivityQuery {
+            task_id: id.into(),
+            ..Default::default()
+        })
+        .await?;
+    assert!(activity.entries.iter().any(|entry| entry.kind == "warning" && entry.message.contains("ffmpeg is unavailable")));
+    assert_eq!(std::fs::read(dir.join(&artifacts[0]))?, b"audio");
+    crate::recording::journal::landed(&db, id, delivery, &landed).await?;
+    db.update_task_status(id, 3, "").await?;
+    crate::recording::journal::reconcile(&db, id).await?;
+    assert!(db.recording_journal(id).await?.is_none());
+    assert_eq!(std::fs::read(dir.join(&artifacts[0]))?, b"audio");
+    db.close().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_save_runs_finalize_after_stop_and_quarantines_plugin_failure()
 -> Result<(), Box<dyn std::error::Error>> {
     let (address, requests) = static_server(vec![

@@ -40,7 +40,7 @@ fn overflow() -> DownloadError {
 }
 
 fn valid_timeline(scale: u64, entries: usize) -> bool {
-    scale != 0 && entries != 0 && entries <= LIMIT as usize
+    scale != 0 && entries != 0
 }
 
 fn valid_interval(start: u64, previous_end: u64, duration: u64, partial: bool) -> bool {
@@ -90,42 +90,43 @@ fn repeat_count(
     Ok(span.div_ceil(duration))
 }
 
-fn run_bounds(total: u64, start: u64, duration: u64, count: u64) -> Option<(u64, u64)> {
-    let new_total = total.checked_add(count)?;
-    if new_total > LIMIT {
-        return None;
-    }
-    let span = count.checked_mul(duration)?;
-    let end = start.checked_add(span)?;
-    Some((new_total, end))
+fn run_end(start: u64, duration: u64, count: u64) -> Option<u64> {
+    start.checked_add(count.checked_mul(duration)?)
 }
 
 fn run_number(number: u64, count: u64, successor: bool) -> Option<u64> {
     number.checked_add(if successor { count } else { count - 1 })
 }
 
-enum Availability {
-    Future,
-    Expired,
-    Ready,
+// The segment count may be huge (e.g. a repeated historical timeline), but
+// monotonic predicates allow us to trim a compressed run in O(log count).
+fn first_matching(count: u64, mut predicate: impl FnMut(u64) -> bool) -> u64 {
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if predicate(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
 }
 
-fn availability(available: i128, now: i128, depth: Option<i128>) -> Availability {
-    if available > now {
-        return Availability::Future;
-    }
-    if let Some(depth) = depth
-        && available + depth <= now
-    {
-        return Availability::Expired;
-    }
-    Availability::Ready
-}
-
+#[cfg(test)]
 pub(super) fn expand(
     template: &dash_mpd::SegmentTemplate,
     duration: Option<Duration>,
     clock: Option<&Clock>,
+) -> Result<Vec<Unit>, DownloadError> {
+    expand_after(template, duration, clock, None)
+}
+
+pub(super) fn expand_after(
+    template: &dash_mpd::SegmentTemplate,
+    duration: Option<Duration>,
+    clock: Option<&Clock>,
+    committed_start: Option<u64>,
 ) -> Result<Vec<Unit>, DownloadError> {
     let scale = template.timescale.unwrap_or(1);
     let offset = template.presentationTimeOffset.unwrap_or(0);
@@ -140,9 +141,9 @@ pub(super) fn expand(
     let cutoff = duration
         .map(|period| period_end(period.as_nanos(), scale, offset).ok_or_else(overflow))
         .transpose()?;
-    // Validate the entire compressed timeline before allocating or expanding any run.
-    let mut runs = Vec::with_capacity(entries.len());
-    let mut total = 0u64;
+    // Walk the complete compressed timeline for overlap and overflow checks,
+    // even when every segment in a run is expired or already committed.
+    let mut units = Vec::new();
     let mut previous_end = 0;
     let mut number = template.startNumber.unwrap_or(1);
     for (index, entry) in entries.iter().enumerate() {
@@ -172,34 +173,39 @@ pub(super) fn expand(
                     RepeatError::Overlap => invalid("overlapping repeat boundary"),
                 }
             })?;
-        (total, previous_end) = run_bounds(total, start, entry.d, count).ok_or_else(overflow)?;
-        runs.push((start, number, entry.d, count));
-        number = run_number(number, count, next.is_some()).ok_or_else(overflow)?;
-    }
-    let mut units = Vec::with_capacity(total as usize);
-    for (base, number, duration, count) in runs {
-        for i in 0..count {
-            let start = base + i * duration;
-            // The Period is half-open; keep a final segment that straddles its end.
-            if cutoff.is_some_and(|limit| start >= limit) {
-                return Ok(units);
+        previous_end = run_end(start, entry.d, count).ok_or_else(overflow)?;
+        let next_number = run_number(number, count, next.is_some()).ok_or_else(overflow)?;
+        let segment_start = |i: u64| start + i * entry.d;
+        let segment_end = |i: u64| segment_start(i) + entry.d;
+        // Keep the last committed interval for the unchanged-duration check.
+        // All older intervals can be pruned without expanding their repeats.
+        let mut first = committed_start.map_or(0, |cursor| {
+            first_matching(count, |i| segment_end(i) > cursor)
+        });
+        let mut last = cutoff.map_or(count, |limit| {
+            first_matching(count, |i| segment_start(i) >= limit)
+        });
+        if let Some(clock) = clock {
+            let available = |i| clock.origin + presentation(segment_end(i), offset, scale);
+            if let Some(depth) = clock.depth {
+                first = first.max(first_matching(count, |i| {
+                    available(i) + depth.as_nanos() as i128 > clock.now
+                }));
             }
-            let end = start + duration;
-            if let Some(clock) = clock {
-                let available = clock.origin + presentation(end, offset, scale);
-                let depth = clock.depth.map(|d| d.as_nanos() as i128);
-                match availability(available, clock.now, depth) {
-                    Availability::Future => return Ok(units),
-                    Availability::Expired => continue,
-                    Availability::Ready => {}
-                }
-            }
+            last = last.min(first_matching(count, |i| available(i) > clock.now));
+        }
+        let retained = last.saturating_sub(first);
+        if retained > LIMIT - units.len() as u64 {
+            return Err(overflow());
+        }
+        for i in first..last {
             units.push(Unit {
-                start,
-                end,
+                start: segment_start(i),
+                end: segment_end(i),
                 number: number + i,
             });
         }
+        number = next_number;
     }
     Ok(units)
 }
@@ -283,6 +289,55 @@ mod tests {
         assert!(expand(&huge, Some(Duration::from_secs(1)), None).is_err());
         let last = template(r#"<S n="18446744073709551615" d="1"/>"#);
         assert_eq!(expand(&last, None, None).unwrap()[0].number, u64::MAX);
+    }
+
+    #[test]
+    fn long_history_is_pruned_before_counting_pending_units() {
+        let compressed = template(r#"<S d="1" r="20000"/>"#);
+        let explicit = template(&r#"<S d="1"/>"#.repeat(20_001));
+        for input in [compressed, explicit] {
+            assert!(expand(&input, None, None).is_err());
+            let window = expand_after(&input, None, None, Some(19_999)).unwrap();
+            assert_eq!(
+                window,
+                [
+                    Unit {
+                        start: 19_999,
+                        end: 20_000,
+                        number: 20_000
+                    },
+                    Unit {
+                        start: 20_000,
+                        end: 20_001,
+                        number: 20_001
+                    },
+                ]
+            );
+            let clock = Clock {
+                origin: 0,
+                now: presentation(20_001, 5, 3),
+                depth: Some(Duration::from_secs(1)),
+            };
+            let window = expand_after(&input, None, Some(&clock), None).unwrap();
+            assert_eq!(window.len(), 3);
+            assert_eq!(window.last().unwrap().number, 20_001);
+        }
+    }
+
+    #[test]
+    fn huge_future_repeat_only_expands_the_available_window_but_checks_overflow() {
+        let clock = Clock {
+            origin: 0,
+            now: 0,
+            depth: None,
+        };
+        let input = template(r#"<S d="1" r="999999999"/>"#);
+        let window = expand_after(&input, None, Some(&clock), None).unwrap();
+        assert_eq!(window.len(), 5);
+        let overflow = template(r#"<S d="1" r="999999999"/><S t="18446744073709551615" d="1"/>"#);
+        assert!(expand_after(&overflow, None, Some(&clock), Some(999_999_999)).is_err());
+        let overlap = template(r#"<S d="1" r="999999999"/><S t="5" d="1"/>"#);
+        assert!(expand_after(&overlap, None, Some(&clock), Some(999_999_999)).is_err());
     }
 
     #[test]

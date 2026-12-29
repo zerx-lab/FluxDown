@@ -43,50 +43,52 @@ pub(crate) async fn sync_parents(path: &Path) -> Result<(), DownloadError> {
     sync_dirs(BTreeSet::from([dir])).await
 }
 
-// Android provisions the volume and package roots. The app can create entries
-// inside them, but cannot open their parents under scoped storage.
-#[cfg(any(target_os = "android", all(test, unix)))]
-fn android_storage_root(dir: &Path) -> bool {
-    let Some(parent) = dir.parent() else {
-        return false;
-    };
-    if parent == Path::new("/data/data")
-        || matches!(parent.parent(), Some(p) if p == Path::new("/data/user") || p == Path::new("/data/user_de"))
-    {
-        return true;
-    }
-    let volume = |p: &Path| {
-        matches!(p.parent(), Some(base) if base == Path::new("/storage/emulated")
-            || (base == Path::new("/storage") && p != Path::new("/storage/emulated")))
-    };
-    volume(dir)
-        || (parent.ends_with("Android/data") && parent.ancestors().nth(2).is_some_and(volume))
-}
-
+// Existing ancestor entries are not changed by creating or renaming a file.
+// In particular, do not open unreadable ancestors or volume roots on Unix.
 async fn sync_dirs(dirs: BTreeSet<PathBuf>) -> Result<(), DownloadError> {
     tokio::task::spawn_blocking(move || {
-        // A new nested directory needs its own entry synced in the next
-        // directory up. Deduplicate shared ancestors and sync children first.
-        let mut ancestors = BTreeSet::new();
         for dir in dirs {
-            let resolved = dir.canonicalize()?;
-            for parent in resolved.ancestors() {
-                if !ancestors.insert(parent.to_owned()) {
-                    break;
-                }
-                #[cfg(target_os = "android")]
-                if android_storage_root(parent) {
-                    break;
-                }
-            }
-        }
-        for dir in ancestors.into_iter().rev() {
             crate::bt_durability::sync_dir(&dir)?;
         }
         std::io::Result::Ok(())
     })
     .await
     .map_err(|error| DownloadError::Other(format!("recording directory sync: {error}")))??;
+    Ok(())
+}
+
+/// Each newly created directory changes exactly one parent entry. Sync those
+/// entries as they are created; leave already-existing ancestors untouched.
+pub(crate) async fn ensure_parent(path: &Path) -> Result<(), DownloadError> {
+    let mut parent = std::path::absolute(path)?;
+    if !parent.pop() {
+        return Err(isolated("missing parent directory"));
+    }
+    let mut missing = Vec::new();
+    let mut current = parent.as_path();
+    loop {
+        match tokio::fs::metadata(current).await {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => return Err(isolated("recording parent is not a directory")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.to_owned());
+                current = current.parent().ok_or_else(|| isolated("missing volume"))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match tokio::fs::create_dir(&dir).await {
+            Ok(()) => sync_parents(&dir).await?,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && tokio::fs::metadata(&dir).await?.is_dir() =>
+            {
+                sync_parents(&dir).await?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(())
 }
 
@@ -104,16 +106,52 @@ async fn synced_file(path: &Path) -> Result<FileProof, DownloadError> {
                 }
         })
         .ok_or_else(|| isolated("missing, empty or non-regular media file"))?;
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(cfg!(windows))
-        .open(&path)
-        .await?;
-    file.sync_all().await?;
+    let opened_path = path.clone();
+    let expected = version.clone();
+    let (created, digest) = tokio::task::spawn_blocking(move || {
+        use sha2::{Digest as _, Sha256};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(opened_path)?;
+        if PersistentFileVersion::of(&file)? != expected {
+            return Err(isolated("media changed before sync"));
+        }
+        file.sync_all()?;
+        let created = match file.metadata()?.created() {
+            Ok(time) => Some(time),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(error) => return Err(error.into()),
+        };
+        // A remount proof is only meaningful on Unix files with reliable
+        // birthtime. Keep the exact-identity receipt elsewhere without a full
+        // read of potentially very large media files.
+        let digest = if matches!(expected, PersistentFileVersion::Unix { .. }) && created.is_some()
+        {
+            let mut hash = Sha256::new();
+            if std::io::copy(&mut file, &mut hash)? != expected.len() {
+                return Err(isolated("media changed during sync"));
+            }
+            Some(hash.finalize().into())
+        } else {
+            None
+        };
+        if PersistentFileVersion::of(&file)? != expected {
+            return Err(isolated("media changed during sync"));
+        }
+        Ok::<_, DownloadError>((created, digest))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     if PersistentFileVersion::capture(&path).await?.as_ref() != Some(&version) {
         return Err(isolated("media changed during sync"));
     }
-    Ok(FileProof { path, version })
+    Ok(FileProof {
+        path,
+        version,
+        created,
+        digest,
+    })
 }
 
 async fn source(
@@ -300,7 +338,7 @@ pub(crate) async fn reconcile(db: &Db, id: &str) -> Result<(), DownloadError> {
         .await?
         .ok_or_else(|| isolated("completion not confirmed"))?;
     let path = std::path::absolute(Path::new(&dir).join(&name))?;
-    if path != expected.primary.path || &receipt(db, id, &path).await? != expected {
+    if path != expected.primary.path || !expected.verifies(&receipt(db, id, &path).await?) {
         return Err(isolated("completed output does not match receipt"));
     }
     sync_record_dirs(&record).await?;

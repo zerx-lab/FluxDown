@@ -414,6 +414,78 @@ async fn cleanup_flv_fixture(mut fx: Fixture) -> Result<(), Box<dyn std::error::
 }
 
 #[tokio::test]
+async fn isolated_recording_allows_only_record_deletion() -> Result<(), Box<dyn std::error::Error>>
+{
+    for batch in [false, true] {
+        let (selector, _answers) = FakeSelector::new(false);
+        let mut fx = fixture(
+            "isolated_recording",
+            1,
+            selector,
+            FileExistsBehavior::Rename,
+        )
+        .await;
+        let mut spec = fx.spec("live.flv");
+        spec.record_flv = true;
+        spec.start_paused = true;
+        let id = fx.mgr.create_task(spec).await.ok_or("create")?;
+        let journal = format!("recording_seal_{id}");
+        let checkpoint = format!("hls_resume_{id}");
+        fx.db
+            .set_config(&journal, "unreadable interrupted intent")
+            .await?;
+        fx.db
+            .set_config(&checkpoint, "unreadable checkpoint")
+            .await?;
+        fx.write_existing("live.flv", b"published");
+        fx.write_existing("live.flv.fdownloading", b"partial");
+        fx.mgr.resume_task(&id).await;
+        let task = fx.db.load_task_by_id(&id).await?.ok_or("task")?;
+        assert_eq!(task.status, 4);
+        assert!(task.error_message.contains("remove only the task record"));
+        if batch {
+            let result = fx
+                .mgr
+                .delete_tasks_batch(std::slice::from_ref(&id), true)
+                .await?;
+            assert_eq!((result.deleted, result.failed), (0, 1));
+            let activity = fx
+                .db
+                .query_task_activity(&crate::model::TaskActivityQuery {
+                    task_id: id.clone(),
+                    ..Default::default()
+                })
+                .await?;
+            assert!(activity.entries.iter().any(|entry| entry.kind == "warning"
+                && entry.message.contains("remove only the task record")));
+            let result = fx
+                .mgr
+                .delete_tasks_batch(std::slice::from_ref(&id), false)
+                .await?;
+            assert_eq!((result.deleted, result.failed), (1, 0));
+        } else {
+            let error = fx
+                .mgr
+                .delete_task(&id, true)
+                .await
+                .expect_err("unsafe deletion");
+            assert!(error.to_string().contains("remove only the task record"));
+            fx.mgr.delete_task(&id, false).await?;
+        }
+        assert!(fx.db.load_task_by_id(&id).await?.is_none());
+        assert!(fx.db.get_config(&journal).await?.is_none());
+        assert!(fx.db.get_config(&checkpoint).await?.is_none());
+        assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"published");
+        assert_eq!(
+            std::fs::read(fx.dir.join("live.flv.fdownloading"))?,
+            b"partial"
+        );
+        cleanup_flv_fixture(fx).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn recording_flv_failure_cannot_auto_seal_or_retry() -> Result<(), Box<dyn std::error::Error>>
 {
     let (selector, _answers) = FakeSelector::new(false);

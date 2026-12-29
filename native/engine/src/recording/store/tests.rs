@@ -73,6 +73,51 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn remount_requires_birthtime_exact_length_and_prefix() {
+    let f = Fixture::new().await;
+    f.record().await;
+    let raw = f.checkpoint().await;
+    let (pos, mut proof, identity) = parse(&raw).unwrap();
+    let actual = proof.version.clone();
+    let Version::Unix { device, .. } = &mut proof.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    let changed = encode(pos, &proof, identity).unwrap();
+    f.db.set_config(KEY, &changed).await.unwrap();
+    if proof.created.is_none() {
+        assert!(f.open(true).await.is_err());
+        return;
+    }
+    let refreshed = verify_source(TASK, KEY, changed.clone(), &f.path, &actual)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        committed_version(TASK, KEY, refreshed.values().1),
+        Some(actual.clone())
+    );
+    drop(refreshed);
+    drop(f.open(true).await.unwrap());
+    assert_eq!(
+        committed_version(TASK, KEY, &f.checkpoint().await),
+        Some(actual)
+    );
+    f.db.set_config(KEY, &changed).await.unwrap();
+    std::fs::write(&f.path, b"wrong!!").unwrap();
+    assert!(f.open(true).await.is_err());
+    std::fs::write(&f.path, b"initoneextra").unwrap();
+    assert!(f.open(true).await.is_err());
+    std::fs::write(&f.path, b"initone").unwrap();
+    proof.created = None;
+    f.db.set_config(KEY, &encode(pos, &proof, identity).unwrap())
+        .await
+        .unwrap();
+    assert!(f.open(true).await.is_err());
+}
+
 #[tokio::test]
 async fn resume_keeps_independent_cursor_and_committed_media() {
     let f = Fixture::new().await;

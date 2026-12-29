@@ -24,6 +24,43 @@ use manifest::Selection;
 pub(super) use manifest::parse_manifest;
 type Snapshot = (dash_mpd::MPD, String, bytes::Bytes);
 const MAX_IDLE: Duration = Duration::from_secs(180);
+const MAX_MISSING: u8 = 3;
+
+#[derive(Debug)]
+enum FollowError {
+    Transfer(DownloadError),
+    Finish {
+        reason: &'static str,
+        error: DownloadError,
+    },
+}
+
+impl From<DownloadError> for FollowError {
+    fn from(error: DownloadError) -> Self {
+        Self::Transfer(error)
+    }
+}
+
+impl FollowError {
+    fn idle() -> Self {
+        Self::Finish {
+            reason: "DASH 长时间没有新媒体，已保存录制内容",
+            error: invalid("no new media within recording timeout"),
+        }
+    }
+
+    fn manifest(error: DownloadError) -> Self {
+        // Pause/delete and local persistence failures are not manifest endings.
+        if matches!(error, DownloadError::Cancelled | DownloadError::Db(_)) {
+            Self::Transfer(error)
+        } else {
+            Self::Finish {
+                reason: "DASH 清单已不可用或改变，已保存录制内容",
+                error,
+            }
+        }
+    }
+}
 
 fn invalid(reason: &str) -> DownloadError {
     DownloadError::Other(format!("DASH recording: {reason}"))
@@ -133,6 +170,7 @@ struct Writer {
     cursor: Cursor,
     // Signed locators are only a session cache, never part of the checkpoint.
     verified: Option<super::DashSegment>,
+    missing: u8,
 }
 
 impl Writer {
@@ -148,13 +186,18 @@ impl Writer {
             idle_since: Instant::now(),
             cursor,
             verified: None,
+            missing: 0,
         })
     }
 
-    fn check(&self, plan: &TrackPlan) -> Result<(), DownloadError> {
-        if self.cursor.init.is_some() != (self.track.units() > 0 && plan.init.is_some()) {
+    fn check_initialization(&self, initialized: bool) -> Result<(), DownloadError> {
+        if self.cursor.init.is_some() != (self.track.units() > 0 && initialized) {
             return Err(invalid("missing or unexpected initialization digest"));
         }
+        Ok(())
+    }
+
+    fn check(&self, plan: &TrackPlan) -> Result<(), DownloadError> {
         if let (Some(start), Some(end)) = (self.cursor.start, self.track.next()) {
             let units = &plan.window;
             let index = units.partition_point(|u| u.end <= start);
@@ -179,7 +222,7 @@ impl Writer {
         run: &mut Run<'_>,
         plan: &TrackPlan,
         deadline: Instant,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<(), FollowError> {
         if let (Some(expected), Some(init)) = (self.cursor.init, &plan.init)
             && !self
                 .verified
@@ -188,7 +231,7 @@ impl Writer {
         {
             let data = run.segment(init, deadline).await?;
             if Sha256::digest(data) != expected {
-                return Err(invalid("initialization content changed"));
+                return Err(invalid("initialization content changed").into());
             }
             self.verified = Some(init.clone());
         }
@@ -203,10 +246,10 @@ impl Writer {
         unit: Unit,
         segment: Option<super::DashSegment>,
         deadline: Instant,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<(), FollowError> {
         let p = run.p;
         if p.cancel_token.is_cancelled() {
-            return Err(DownloadError::Cancelled);
+            return Err(DownloadError::Cancelled.into());
         }
         if let Some(next) = self.track.next()
             && unit.start > next
@@ -237,11 +280,44 @@ impl Writer {
             } else {
                 Vec::new()
             };
-            let media = run.segment(&segment, deadline).await?;
-            self.track.set_next_identity(cursor.tag(&run.identity))?;
-            self.track.append(unit.end, &init, &media).await?;
-            self.idle_since = Instant::now();
-            run.meter.commit(p, init.len() + media.len()).await?;
+            match run.segment(&segment, deadline).await {
+                Ok(media) => {
+                    self.track.set_next_identity(cursor.tag(&run.identity))?;
+                    self.track.append(unit.end, &init, &media).await?;
+                    self.idle_since = Instant::now();
+                    self.missing = 0;
+                    run.meter.commit(p, init.len() + media.len()).await?;
+                }
+                Err(FollowError::Transfer(DownloadError::Request(error)))
+                    if error.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
+                {
+                    // A complete response is never appended on a 404. If init
+                    // was just fetched, its bytes/digest are still uncommitted.
+                    cursor.init = self.cursor.init;
+                    self.track.set_next_identity(cursor.tag(&run.identity))?;
+                    self.track.skip(unit.end).await?;
+                    self.cursor = cursor;
+                    self.missing = self.missing.saturating_add(1);
+                    crate::media_output::record_warning(
+                        p,
+                        format!(
+                            "DASH {}录制缺口：{}–{} (timescale {}, HTTP 404)",
+                            role.label(),
+                            unit.start,
+                            unit.end,
+                            plan.scale
+                        ),
+                    )
+                    .await;
+                    if self.missing >= MAX_MISSING {
+                        return Err(FollowError::Finish {
+                            reason: "DASH 连续分片不存在，已保存录制内容",
+                            error: error.into(),
+                        });
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             self.track.set_next_identity(cursor.tag(&run.identity))?;
             self.track.skip(unit.end).await?;
@@ -265,16 +341,16 @@ impl Run<'_> {
         &mut self,
         segment: &super::DashSegment,
         deadline: Instant,
-    ) -> Result<Vec<u8>, DownloadError> {
+    ) -> Result<Vec<u8>, FollowError> {
         tokio::select! {
             biased;
-            _ = self.p.cancel_token.cancelled() => Err(DownloadError::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => Err(invalid("no new media within recording timeout")),
+            _ = self.p.cancel_token.cancelled() => Err(DownloadError::Cancelled.into()),
+            _ = tokio::time::sleep_until(deadline) => Err(FollowError::idle()),
             data = self.meter.segment(self.p, self.spec, segment) => {
                 if Instant::now() >= deadline {
-                    return Err(invalid("no new media within recording timeout"));
+                    return Err(FollowError::idle());
                 }
-                data
+                data.map_err(Into::into)
             }
         }
     }
@@ -285,8 +361,8 @@ impl Run<'_> {
         plan: &Plan,
         video: &mut Writer,
         audio: &mut Option<Writer>,
-    ) -> Result<(), DownloadError> {
-        video.check(&plan.video)?;
+    ) -> Result<(), FollowError> {
+        video.check(&plan.video).map_err(FollowError::manifest)?;
         let mut pictures = plan
             .video
             .pending(self.p, snapshot, SegmentTrack::Video, video.track.next())
@@ -295,13 +371,13 @@ impl Run<'_> {
             .peekable();
         let sound = match (audio.as_mut(), plan.audio.as_ref()) {
             (Some(writer), Some(track)) => {
-                writer.check(track)?;
+                writer.check(track).map_err(FollowError::manifest)?;
                 track
                     .pending(self.p, snapshot, SegmentTrack::Audio, writer.track.next())
                     .await?
             }
             (None, None) => Vec::new(),
-            _ => return Err(invalid("audio track changed")),
+            _ => return Err(FollowError::manifest(invalid("audio track changed"))),
         };
         // A final static window can be completely local. Expired init URLs
         // cannot affect decoding unless we append more media.
@@ -356,7 +432,7 @@ impl Run<'_> {
         mut plan: Plan,
         video: &mut Writer,
         audio: &mut Option<Writer>,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<(), FollowError> {
         loop {
             self.consume(&snapshot, &plan, video, audio).await?;
             let Some(interval) = plan.interval else {
@@ -367,14 +443,20 @@ impl Run<'_> {
             let deadline = video.deadline(audio.as_ref());
             snapshot = tokio::select! {
                 biased;
-                _ = self.p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
-                _ = tokio::time::sleep_until(deadline) => return Err(invalid("no new media within recording timeout")),
+                _ = self.p.cancel_token.cancelled() => return Err(DownloadError::Cancelled.into()),
+                _ = tokio::time::sleep_until(deadline) => return Err(FollowError::idle()),
                 next = async {
                     tokio::time::sleep(interval).await;
                     self.meter.refresh(self.p, self.spec, &snapshot.1).await
-                } => next?,
+                } => next.map_err(FollowError::manifest)?,
             };
-            plan = selection.plan(&snapshot)?;
+            plan = selection
+                .plan(
+                    &snapshot,
+                    video.cursor.start,
+                    audio.as_ref().and_then(|a| a.cursor.start),
+                )
+                .map_err(FollowError::manifest)?;
         }
     }
 }
@@ -389,7 +471,7 @@ async fn future_only_snapshot_does_not_renew_expired_media_deadline() -> Result<
     let raw = mpd(true, 100_000_000_000, 0, false, "future");
     let snapshot = (parse_manifest(raw.as_bytes())?, p.url.clone(), raw.into());
     let selection = Selection::choose(&p, &snapshot).await?;
-    let plan = selection.plan(&snapshot)?;
+    let plan = selection.plan(&snapshot, None, None)?;
     assert!(plan.video.window.is_empty());
     let identity = format!(
         "dash:{}",
@@ -421,7 +503,7 @@ async fn future_only_snapshot_does_not_renew_expired_media_deadline() -> Result<
     .await
     .map_err(|_| invalid("expired deadline was renewed"))?;
     assert!(
-        matches!(result, Err(DownloadError::Other(message)) if message.contains("no new media"))
+        matches!(result, Err(FollowError::Finish { error: DownloadError::Other(message), .. }) if message.contains("no new media"))
     );
     Ok(())
 }
@@ -439,7 +521,7 @@ async fn trickling_media_cannot_outlive_absolute_deadline() -> Result<(), Downlo
         mpd(true, 0, 0, false, "slow").replace(r#"initialization="$RepresentationID$-init""#, "");
     let snapshot = (parse_manifest(raw.as_bytes())?, p.url.clone(), raw.into());
     let selection = Selection::choose(&p, &snapshot).await?;
-    let plan = selection.plan(&snapshot)?;
+    let plan = selection.plan(&snapshot, None, None)?;
     let control = Control::new(&p.task_id);
     let path = partial(&Path::new(&p.save_dir).join(&p.file_name));
     let track = Track::open(
@@ -486,7 +568,7 @@ async fn trickling_media_cannot_outlive_absolute_deadline() -> Result<(), Downlo
     };
     assert!(sent > 1);
     assert!(
-        matches!(result, Err(DownloadError::Other(message)) if message.contains("no new media"))
+        matches!(result, Err(FollowError::Finish { error: DownloadError::Other(message), .. }) if message.contains("no new media"))
     );
     assert_eq!(video.track.units(), 0);
     assert_eq!(tokio::fs::metadata(path).await?.len(), 0);
@@ -504,24 +586,35 @@ pub(super) async fn record(
     spec: &DownloadSpec,
     control: &Control,
     saved: Option<Saved>,
-    snapshot: Snapshot,
+    snapshot: Option<Snapshot>,
 ) -> Result<(i64, Arc<Path>, journal::Delivery), DownloadError> {
     if p.spec.method != reqwest::Method::GET {
         return Err(invalid("only HTTP GET is supported"));
     }
+    // Fresh starts still validate their manifest before creating any partial.
+    // Resumes instead reopen and verify the saved tracks before asking the
+    // server for a new snapshot: it may have ended or disappeared.
+    let (saved, initial) = match saved {
+        Some(saved) => (saved, None),
+        None => {
+            let snapshot = snapshot.ok_or_else(|| invalid("missing initial manifest"))?;
+            let selection = Selection::choose(p, &snapshot).await?;
+            let plan = selection.plan(&snapshot, None, None)?;
+            (
+                Saved {
+                    selection,
+                    video: Cursor::default(),
+                    audio: Cursor::default(),
+                },
+                Some((snapshot, plan)),
+            )
+        }
+    };
     let Saved {
         selection,
         video: video_cursor,
         audio: audio_cursor,
-    } = match saved {
-        Some(saved) => saved,
-        None => Saved {
-            selection: Selection::choose(p, &snapshot).await?,
-            video: Cursor::default(),
-            audio: Cursor::default(),
-        },
-    };
-    let plan = selection.plan(&snapshot)?;
+    } = saved;
     let identity = format!(
         "dash:{}",
         serde_json::to_string(&selection).map_err(std::io::Error::other)?
@@ -529,10 +622,9 @@ pub(super) async fn record(
     let name = output_name(p);
     let target = Path::new(&p.save_dir).join(&name);
     let video_temp = partial(&target);
-    let audio_temp = plan
-        .audio
-        .as_ref()
-        .map(|_| partial(&build_audio_path(&target)));
+    let audio_temp = selection
+        .has_audio()
+        .then(|| partial(&build_audio_path(&target)));
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
@@ -573,6 +665,10 @@ pub(super) async fn record(
         }
         None
     };
+    video.check_initialization(selection.video_initialized())?;
+    if let (Some(writer), Some(initialized)) = (audio.as_ref(), selection.audio_initialized()) {
+        writer.check_initialization(initialized)?;
+    }
     let bytes = |video: &Writer, audio: &Option<Writer>| {
         video
             .track
@@ -593,13 +689,41 @@ pub(super) async fn record(
         identity,
     };
     run.meter.progress(p, false, Some(&name), false).await?;
-    match run
-        .follow(&selection, snapshot, plan, &mut video, &mut audio)
-        .await
-    {
+    let result = async {
+        let (snapshot, plan) = match initial {
+            Some(initial) => initial,
+            None => {
+                let deadline = video.deadline(audio.as_ref());
+                let snapshot = tokio::select! {
+                    biased;
+                    _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled.into()),
+                    _ = tokio::time::sleep_until(deadline) => return Err(FollowError::idle()),
+                    result = run.meter.refresh(p, spec, &p.url) => result.map_err(FollowError::manifest)?,
+                };
+                let plan = selection
+                    .plan(
+                        &snapshot,
+                        video.cursor.start,
+                        audio.as_ref().and_then(|a| a.cursor.start),
+                    )
+                    .map_err(FollowError::manifest)?;
+                (snapshot, plan)
+            }
+        };
+        run.follow(&selection, snapshot, plan, &mut video, &mut audio)
+            .await
+    }
+    .await;
+    match result {
         Ok(()) => {}
-        Err(DownloadError::Cancelled) if control.is_saving() => {}
-        Err(error) => return Err(error),
+        Err(FollowError::Transfer(DownloadError::Cancelled)) if control.is_saving() => {}
+        Err(FollowError::Transfer(error)) => return Err(error),
+        Err(FollowError::Finish { reason, error }) => {
+            if video.track.units() == 0 {
+                return Err(error);
+            }
+            crate::media_output::record_warning(p, reason.to_owned()).await;
+        }
     }
     let total = bytes(&video, &audio)?;
     let has_video = video.track.units() > 0;
@@ -642,7 +766,7 @@ async fn publish(
     use crate::media_output::{self, Produced};
     let dir = target.parent().ok_or_else(|| invalid("invalid target"))?;
     let avoid = media_output::sibling_avoid(p).await;
-    let rendered = render_tracks(p, video, audio, total, target).await?;
+    let rendered = render_tracks(p, video, audio, total, target, true).await?;
     let separate = matches!(rendered, Rendered::Separate);
     let (path, size) = match rendered {
         Rendered::Product(product) => {

@@ -1268,11 +1268,29 @@ impl DownloadManager {
                 ),
             ));
         }
-        if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
-            self.park_undeleted_worker(task_id, false).await;
-            self.drain_queue().await;
-            return Err(DeleteTaskError::Cleanup(error));
-        }
+        let isolated_recording = if !delete_files {
+            // Even a confirmed receipt can reference unretired inputs. A
+            // record-only deletion must not attempt journal retirement.
+            match self.db.recording_journal(task_id).await {
+                Ok(journal) => journal.is_some(),
+                Err(error) => {
+                    self.park_undeleted_worker(task_id, false).await;
+                    self.drain_queue().await;
+                    return Err(DeleteTaskError::Record(error.into()));
+                }
+            }
+        } else {
+            if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
+                self.park_undeleted_worker(task_id, false).await;
+                self.drain_queue().await;
+                return Err(DeleteTaskError::Cleanup(
+                    crate::error::DownloadError::Other(format!(
+                        "{error}; remove only the task record to keep all recording files"
+                    )),
+                ));
+            }
+            false
+        };
         // 在 handle 等待之后加载 DB，确保获取到 spawned task 可能更新的最新 file_name。
         let mut cleanup_error: Option<crate::error::DownloadError> = None;
         let mut task = match self.db.load_cleanup_task(task_id).await {
@@ -1357,7 +1375,7 @@ impl DownloadManager {
                 return Err(DeleteTaskError::Cleanup(error));
             }
         }
-        if let Some(t) = task {
+        if let Some(t) = task.filter(|_| !isolated_recording) {
             // 清理或重新绑定前保留的旧名字不能用于删除临时文件或释放预订。
             let cleanup_named_temps = t.file_clear_state == FileClearState::None;
             let delete_files = delete_files && cleanup_named_temps;
@@ -1758,8 +1776,9 @@ impl DownloadManager {
                 return Err(error);
             }
         }
-        // An unfinished publication journal cannot be dropped by batch delete.
-        // Retained journals require identity reconciliation before cleanup.
+        // The stopped workers' seals isolate files of uncertain ownership.
+        // Only explicit record-only deletion may drop these records, and it
+        // must bypass the ordinary partial/artifact cleanup plan entirely.
         let seals = match self.db.list_config_with_prefix("recording_seal_").await {
             Ok(seals) => seals,
             Err(error) => {
@@ -1772,11 +1791,30 @@ impl DownloadManager {
                 return Err(error);
             }
         };
+        let mut isolated_recordings = HashSet::new();
         for (key, _) in seals {
             if let Some(id) = key.strip_prefix("recording_seal_")
                 && let Some(requested) = task_ids.iter().find(|t| t.as_str() == id)
             {
-                timed_out.insert(requested.as_str());
+                if mode == BatchDeleteMode::KeepOutputs {
+                    isolated_recordings.insert(requested.clone());
+                } else {
+                    let message = "recording delivery is unresolved; remove only the task record to keep all recording files";
+                    tracing::warn!(task_id = id, %message, "refused recording file deletion");
+                    if let Err(error) = crate::task_activity::record(
+                        &self.db,
+                        self.sink.as_ref(),
+                        id,
+                        "warning",
+                        message,
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::warn!(task_id = id, %error, "could not persist recording deletion warning");
+                    }
+                    timed_out.insert(requested.as_str());
+                }
             }
         }
         // 超时未停的任务保留记录：转入暂停流程，避免停在「下载中」却没有 worker（同单删）。
@@ -1815,12 +1853,17 @@ impl DownloadManager {
         } else {
             None
         };
+        let plan_ids = task_ids
+            .iter()
+            .filter(|id| !isolated_recordings.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>();
         let plan = async {
-            for task_id in task_ids {
+            for task_id in &plan_ids {
                 self.claim_archived_output(task_id).await?;
             }
             let BatchDeletePlan { files, owners } =
-                self.plan_batch_deletion(task_ids, mode).await?;
+                self.plan_batch_deletion(&plan_ids, mode).await?;
             let claims = if mode == BatchDeleteMode::Files {
                 Some(Arc::new(BatchDeleteClaims {
                     owners,
@@ -1896,8 +1939,11 @@ impl DownloadManager {
                 continue;
             }
             self.release_stopped_run(task_id);
-            #[cfg_attr(not(feature = "bt"), allow(unused_mut))]
             let mut files = plans.remove(task_id.as_str());
+            if isolated_recordings.contains(task_id) {
+                // No file or artifact cleanup for an unresolved recording.
+                files = None;
+            }
             #[cfg(feature = "bt")]
             if pending.contains(task_id.as_str())
                 && let Some(files) = &mut files

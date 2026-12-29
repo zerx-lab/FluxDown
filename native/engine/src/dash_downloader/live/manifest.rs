@@ -171,7 +171,9 @@ fn validate_duration(mut value: &str) -> Result<(), DownloadError> {
                 .find(|c: char| !c.is_ascii_digit())
                 .ok_or_else(bad)?;
             value = fraction.get(len..).ok_or_else(bad)?;
-            if !(1..=9).contains(&len) || !value.starts_with('S') {
+            // dash-mpd rounds down to nanosecond precision; permit a longer
+            // decimal while retaining the checked integer arithmetic below.
+            if len == 0 || !time || !value.starts_with('S') {
                 return Err(bad());
             }
         }
@@ -325,7 +327,24 @@ impl Selection {
         })
     }
 
-    pub(super) fn plan(&self, snapshot: &Snapshot) -> Result<Plan, DownloadError> {
+    pub(super) fn has_audio(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    pub(super) fn video_initialized(&self) -> bool {
+        self.video.initialized
+    }
+
+    pub(super) fn audio_initialized(&self) -> Option<bool> {
+        self.audio.as_ref().map(|audio| audio.initialized)
+    }
+
+    pub(super) fn plan(
+        &self,
+        snapshot: &Snapshot,
+        video_start: Option<u64>,
+        audio_start: Option<u64>,
+    ) -> Result<Plan, DownloadError> {
         let (mpd, base, _) = snapshot;
         let period = period(snapshot)?;
         if period.id != self.period
@@ -349,20 +368,20 @@ impl Selection {
         } else {
             None
         };
-        let build = |key: &Rendition, kind: fn(&AdaptationSet) -> bool| {
+        let build = |key: &Rendition, kind: fn(&AdaptationSet) -> bool, start| {
             let pair = lookup(period, key, kind)?;
             let template = template(period, pair)?;
             if &describe(pair, &template)? != key {
                 return Err(invalid("track format or time origin changed"));
             }
-            TrackPlan::new(mpd, base, period, pair, template, clock.as_ref())
+            TrackPlan::new(mpd, base, period, pair, template, clock.as_ref(), start)
         };
         Ok(Plan {
-            video: build(&self.video, is_video_adaptation)?,
+            video: build(&self.video, is_video_adaptation, video_start)?,
             audio: self
                 .audio
                 .as_ref()
-                .map(|a| build(a, is_audio_adaptation))
+                .map(|a| build(a, is_audio_adaptation, audio_start))
                 .transpose()?,
             interval: clock.map(|_| {
                 mpd.minimumUpdatePeriod
@@ -441,12 +460,13 @@ impl TrackPlan {
         (a, r): Pair<'_>,
         t: SegmentTemplate,
         clock: Option<&Clock>,
+        committed_start: Option<u64>,
     ) -> Result<Self, DownloadError> {
         let duration = period.duration.or_else(|| {
             mpd.mediaPresentationDuration?
                 .checked_sub(period.start.unwrap_or_default())
         });
-        let window = timeline::expand(&t, duration, clock)?;
+        let window = timeline::expand_after(&t, duration, clock, committed_start)?;
         let base = resolve_base_url(url, mpd, period, a, r)?;
         let id = r.id.as_deref().ok_or_else(|| invalid("missing track id"))?;
         let media = t.media.ok_or_else(|| invalid("missing media template"))?;
@@ -546,5 +566,30 @@ impl TrackPlan {
             .iter()
             .map(|&unit| (unit, filtered.next_if(|s| s.time == Some(unit.start))))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    #[test]
+    fn long_decimal_duration_keeps_nanosecond_precision_and_overflow_guard() {
+        let input = br#"<MPD mediaPresentationDuration="PT653.4613333333333S"><Period/></MPD>"#;
+        let mpd = parse_manifest(input).unwrap();
+        assert_eq!(
+            mpd.mediaPresentationDuration,
+            Some(Duration::new(653, 461_333_333))
+        );
+        for value in [
+            "T18446744073709551615.1H",
+            "T18446744073709551615H",
+            "T18446744073709551615S1S",
+            "18446744073709551615D",
+            "DT1S",
+            "T653.S",
+        ] {
+            assert!(validate_duration(value).is_err(), "{value}");
+        }
     }
 }

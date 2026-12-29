@@ -444,6 +444,147 @@ async fn hls_live_invalid_delta_preserves_prefix_then_endlist_resumes_only_new_m
     tokio::fs::remove_dir_all(&work_dir).await.unwrap();
 }
 
+/// Verify live-refresh recovery at the public download entry point, including
+/// persisted retry/warning activities and the exact set of media requests.
+async fn assert_live_refresh(
+    tag: &str,
+    snapshots: Vec<Vec<u8>>,
+    sequences: &[u64],
+    playlist_hits: usize,
+    retries: usize,
+    warning: Option<&str>,
+) {
+    let (url, requests) = observed_live_server(snapshots).await;
+    let (work_dir, db) = setup(tag, &url).await;
+    let (tx, _rx) = mpsc::channel(128);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        fluxdown_engine::hls_downloader::run_hls_download(
+            make_params(&url, &work_dir, &db, tx, CancellationToken::new()),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.is_none(),
+        "confirmed live must never fall back to HTTP"
+    );
+    #[cfg(windows)]
+    if refused_recording(&db, &work_dir).await {
+        assert_eq!(requests.lock().unwrap().as_slice(), ["/live/index.m3u8"]);
+        return;
+    }
+    assert_eq!(
+        completed_output(&db, &work_dir).await,
+        concat_segments(sequences)
+    );
+    {
+        let paths = requests.lock().unwrap();
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| path.as_str() == "/live/index.m3u8")
+                .count(),
+            playlist_hits
+        );
+        let mut media: Vec<_> = paths
+            .iter()
+            .filter(|path| path.ends_with(".ts"))
+            .cloned()
+            .collect();
+        media.sort();
+        let mut expected: Vec<_> = sequences
+            .iter()
+            .map(|n| format!("/live/seg{n}.ts"))
+            .collect();
+        expected.sort();
+        assert_eq!(media, expected);
+    }
+    let activity = db
+        .query_task_activity(&fluxdown_engine::model::TaskActivityQuery {
+            task_id: "tlive".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        activity
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "retry")
+            .count(),
+        retries
+    );
+    if let Some(warning) = warning {
+        assert!(
+            activity.entries.iter().any(|entry| entry.kind == "warning"
+                && entry.message.contains(warning)
+                && entry.message.contains("已按已录内容完成")),
+            "{:?}",
+            activity.entries
+        );
+    }
+    db.close().await;
+    tokio::fs::remove_dir_all(&work_dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn hls_live_non_playlist_refresh_retries_and_recovers() {
+    assert_live_refresh(
+        "refresh-recover",
+        vec![
+            playlist(4, 2, false),
+            b"<html>temporarily unavailable</html>".to_vec(),
+            playlist(5, 2, true),
+        ],
+        &[4, 5, 6],
+        3,
+        1,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hls_live_non_playlist_refresh_exhaustion_seals_recorded_content() {
+    assert_live_refresh(
+        "refresh-exhausted",
+        vec![playlist(4, 2, false), b"<html>offline</html>".to_vec()],
+        &[4, 5],
+        4,
+        2,
+        Some("播放列表连续 3 次拉取失败"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hls_live_persistent_sequence_rollback_seals_without_splicing() {
+    assert_live_refresh(
+        "sequence-rollback",
+        vec![playlist(10, 2, false), playlist(0, 2, false)],
+        &[10, 11],
+        4,
+        0,
+        Some("序号回退"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hls_live_regressed_endlist_seals_without_splicing() {
+    assert_live_refresh(
+        "sequence-endlist",
+        vec![playlist(10, 2, false), playlist(0, 2, true)],
+        &[10, 11],
+        2,
+        0,
+        Some("序号回退"),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn hls_live_ambiguous_legacy_endlist_preserves_unverified_file() {
     let (url, requests) = observed_live_server(vec![playlist(5, 3, true)]).await;

@@ -1019,7 +1019,11 @@ async fn run_hls_download_with_ffmpeg(
     if p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    crate::path_guard::ensure_parent(&temp_path).await?;
+    if recording {
+        crate::recording::journal::ensure_parent(&temp_path).await?;
+    } else {
+        crate::path_guard::ensure_parent(&temp_path).await?;
+    }
     let _audio_lease = if let Some(track) = &audio_track {
         if recording {
             let registered = p.db.audio_partial_name(&p.task_id).await?;

@@ -482,8 +482,15 @@ pub(crate) async fn relocate_completed(
         crate::logger::report_error("category-route", "persist archive route", &error);
         return None;
     }
+    let recording = match p.db.recording_journal(&p.task_id).await {
+        Ok(journal) => journal.is_some(),
+        Err(error) => {
+            crate::logger::report_warning("category-route", "verify recording delivery", &error);
+            return None;
+        }
+    };
     if let Some(archive) = route.archive.as_ref() {
-        match ensure_archive_target(archive).await {
+        match ensure_archive_target_with_durability(archive, recording).await {
             Ok(verified) => target = verified,
             Err(error) => {
                 log_warn!(
@@ -550,6 +557,17 @@ pub(crate) async fn relocate_completed(
         return None;
     }
     let target_dir = Path::new(&target);
+    if recording
+        && let Err(error) =
+            crate::recording::journal::ensure_parent(&target_dir.join(&row.file_name)).await
+    {
+        notes
+            .add(format!(
+                "未能同步录制目标目录 {target}（{error}），文件保留在原目录"
+            ))
+            .await;
+        return None;
+    }
     // 全局「覆盖」对目标目录同样生效；逐任务覆盖答复只绑定询问时的目录与名字，不外推。
     let overwrite = match p.overwrite {
         crate::file_exists::OverwritePolicy::Any => crate::file_exists::OverwritePolicy::Any,
@@ -1098,12 +1116,25 @@ async fn prepare_cross_volume_copy(
 }
 
 async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String> {
+    ensure_archive_target_with_durability(archive, false).await
+}
+
+async fn ensure_archive_target_with_durability(
+    archive: &ArchiveRoute,
+    recording: bool,
+) -> std::io::Result<String> {
     let base = if archive.directories.is_empty() {
         Path::new(&archive.category_dir)
     } else {
         Path::new(&archive.base_dir)
     };
-    tokio::fs::create_dir_all(base).await?;
+    if recording {
+        crate::recording::journal::ensure_parent(&base.join(".recording-parent"))
+            .await
+            .map_err(std::io::Error::other)?;
+    } else {
+        tokio::fs::create_dir_all(base).await?;
+    }
     let canonical_base = tokio::fs::canonicalize(base).await?;
     let parts: &[String] = if archive.directories.is_empty() {
         std::slice::from_ref(&archive.folder_name)
@@ -1129,7 +1160,13 @@ async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match tokio::fs::create_dir(&path).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if recording {
+                            crate::recording::journal::sync_parents(&path)
+                                .await
+                                .map_err(std::io::Error::other)?;
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         // Another task may create the same author/collection directory.
                         let metadata = tokio::fs::symlink_metadata(&path).await?;
@@ -1138,6 +1175,11 @@ async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String
                                 std::io::ErrorKind::PermissionDenied,
                                 "archive destination changed to a non-directory or symbolic link",
                             ));
+                        }
+                        if recording {
+                            crate::recording::journal::sync_parents(&path)
+                                .await
+                                .map_err(std::io::Error::other)?;
                         }
                     }
                     Err(error) => return Err(error),
