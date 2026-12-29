@@ -146,7 +146,7 @@
   `SelectionOutcome::Bt.save_dir` 仅在去空白后非空且不同于预填时下发（GPUI / Web 同规则，移动端恒不下发）。
   Path B 在 `add_torrent` 之后才弹窗，staging（`save_dir/.bt_stage_<id>`）已绑定旧目录，所以改目录 =
   先建新目录 → 删本任务 librqbit 条目与旧 staging → `set_task_location` + 保存选择并发布位置 →
-  `run_bt_download` 以新目录、Path A/S 重跑一轮（不再弹窗）。建目录失败 / 新目录落在旧 staging 内
+  `run_with_discovery` 以新目录、Path A/S 重跑一轮（不再弹窗）。建目录失败 / 新目录落在旧 staging 内
   均报错、库内位置不变，重试会重新询问。
 - **BT 子文件规则**（用户 2026-12-19 决定）：交互预选和共享目录投递共用同一设备上的免费规则，默认关闭，不同步。规则按最终后缀和最小 MiB 筛选，字幕例外不越过排除项。交互多文件可手选，零命中空选、取消暂停，不超时全选。BT 投递须显式启用且规则开启，单文件同样筛选；零命中或决定时规则失效、变化均记录拒绝，只有显式重试才重取规则。已确认的选择不随规则改变。RSS 仍全选，HTTP 的 `.torrent` 直链仍下载文件。升级前备份；旧引擎不理解待决状态，降级须停机还原备份。
 - **规则选择与普通选择分开处理**：仅规则能力宿主或显式 `bt_rule_import` 建单时保存规则快照。`download_manager/bt_rules.rs` 在启动、恢复和重新做种前检查决定；`bt_downloader/rule_discovery.rs` 只取元数据，已验证磁力种子存入 `torrent_files`。磁力探测前持久化 `Discovering` 防护；探测尚未完成的正常取消恢复 Pending，已验证结果即使暂停也先落库。写入失败或中断后缺失元数据则拒绝裸磁力恢复，避免已知私种向追加 tracker 泄露。由 actor 在 `BtRuleDecision` 核对代次、持久化决定及非空选择后才允许载荷。规则取消暂停；普通选择仍按下述约定。
