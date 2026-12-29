@@ -1042,3 +1042,54 @@ async fn plugin_install_rejects_non_svg_view_icon() {
     assert!(pm.install_from_dir(&src).await.is_err());
     assert!(pm.list().await.iter().all(|p| p.identity != IDENTITY));
 }
+
+/// 后台死循环写在 thenable 里：中断变成 Promise 拒绝，任务本身不报错，宿主仍要自己停下。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_background_thenables_that_never_end() {
+    let main_js = r#"
+const t = { then() { Promise.resolve().then(() => t); while (true) {} } };
+flux.commands.register("convert", () => {
+  flux.storage.get("x").then(() => {
+    flux.ui.toast("info", "spinning");
+    return t;
+  });
+});
+flux.rpc.handle("ping", () => "pong");
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    fx.sink
+        .wait_for(|event| match event {
+            EngineEvent::PluginToast { text, .. } if text == "spinning" => Some(()),
+            _ => None,
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fx.pm.invoke(IDENTITY, "ping", Value::Null).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a new host answers");
+}
+
+/// 等待之后的死循环没有重新排队：用尽 CPU 预算（2 秒）就结束，不等到 30 秒墙钟超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_a_busy_loop_after_an_await() {
+    for wait in ["null", "flux.storage.get('x')"] {
+        let main_js = format!(
+            r#"flux.commands.register("convert", async () => {{ await {wait}; while (true) {{}} }});"#
+        );
+        let fx = fixture_with(CONVERT_MANIFEST, &main_js, &["ffmpeg", "tasks"], &[]).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+        )
+        .await
+        .expect("the call ends")
+        .expect_err("the call timed out");
+    }
+}
