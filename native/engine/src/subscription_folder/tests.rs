@@ -52,6 +52,45 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn remount_keeps_grant_only_with_birth_time_but_changes_live_identity() {
+    use std::time::{Duration, SystemTime};
+
+    let original = super::Id {
+        device: 4,
+        index: 123,
+        birth: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(42)),
+    };
+    let remounted = super::Id {
+        device: 7,
+        ..original
+    };
+    assert_eq!(original.grant_token(), remounted.grant_token());
+    assert!(!original.aliases(remounted));
+    assert_ne!(original.token(), remounted.token());
+    let replaced = super::Id {
+        birth: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(43)),
+        ..remounted
+    };
+    assert_ne!(original.grant_token(), replaced.grant_token());
+    let other_inode = super::Id {
+        index: 124,
+        ..remounted
+    };
+    assert_ne!(original.grant_token(), other_inode.grant_token());
+
+    let unknown = super::Id {
+        birth: None,
+        ..original
+    };
+    let unknown_remount = super::Id {
+        device: 7,
+        ..unknown
+    };
+    assert_ne!(unknown.grant_token(), unknown_remount.grant_token());
+    assert_ne!(original.grant_token(), unknown.grant_token());
+}
+
+#[test]
 fn roots_must_be_disjoint_and_existing() -> TestResult {
     let f = Fixture::new()?;
     let nested = f.input.join("nested");

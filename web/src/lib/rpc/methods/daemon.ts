@@ -369,7 +369,8 @@ const rss = (call: RpcCall) => ({
     call<OkResult>(METHOD.DAEMON_RSS_REFRESH_SOURCE, params),
   itemAction: (params: RssItemActionParams) =>
     call<OkResult | RssDownloadResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params,
-      params.action === 'download' ? { timeoutMs: 135_000 } : undefined),
+      // A queued torrent write remains in progress until the host confirms it.
+      params.action === 'download' ? { timeoutMs: 0 } : undefined),
   /** Remote directories require two 60-second scans plus a 2-second stability interval. */
   validate: (params: RssValidateRequest, remoteDirectory = false) =>
     call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params, remoteDirectory ? { timeoutMs: 135_000 } : undefined),

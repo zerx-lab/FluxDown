@@ -3452,6 +3452,7 @@
   "webDiagIncomplete": "Incomplete checks",
   "webDiagNoChecks": "No deep checks are available for this scope.",
   "webDiagDirectory": "Test directory write access",
+  "downloadDiagConfirmDirectory": "Confirm directory write test",
   "webDiagDirectoryEffect": "Create and remove a temporary file in this directory on the download host. This may wake the disk. No network probe.",
   "webDiagCurrent": "Test current route",
   "webDiagDirect": "Test direct route",

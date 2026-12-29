@@ -722,12 +722,14 @@ impl Db {
         Ok(r.rows_affected())
     }
 
-    /// 清理每源最近 `keep` 条以外的历史，保留待处理、已下载和首轮跳过的条目。
+    /// 清理每源最近 `keep` 条以外的历史，仅自动下载开启时保留待处理条目，
+    /// 始终保留已下载和首轮跳过的条目。
     /// 首轮基线丢失会让未变化的旧条目在下次抓取时被当作新增。
     pub async fn prune_rss_items(&self, source_id: &str, keep: i32) -> Result<u64, DbError> {
         let r = sqlx::query(
-            "DELETE FROM rss_items WHERE source_id = $1 AND status NOT IN (0,1,$3) AND guid NOT IN ( \
-             SELECT guid FROM rss_items WHERE source_id = $1 \
+            "DELETE FROM rss_items WHERE source_id = $1 AND status NOT IN (1,$3) \
+             AND (status <> 0 OR NOT EXISTS (SELECT 1 FROM rss_sources WHERE id = $1 AND auto_download <> 0)) \
+             AND guid NOT IN (SELECT guid FROM rss_items WHERE source_id = $1 \
              ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2)",
         )
         .bind(source_id)

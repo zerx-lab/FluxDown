@@ -23,6 +23,8 @@ export interface Routes {
   queue: { queueId: string };
 
   task: { taskId: string };
+  /** 诊断绑定打开时的主机、任务和创建时间，不因切换主机转移授权。 */
+  downloadDiagnostics: { hostId: string; taskId?: string; createdAt?: string };
   group: { groupId: string };
 
   rssSources: NoParams;

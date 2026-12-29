@@ -22,6 +22,11 @@ use tokio_util::sync::CancellationToken;
 pub enum Command {
     Consent,
     Save(Consent),
+    // Internal worker-only upgrade after a successful exact legacy inspection.
+    UpgradeIdentity {
+        expected: String,
+        identity: String,
+    },
     State {
         target: Option<String>,
         before: Option<i64>,
@@ -83,6 +88,17 @@ impl Command {
                     require_bt(engine).await?;
                 }
                 engine.db.store_drop_consent(&c).await.map_err(db_error)?;
+                Ok(Reply::Saved)
+            }
+            Self::UpgradeIdentity { expected, identity } => {
+                if !engine
+                    .db
+                    .upgrade_drop_consent_identity(&expected, &identity)
+                    .await
+                    .map_err(db_error)?
+                {
+                    return Err(ActorError::Conflict("conflict".into()));
+                }
                 Ok(Reply::Saved)
             }
             Self::State { target, before } => {
@@ -185,9 +201,15 @@ struct Session {
 }
 
 impl Session {
+    fn sync_identity(&mut self) {
+        if let Some(worker) = &self.worker {
+            self.consent.identity = worker.identity();
+        }
+    }
+
     async fn stop(&mut self) {
         if let Some(worker) = self.worker.take() {
-            worker.stop().await;
+            self.consent.identity = worker.stop().await;
         }
     }
 }
@@ -248,7 +270,8 @@ impl Controller {
     }
 
     pub async fn status(&self, q: DropFolderQuery) -> Checked<DropFolderStatus> {
-        let s = self.session.lock().await;
+        let mut s = self.session.lock().await;
+        s.sync_identity();
         self.snapshot(&s, q.before).await
     }
 
@@ -334,6 +357,7 @@ impl Controller {
         request: DropFolderConfigure,
     ) -> Checked<DropFolderStatus> {
         let paths = self.paths.as_ref().ok_or("unconfigured")?;
+        s.sync_identity();
         if s.issue.is_some() || self.cancel.is_cancelled() {
             return Err("conflict");
         }
@@ -368,14 +392,20 @@ impl Controller {
             return Err("conflict");
         }
         let generation = s.consent.generation.checked_add(1).ok_or("failed")?;
-        let consent = Consent {
+        let mut consent = Consent {
             identity,
             generation,
             enabled: request.enabled,
             bt_enabled: request.bt_enabled,
         };
         // Drain any in-flight page before acknowledging a revoked consent.
+        // A legacy identity may have been upgraded during this drain; a
+        // narrowing grant must keep that upgrade, not revert its binding.
+        let previous = s.consent.identity.clone();
         s.stop().await;
+        if consent.enabled && consent.identity == previous {
+            consent.identity = s.consent.identity.clone();
+        }
         let saved = call(&self.actor, Command::Save(consent)).await;
         match call(&self.actor, Command::Consent).await {
             Ok(Reply::Consent(c)) => s.consent = c,
@@ -392,13 +422,15 @@ impl Controller {
     }
 
     pub async fn rescan(&self) -> Checked<DropFolderStatus> {
-        let s = self.session.lock().await;
+        let mut s = self.session.lock().await;
+        s.sync_identity();
         s.worker.as_ref().ok_or("conflict")?.rescan();
         self.snapshot(&s, None).await
     }
 
     pub async fn retry(&self, request: DropFolderRetry) -> Checked<DropFolderStatus> {
-        let s = self.session.lock().await;
+        let mut s = self.session.lock().await;
+        s.sync_identity();
         let worker = s.worker.as_ref().ok_or("conflict")?;
         if !s.consent.bt_enabled
             || request.generation != Self::generation(&s.consent, &s.consent.identity)?

@@ -10,7 +10,7 @@ use chacha20poly1305::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 use uuid::Uuid;
 
 pub(crate) use crate::db::subscriptions::{
@@ -50,8 +50,8 @@ impl Folder {
         {
             let data = db.subscriptions.data()?.to_owned();
             let folder = self.clone();
-            let current = tokio::task::spawn_blocking(move || {
-                crate::subscription_folder::identity(
+            let (current, legacy) = tokio::task::spawn_blocking(move || {
+                crate::subscription_folder::identities(
                     Path::new(&folder.path),
                     Path::new(&folder.save_dir),
                     &data,
@@ -59,7 +59,25 @@ impl Folder {
             })
             .await
             .map_err(|_| DENIED)??;
-            if !self.identity.is_empty() && self.identity != current {
+            if self.identity.is_empty() || self.identity == current {
+                return Ok(current);
+            }
+            if self.identity != legacy {
+                return Err(DENIED.into());
+            }
+            // Old grants cannot authorize a different device merely by using
+            // the same path. Upgrade only when the full old digest still
+            // matches, and only while that persisted grant still exists.
+            let upgraded = sqlx::query(
+                "UPDATE subscription_folders SET identity=$1 WHERE id=$2 AND identity=$3",
+            )
+            .bind(&current)
+            .bind(&self.id)
+            .bind(&legacy)
+            .execute(db.pool())
+            .await
+            .map_err(|_| STORAGE)?;
+            if upgraded.rows_affected() != 1 {
                 return Err(DENIED.into());
             }
             Ok(current)
@@ -79,15 +97,25 @@ impl Db {
     pub fn subscription_changes(&self) -> tokio::sync::futures::Notified<'_> {
         self.subscriptions.changes.notified()
     }
-    pub async fn subscription_watch_roots(&self) -> Result<Vec<(String, String)>, String> {
+    pub async fn subscription_watch_roots(
+        &self,
+    ) -> Result<(Vec<(String, String)>, HashSet<String>), String> {
         let mut roots = Vec::new();
+        let mut unavailable = HashSet::new();
         for source in self.load_all_rss_sources().await.map_err(|_| STORAGE)? {
             if source.enabled
                 && source.provider_id == FOLDER
                 && Config::parse(&source.provider_config)?.watch
             {
-                match self.folder(folder_id(&source.url)?, "").await {
+                match self.stored_folder(folder_id(&source.url)?, "").await {
                     Ok(f) => {
+                        if f.check(self).await.is_err() {
+                            // The persisted authorization still exists but its
+                            // directory may not be mounted yet. Retry the watch,
+                            // without ever watching an unverified replacement.
+                            unavailable.insert(source.source_id);
+                            continue;
+                        }
                         if Config::parse(&source.provider_config)?.recursive {
                             let dirs = self.subscriptions.watch_dirs.lock().map_err(|_| STORAGE)?;
                             if let Some(paths) = dirs.get(&f.id) {
@@ -102,11 +130,12 @@ impl Db {
                         }
                         roots.push((source.source_id, f.path));
                     }
-                    Err(_) => tracing::debug!("skipping revoked or unavailable watch root"),
+                    // A revoked grant has no directory to recover.
+                    Err(_) => tracing::debug!("skipping revoked watch root"),
                 }
             }
         }
-        Ok(roots)
+        Ok((roots, unavailable))
     }
     /// Local offline administration only. No RPC exposes this entry point.
     #[cfg(target_os = "linux")]
@@ -219,6 +248,14 @@ impl Db {
         Ok(folders)
     }
     async fn folder(&self, id: &str, session: &str) -> Result<Folder, String> {
+        let mut folder = self.stored_folder(id, session).await?;
+        folder.identity = folder.check(self).await?;
+        Ok(folder)
+    }
+
+    // Read ownership and the exact persisted identity separately from the
+    // filesystem check; the watcher can distinguish missing/revoked grants.
+    async fn stored_folder(&self, id: &str, session: &str) -> Result<Folder, String> {
         let row = sqlx::query(
             "SELECT path,save_dir,identity,owner,expires FROM subscription_folders WHERE id=$1",
         )
@@ -233,14 +270,12 @@ impl Db {
         {
             return Err(DENIED.into());
         }
-        let f = Folder {
+        Ok(Folder {
             id: id.into(),
             path: row.try_get("path").map_err(|_| STORAGE)?,
             save_dir: row.try_get("save_dir").map_err(|_| STORAGE)?,
             identity: row.try_get("identity").map_err(|_| STORAGE)?,
-        };
-        f.check(self).await?;
-        Ok(f)
+        })
     }
     pub async fn check_subscription(
         &self,

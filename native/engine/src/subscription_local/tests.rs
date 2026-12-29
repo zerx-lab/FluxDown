@@ -131,10 +131,35 @@ async fn host_subscription_folder_survives_restart_and_can_be_revoked_offline() 
     let id = db
         .administer_subscription_folders(&data, &grant(&output))
         .await?;
+    let (current, legacy) = crate::subscription_folder::identities(&input, &output, &data)?;
+    sqlx::query("UPDATE subscription_folders SET identity=$1 WHERE id=$2")
+        .bind(&legacy)
+        .bind(&id)
+        .execute(db.pool())
+        .await?;
+    let hidden = input.with_extension("unmounted");
+    std::fs::rename(&input, &hidden)?;
+    std::fs::create_dir(&input)?;
+    assert!(db.subscription_folders().await?.is_empty());
+    let saved: String = sqlx::query_scalar("SELECT identity FROM subscription_folders WHERE id=$1")
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(
+        saved, legacy,
+        "a replacement must never upgrade an old grant"
+    );
+    std::fs::remove_dir(&input)?;
+    std::fs::rename(&hidden, &input)?;
     db.close().await;
     let db = Db::open(&data).await?;
     db.subscriptions.initialize(&data);
     assert_eq!(db.subscription_folders().await?[0].id, id);
+    let saved: String = sqlx::query_scalar("SELECT identity FROM subscription_folders WHERE id=$1")
+        .bind(&id)
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(saved, current, "upgrade only on exact legacy identity");
     std::fs::remove_dir(input)?;
     assert!(db.subscription_folders().await?.is_empty());
     assert!(

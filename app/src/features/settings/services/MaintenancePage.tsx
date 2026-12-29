@@ -6,7 +6,7 @@ import { LOCAL_HOST_ID, native } from "../../../bridge";
 import { isCancelled } from "../../../bridge/error";
 import { fmt, t } from "../../../i18n";
 import type { DiagnosticCheckDto, DiagnosticRepairParams } from "../../../shared/protocol";
-import { reasonOf, toast, usePageHost, usePageState } from "../../../shell";
+import { reasonOf, router, toast, usePageHost, usePageState } from "../../../shell";
 import { hosts, session } from "../../../store";
 import { Banner, Button, Row, Section, StatusDot } from "../../../ui";
 import { byteUnit } from "../../../shared/files";
@@ -16,9 +16,20 @@ import { ChoiceSetting, HostSettingsPage, NumberSetting } from "./rows";
 export function MaintenancePage(): JSX.Element {
   return (
     <HostSettingsPage title={t("appMaintenanceTitle")}>
+      <DownloadDiagnosisLink />
       <LogSection />
       <DiagnosisSection />
     </HostSettingsPage>
+  );
+}
+
+function DownloadDiagnosisLink(): JSX.Element {
+  const host = usePageHost();
+  return (
+    <Section>
+      <Row title={t("webDiagDiagnose")} description={t("webDiagDescription")} icon="activity"
+        onPress={() => router.push({ name: "downloadDiagnostics", hostId: host.hostId })} testID="maintenance-download-diagnostics" />
+    </Section>
   );
 }
 

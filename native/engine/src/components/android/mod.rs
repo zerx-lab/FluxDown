@@ -150,6 +150,8 @@ pub(crate) fn js_runtime(ytdlp: &Path) -> Option<OsString> {
 mod tests {
     use super::*;
 
+    // `/data/…` 在 Windows 上不是绝对路径，断言它的用例只在 unix 上有意义。
+    #[cfg(unix)]
     fn env<'a>(launch: &'a Launch, key: &str) -> Option<&'a OsString> {
         launch
             .env
@@ -157,6 +159,7 @@ mod tests {
             .find_map(|(name, value)| (*name == key).then_some(value))
     }
 
+    #[cfg(unix)]
     #[test]
     fn ffmpeg_runs_through_the_linker_with_its_own_libraries() {
         let linker = Path::new("/system/bin/linker64");
@@ -169,6 +172,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn older_android_executes_the_binary_directly() {
         let started = launch(Path::new("/data/x/bin/ffprobe"), None);
@@ -180,6 +184,7 @@ mod tests {
     }
 
     /// 安装时先以临时名探版，也要由 Python 运行。
+    #[cfg(unix)]
     #[test]
     fn ytdlp_and_its_download_run_in_python() {
         for name in ["yt-dlp", "yt-dlp.download"] {
@@ -204,6 +209,7 @@ mod tests {
         let started = launch(Path::new("ffmpeg"), Some(Path::new("/system/bin/linker64")));
         assert_eq!(started.program, Path::new("ffmpeg"));
         assert!(started.args.is_empty());
+        assert!(started.env.is_empty());
     }
 
     #[test]

@@ -4585,6 +4585,10 @@ async fn reconnect_lane_bypasses_an_inflight_cloud_request() {
 
 #[test]
 fn slow_daemon_methods_leave_the_ordered_daemon_lane() {
+    assert!(matches!(
+        lane_for(fluxdown_protocol::method::DAEMON_RSS_ITEM_ACTION),
+        Lane::DaemonSlow
+    ));
     for name in fluxdown_protocol::method::SLOW_DAEMON_METHODS {
         assert!(matches!(lane_for(name), Lane::DaemonSlow), "{name}");
     }

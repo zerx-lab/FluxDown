@@ -2,6 +2,7 @@
 import * as account from "./account";
 import * as devices from "./devices";
 import * as downloads from "./downloads";
+import * as downloadDiagnostics from "./downloadDiagnostics";
 import * as group from "./group";
 import * as newtask from "./newtask";
 import * as pairing from "./pairing";
@@ -19,6 +20,7 @@ import * as task from "./task";
 
 const DOMAINS = [
   downloads,
+  downloadDiagnostics,
   search,
   queues,
   task,

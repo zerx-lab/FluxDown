@@ -3,7 +3,8 @@ use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RssItemDto, method};
 use serde_json::json;
 use std::collections::HashSet;
 
-const DOWNLOAD_BATCH_SIZE: usize = 500;
+// Match the Web/NSH client and the host's torrent fetch concurrency.
+const DOWNLOAD_BATCH_SIZE: usize = 16;
 pub(crate) const PAGE_SIZE: usize = 500;
 
 pub(crate) async fn load(

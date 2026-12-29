@@ -3452,6 +3452,7 @@
   "webDiagIncomplete": "未完成的检查",
   "webDiagNoChecks": "当前范围没有可用的深度检查。",
   "webDiagDirectory": "测试目录写入",
+  "downloadDiagConfirmDirectory": "确认测试目录写入",
   "webDiagDirectoryEffect": "在下载主机的此目录创建并清理临时文件，可能唤醒磁盘，不探测网络。",
   "webDiagCurrent": "测试当前线路",
   "webDiagDirect": "测试直连",

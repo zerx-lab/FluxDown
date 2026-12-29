@@ -39,7 +39,7 @@ pub(super) fn matches(before: &Metadata, opened: &Metadata) -> bool {
     before.dev() == opened.dev() && before.ino() == opened.ino()
 }
 
-pub(super) fn id(_file: &File, meta: &Metadata) -> Checked<(Id, u64)> {
+pub(super) fn id(file: &File, meta: &Metadata) -> Checked<(Id, u64)> {
     if meta.ino() == 0 {
         return Err("identity");
     }
@@ -48,7 +48,11 @@ pub(super) fn id(_file: &File, meta: &Metadata) -> Checked<(Id, u64)> {
         index: meta.ino(),
         // Not every Unix filesystem exposes birth time. ctime cannot stand in
         // for it: creating any child would invalidate the directory grant.
-        birth: meta.created().ok().map(cap_std::time::SystemTime::into_std),
+        birth: if meta.is_dir() {
+            crate::file_hash::directory_birth(file)
+        } else {
+            meta.created().ok().map(cap_std::time::SystemTime::into_std)
+        },
     };
     Ok((id, meta.nlink()))
 }

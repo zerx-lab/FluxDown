@@ -44,22 +44,23 @@ test('an obsolete load stops before requesting another page', async () => {
   }, () => cancelled)
 })
 
-test('a 501-item download sends two sequential batches and reports actual failures', async () => {
+test('a 501-item download sends sequential bounded batches and reports actual failures', async () => {
   const guids = entries.map((item) => item.guid)
   const requests: RssItemActionParams[] = []
   const cleared: string[] = []
   const result = await actOnItems('feed', guids, 'download', async (params) => {
     requests.push(params)
-    return requests.length === 1 ? { ok: true, done: 498, failed: 2 } : { ok: true, done: 1, failed: 0 }
+    if (!('guids' in params) || !params.guids) throw new Error('expected download batch')
+    const n = params.guids.length
+    return requests.length === 1 ? { ok: true, done: n - 2, failed: 2 } : { ok: true, done: n, failed: 0 }
   }, (batch, complete) => {
     if (complete) cleared.push(...batch)
   })
-  expect(requests).toEqual([
-    { sourceId: 'feed', action: 'download', guids: guids.slice(0, 500) },
-    { sourceId: 'feed', action: 'download', guids: ['500'] },
-  ])
+  expect(requests).toEqual(Array.from({ length: Math.ceil(guids.length / 16) }, (_, index) => ({
+    sourceId: 'feed', action: 'download', guids: guids.slice(index * 16, (index + 1) * 16),
+  })))
   expect(result).toEqual({ done: 499, failed: 2 })
-  expect(cleared).toEqual(['500'])
+  expect(cleared).toEqual(guids.slice(16))
 })
 
 test('legacy ACKs, rejected downloads, inconsistent counts and RPC failures never report a queued task', async () => {

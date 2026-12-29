@@ -1,7 +1,8 @@
 import type { OkResult, RssDownloadResult, RssItemActionParams, RssItemDto } from '../../lib/rpc/protocol'
 
 const PAGE_SIZE = 500
-const DOWNLOAD_BATCH_SIZE = 500
+// One torrent-fetch wave; larger selections are sent sequentially with a receipt each.
+const DOWNLOAD_BATCH_SIZE = 16
 
 export async function loadItems(
   sourceId: string,

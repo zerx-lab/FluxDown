@@ -2,7 +2,7 @@ use super::files::{Checked, Entry, Grant, Paths, Stamp};
 use super::{Command, DaemonActorHandle, DropPage, Reply, call};
 use fluxdown_engine::drop_input::{DropItem, DropLine};
 use fluxdown_protocol::{DropFolderResult, DropFolderStatus};
-use notify::event::{AccessKind, AccessMode};
+use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -13,6 +13,13 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+// A healthy watcher is entirely event-driven. Only lost/unavailable watches
+// get a low-frequency recovery attempt, including a host started before mount.
+#[cfg(not(test))]
+const RECOVERY_DELAY: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(super) const RECOVERY_DELAY: Duration = Duration::from_millis(600);
 
 #[derive(Default)]
 struct Wake {
@@ -54,6 +61,7 @@ pub(super) struct Worker {
     status: watch::Sender<DropFolderStatus>,
     wake: Arc<Wake>,
     retry: mpsc::Sender<(String, String)>,
+    identity: watch::Receiver<String>,
 }
 
 impl Worker {
@@ -71,6 +79,7 @@ impl Worker {
         });
         let (retry, rx) = mpsc::channel(1);
         let wake = Arc::new(Wake::default());
+        let (identity, binding) = watch::channel(identity);
         let runner = Runner {
             actor,
             paths,
@@ -88,8 +97,13 @@ impl Worker {
             status,
             wake,
             retry,
+            identity: binding,
         }
     }
+    pub fn identity(&self) -> String {
+        self.identity.borrow().clone()
+    }
+
     pub fn status(&self) -> DropFolderStatus {
         let mut value = self.status.borrow().clone();
         if self.task.is_finished() {
@@ -114,18 +128,19 @@ impl Worker {
     pub fn retry(&self, item: String, task: String) -> Checked<()> {
         self.retry.try_send((item, task)).map_err(|_| "conflict")
     }
-    pub async fn stop(self) {
+    pub async fn stop(self) -> String {
         self.cancel.cancel();
         if let Err(error) = self.task.await {
             tracing::error!(%error,"drop folder worker failed");
         }
+        self.identity.borrow().clone()
     }
 }
 
 struct Runner {
     actor: DaemonActorHandle,
     paths: Arc<Paths>,
-    identity: String,
+    identity: watch::Sender<String>,
     bt: bool,
     cancel: CancellationToken,
     wake: Arc<Wake>,
@@ -143,12 +158,21 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn watcher(paths: &Paths, wake: Arc<Wake>) -> Checked<RecommendedWatcher> {
+    let root = paths.input.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         match result {
-            Ok(event) if event.need_rescan() => wake.full.store(true, Ordering::Release),
+            Ok(event) if event.need_rescan() => {
+                wake.full.store(true, Ordering::Release);
+                wake.broken.store(true, Ordering::Release);
+            }
             Ok(event) => match event.kind {
                 EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
                 EventKind::Access(_) => return,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                    if event.paths.contains(&root) =>
+                {
+                    wake.broken.store(true, Ordering::Release);
+                }
                 _ => {}
             },
             Err(_) => wake.broken.store(true, Ordering::Release),
@@ -166,14 +190,42 @@ impl Runner {
     async fn grant(&self) -> Checked<Grant> {
         let paths = self.paths.clone();
         let grant = blocking(move || paths.inspect()).await?;
-        if grant.identity != self.identity {
+        if grant.identity != *self.identity.borrow() {
             return Err("identity");
         }
         Ok(grant)
     }
 
+    async fn grant_for_round(&self) -> Checked<Grant> {
+        let paths = self.paths.clone();
+        let grant = blocking(move || paths.inspect()).await?;
+        let expected = self.identity.borrow().clone();
+        if grant.identity == expected {
+            return Ok(grant);
+        }
+        if grant.legacy_identity != expected {
+            return Err("identity");
+        }
+        // Only the exact older descriptor digest can upgrade; if it no longer
+        // agrees after a device change, require a new authorization.
+        let Reply::Saved = call(
+            &self.actor,
+            Command::UpgradeIdentity {
+                expected,
+                identity: grant.identity.clone(),
+            },
+        )
+        .await?
+        else {
+            return Err("failed");
+        };
+        self.identity.send_replace(grant.identity.clone());
+        Ok(grant)
+    }
+
     async fn run(mut self, mut rx: mpsc::Receiver<(String, String)>) {
         let mut watcher_handle = None;
+        let mut watched_mount = None;
         let mut retry = None;
         let mut round = 0;
         loop {
@@ -197,13 +249,20 @@ impl Runner {
                 watcher_handle = None;
                 self.cache.clear();
             }
-            let result = match self.grant().await {
+            let result = match self.grant_for_round().await {
                 Ok(grant) => {
+                    if watched_mount != Some(grant.watch_identity()) {
+                        watcher_handle = None;
+                    }
                     if watcher_handle.is_none() {
+                        self.cache.clear();
                         let paths = self.paths.clone();
                         let wake = self.wake.clone();
                         match blocking(move || watcher(&paths, wake)).await {
-                            Ok(handle) => watcher_handle = Some(handle),
+                            Ok(handle) => {
+                                watcher_handle = Some(handle);
+                                watched_mount = Some(grant.watch_identity());
+                            }
                             Err(issue) => status.issue = issue.into(),
                         }
                     }
@@ -227,6 +286,7 @@ impl Runner {
                 biased;
                 ()=self.cancel.cancelled()=>break,
                 request=rx.recv()=>{let Some(request)=request else {break};retry=Some(request);},
+                ()=tokio::time::sleep(RECOVERY_DELAY), if watcher_handle.is_none()=>{},
                 ()=self.wake.dirty.notified()=>{
                     let deadline=Instant::now()+Duration::from_secs(2);
                     loop {
@@ -284,8 +344,12 @@ impl Runner {
                 // Keep this enumeration and its cursor across pages. Starting
                 // over would starve later entries on a cold or manual rescan.
                 tokio::task::yield_now().await;
-                if self.cancel.is_cancelled() || self.grant().await?.target != grant.target {
+                if self.cancel.is_cancelled() {
                     return Err("conflict");
+                }
+                let current = self.grant().await?;
+                if current.target != grant.target || !current.same_mounts(&grant) {
+                    return Err("identity");
                 }
                 count = 0;
             }
@@ -355,7 +419,7 @@ impl Runner {
             return Err("conflict");
         }
         let current = self.grant().await?;
-        if current.target != grant.target {
+        if current.target != grant.target || !current.same_mounts(grant) {
             return Err("identity");
         }
         let numbers: Vec<_> = page.iter().map(|(line, _)| *line).collect();
@@ -409,7 +473,7 @@ pub(super) async fn check_revoked_output(actor: DaemonActorHandle, paths: Arc<Pa
     let mut runner = Runner {
         actor,
         paths: paths.clone(),
-        identity: grant.identity.clone(),
+        identity: watch::channel(grant.identity.clone()).0,
         bt: false,
         cancel: CancellationToken::new(),
         wake: Arc::default(),

@@ -163,6 +163,27 @@ pub trait ApiHost: Send + Sync {
         ))
     }
 
+    /// 取回 `req.url` 指向的 `.torrent`，以其内容创建 BT 任务。
+    ///
+    /// 取不到或内容不是有效种子时返回错误，不创建任务。默认实现返回不支持错误。
+    ///
+    /// ```
+    /// # use fluxdown_api::service::{ApiError, ApiHost};
+    /// # use fluxdown_protocol::CreateTaskRequest;
+    /// # async fn create(host: &dyn ApiHost, request: CreateTaskRequest) -> Result<String, ApiError> {
+    /// host.create_task_from_torrent_url(request, false).await
+    /// # }
+    /// ```
+    async fn create_task_from_torrent_url(
+        &self,
+        _req: CreateTaskRequest,
+        _unattended: bool,
+    ) -> Result<String, ApiError> {
+        Err(ApiError::Internal(
+            "torrent URL import not supported by this host".to_owned(),
+        ))
+    }
+
     /// 当前仍在等待答复的选择请求快照。
     ///
     /// ```

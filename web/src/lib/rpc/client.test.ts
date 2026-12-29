@@ -464,6 +464,19 @@ describe('RPC connection lifecycle', () => {
     expect(rpcStore.peek().connection.phase).toBe('ready')
   })
 
+  test('queued RSS download awaits its receipt without blocking controls', async () => {
+    const ws = start()
+    await ready(ws)
+    const pending = rpc.daemon.rss.itemAction({ sourceId: 's', action: 'download', guids: ['a'] })
+    jest.advanceTimersByTime(136_000)
+    const control = call('test.read')
+    ws.reply('test.read', 'ready')
+    expect(await control).toBe('ready')
+    const receipt = { ok: true, done: 1, failed: 0 }
+    ws.reply(METHOD.DAEMON_RSS_ITEM_ACTION, receipt)
+    expect(await pending).toEqual(receipt)
+  })
+
   test('a remote directory can finish its second scan after an ordinary feed has timed out', async () => {
     const ws = start()
     await ready(ws)

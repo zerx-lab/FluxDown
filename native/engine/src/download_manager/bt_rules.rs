@@ -165,6 +165,7 @@ mod runtime {
                 .bind(id)
                 .fetch_one(db.pool())
                 .await?;
+        let ruled = !raw.is_empty();
         let mut verified_magnet = None;
         let mut cached_metadata = None;
         let pending = if raw.is_empty() {
@@ -220,8 +221,10 @@ mod runtime {
         let all = value == "all";
         let indices = if all || value.is_empty() {
             Vec::new()
-        } else {
+        } else if ruled {
             Db::decode_bt_indices(&value)?
+        } else {
+            Db::decode_bt_indices_lenient(&value)
         };
         Ok(Admission {
             indices,

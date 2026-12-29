@@ -29,6 +29,7 @@
 - **HLS 批删要先停写、再读计划、最后清盘**：停写信号只阻止定稿，不能顺手删除已录数据或断点，否则读计划失败时会保留任务记录却丢掉内容 → `hls_downloader/live.rs::run_live_recording`、回归 `hls_live_batch_delete_plan_failure_preserves_recording`。
 
 - **组件 Release 回退以可用资产为准，不以 HTTP 200 为准**：yt-dlp 列表和安装共用平台二进制与校验资产检查；所有来源失败时保留各来源的错误，避免官网缓存缺 tag 掩盖直连 403 → `native/engine/src/components/{mod.rs,ytdlp.rs}`，回归 `unusable_mirror_falls_back_to_installable_windows_versions`、`github_403_uses_only_the_requested_cached_ytdlp_release`。
+- **yt-dlp 的 glibc / musl 构建按宿主选，不按 FluxDown 的编译目标选**：发行版是 musl 静态链接，曾因此在 glibc 系统（fnOS 等）上总装 `yt-dlp_musllinux`，缺 musl 加载器必然探版失败（#1413）。有 glibc 加载器先用 glibc 构建，探版失败再试另一种 → `native/engine/src/components/ytdlp.rs::platform_assets`，回归 `linux_prefers_the_build_matching_the_host_libc`。
 
 - **HLS 名称取自首次真实根清单，排队和稍后下载都不能先发 HEAD**：按 `DownloadProtocol::for_source` 同时覆盖后缀和捕获提示。URL 占位名标为推断，启动时让有效根响应定名，再分类和预订路径；子清单、分片和清单字节数不能决定成品名或大小。否则 `index.m3u8` 可能覆盖别集，一次性链接也可能在排队时失效 → `native/engine/src/hls_downloader/root.rs`、`download_manager/http_family.rs::finalize_start_file_name`、`download_manager/tests/hls_naming.rs`。
 - **HLS 根播放列表被 403 时要用协商 HTTP/2 的 client 重试，但默认不能换掉 HTTP/1.1**：带浏览器 UA（扩展转发）却只说 HTTP/1.1 的请求会被 Cloudflare 判为机器人，播放列表直接 403（surrit.com 实测：同一组 UA + Referer，HTTP/1.1 → 403，协商 HTTP/2 → 200）。默认下载 client 仍强制 HTTP/1.1（每分片一条连接、代理兼容更稳）；仅根列表 403 且尚未写盘时换 `HttpVersion::Any` 重取根清单，分片 / 子列表 403 不触发。`client_cache` 键含 HTTP 版本，规则路由 `with_http` 同步 → `hls_downloader::{root::prepare_root,root_playlist_forbidden,use_http2_transport}`、`downloader::build_http2_client`、`client_cache`、`rule_route::EgressRouter::with_http`；回归 `hls_downloader::tests::http2_fallback_triggers_only_on_root_playlist_403`。
@@ -170,6 +171,7 @@
 - **Windows 测试保留原始父目录分量**：`subscription_folder/tests.rs` 中 `canonicalize` 返回的 verbatim 路径用 `PathBuf::join` 会折叠 `..`，应在 `OsString` 上追加原始分量再交给授权校验。
 
 - **随机默认监听端口只能在配置缺失时生成，并原子保存 BT 两个边界**：每次启动重随机会破坏手动 NAT / 防火墙规则；无差别迁移旧值会覆盖用户自选范围与 eD2K 的显式 `0`。只缺一个 BT 边界时沿用另一个，不能拼接随机值 → `native/engine/src/db/schema.rs::init_default_config`、回归 `default_listen_ports_*`（#872）。
+- **配置的 BT 监听端口全部不可用时要退到系统分配的端口**：默认范围只有一个随机端口，落在动态端口段；被别的程序占用，或被 Windows 保留（Hyper-V 等，绑定报 10013）时，会话建不起来，所有 BT 任务都失败。退让只对本次会话有效，不写回配置，实际端口看 `daemon.bt.portStatus`；与端口无关的错误不换端口重试 → `native/engine/src/bt_downloader/session.rs::system_listener_port`、回归 `shared_bt_session_falls_back_to_a_system_port_when_the_range_is_unavailable`（#1491）。
 
 - **Windows 子路径 NotFound 不保证父路径是目录**：BT 完成命名先检查目标目录本身，普通文件返回 NotADirectory，避免把其下的候选名误判为空闲 → `native/engine/src/bt_downloader.rs::dedup_name_in_dir`；回归 `completion_layout_propagates_destination_scan_error`。
 - **路径安全测试的 `Path` 解析跟随宿主平台**：Windows 上 `Path::new("a:b")` 会成为盘符前缀，即使传给校验函数的 `windows_rules` 为 false 也不是 `Normal` 组件；「非 Windows 可使用冒号」断言只在非 Windows 执行 → `native/engine/src/bt_downloader/tests.rs::torrent_path_guard_windows_rules_reject_drive_and_reserved`、`native/engine/src/bt_task_files.rs::rename_applies_windows_rules_only_when_asked`。
@@ -248,6 +250,7 @@
 
 - **`ffmpeg -n` 跳过已有文件时，新版退出码也是 0**：判断成败要看 stderr 的 `already exists` → `packages/plugin-sdk/examples/media-tools/src/formats.ts::convertError`。
 
+- **不能在 `async_with` 里等插件的 Promise**：rquickjs 的 `WithFuture` 把出错的微任务也算作进展，不断重新排队的死循环让一次 poll 永不返回，CPU 预算和墙钟超时都拦不住，线程一直占满。只在里面发起调用，等结果统一用 `native/engine/src/plugin/quickjs.rs::drive_until`；回归 `plugin_main_ends_a_call_whose_microtasks_never_end`、`endless_microtasks_are_reported_as_timeout`。
 - **RPC 应答可能早于事件投影**：移动端事件按 100 ms 成批，应答不等。刚装好的插件在 `host.data` 里还不存在，不能把「没找到」当成「已处理」去关面板 → `app/src/features/plugins/manage/ConsentSheet.tsx`。
 
 - **yt-dlp 的 `vcodec` / `acodec` 为 `null` 是「不知道」，`"none"` 才是「没有这一轨」**：直链与 archive.org 等站点全是 `null`，按「有编码才算」筛选会得到空列表 → `packages/plugin-sdk/examples/media-tools/src/formats.ts::pickFormats`。
@@ -301,6 +304,7 @@
 - **只给 agent 自己用的 `daemon.*` 方法必须登记进网关拒绝名单**：网关默认透传全部 `daemon.*`，`daemon.task.browserComplete` 曾因此能让远端会话把主机任意文件移进下载目录。新增这类方法时同时加进 `internal_daemon_method`、`ALL_METHODS`（总表驱动分发覆盖测试）与 Web 常量；会等跨卷复制的还要进 `SLOW_DAEMON_METHODS`，否则堵住整条 agent↔daemon 连接 → `native/agent/src/gateway.rs::internal_daemon_method`，回归 `internal_daemon_methods_are_denied_to_every_session_kind`。
 - **释放文件锁要显式 `unlock`，不能只关文件**：刚派生、还没 exec 的子进程（`scutil` 等）继承着同一把 flock，关文件后锁仍在，立即重启会报目录被占用 → `native/agent/src/state.rs`、`native/daemon/src/runtime.rs::DaemonProcessLease`、`native/engine/src/db/open.rs` 的 `Drop`。
 - **等 daemon 应答要同时看命令通道是否已关**：tokio `mpsc` 先 `reserve` 再 `send`，接收端恰在两步之间丢弃时，这条命令留在没人读的队列里；发送端由等待者自己持有，应答永远不来。断开 UI 时的 `selection.unsubscribe` 因此偶发挂死，连接和 `agent.lock` 一直不放 → `native/agent/src/daemon_client.rs::reply`，回归 `a_command_enqueued_after_the_client_stopped_fails`。
+- **目录授权不要把重启后的设备号当持久身份，也不能仅凭路径认领**：目录投递与订阅持久绑定路径、inode 和真实创建时间（Linux 从已打开的句柄用 rustix statx BTIME，musl std 可能取不到）；缺少创建时间才保留设备号作保守回退，不能用 ctime 代替。旧授权仅在完整旧摘要（含设备号）完全匹配且持久记录未撤销时升级，不能从旧摘要猜测已换设备的目录。设备号和编号仍用于活跃句柄、别名及扫描过程核对。暂时未挂载或监听失效时只在不可用期间低频重建监听，原目录回来自动刷新，正常监听不加轮询 → `native/engine/src/file_hash.rs::directory_grant_token`、`subscription_folder.rs`、`native/daemon/src/{drop_folder/worker,actor/subscription_watch}.rs`，回归 `remount_keeps_grant_only_with_birth_time_but_changes_live_identity`、`unavailable_root_recovers_automatically_and_replacement_is_denied`。
 - **可中止 daemon 调用出队时必须检查应答端是否已关闭**：取消可能发生在实际发出 RPC 前；此时不能启动目录写入探测等可中止操作，也不必发送 `system.cancel`。已下发调用仍走在途取消检查，普通不可中止写方法保留原先的投递语义 → `native/agent/src/daemon_client.rs::drive_link`，回归 `abandoned_queued_probe_is_not_sent_but_ordinary_write_still_is`。
 - **嵌入式 agent 停机要等 `agent.lock` 真正释放**：`LocalConnection` 丢弃后在后台收尾，期间仍握着状态目录，停机直接返回会让紧接着的重启报「被另一个 agent 占用」→ `native/agent/src/embedded.rs::shutdown` 等 `StateStore::lock_released`，回归 `shutdown_local_releases_the_data_dir_for_another_core`。
 - **外层停止时限要大于 agent 的退出上限（约 90 秒）**：在途捕获 24 秒 + 通知 daemon 15 秒 + 等 daemon 50 秒。Docker 默认 10 秒、NAS 脚本的强杀都会丢进度，并可能留下孤儿 daemon。容器设 `--stop-timeout 100` / `stop_grace_period: 100s`，`packaging/{fnos,qnap,synology}` 脚本循环 100 秒；改引擎或 daemon 的停机预算时一起核对这些值与 `crates/app/src/agent_client.rs::AGENT_EXIT_WAIT`。系统仍可能提前强杀，所以停机时先记下已发布的成品再等其余 worker → `event_loop.rs::stop`，回归 `shutdown_records_a_completion_before_slow_workers_exit`。
@@ -336,6 +340,7 @@
 - **删除队列后 `default_queue_id` 不能留着已删队列的 id**：任务会在同一事务里迁回主队列，但配置键没人清，设置页「默认下载队列」只能显示裸 id（#1393）。删除队列后、以及启动时（旧版本留下的悬空值）都把它改回主队列，并推进配置 revision、广播 `ConfigChanged` → `native/engine/src/db/queues.rs::repair_default_queue`、`native/daemon/src/actor.rs::repair_default_queue`、`runtime.rs::bootstrap_database`。
 - **agent 后台循环不得 `tokio::spawn` 游离子任务**：任何持有 `Arc<StateStore>`（含经 `CloudClient` / `CloudApi` 间接持有）的任务都会把 `agent.lock` 拖到关停之后；嵌入式 `EmbeddedAgent::shutdown` 只等 `tasks` 里的句柄，移动端随即重启同一目录得 `DataDirLocked`（CI 4 核 runner 上 `shutdown_closes_event_streams_and_releases_the_agent_data_directory` 高频偶发，本机难复现）。子循环用 `tokio::join!` 并入父任务或挂在 `JoinSet` 上、父循环返回前收回 → `native/agent/src/sync/mod.rs::run`（`observe_daemon` / `watch_peer_versions`）、`cdn_worker.rs::run`、`cloud_notify/mod.rs::run`。
 - **远程任务不能按 URL / 文件名相似度认领本机任务**：绑定丢失时，用户自己建的同 URL 任务会被认领，云端「删除并删文件」就删掉用户的文件。绑定只来自接单，落盘成功后才向云端上报 `accepted`；没有绑定的已接单任务过宽限后上报 `failed`（FluxCloud 现有状态机已允许 `accepted → failed`，无需改云端）→ `native/agent/src/remote.rs::save_unsaved_bindings`。
+- **aria2 GID 不能取 `task_id` 的前 16 位**：任务 ID 是 UUID v7（毫秒时间戳 + 计数器高位在前），同一毫秒批量创建的任务前 16 位相同，aria2 客户端按 GID 暂停 / 恢复 / 删除 / 查询都报 `is not unique`；改取后 16 位，反查仍兼容未重复的旧 GID → `native/api/src/aria2.rs::{task_id_to_gid,resolve_gid}`，回归 `tasks_created_in_the_same_millisecond_have_distinct_gids`。
 
 ## GPUI（gpui-fast 保留模式）
 

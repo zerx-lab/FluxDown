@@ -55,6 +55,35 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn persisted_identity_accepts_remount_only_when_creation_matches() {
+    use fluxdown_engine::file_hash::directory_grant_token;
+    use std::time::SystemTime;
+
+    let born = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(123));
+    assert_eq!(
+        directory_grant_token(1, 99, born),
+        directory_grant_token(2, 99, born)
+    );
+    assert_ne!(
+        directory_grant_token(1, 99, born),
+        directory_grant_token(2, 100, born)
+    );
+    let replaced = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(124));
+    assert_ne!(
+        directory_grant_token(1, 99, born),
+        directory_grant_token(2, 99, replaced)
+    );
+    assert_ne!(
+        directory_grant_token(1, 99, None),
+        directory_grant_token(2, 99, None)
+    );
+    assert_ne!(
+        directory_grant_token(1, 99, born),
+        directory_grant_token(1, 99, None)
+    );
+}
+
+#[test]
 fn half_writes_links_special_files_and_directory_replacement_fail_closed() {
     let f = Fixture::new();
     let p = &f.paths;
@@ -232,13 +261,26 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     let stopped = completed(denied.scan_id).await;
     assert_eq!(stopped.issue, "permission");
     mode(&paths.input, 0o555);
-    let recovered = controller.status(Default::default()).await.unwrap();
-    assert_eq!(recovered.scan_id, stopped.scan_id);
-    assert_eq!(recovered.issue, "watch");
-    controller.rescan().await.unwrap();
-    let resumed = completed(recovered.scan_id).await;
+    // Restoring permissions must recover even without a new event or manual rescan.
+    let resumed = timeout(Duration::from_secs(8), async {
+        let mut after = stopped.scan_id;
+        loop {
+            let state = completed(after).await;
+            if state.issue.is_empty() {
+                break state;
+            }
+            after = state.scan_id;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(resumed.created, 0);
-    assert!(resumed.issue.is_empty());
+    sleep(super::worker::RECOVERY_DELAY * 3).await;
+    assert_eq!(
+        controller.status(Default::default()).await.unwrap().scan_id,
+        resumed.scan_id,
+        "a healthy watcher must not poll"
+    );
     let repeated = format!("{url}\n").repeat(256);
     for n in 0..5 {
         f.publish(
@@ -252,9 +294,45 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     let paged = completed(before).await;
     assert_eq!(paged.duplicates, 1282, "{paged:?}");
     controller.stop().await;
+    // Start from a legacy grant that did not bind creation time. Only the
+    // exact previous device/inode identity may upgrade to the new token.
+    let mut old = db.drop_consent().await.unwrap();
+    old.identity = paths.inspect().unwrap().legacy_identity;
+    db.store_drop_consent(&old).await.unwrap();
+    // Simulate startup before a mount: the original descriptor/identity returns
+    // without a notification on its missing path.
+    let hidden = paths.input.with_extension("unmounted");
+    fs::rename(&paths.input, &hidden).unwrap();
     controller.start().await;
-    let cold = completed(0).await;
+    let unavailable = completed(0).await;
+    assert_eq!(unavailable.issue, "permission");
+    fs::create_dir(&paths.input).unwrap();
+    mode(&paths.input, 0o555);
+    sleep(super::worker::RECOVERY_DELAY * 3).await;
+    assert_eq!(
+        controller.status(Default::default()).await.unwrap().issue,
+        "identity"
+    );
+    assert_eq!(db.drop_consent().await.unwrap().identity, old.identity);
+    fs::remove_dir(&paths.input).unwrap();
+    fs::rename(&hidden, &paths.input).unwrap();
+    let cold = timeout(Duration::from_secs(8), async {
+        let mut after = unavailable.scan_id;
+        loop {
+            let state = completed(after).await;
+            if state.issue.is_empty() {
+                break state;
+            }
+            after = state.scan_id;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(cold.duplicates, 1282, "{cold:?}");
+    assert_eq!(
+        db.drop_consent().await.unwrap().identity,
+        paths.inspect().unwrap().identity
+    );
     let later = format!("{url}?later=1");
     f.publish(
         "zzz.txt",

@@ -580,6 +580,51 @@ pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) ->
     }
 }
 
+/// 从已经打开的目录读取创建时间。Linux 的 musl std 元数据可能缺少 created，
+/// 直接 statx 取 BTIME；没有创建时间的文件系统不得用随子目录更新的 ctime 替代。
+pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, StatxFlags, statx};
+        use std::time::{Duration, SystemTime};
+        if let Ok(stat) = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)
+            && stat.stx_mask & StatxFlags::BTIME.bits() != 0
+        {
+            let birth = stat.stx_btime;
+            let seconds = Duration::from_secs(birth.tv_sec.unsigned_abs());
+            let base = if birth.tv_sec < 0 {
+                SystemTime::UNIX_EPOCH.checked_sub(seconds)
+            } else {
+                SystemTime::UNIX_EPOCH.checked_add(seconds)
+            };
+            return base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)));
+        }
+    }
+    file.metadata().ok()?.created().ok()
+}
+
+/// 持久目录授权只认同一路径下的编号和创建时间。设备号可在重启/重新挂载后变化，
+/// 只在无法取得创建时间时作保守回退；运行中的文件读取和别名判断须另外检查设备号。
+pub fn directory_grant_token(
+    device: u64,
+    index: u64,
+    birth: Option<std::time::SystemTime>,
+) -> String {
+    match birth {
+        Some(time) => {
+            let (sign, elapsed) = match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                Ok(duration) => (1, duration),
+                Err(error) => (-1, error.duration()),
+            };
+            let nanos = sign
+                * (i128::from(elapsed.as_secs()) * 1_000_000_000
+                    + i128::from(elapsed.subsec_nanos()));
+            format!("inode:{index}:birth:{nanos}")
+        }
+        None => format!("device:{device}:inode:{index}"),
+    }
+}
+
 /// 内存数据的 SHA-256，小写十六进制。
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;

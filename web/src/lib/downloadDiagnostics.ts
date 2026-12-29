@@ -1,5 +1,6 @@
-import type { TFunction } from '../i18n'
-import type { AgentSnapshot, DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, QueueDto, QueueOrderEntryDto, QueuePositionDto, RpcState, ServiceEvent, ServiceHello, TaskDto } from './rpc'
+import type { TFunction } from '../i18n/types'
+import type { AgentSnapshot, DownloadDiagnosticFinding, DownloadDiagnosticReport, GameModeStatusDto, QueueDto, QueueOrderEntryDto, QueuePositionDto, ServiceEvent, ServiceHello, TaskDto } from './rpc/protocol'
+import type { RpcState } from './rpc/store'
 import { tablesLoading, taskById } from './rpc/apply'
 import { TASK_STATUS } from './rpc/protocol/task'
 import { validFinding } from './downloadGuidance'

@@ -54,6 +54,10 @@ impl Id {
         let birth = self.birth.map(timestamp);
         format!("{}:{}:{birth:?}", self.device, self.index)
     }
+
+    fn grant_token(self) -> String {
+        crate::file_hash::directory_grant_token(self.device, self.index, self.birth)
+    }
 }
 
 fn timestamp(time: SystemTime) -> i128 {
@@ -122,7 +126,12 @@ fn root(path: &Path, output: bool) -> Checked<Root> {
     Ok(Root { dir, id, ancestors })
 }
 
-fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, String)> {
+struct GrantTokens {
+    current: String,
+    legacy: String,
+}
+
+fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantTokens)> {
     let mut source = root(input, false)?;
     let target = root(output, true)?;
     let state = root(data, false)?;
@@ -134,21 +143,50 @@ fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, String)> 
         }
     }
     let mut digest = Sha256::new();
+    let mut legacy = Sha256::new();
     for (path, root) in [(input, &source), (output, &target), (data, &state)] {
         digest.update(path.as_os_str().as_encoded_bytes());
         digest.update([0]);
-        digest.update(root.id.token());
+        digest.update(root.id.grant_token());
         digest.update([0]);
+
+        // Match the previous digest exactly, including its original metadata
+        // created() result (which on musl may differ from statx BTIME).
+        let meta = root.dir.dir_metadata().map_err(|_| "permission")?;
+        let old = Id {
+            birth: meta.created().ok().map(cap_std::time::SystemTime::into_std),
+            ..root.id
+        };
+        legacy.update(path.as_os_str().as_encoded_bytes());
+        legacy.update([0]);
+        legacy.update(old.token());
+        legacy.update([0]);
     }
     // A same-device alias below the grant must not lead back to a protected
     // root or to one of its ancestors.
     source.ancestors.extend(target.ancestors);
     source.ancestors.extend(state.ancestors);
-    Ok((source, hex::encode(digest.finalize())))
+    Ok((
+        source,
+        GrantTokens {
+            current: hex::encode(digest.finalize()),
+            legacy: hex::encode(legacy.finalize()),
+        },
+    ))
 }
 
+pub(crate) fn identities(
+    input: &Path,
+    output: &Path,
+    data: &Path,
+) -> Result<(String, String), String> {
+    let (_, tokens) = inspect(input, output, data)?;
+    Ok((tokens.current, tokens.legacy))
+}
+
+#[cfg(test)]
 pub(crate) fn identity(input: &Path, output: &Path, data: &Path) -> Result<String, String> {
-    Ok(inspect(input, output, data)?.1)
+    Ok(identities(input, output, data)?.0)
 }
 
 #[derive(Eq, PartialEq)]
@@ -427,14 +465,22 @@ pub(crate) fn scan(
     expected: &str,
     recursive: bool,
 ) -> Result<(Vec<FolderFile>, Vec<PathBuf>), String> {
+    let (root, token) = inspect(input, output, data)?;
+    if token.current != expected {
+        return Err("identity".into());
+    }
+    let live = root.ancestors.clone();
+    let first = snapshot(root, input, recursive)?.snapshot;
     let observe = || -> Checked<Tree> {
         let (root, token) = inspect(input, output, data)?;
-        if token != expected {
+        if token.current != expected {
             return Err("identity");
+        }
+        if root.ancestors != live {
+            return Err("unstable");
         }
         snapshot(root, input, recursive)
     };
-    let first = observe()?.snapshot;
     if !first.files.is_empty() {
         // One quiet window for all candidates, without locking individual files.
         std::thread::sleep(QUIET);
@@ -467,8 +513,12 @@ pub(crate) fn scan(
         result.push(file);
     }
     tree.check_directories()?;
-    if identity(input, output, data)? != expected {
+    let (root, token) = inspect(input, output, data)?;
+    if token.current != expected {
         return Err("identity".into());
+    }
+    if root.ancestors != live {
+        return Err("unstable".into());
     }
     let paths = tree
         .snapshot

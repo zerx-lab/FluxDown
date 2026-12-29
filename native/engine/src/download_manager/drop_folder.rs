@@ -46,6 +46,22 @@ impl Db {
         })
     }
 
+    /// Upgrade an exact device-bound grant without reviving revoked consent.
+    pub async fn upgrade_drop_consent_identity(
+        &self,
+        expected: &str,
+        identity: &str,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "UPDATE drop_folder_settings SET identity=$1 WHERE singleton=1 AND enabled=1 AND identity=$2",
+        )
+        .bind(identity)
+        .bind(expected)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Serialize authorization changes with the actor's import operations.
     pub async fn store_drop_consent(&self, consent: &Consent) -> Result<(), DbError> {
         sqlx::query("INSERT INTO drop_folder_settings(singleton,identity,generation,enabled,bt_enabled) VALUES(1,$1,$2,$3,$4) ON CONFLICT(singleton) DO UPDATE SET identity=excluded.identity,generation=excluded.generation,enabled=excluded.enabled,bt_enabled=excluded.bt_enabled")

@@ -86,6 +86,23 @@ fn input_url(raw: &str) -> Result<Url, Failure> {
 }
 
 fn check_transition(from: &Url, to: &Url) -> Result<(), Failure> {
+    check_url_transition(from, to)?;
+    preview::ensure_public_host(to).map_err(|_| Failure::Unsafe)
+}
+
+// A redirect of a user-entered URL may continue within its origin or upgrade
+// the same host from HTTP to HTTPS. This does not confer trust on a discovered
+// candidate or on any hop after an untrusted cross-origin transition.
+fn trusted_redirect(from: &Url, to: &Url) -> bool {
+    from.origin() == to.origin()
+        || (from.scheme() == "http"
+            && to.scheme() == "https"
+            && from.host() == to.host()
+            && (from.port().is_none() && to.port().is_none()
+                || from.port_or_known_default() == to.port_or_known_default()))
+}
+
+fn check_url_transition(from: &Url, to: &Url) -> Result<(), Failure> {
     if !matches!(to.scheme(), "http" | "https")
         || !to.username().is_empty()
         || to.password().is_some()
@@ -94,7 +111,7 @@ fn check_transition(from: &Url, to: &Url) -> Result<(), Failure> {
     {
         return Err(Failure::Unsafe);
     }
-    preview::ensure_public_host(to).map_err(|_| Failure::Unsafe)
+    Ok(())
 }
 
 fn candidates(
@@ -256,9 +273,12 @@ async fn fetch(
         match result? {
             Hop::Final(body) => return Ok((url, body)),
             Hop::Redirect(next) => {
-                check_transition(&url, &next)?;
+                check_url_transition(&url, &next)?;
+                derived |= !trusted_redirect(&url, &next);
+                if derived {
+                    preview::ensure_public_host(&next).map_err(|_| Failure::Unsafe)?;
+                }
                 session.transition(&url, &next, &mut learned);
-                derived = true;
                 url = next;
             }
         }
@@ -466,7 +486,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         // Exercise the actual per-hop HTTP transport with explicitly bound local
-        // addresses. Production redirect validation independently forbids loopback.
+        // addresses. Production redirect validation still forbids cross-origin loopback.
         let client = async {
             let mut jar = Jar::default();
             let Ok(Hop::Redirect(next)) = attempt(&session, &jar, &start, &proxy, false).await
@@ -539,6 +559,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_origin_private_redirect_can_follow_the_user_entered_address() -> anyhow::Result<()>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let start = format!("http://{}/home", listener.local_addr()?);
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: /feed\r\nConnection: close\r\n\r\n";
+        let done = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<rss version=\"2.0\"><channel><title>Private</title><link>https://example.org/</link><description>none</description></channel></rss>";
+        let server = async {
+            serve_once(&listener, redirect).await?;
+            let next = serve_once(&listener, done).await?;
+            assert!(next.starts_with("GET /feed"));
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = validate(request(start.clone()), ProxyConfig::default(), None);
+        let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        served?;
+        let (saved, feed, _) = result.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(saved, start);
+        assert_eq!(
+            feed.ok_or_else(|| anyhow::anyhow!("private feed missing"))?
+                .title,
+            "Private"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_origin_proxy_redirect_keeps_the_configured_proxy() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = ProxyConfig::from_proxy_url(&format!("http://{}", listener.local_addr()?));
+        let start = "http://192.168.1.5/rss".to_owned();
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: /rss/\r\nConnection: close\r\n\r\n";
+        let done = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n<rss version=\"2.0\"><channel><title>Private</title><link>https://example.org/</link><description>none</description></channel></rss>";
+        let server = async {
+            assert!(
+                serve_once(&listener, redirect)
+                    .await?
+                    .starts_with("GET http://192.168.1.5/rss ")
+            );
+            assert!(
+                serve_once(&listener, done)
+                    .await?
+                    .starts_with("GET http://192.168.1.5/rss/ ")
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = validate(request(start), proxy, None);
+        let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        served?;
+        assert!(result.is_ok(), "{result:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_host_https_upgrade_can_connect_via_configured_proxy() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = ProxyConfig::from_proxy_url(&format!("http://{}", listener.local_addr()?));
+        let redirect =
+            "HTTP/1.1 302 Found\r\nLocation: https://192.168.1.5/rss/\r\nConnection: close\r\n\r\n";
+        let deny = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let server = async {
+            assert!(
+                serve_once(&listener, redirect)
+                    .await?
+                    .starts_with("GET http://192.168.1.5/rss ")
+            );
+            assert!(
+                serve_once(&listener, deny)
+                    .await?
+                    .starts_with("CONNECT 192.168.1.5:443 ")
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = validate(request("http://192.168.1.5/rss".into()), proxy, None);
+        let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await?;
+        served?;
+        // The proxy intentionally denies the CONNECT; the redirect guard must
+        // not be the reason for failure (the CONNECT request actually arrived).
+        assert!(result.is_err());
+        assert_ne!(result.err(), Some(Failure::Unsafe));
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_upgrade_is_same_host_only_and_cannot_grant_derived_targets_trust()
+    -> anyhow::Result<()> {
+        let start = Url::parse("http://192.168.1.5/rss")?;
+        let upgraded = Url::parse("https://192.168.1.5/rss/")?;
+        assert!(trusted_redirect(&start, &upgraded));
+        assert!(check_url_transition(&start, &upgraded).is_ok());
+        assert!(check_transition(&start, &upgraded).is_err()); // candidate remains untrusted
+        assert!(!trusted_redirect(
+            &start,
+            &Url::parse("https://192.168.1.6/")?
+        ));
+        assert!(!trusted_redirect(
+            &start,
+            &Url::parse("https://192.168.1.5:1234/")?
+        ));
+        assert!(check_url_transition(&upgraded, &start).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn empty_feed_beats_mislabelled_html() -> anyhow::Result<()> {
         let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
             <rss version=\"2.0\"><channel><title>Empty</title><link>https://example.org/</link>\
@@ -579,7 +711,7 @@ mod tests {
         }
         let huge = "HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\nConnection: close\r\n\r\n";
         assert_eq!(preview_response(huge).await?.err(), Some(Failure::Limit));
-        let redirect = "HTTP/1.1 302 Found\r\nLocation: /private\r\nConnection: close\r\n\r\n";
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/private\r\nConnection: close\r\n\r\n";
         assert_eq!(
             preview_response(redirect).await?.err(),
             Some(Failure::Unsafe)

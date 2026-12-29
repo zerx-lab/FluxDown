@@ -1,0 +1,3 @@
+[profile.default]
+# 挂死的用例 10 分钟后终止并记为失败，不让整个任务一直占着 runner。
+slow-timeout = { period = "60s", terminate-after = 10 }

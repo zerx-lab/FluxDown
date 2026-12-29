@@ -34,6 +34,9 @@ pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
 /// Create an interactive BT task from a completed `.torrent` task (`{taskId}` → `{taskId}`).
 pub const DAEMON_TASK_CREATE_FROM_TORRENT: &str = "daemon.task.createFromTorrent";
+/// Fetch a `.torrent` over HTTP(S) and create a BT task from its content
+/// (`DaemonCreateFromTorrentUrlParams` → `{taskId}`).
+pub const DAEMON_TASK_CREATE_FROM_TORRENT_URL: &str = "daemon.task.createFromTorrentUrl";
 /// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
 pub const DAEMON_TASK_BROWSER_START: &str = "daemon.task.browserStart";
 pub const DAEMON_TASK_BROWSER_PROGRESS: &str = "daemon.task.browserProgress";
@@ -668,6 +671,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
@@ -1013,6 +1017,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_DROP_FOLDER_RESCAN,
     DAEMON_DROP_FOLDER_RETRY,
     DAEMON_RSS_GET_IMAGE,
+    DAEMON_RSS_ITEM_ACTION,
     DAEMON_COMPONENT_LIST_VERSIONS,
     DAEMON_COMPONENT_INSTALL,
     DAEMON_PLUGIN_AUTH,
@@ -1057,6 +1062,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_EDIT,
     DAEMON_TASK_BROWSER_COMPLETE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,
     DAEMON_NET_INTERFACES,

@@ -475,9 +475,22 @@ impl Db {
             // Confirmed: download all files.
             return Ok(Some(Vec::new()));
         }
-        Self::decode_bt_indices(&value).map(Some)
+        Ok(Some(Self::decode_bt_indices_lenient(&value)))
     }
 
+    /// 普通 BT 任务的选择：写入端不校验，已有记录可能重复或夹杂非数字。跳过它们，
+    /// 不能让任务因此无法恢复。
+    pub(crate) fn decode_bt_indices_lenient(value: &str) -> Vec<i32> {
+        let mut seen = std::collections::HashSet::new();
+        value
+            .split(',')
+            .filter_map(|s| s.trim().parse::<i32>().ok())
+            .filter(|&index| seen.insert(index))
+            .collect()
+    }
+
+    /// 规则任务的选择由规则算出并已校验：任何不合法的值都说明状态损坏。
+    #[cfg(feature = "bt")]
     pub(crate) fn decode_bt_indices(value: &str) -> Result<Vec<i32>, DbError> {
         let mut seen = std::collections::HashSet::new();
         value

@@ -102,11 +102,11 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "download_add",
-            "description": "Create a download task from an HTTP/HTTPS or FTP URL, a magnet link, or a .torrent URL. Only `url` is required; every other field overrides a global default for this task alone. Returns `{ taskId }` — pass it to download_get, download_pause, download_resume or download_remove.",
+            "description": "Create a download task from an HTTP/HTTPS or FTP URL, a magnet link, or the HTTP/HTTPS URL of a .torrent file, whose contents are then downloaded over BitTorrent. Only `url` is required; every other field overrides a global default for this task alone. Returns `{ taskId }` — pass it to download_get, download_pause, download_resume or download_remove.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": str_prop("Source to download: an HTTP/HTTPS or FTP URL, a magnet link, or the URL of a .torrent file. Required."),
+                    "url": str_prop("Source to download: an HTTP/HTTPS or FTP URL, a magnet link, or the HTTP/HTTPS URL of a .torrent file (path ending in `.torrent`). Required."),
                     "fileName": str_prop("Name to save the file as. Empty = infer it from the URL or the Content-Disposition header."),
                     "saveDir": str_prop("Absolute path of the destination directory. Empty = the global default download directory."),
                     "segments": { "type": "integer", "description": "Number of parallel connections used to fetch the file. 0 = pick a count automatically from the file size." },
@@ -331,6 +331,14 @@ impl DownloadAddArgs {
     }
 }
 
+/// 是否为 `.torrent` 的 HTTP(S) 链接：只看路径后缀，忽略 query / fragment 与大小写。
+/// 引擎把这类链接当普通文件下载，要下载种子的内容须先取回种子再建 BT 任务。
+fn is_torrent_url(url: &str) -> bool {
+    let url = url.trim().to_ascii_lowercase();
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    (path.starts_with("http://") || path.starts_with("https://")) && path.ends_with(".torrent")
+}
+
 /// 执行单个工具，返回结构化载荷（`Ok`）或错误消息（`Err`）。
 ///
 /// 载荷会被 [`tool_result`] 序列化为文本内容返回给客户端。
@@ -342,7 +350,11 @@ async fn call_tool(name: &str, args: &Value, host: &dyn ApiHost) -> Result<Value
             if req.url.trim().is_empty() {
                 return Err("url is required".to_string());
             }
-            let task_id = if req.auto_select {
+            let task_id = if is_torrent_url(&req.url) {
+                let unattended = req.auto_select;
+                host.create_task_from_torrent_url(req.into_create_task(), unattended)
+                    .await
+            } else if req.auto_select {
                 host.create_task_unattended(req.into_create_task(), true)
                     .await
             } else {
@@ -696,6 +708,14 @@ mod tests {
             self.record(&format!("unattended:{}:{unattended}", req.url));
             Ok("new-task-id".to_owned())
         }
+        async fn create_task_from_torrent_url(
+            &self,
+            req: CreateTaskRequest,
+            unattended: bool,
+        ) -> Result<String, ApiError> {
+            self.record(&format!("torrent:{}:{}:{unattended}", req.url, req.cookies));
+            Ok("new-task-id".to_owned())
+        }
         fn pending_selections(&self) -> Vec<SelectionRequestDto> {
             self.pending.lock().unwrap().clone()
         }
@@ -991,6 +1011,37 @@ mod tests {
             [
                 "unattended:https://example.com/video:true",
                 "create:https://example.com/video:0",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn download_add_imports_torrent_urls_instead_of_saving_the_file() {
+        let host = FakeHost::default();
+        for (url, auto) in [
+            ("https://example.com/a.torrent", false),
+            ("http://example.com/B.TORRENT?key=1#top", true),
+            // 只有域名、query 或扩展名中段含 .torrent 的链接仍是普通下载。
+            ("https://www.torrents.example/a.iso", false),
+            ("https://example.com/a.iso?from=b.torrent", false),
+            ("https://example.com/a.torrent.zip", false),
+            ("ftp://example.com/a.torrent", false),
+            ("magnet:?xt=urn:btih:abc&dn=a.torrent", false),
+        ] {
+            let args = json!({"url": url, "cookies": "c=1", "autoSelect": auto});
+            let result = invoke(&host, "download_add", args, false).await;
+            assert_eq!(result["taskId"], "new-task-id");
+        }
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [
+                "torrent:https://example.com/a.torrent:c=1:false",
+                "torrent:http://example.com/B.TORRENT?key=1#top:c=1:true",
+                "create:https://www.torrents.example/a.iso:0",
+                "create:https://example.com/a.iso?from=b.torrent:0",
+                "create:https://example.com/a.torrent.zip:0",
+                "create:ftp://example.com/a.torrent:0",
+                "create:magnet:?xt=urn:btih:abc&dn=a.torrent:0",
             ]
         );
     }

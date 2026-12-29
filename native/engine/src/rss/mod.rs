@@ -61,7 +61,7 @@ use crate::rss::parser::{MAX_FEED_BYTES, parse_feed_at};
 use crate::subscription::ParsedFeed;
 use crate::subscription::{SubscriptionFetchRequest, SubscriptionProvider};
 
-/// 每源展示的条目上限；待下载、已下载和首轮跳过的条目在窗口外仍保留。
+/// 每源展示的条目上限；自动下载开启时保留待下载，始终保留已下载和首轮跳过。
 pub const MAX_ITEMS_PER_SOURCE: i32 = 500;
 /// 失败退避的封顶间隔（6 小时）。
 pub const MAX_BACKOFF_SECS: i64 = 6 * 3600;
@@ -225,6 +225,7 @@ pub enum RssEvent {
         batch: Box<FolderBatch>,
         reply: Option<tokio::sync::oneshot::Sender<usize>>,
         permit: tokio::sync::OwnedSemaphorePermit,
+        pending: Vec<Arc<()>>,
     },
 }
 
@@ -235,6 +236,7 @@ pub struct RssTorrentOutcome {
     manual: Option<(RssItemStatus, String)>,
     pub(crate) reply: Option<tokio::sync::oneshot::Sender<usize>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _pending: Option<Arc<()>>,
     /// 原样带回的建任务指令。
     pub plan: Box<RssDownloadPlan>,
     /// 种子文件内容（`error` 非空时为空）。
@@ -407,6 +409,9 @@ pub struct RssManager {
     sources: Vec<RssSourceInfo>,
     in_flight: HashMap<String, ActiveFetch>,
     torrent_generations: HashMap<String, Arc<()>>,
+    // Automatic rows stay New until the actor commits. Keep a weak dispatch token
+    // so a later poll cannot queue the same row repeatedly while it waits for a slot.
+    pending_auto: HashMap<(String, String), std::sync::Weak<()>>,
     folder_slots: Arc<tokio::sync::Semaphore>,
     torrent_slots: Arc<tokio::sync::Semaphore>,
     site_slots: HashMap<FetchSite, SiteSlot>,
@@ -439,6 +444,7 @@ impl RssManager {
             sources: Vec::new(),
             in_flight: HashMap::new(),
             torrent_generations: HashMap::new(),
+            pending_auto: HashMap::new(),
             folder_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             torrent_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             site_slots: HashMap::new(),
@@ -451,20 +457,47 @@ impl RssManager {
         }
     }
 
+    fn reserve_auto(&mut self, source_id: &str, guid: &str) -> Option<Arc<()>> {
+        let entry = self
+            .pending_auto
+            .entry((source_id.to_owned(), guid.to_owned()))
+            .or_default();
+        if entry.upgrade().is_some() {
+            return None;
+        }
+        let token = Arc::new(());
+        *entry = Arc::downgrade(&token);
+        Some(token)
+    }
+
     pub(crate) fn prepare_folder(
-        &self,
+        &mut self,
         source: RssSourceInfo,
-        plans: Vec<RssDownloadPlan>,
+        mut plans: Vec<RssDownloadPlan>,
         reply: Option<tokio::sync::oneshot::Sender<usize>>,
     ) {
-        let Ok(permit) = self.folder_slots.clone().try_acquire_owned() else {
-            // Automatic rows remain New. Manual RPCs observe a closed receipt as failure.
-            return;
-        };
+        let slots = self.folder_slots.clone();
         let manual = reply.is_some();
+        let mut pending = Vec::new();
+        if !manual {
+            plans.retain(|plan| {
+                let Some(token) = self.reserve_auto(&plan.source_id, &plan.guid) else {
+                    return false; // already queued or active
+                };
+                pending.push(token);
+                true
+            });
+            if plans.is_empty() {
+                return;
+            }
+        }
         let db = self.db.clone();
         let tx = self.tx.clone();
         tokio::spawn(async move {
+            // The actor must remain free to consume FolderReady and release its permit.
+            let Ok(permit) = slots.acquire_owned().await else {
+                return;
+            };
             let items = crate::subscription_local::materialize(&db, &source).await;
             let batch = FolderBatch {
                 source,
@@ -477,6 +510,7 @@ impl RssManager {
                     batch: Box::new(batch),
                     reply,
                     permit,
+                    pending,
                 })
                 .is_err()
             {
@@ -623,7 +657,19 @@ impl RssManager {
         source.updated_at = unix_now();
 
         self.db.update_rss_source(&source, synced_position).await?;
+        if old.auto_download
+            && !source.auto_download
+            && !crate::subscription_local::is_local(&source.provider_id)
+            && let Err(error) = self
+                .db
+                .prune_rss_items(&source.source_id, MAX_ITEMS_PER_SOURCE)
+                .await
+        {
+            log_error!("[rss] prune items failed: {}", error);
+        }
         self.torrent_generations.remove(&source.source_id);
+        self.pending_auto
+            .retain(|(id, _), _| id != &source.source_id);
         if old.provider_id == crate::subscription_local::FOLDER
             || source.provider_id == crate::subscription_local::FOLDER
         {
@@ -674,6 +720,8 @@ impl RssManager {
         source.enabled = false;
         source.updated_at = now;
         self.torrent_generations.remove(id);
+        self.pending_auto
+            .retain(|(source_id, _), _| source_id != id);
         if source.provider_id == crate::subscription_local::FOLDER {
             self.db.subscriptions.changes.notify_one();
         }
@@ -728,6 +776,7 @@ impl RssManager {
         }
         // 旧请求仍占用站点名额，直到实际结束。相同 ID 重建时也不能接收旧结果。
         self.torrent_generations.remove(source_id);
+        self.pending_auto.retain(|(id, _), _| id != source_id);
         if let Some(active) = self.in_flight.get_mut(source_id) {
             active.discard_result = true;
         }
@@ -1191,8 +1240,14 @@ impl RssManager {
         global_ua: &str,
         manual: Option<(RssItemStatus, String, tokio::sync::oneshot::Sender<usize>)>,
     ) {
-        let Ok(permit) = self.torrent_slots.clone().try_acquire_owned() else {
-            return;
+        let slots = self.torrent_slots.clone();
+        let pending = if manual.is_some() {
+            None
+        } else {
+            let Some(token) = self.reserve_auto(&plan.source_id, &plan.guid) else {
+                return;
+            };
+            Some(token)
         };
         let generation = self
             .torrent_generations
@@ -1203,41 +1258,26 @@ impl RssManager {
             Some((status, task, reply)) => (Some((status, task)), Some(reply)),
             None => (None, None),
         };
-        let request = FetchRequest {
-            source_id: plan.source_id.clone(),
-            provider_id: RSS_PROVIDER_ID.to_string(),
-            url: plan.url.clone(),
-            provider_config: String::new(),
-            cookies: plan.cookies.clone(),
-            user_agent: if plan.user_agent.is_empty() {
-                global_ua.to_string()
-            } else {
-                plan.user_agent.clone()
-            },
-            proxy_url: plan.proxy_url.clone(),
-            proxy: ProxyConfig::default(),
-            egress: None,
+        let user_agent = if plan.user_agent.is_empty() {
+            global_ua
+        } else {
+            &plan.user_agent
         };
-        let referrer = plan.referrer.clone();
-        // 与 feed 抓取同一套 Auto 失败转移：feed 靠候选代理才抓得到的站点，
-        // 其 `.torrent` 下载同样需要，否则整条 RSS→BT 链路在 Auto 下不可用。
-        let route = resolve_route(&plan.proxy_url, proxy, &plan.url, &request.user_agent);
-        let direct_proxy = route.proxy;
-        let route_egress = route.egress;
-        let eligible =
-            plan.proxy_url.is_empty() && proxy.mode == ProxyMode::Auto && !route.rule_hit;
-        let global_proxy = proxy.clone();
+        let spec = crate::request_spec::RequestSpec {
+            cookies: plan.cookies.clone(),
+            referrer: plan.referrer.clone(),
+            ..crate::request_spec::RequestSpec::empty_get()
+        };
+        let fetch =
+            torrent_fetch_future(plan.url.clone(), user_agent, &plan.proxy_url, spec, proxy);
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result =
-                fetch_with_auto_failover(direct_proxy, eligible, &global_proxy, |proxy_cfg| {
-                    let mut req = request.clone();
-                    req.proxy = proxy_cfg;
-                    req.egress = route_egress.clone();
-                    let referrer = referrer.clone();
-                    async move { fetch_torrent(&req, &referrer).await }
-                })
-                .await;
+            // Wait off-actor: the permits are held until the actor has committed the
+            // results. A full semaphore is queued work, not a rejected download.
+            let Ok(permit) = slots.acquire_owned().await else {
+                return;
+            };
+            let result = fetch.await;
             let (bytes, error) = match result {
                 Ok(bytes) => (bytes, String::new()),
                 Err(e) => (Vec::new(), e),
@@ -1248,6 +1288,7 @@ impl RssManager {
                     manual,
                     reply,
                     _permit: permit,
+                    _pending: pending,
                     plan,
                     bytes,
                     error,
@@ -1305,6 +1346,8 @@ impl RssManager {
     /// 成功后回调 [`RssManager::mark_downloaded`]。
     pub async fn apply_fetch(&mut self, outcome: RssFetchOutcome) -> Vec<RssDownloadPlan> {
         let now = unix_now();
+        self.pending_auto
+            .retain(|_, token| token.strong_count() > 0);
         if let Some(active) = self.in_flight.remove(&outcome.source_id) {
             self.site_slots.insert(
                 active.site,
@@ -1489,8 +1532,8 @@ impl RssManager {
                 return Vec::new();
             }
         };
-        // 没有新条目就不会超量，省掉一次空 DELETE（仍要扫 rss_items 索引）。
-        if fresh > 0
+        // 自动下载关闭时也清理此前累积的未读条目（包括无新增的下一轮）。
+        if (fresh > 0 || !source.auto_download)
             && !crate::subscription_local::is_local(&source.provider_id)
             && let Err(e) = self
                 .db
@@ -2028,20 +2071,44 @@ async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, PreviewFailure> {
     .map_err(|_| PreviewFailure::Invalid)
 }
 
+/// 按任务 / 订阅的出口设置抓取 `.torrent` 字节；返回的 future 在 actor 之外 `await`。
+///
+/// 与 feed 抓取同一套 Auto 失败转移：靠候选代理才连得上的站点，其 `.torrent` 下载同样需要。
+/// `proxy_url` 为空 = 跟随全局；`spec` 携带 Cookie / Referer 等请求身份，出口由这里填写。
+pub(crate) fn torrent_fetch_future(
+    url: String,
+    user_agent: &str,
+    proxy_url: &str,
+    mut spec: crate::request_spec::RequestSpec,
+    proxy: &ProxyConfig,
+) -> impl Future<Output = Result<Vec<u8>, String>> + Send + use<> {
+    let user_agent = user_agent.to_owned();
+    let route = resolve_route(proxy_url, proxy, &url, &user_agent);
+    let eligible = proxy_url.is_empty() && proxy.mode == ProxyMode::Auto && !route.rule_hit;
+    let direct_proxy = route.proxy;
+    spec.egress = route.egress;
+    let global_proxy = proxy.clone();
+    async move {
+        fetch_with_auto_failover(direct_proxy, eligible, &global_proxy, |proxy_cfg| {
+            fetch_torrent(&url, &user_agent, &spec, proxy_cfg)
+        })
+        .await
+    }
+}
+
 /// 抓取一个 `.torrent` 文件的原始字节。**只在 off-actor 任务里调用。**
 ///
-/// 带上订阅级 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
-/// （`send_referer` 开关的实际用武之地）。
-async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, String> {
-    let client = crate::http_client::build_client(&req.proxy, &req.user_agent)
+/// `spec` 带上 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
+/// （订阅 `send_referer` 开关的实际用武之地）。
+async fn fetch_torrent(
+    url: &str,
+    user_agent: &str,
+    spec: &crate::request_spec::RequestSpec,
+    proxy: ProxyConfig,
+) -> Result<Vec<u8>, String> {
+    let client = crate::http_client::build_client(&proxy, user_agent)
         .map_err(|e| format!("failed to build http client: {e}"))?;
-    let spec = crate::request_spec::RequestSpec {
-        cookies: req.cookies.clone(),
-        referrer: referrer.to_string(),
-        egress: req.egress.clone(),
-        ..crate::request_spec::RequestSpec::empty_get()
-    };
-    let resp = crate::http_exchange::build_request(&client, &req.url, reqwest::Method::GET, &spec)
+    let resp = crate::http_exchange::build_request(&client, url, reqwest::Method::GET, spec)
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
@@ -2505,6 +2572,287 @@ mod tests {
         m.create_source(source, None).await.expect("create source")
     }
 
+    // The real off-actor fetch must send a result for every queued item, even
+    // when all current permits remain held until the actor consumes the results.
+    async fn assert_torrent_batches_wait_for_slots(manual: bool) -> anyhow::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const COUNT: usize = 20;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut m = manager().await;
+        let id = subscribe(
+            &mut m,
+            RssSourceInfo {
+                url: format!("http://{address}/feed"),
+                auto_download: !manual,
+                max_per_fetch: COUNT as i32,
+                ..Default::default()
+            },
+        )
+        .await;
+        fetched(&mut m, &id, Vec::new()).await;
+        let items: Vec<_> = (0..COUNT)
+            .map(|i| {
+                let mut item = parsed(&format!("g{i}"), &format!("episode {i}"), 100, i as i64);
+                item.enclosure_url = format!("http://{address}/g{i}.torrent");
+                item
+            })
+            .collect();
+        let mut plans = m
+            .apply_fetch(RssFetchOutcome {
+                source_id: id.clone(),
+                feed: feed(items),
+                error: String::new(),
+            })
+            .await;
+        if manual {
+            assert!(plans.is_empty());
+            for i in 0..COUNT {
+                plans.push(*m.manual_download(&id, &format!("g{i}")).await.unwrap());
+            }
+        }
+        assert_eq!(plans.len(), COUNT);
+        let server = tokio::spawn(async move {
+            for _ in 0..COUNT {
+                let (mut socket, _) = listener.accept().await?;
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(socket.read_u8().await?);
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nde",
+                    )
+                    .await?;
+                socket.shutdown().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let mut events = m.take_event_rx().unwrap();
+        let mut receipts = Vec::new();
+        for plan in plans {
+            let reply = if manual {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                receipts.push(rx);
+                Some((RssItemStatus::New, String::new(), tx))
+            } else {
+                None
+            };
+            let duplicate = (!manual).then(|| plan.clone());
+            m.spawn_torrent_fetch(Box::new(plan), &ProxyConfig::default(), "", reply);
+            // A refresh that still sees New rows must not queue them again.
+            if let Some(plan) = duplicate {
+                m.spawn_torrent_fetch(Box::new(plan), &ProxyConfig::default(), "", None);
+            }
+        }
+        // No actor awaits a semaphore. Hold the first 16 results as if the
+        // actor were temporarily busy; the rest wait (rather than fail/drop).
+        let mut held = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for _ in 0..16 {
+                let Some(super::RssEvent::TorrentReady(outcome)) = events.recv().await else {
+                    panic!("expected a torrent result");
+                };
+                assert_eq!(outcome.bytes, b"de");
+                assert!(outcome.error.is_empty(), "{}", outcome.error);
+                assert!(m.torrent_current(&outcome).await);
+                held.push(outcome);
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(30), events.recv())
+                    .await
+                    .is_err()
+            );
+            for mut outcome in held.drain(..) {
+                assert!(seen.insert(outcome.plan.guid.clone()));
+                if let Some(reply) = outcome.reply.take() {
+                    reply.send(1).unwrap();
+                }
+                m.mark_downloaded(&id, &outcome.plan.guid, "accepted").await;
+                drop(outcome);
+            }
+            for _ in 16..COUNT {
+                let Some(super::RssEvent::TorrentReady(mut outcome)) = events.recv().await else {
+                    panic!("queued torrent was lost");
+                };
+                assert_eq!(outcome.bytes, b"de");
+                assert!(outcome.error.is_empty());
+                assert!(m.torrent_current(&outcome).await);
+                assert!(seen.insert(outcome.plan.guid.clone()));
+                if let Some(reply) = outcome.reply.take() {
+                    reply.send(1).unwrap();
+                }
+                m.mark_downloaded(&id, &outcome.plan.guid, "accepted").await;
+            }
+            for reply in receipts {
+                assert_eq!(reply.await.unwrap(), 1);
+            }
+        })
+        .await?;
+        assert_eq!(seen.len(), COUNT);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_torrent_batch_larger_than_semaphore_is_not_dropped() -> anyhow::Result<()> {
+        assert_torrent_batches_wait_for_slots(true).await
+    }
+
+    #[tokio::test]
+    async fn automatic_torrent_batch_larger_than_semaphore_is_not_dropped() -> anyhow::Result<()> {
+        assert_torrent_batches_wait_for_slots(false).await
+    }
+
+    #[tokio::test]
+    async fn exceeding_folder_batch_slots_still_returns_every_receipt() -> anyhow::Result<()> {
+        let mut m = manager().await;
+        let mut events = m.take_event_rx().unwrap();
+        let mut receipts = Vec::new();
+        for index in 0..6 {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            receipts.push(rx);
+            m.prepare_folder(
+                RssSourceInfo {
+                    provider_id: crate::subscription_local::FOLDER.into(),
+                    provider_config: "invalid json".into(),
+                    ..Default::default()
+                },
+                vec![super::RssDownloadPlan {
+                    guid: index.to_string(),
+                    ..Default::default()
+                }],
+                Some(tx),
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                held.push(events.recv().await.unwrap());
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(30), events.recv())
+                    .await
+                    .is_err()
+            );
+            for event in held.drain(..) {
+                let super::RssEvent::FolderReady {
+                    batch,
+                    reply,
+                    permit,
+                    ..
+                } = event
+                else {
+                    panic!("expected folder result")
+                };
+                assert!(seen.insert(batch.plans[0].guid.clone()));
+                assert!(batch.items.is_err()); // real scan rejects the intentionally invalid config
+                reply.unwrap().send(0).unwrap();
+                drop(permit);
+            }
+            for _ in 4..6 {
+                let super::RssEvent::FolderReady { batch, reply, .. } =
+                    events.recv().await.unwrap()
+                else {
+                    panic!("queued batch was lost")
+                };
+                assert!(seen.insert(batch.plans[0].guid.clone()));
+                assert!(batch.items.is_err());
+                reply.unwrap().send(0).unwrap();
+            }
+            for receipt in receipts {
+                assert_eq!(receipt.await.unwrap(), 0);
+            }
+        })
+        .await?;
+        assert_eq!(seen.len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collect_only_retains_latest_new_rows_but_keeps_seed_baseline() {
+        let mut m = manager().await;
+        let id = subscribe(
+            &mut m,
+            RssSourceInfo {
+                url: "https://feed.test/rss".into(),
+                auto_download: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        fetched(&mut m, &id, vec![parsed("baseline", "old", 100, 1)]).await;
+        let rows = (2..=601)
+            .map(|i| parsed(&format!("g{i}"), "new", 100, i))
+            .collect();
+        assert!(fetched(&mut m, &id, rows).await.is_empty());
+        let pending =
+            m.db.rss_dispatchable_items(&id, 1000, i64::MAX)
+                .await
+                .unwrap();
+        assert_eq!(pending.len(), 500);
+        assert_eq!(pending[0].guid, "g102");
+        assert_eq!(pending.last().unwrap().guid, "g601");
+        assert_eq!(
+            m.db.rss_item(&id, "baseline")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            RssItemStatus::SeedSkipped
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_auto_download_prunes_the_unread_backlog_immediately() {
+        let mut m = manager().await;
+        let id = subscribe(
+            &mut m,
+            RssSourceInfo {
+                url: "https://feed.test/rss".into(),
+                auto_download: true,
+                max_per_fetch: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        fetched(&mut m, &id, vec![parsed("baseline", "old", 100, 1)]).await;
+        let rows = (2..=601)
+            .map(|i| parsed(&format!("g{i}"), "new", 100, i))
+            .collect();
+        assert_eq!(fetched(&mut m, &id, rows).await.len(), 1);
+        assert_eq!(
+            m.db.rss_dispatchable_items(&id, 1000, i64::MAX)
+                .await
+                .unwrap()
+                .len(),
+            599
+        );
+        let mut source = m.source(&id).unwrap().clone();
+        source.auto_download = false;
+        m.update_source(source, None).await.unwrap();
+        let pending =
+            m.db.rss_dispatchable_items(&id, 1000, i64::MAX)
+                .await
+                .unwrap();
+        assert_eq!(pending.len(), 500);
+        assert_eq!(pending[0].guid, "g102");
+        assert_eq!(
+            m.db.rss_item(&id, "baseline")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            RssItemStatus::SeedSkipped
+        );
+        assert_eq!(
+            m.db.rss_item(&id, "g2").await.unwrap().unwrap().status,
+            RssItemStatus::Downloaded
+        );
+    }
+
     #[tokio::test]
     async fn torrent_result_is_bound_to_source_generation_and_item_disposition() {
         let mut m = manager().await;
@@ -2521,6 +2869,7 @@ mod tests {
             manual: None,
             reply: None,
             _permit: m.torrent_slots.clone().try_acquire_owned().unwrap(),
+            _pending: None,
             plan: m.manual_download(&id, "episode").await.unwrap(),
             bytes: Vec::new(),
             error: "timeout".into(),

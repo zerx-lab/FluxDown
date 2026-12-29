@@ -1008,18 +1008,26 @@ mod tests {
             assert!(params.get("guid").is_none());
             assert_eq!(params["sourceId"], "a");
             assert_eq!(params["action"], "download");
-            if params["guids"] == json!(["500"]) {
+            let guids = params["guids"].as_array().unwrap();
+            assert!(guids.len() <= 16);
+            if guids[0] == "496" {
                 return json!({"ok": true});
             }
-            let expected: Vec<_> = (0..500).map(|i| i.to_string()).collect();
-            assert_eq!(params["guids"], json!(expected));
-            json!({"ok": true, "done": 497, "failed": 3})
+            if guids[0] == "0" {
+                assert_eq!(guids.len(), 16);
+                return json!({"ok": true, "done": 13, "failed": 3});
+            }
+            json!({"ok": true, "done": guids.len(), "failed": 0})
         });
         let guids: Vec<_> = (0..501).map(|i| i.to_string()).collect();
         let accepted: Vec<_> = crate::items::batches(&guids, "download")
             .map(|batch| ready(crate::items::act(&port, "a", "download", batch)))
             .collect();
-        assert_eq!(accepted, [497, 0]);
+        assert_eq!(accepted.len(), 32);
+        assert_eq!(accepted[0], 13);
+        assert_eq!(accepted[31], 0);
+        assert!(accepted[1..31].iter().all(|count| *count == 16));
+        assert_eq!(accepted.iter().sum::<usize>(), 493);
     }
 
     #[test]

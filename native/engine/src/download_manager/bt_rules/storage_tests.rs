@@ -243,7 +243,7 @@ async fn exercise_storage(url: &str, work: &Path) {
         .unwrap();
     sqlx::query(
         "INSERT INTO tasks (id,url,file_name,save_dir,created_at,status,bt_selected_files)
-         VALUES ('legacy','torrent-file://local','old.bin',$1,'2026-01-01',2,'0,3'),
+         VALUES ('legacy','torrent-file://local','old.bin',$1,'2026-01-01',2,'0,3,0,x'),
                 ('import','torrent-file://local','new.bin',$1,'2026-01-02',0,'')",
     )
     .bind(work.to_string_lossy().as_ref())
@@ -254,23 +254,35 @@ async fn exercise_storage(url: &str, work: &Path) {
 
     let db = Db::connect(url).await.unwrap();
     let legacy = admission(&db, "legacy").await.unwrap();
+    // 旧记录里的重复和非数字不能让普通任务无法恢复。
     assert_eq!(legacy.indices, [0, 3]);
+    assert_eq!(
+        db.load_bt_selected_files("legacy").await.unwrap(),
+        Some(vec![0, 3])
+    );
     assert!(!legacy.all && !legacy.needs_decision());
     let task = db.load_task_by_id("legacy").await.unwrap().unwrap();
     assert_eq!(task.file_name, "old.bin");
     assert_eq!(task.status, 2);
-    for corrupt in ["1,bad,3", "-1", "0,0", "1,", "2147483648"] {
+    for (corrupt, kept) in [
+        ("1,bad,3", vec![1, 3]),
+        ("0,0", vec![0]),
+        ("1,", vec![1]),
+        ("2,2147483648", vec![2]),
+    ] {
         sqlx::query("UPDATE tasks SET bt_selected_files=$1 WHERE id='legacy'")
             .bind(corrupt)
             .execute(db.pool())
             .await
             .unwrap();
+        assert_eq!(
+            db.load_bt_selected_files("legacy").await.unwrap(),
+            Some(kept.clone())
+        );
+        assert_eq!(admission(&db, "legacy").await.unwrap().indices, kept);
+        // 规则任务的同一份值说明状态损坏。
         assert!(matches!(
-            db.load_bt_selected_files("legacy").await,
-            Err(DbError::InvalidConfig(_))
-        ));
-        assert!(matches!(
-            admission(&db, "legacy").await,
+            Db::decode_bt_indices(corrupt),
             Err(DbError::InvalidConfig(_))
         ));
     }

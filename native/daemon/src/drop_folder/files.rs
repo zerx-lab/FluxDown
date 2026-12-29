@@ -8,7 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use fluxdown_engine::drop_input::{DropLine, parse};
-use fluxdown_engine::file_hash::sha256_hex;
+use fluxdown_engine::file_hash::{directory_birth, directory_grant_token, sha256_hex};
 use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, open, openat, statat};
 use rustix::io::Errno;
 
@@ -79,9 +79,11 @@ fn require_read_only(dir: &File, name: &OsStr) -> Checked<()> {
 
 pub(super) struct Grant {
     pub identity: String,
+    pub legacy_identity: String,
     pub target: String,
     dir: File,
     device: u64,
+    mounts: [Id; 3],
 }
 
 impl Paths {
@@ -111,6 +113,17 @@ impl Paths {
         .map_err(|_| "permission")?;
         let identity = sha256_hex(
             format!(
+                "{:?}:{}:{:?}:{}",
+                self.input,
+                directory_grant_token(input.id.0, input.id.1, directory_birth(&input.file)),
+                self.output,
+                directory_grant_token(output.id.0, output.id.1, directory_birth(&output.file))
+            )
+            .as_bytes(),
+        );
+        // Exact historical digest: do not drop the device for old grants.
+        let legacy_identity = sha256_hex(
+            format!(
                 "{:?}:{:?}:{:?}:{:?}",
                 self.input, input.id, self.output, output.id
             )
@@ -125,9 +138,11 @@ impl Paths {
         );
         Ok(Grant {
             identity,
+            legacy_identity,
             target,
             dir: input.file,
             device: input.id.0,
+            mounts: [input.id, output.id, data.id],
         })
     }
 }
@@ -161,6 +176,16 @@ pub(super) struct Entry {
 }
 
 impl Grant {
+    // Never carry a live read across a mount change even if its persisted
+    // grant still matches. A new round can safely reopen the same directories.
+    pub fn same_mounts(&self, other: &Self) -> bool {
+        self.mounts == other.mounts
+    }
+
+    pub fn watch_identity(&self) -> (u64, u64) {
+        (self.mounts[0].0, self.mounts[0].1)
+    }
+
     fn regular(&self, name: &OsStr, limit: u64) -> Checked<(File, Stamp)> {
         let stat = statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
             if e == Errno::NOENT {

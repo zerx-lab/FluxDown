@@ -441,6 +441,168 @@ fn slow_call_does_not_block_inline_requests_or_event_delivery() {
     std::fs::remove_dir_all(&data_dir).expect("remove daemon test data dir");
 }
 
+/// A download batch larger than the torrent semaphore remains pending off-actor,
+/// and neither its fetches nor the final receipt block a control on the same socket.
+#[test]
+fn rss_download_batch_waits_for_slots_without_blocking_config_patch() {
+    const N: usize = 17;
+    let address = reserve_loopback_address();
+    let data_dir = unique_temp_dir("fluxdown-daemon-rss-batch-contract");
+    std::fs::create_dir_all(&data_dir).expect("create daemon test data dir");
+    std::fs::write(data_dir.join("daemon.token"), format!("{TOKEN}\n"))
+        .expect("write daemon test token");
+    let mut daemon = ProcessGuard::spawn(address, &data_dir);
+    wait_until_listening(address, Duration::from_secs(30));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind RSS");
+    let feed_address = listener.local_addr().expect("RSS address");
+    let feed_url = format!("http://{feed_address}/feed");
+    let (first_fetch, started) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    listener
+        .set_nonblocking(true)
+        .expect("set RSS test listener nonblocking");
+    let feed_server = thread::spawn(move || {
+        let items: String = (0..N).map(|i| format!(
+            "<item><guid>g{i}</guid><title>test {i}</title><enclosure url=\"http://{feed_address}/g{i}.torrent\" length=\"10\" type=\"application/x-bittorrent\"/></item>"
+        )).collect();
+        let feed = format!(
+            "<rss version=\"2.0\"><channel><title>test</title><link>http://{feed_address}/</link><description>test</description>{items}</channel></rss>"
+        );
+        let mut fetched = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fetched.len() < N {
+            assert!(
+                Instant::now() < deadline,
+                "RSS fixture timed out after {} torrent requests",
+                fetched.len()
+            );
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("accept RSS request: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = read_http_headers(&mut stream);
+            let target = request.split_whitespace().nth(1).expect("request path");
+            if target == "/feed" {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}", feed.len()).unwrap();
+            } else {
+                assert!(target.ends_with(".torrent"), "{target}");
+                assert!(
+                    fetched.insert(target.to_owned()),
+                    "duplicate torrent request"
+                );
+                if fetched.len() == 1 {
+                    first_fetch.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(fetched.len(), N);
+    });
+
+    let mut socket = open_websocket(address);
+    authenticate(&mut socket, TOKEN);
+    let hello = rpc_call(
+        &mut socket,
+        3,
+        method::SYSTEM_HELLO,
+        Some(hello_params("daemon")),
+    );
+    assert_eq!(hello["result"]["role"], json!("daemon"));
+    let config = rpc_call(&mut socket, 4, method::DAEMON_CONFIG_GET, None);
+    let revision = config["result"]["revision"].as_u64().expect("revision");
+    let created = rpc_call(
+        &mut socket,
+        5,
+        method::DAEMON_RSS_CREATE_SOURCE,
+        Some(json!({
+            "url": feed_url, "autoDownload": false, "proxyUrl": "direct://"
+        })),
+    );
+    let source_id = created["result"]["sourceId"]
+        .as_str()
+        .expect("created RSS source");
+    rpc_call(
+        &mut socket,
+        6,
+        method::DAEMON_RSS_REFRESH_SOURCE,
+        Some(json!({"sourceId": source_id})),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let guids = loop {
+        let result = rpc_call(
+            &mut socket,
+            7,
+            method::DAEMON_RSS_GET_ITEMS,
+            Some(json!({"sourceId": source_id})),
+        );
+        let rows = result["result"].as_array().expect("RSS rows");
+        if rows.len() == N {
+            break rows
+                .iter()
+                .map(|row| row["guid"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+        }
+        assert!(Instant::now() < deadline, "feed did not seed: {result}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    send_request(
+        &mut socket,
+        10,
+        method::DAEMON_RSS_ITEM_ACTION,
+        Some(json!({
+            "sourceId": source_id, "action": "download", "guids": guids
+        })),
+    );
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("torrent fetch started");
+    send_request(
+        &mut socket,
+        11,
+        method::DAEMON_CONFIG_PATCH,
+        Some(json!({
+            "expectedRevision": revision,
+            "values": {"max_concurrent_tasks": "6"}
+        })),
+    );
+    let mut stash = Vec::new();
+    let patched = read_until_id(&mut socket, 11, &mut stash);
+    assert_eq!(
+        patched["result"]["revision"],
+        json!(revision + 1),
+        "{patched}"
+    );
+    assert!(
+        stash.iter().all(|frame| frame["id"] != json!(10)),
+        "batch responded before release"
+    );
+    release.send(()).unwrap();
+    let batch = read_until_id(&mut socket, 10, &mut stash);
+    assert_eq!(
+        batch["result"],
+        json!({"ok": true, "done": 0, "failed": N}),
+        "{batch}"
+    );
+    feed_server.join().unwrap();
+    drop(socket);
+    daemon.terminate(Duration::from_secs(10));
+    std::fs::remove_dir_all(&data_dir).expect("remove daemon test data dir");
+}
+
 struct ProcessGuard {
     child: Option<Child>,
 }

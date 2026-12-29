@@ -109,7 +109,8 @@ async fn immediate_startup_does_not_delete_tasks_that_will_reseed() {
 #[tokio::test]
 async fn immediate_startup_keeps_seeders_when_session_init_fails() {
     let (work, port) = bt_test_dir("retention_reseed_fail");
-    let _hold = std::net::TcpListener::bind(("0.0.0.0", port)).expect("hold the only listen port");
+    // 会话目录的位置上是个文件，会话建不起来。
+    std::fs::write(work.join("bt_session"), b"").expect("block the session directory");
     let save = work.join("save");
     std::fs::create_dir_all(&save).expect("save dir");
     let save_dir = save.to_string_lossy().to_string();
@@ -157,7 +158,6 @@ async fn immediate_startup_keeps_seeders_when_session_init_fails() {
         "下次启动的第一次清理不能删掉尚未续上的做种记录"
     );
     restarted.shutdown().await;
-    drop(_hold);
     if let Err(error) = std::fs::remove_dir_all(&work) {
         tracing::debug!(%error, "retention reseed-fail test directory cleanup skipped");
     }
@@ -349,7 +349,9 @@ async fn sampled_uploads_survive_a_restart_and_a_failed_deletion()
 async fn seeders_come_back_once_the_session_settings_work_again()
 -> Result<(), Box<dyn std::error::Error>> {
     let (work, port) = bt_test_dir("session_retry");
-    let held = std::net::TcpListener::bind(("0.0.0.0", port))?;
+    // 会话目录的位置上是个文件，会话建不起来。
+    let blocker = work.join("bt_session");
+    std::fs::write(&blocker, b"")?;
     let db = Db::connect("sqlite::memory:").await?;
     insert_local_seed(&db, &work.join("save")).await;
     let mut mgr = bt_test_manager(db.clone(), &work, bt_test_config(port));
@@ -359,7 +361,7 @@ async fn seeders_come_back_once_the_session_settings_work_again()
     let row = db.load_task_by_id("seed").await?.ok_or("task row")?;
     assert_eq!(row.seeding_status, SEEDING_STATUS_QUEUED);
 
-    drop(held);
+    std::fs::remove_file(&blocker)?;
     mgr.invalidate_bt_session().await;
     let bt = mgr.bt_session.clone().ok_or("session")?;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
