@@ -3,134 +3,36 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use crate::db::{Db, RecordingChange};
 use crate::error::DownloadError;
 use crate::file_hash::PersistentFileVersion;
+pub(super) use crate::recording_state::receipt::isolated;
+use crate::recording_state::receipt::{FileProof, Journal, Phase, Receipt};
 
 #[cfg(all(test, unix))]
 mod tests;
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct FileProof {
-    path: PathBuf,
-    version: PersistentFileVersion,
-}
-
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    primary: FileProof,
-    artifacts: Vec<FileProof>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum Phase {
-    Intent,
-    Landed(Receipt),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Journal {
-    version: u8,
-    task: String,
-    operation: String,
-    video: FileProof,
-    audio: Option<FileProof>,
-    target: PathBuf,
-    phase: Phase,
-}
-
-pub(super) fn isolated(reason: &str) -> DownloadError {
-    DownloadError::Other(format!("recording delivery isolated: {reason}"))
-}
-
-impl Journal {
-    fn decode(id: &str, raw: &str) -> Result<Self, DownloadError> {
-        let record: Self =
-            serde_json::from_str(raw).map_err(|_| isolated("unreadable delivery record"))?;
-        if record.version != 1
-            || record.task != id
-            || uuid::Uuid::parse_str(&record.operation).is_err()
-            || !record.target.is_absolute()
-            || !record.video.path.is_absolute()
-            || record.video.version.len() == 0
-            || record
-                .audio
-                .as_ref()
-                .is_some_and(|file| !file.path.is_absolute() || file.version.len() == 0)
-        {
-            return Err(isolated("unknown or inconsistent delivery record"));
-        }
-        Ok(record)
-    }
-
-    fn encode(&self) -> Result<String, DownloadError> {
-        serde_json::to_string(self).map_err(|_| isolated("cannot encode delivery record"))
-    }
-
-    async fn sync_dirs(&self) -> Result<(), DownloadError> {
-        let mut dirs = BTreeSet::new();
-        let mut add = |path: &Path| -> Result<(), DownloadError> {
-            let parent = path
-                .parent()
-                .ok_or_else(|| isolated("invalid delivery path"))?;
-            dirs.insert(parent.to_owned());
-            Ok(())
-        };
-        add(&self.video.path)?;
-        if let Some(audio) = &self.audio {
-            add(&audio.path)?;
-        }
-        add(&self.target)?;
-        if let Phase::Landed(receipt) = &self.phase {
-            add(&receipt.primary.path)?;
-            for artifact in &receipt.artifacts {
-                add(&artifact.path)?;
-            }
-        }
-        sync_dirs(dirs).await
-    }
-}
-
-/// An iOS container move changes names, not ownership. Leave the original
-/// versions intact for `reconcile` to verify against the relocated files.
-#[cfg(any(target_os = "ios", all(test, unix)))]
-pub(crate) fn rebase_paths(
-    id: &str,
-    raw: &str,
-    rebase: impl Fn(&str) -> Option<String>,
-) -> Result<Option<String>, DownloadError> {
-    let mut record = match Journal::decode(id, raw) {
-        Ok(record) => record,
-        Err(error) => {
-            tracing::warn!(%error, "preserving isolated delivery record during iOS migration");
-            return Ok(None);
-        }
+async fn sync_record_dirs(record: &Journal) -> Result<(), DownloadError> {
+    let mut dirs = BTreeSet::new();
+    let mut add = |path: &Path| -> Result<(), DownloadError> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| isolated("invalid delivery path"))?;
+        dirs.insert(parent.to_owned());
+        Ok(())
     };
-    let mut changed = false;
-    let mut relocate = |path: &mut PathBuf| {
-        if let Some(new) = path.to_str().and_then(&rebase) {
-            *path = new.into();
-            changed = true;
-        }
-    };
-    relocate(&mut record.target);
-    relocate(&mut record.video.path);
-    if let Some(audio) = &mut record.audio {
-        relocate(&mut audio.path);
+    add(&record.video.path)?;
+    if let Some(audio) = &record.audio {
+        add(&audio.path)?;
     }
-    if let Phase::Landed(receipt) = &mut record.phase {
-        relocate(&mut receipt.primary.path);
-        for artifact in &mut receipt.artifacts {
-            relocate(&mut artifact.path);
+    add(&record.target)?;
+    if let Phase::Landed(receipt) = &record.phase {
+        add(&receipt.primary.path)?;
+        for artifact in &receipt.artifacts {
+            add(&artifact.path)?;
         }
     }
-    changed.then(|| record.encode()).transpose()
+    sync_dirs(dirs).await
 }
 
 pub(crate) async fn sync_parents(path: &Path) -> Result<(), DownloadError> {
@@ -290,7 +192,7 @@ pub(crate) async fn begin(
     audio: Option<&Path>,
     target: &Path,
 ) -> Result<Delivery, DownloadError> {
-    let _claim = seal.authorize(db, id)?;
+    let _claim = seal.authorize(&db.recording_claims, id)?;
     let (video, video_refresh) = source(db, id, video, &format!("hls_resume_{id}")).await?;
     let audio_key = format!("hls_audio_resume_{id}");
     let (audio, audio_refresh, empty_audio) = match audio {
@@ -342,7 +244,7 @@ pub(crate) async fn begin(
     )
     .await?;
     // Even an unsupported namespace barrier leaves a durable quarantine.
-    record.sync_dirs().await?;
+    sync_record_dirs(&record).await?;
     Ok(Delivery {
         task: record.task,
         operation: record.operation,
@@ -372,7 +274,7 @@ pub(crate) async fn landed(
         return Err(isolated("delivery already recorded"));
     }
     record.phase = Phase::Landed(receipt(db, id, path).await?);
-    record.sync_dirs().await?;
+    sync_record_dirs(&record).await?;
     commit(
         db,
         id,
@@ -382,21 +284,6 @@ pub(crate) async fn landed(
         },
     )
     .await
-}
-
-// During final routing the source tracks still belong to the journal. They
-// are not sidecars and will be retired at their original absolute paths.
-pub(crate) async fn owns_audio_input(
-    db: &Db,
-    id: &str,
-    path: &Path,
-) -> Result<bool, DownloadError> {
-    let Some(raw) = db.recording_journal(id).await? else {
-        return Ok(false);
-    };
-    let record = Journal::decode(id, &raw)?;
-    let path = std::path::absolute(path)?;
-    Ok(matches!(record.phase, Phase::Intent) && record.audio.is_some_and(|a| a.path == path))
 }
 
 /// This never publishes, starts a transfer, marks a task complete or emits events.
@@ -416,7 +303,7 @@ pub(crate) async fn reconcile(db: &Db, id: &str) -> Result<(), DownloadError> {
     if path != expected.primary.path || &receipt(db, id, &path).await? != expected {
         return Err(isolated("completed output does not match receipt"));
     }
-    record.sync_dirs().await?;
+    sync_record_dirs(&record).await?;
     // A muxer can leave both inputs in place. After a crash the same name
     // may belong to another task; never unlink by journal path alone.
     for (input, prefix) in std::iter::once((&record.video, "hls_resume_")).chain(

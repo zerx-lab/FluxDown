@@ -904,103 +904,110 @@ async fn resolve_directory(path: &std::path::Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(all(test, any(unix, feature = "bt")))]
-fn test_manager(
-    db: crate::db::Db,
-    root: &std::path::Path,
-    from: &str,
-) -> Result<DownloadManager, crate::error::DownloadError> {
-    DownloadManager::new(
-        db,
-        super::DownloadManagerConfig {
-            max_concurrent: 1,
-            speed_limit_bps: 0,
-            upload_limit_bps: 0,
-            default_save_dir: from.to_owned(),
-            app_data_dir: String::new(),
-            data_dir: root.to_path_buf(),
-            bt_config: crate::bt_config::BtConfig {
-                enabled: false,
-                ..Default::default()
+mod recording_tests {
+    use super::DownloadManager;
+    #[cfg(unix)]
+    use super::{EditTask, task_edit};
+
+    pub(super) fn test_manager(
+        db: crate::db::Db,
+        root: &std::path::Path,
+        from: &str,
+    ) -> Result<DownloadManager, crate::error::DownloadError> {
+        DownloadManager::new(
+            db,
+            crate::download_manager::DownloadManagerConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: from.to_owned(),
+                app_data_dir: String::new(),
+                data_dir: root.to_path_buf(),
+                bt_config: crate::bt_config::BtConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                proxy_config: Default::default(),
+                user_agent: String::new(),
             },
-            proxy_config: Default::default(),
-            user_agent: String::new(),
-        },
-        std::sync::Arc::new(crate::NoopSink),
-        std::sync::Arc::new(crate::NoopSelection),
-    )
-}
-
-#[cfg(all(test, unix))]
-#[tokio::test]
-async fn unsealed_recording_blocks_relocation() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::recording::{Control, fixtures::Directory, store::Track};
-
-    for (url, identity) in [
-        ("https://example.test/live.m3u8", "hls:video"),
-        ("https://example.test/live.mpd", "dash:video"),
-    ] {
-        let root = Directory::new()?;
-        let from = root.0.to_str().ok_or("non-UTF-8 fixture")?;
-        let db = crate::db::Db::connect("sqlite::memory:").await?;
-        db.seed_builtin_queues().await?;
-        db.insert_task(
-            "live",
-            url,
-            "stream.ts",
-            from,
-            1,
-            0,
-            "",
-            crate::model::MAIN_QUEUE_ID,
-            "",
-            0,
+            std::sync::Arc::new(crate::NoopSink),
+            std::sync::Arc::new(crate::NoopSelection),
         )
-        .await?;
-        db.update_task_status("live", 2, "").await?;
-        let mut manager = test_manager(db.clone(), &root.0, from)?;
-        let target = root.0.join("moved");
-        let patch = EditTask {
-            task_id: "live".into(),
-            expected_revision: task_edit::snapshot(&db, "live").await?.revision,
-            save_dir: Some(target.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let pending = task_edit::prepare(&db, patch.clone()).await?;
-        let path = root
-            .0
-            .join(format!("stream.ts{}", crate::path_guard::TEMP_EXT));
-        let mut track = Track::open(
-            &db,
-            &Control::new("live"),
-            &path,
-            "hls_resume_live",
-            false,
-            identity,
-        )
-        .await?;
-        track.append(1, b"", b"media").await?;
-        drop(track);
-        assert!(matches!(
-            manager.edit_move_plan(&pending, true).await,
-            Err(error) if error == "edit-busy"
-        ));
-        assert!(matches!(
-            manager.begin_task_edit(patch).await,
-            Err(error) if error == "edit-busy"
-        ));
-        assert_eq!(
-            manager.rename_task("live", "new.ts").await,
-            Err("edit-busy".into())
-        );
-        assert_eq!(std::fs::read(path)?, b"media");
-        assert!(!target.try_exists()?);
     }
-    Ok(())
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsealed_recording_blocks_relocation() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::recording::{Control, fixtures::Directory, store::Track};
+
+        for (url, identity) in [
+            ("https://example.test/live.m3u8", "hls:video"),
+            ("https://example.test/live.mpd", "dash:video"),
+        ] {
+            let root = Directory::new()?;
+            let from = root.0.to_str().ok_or("non-UTF-8 fixture")?;
+            let db = crate::db::Db::connect("sqlite::memory:").await?;
+            db.seed_builtin_queues().await?;
+            db.insert_task(
+                "live",
+                url,
+                "stream.ts",
+                from,
+                1,
+                0,
+                "",
+                crate::model::MAIN_QUEUE_ID,
+                "",
+                0,
+            )
+            .await?;
+            db.update_task_status("live", 2, "").await?;
+            let mut manager = test_manager(db.clone(), &root.0, from)?;
+            let target = root.0.join("moved");
+            let patch = EditTask {
+                task_id: "live".into(),
+                expected_revision: task_edit::snapshot(&db, "live").await?.revision,
+                save_dir: Some(target.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let pending = task_edit::prepare(&db, patch.clone()).await?;
+            let path = root
+                .0
+                .join(format!("stream.ts{}", crate::path_guard::TEMP_EXT));
+            let mut track = Track::open(
+                &db,
+                &Control::new("live"),
+                &path,
+                "hls_resume_live",
+                false,
+                identity,
+            )
+            .await?;
+            track.append(1, b"", b"media").await?;
+            drop(track);
+            assert!(matches!(
+                manager.edit_move_plan(&pending, true).await,
+                Err(error) if error == "edit-busy"
+            ));
+            assert!(matches!(
+                manager.begin_task_edit(patch).await,
+                Err(error) if error == "edit-busy"
+            ));
+            assert_eq!(
+                manager.rename_task("live", "new.ts").await,
+                Err("edit-busy".into())
+            );
+            assert_eq!(std::fs::read(path)?, b"media");
+            assert!(!target.try_exists()?);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "bt"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::recording_tests::test_manager;
     use super::*;
     use crate::{
         bt_downloader::FlatFileStamp, bt_durability::sync_dir, db::Db,

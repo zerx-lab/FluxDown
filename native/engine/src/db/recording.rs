@@ -32,6 +32,23 @@ impl Db {
         Ok(result.rows_affected() == 1)
     }
 
+    /// During final routing the recording journal still owns its source
+    /// tracks. They are not sidecars and will retire at their recorded paths.
+    pub(crate) async fn recording_owns_audio_input(
+        &self,
+        id: &str,
+        path: &std::path::Path,
+    ) -> Result<bool, crate::error::DownloadError> {
+        use crate::recording_state::receipt::{Journal, Phase};
+
+        let Some(raw) = self.recording_journal(id).await? else {
+            return Ok(false);
+        };
+        let record = Journal::decode(id, &raw)?;
+        let path = std::path::absolute(path)?;
+        Ok(matches!(record.phase, Phase::Intent) && record.audio.is_some_and(|a| a.path == path))
+    }
+
     pub(crate) async fn recording_journal(&self, id: &str) -> Result<Option<String>, DbError> {
         self.get_config(&key(id)).await
     }

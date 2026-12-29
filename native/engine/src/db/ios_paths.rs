@@ -152,9 +152,10 @@ async fn migrate_deliveries(
                 cursor = key;
                 continue;
             };
-            let next =
-                crate::recording::journal::rebase_paths(id, &raw, |path| documents.rebase(path))
-                    .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
+            let next = crate::recording_state::receipt::rebase_paths(id, &raw, |path| {
+                documents.rebase(path)
+            })
+            .map_err(|error| DbError::InvalidConfig(error.to_string()))?;
             if let Some(next) = next {
                 sqlx::query("UPDATE config SET value = $1 WHERE key = $2")
                     .bind(next)

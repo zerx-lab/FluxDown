@@ -506,7 +506,7 @@ pub(crate) async fn relocate_completed(
             let mut separate = !task.audio_output_name.is_empty();
             if !separate && !task.audio_partial_name.is_empty() {
                 let path = Path::new(&row.save_dir).join(task.audio_partial_name);
-                match crate::recording::journal::owns_audio_input(&p.db, &p.task_id, &path).await {
+                match p.db.recording_owns_audio_input(&p.task_id, &path).await {
                     Ok(owned) => separate = !owned,
                     Err(error) => {
                         crate::logger::report_warning(

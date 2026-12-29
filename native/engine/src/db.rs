@@ -220,7 +220,7 @@ pub struct Db {
     activity_lock: Arc<tokio::sync::Mutex<()>>,
     // Serializes a verified link with download finalizers that replace existing files.
     pub(crate) reuse_publication: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) recording_claims: crate::recording::Claims,
+    pub(crate) recording_claims: crate::recording_state::Claims,
     pub(crate) intermediate_outputs: Arc<crate::path_guard::IntermediateOutputs>,
     pub(crate) moving_outputs: Arc<crate::path_guard::IntermediateOutputs>,
     /// 引擎开始停机：可省的长收尾（转封装）立即放弃，让已发布的成品赶在退出前记成完成。

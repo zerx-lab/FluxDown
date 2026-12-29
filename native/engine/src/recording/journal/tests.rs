@@ -418,10 +418,10 @@ async fn retirement_releases_replaced_audio_before_later_task_removal() -> Resul
     )
     .await?;
     fs::write(&f.target, b"muxed")?;
-    assert!(owns_audio_input(&f.db, ID, &audio).await?);
-    assert!(!owns_audio_input(&f.db, ID, &f.video).await?);
+    assert!(f.db.recording_owns_audio_input(ID, &audio).await?);
+    assert!(!f.db.recording_owns_audio_input(ID, &f.video).await?);
     landed(&f.db, ID, delivery, &f.target).await?;
-    assert!(!owns_audio_input(&f.db, ID, &audio).await?);
+    assert!(!f.db.recording_owns_audio_input(ID, &audio).await?);
     f.db.update_task_status(ID, 3, "").await?;
     fs::rename(&audio, f.root.0.join("original"))?;
     fs::write(&audio, b"other")?;

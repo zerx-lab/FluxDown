@@ -53,7 +53,7 @@ pub(crate) async fn with_pg<T>(test: impl AsyncFnOnce(String) -> T) -> T {
 #[cfg(windows)]
 pub(crate) async fn barrier_denied(dir: &std::path::Path) -> bool {
     use super::{Control, store::Track};
-    use crate::{db::Db, downloader::DownloadError};
+    use crate::{db::Db, error::DownloadError};
     match crate::bt_durability::WindowsVolumeBarrier::open(dir) {
         Ok(_) => return false,
         Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),

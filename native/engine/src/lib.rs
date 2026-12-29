@@ -139,6 +139,7 @@ pub(crate) mod publication;
 pub mod queue_order;
 pub mod raster;
 mod recording;
+mod recording_state;
 pub(crate) mod remux_scratch;
 pub mod request_spec;
 /// `ProxyMode::Auto` 各路径单连接速率的跨重启折扣先验。

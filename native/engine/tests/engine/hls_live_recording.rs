@@ -217,7 +217,7 @@ async fn setup(tag: &str, url: &str) -> (std::path::PathBuf, Db) {
 // the public task's exact Windows error and a denied writable volume handle.
 #[cfg(windows)]
 async fn barrier_denied(db: &Db, id: &str, dir: &std::path::Path) -> bool {
-    use fluxdown_engine::downloader::DownloadError;
+    use fluxdown_engine::error::DownloadError;
     use std::path::{Component, Prefix};
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 

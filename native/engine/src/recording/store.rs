@@ -9,11 +9,12 @@ use sha2::{Digest as _, Sha256};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt as _;
 
-use super::{Claim, Control, journal};
+use super::journal;
 use crate::db::Db;
 use crate::error::DownloadError;
 use crate::file_hash::PersistentFileVersion as Version;
 use crate::path_guard::TEMP_EXT;
+use crate::recording_state::{Claim, Control, WritePermit};
 use crate::temp_file_guard::TempFileGuard;
 
 #[cfg(test)]
@@ -250,7 +251,7 @@ pub(crate) struct Track {
 
 pub(crate) struct Batch<'a> {
     track: &'a mut Track,
-    _permit: super::WritePermit,
+    _permit: WritePermit,
 }
 
 impl Batch<'_> {
@@ -300,7 +301,7 @@ impl Track {
         if !audio && key.strip_prefix("hls_resume_") != Some(task_id) {
             return Err(conflict());
         }
-        let claim = control.claim(db, audio)?;
+        let claim = control.claim(&db.recording_claims, audio)?;
         if db.recording_journal(task_id).await?.is_some() {
             return Err(conflict());
         }
