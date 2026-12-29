@@ -106,6 +106,7 @@ async fn serve_tls_cookie(listener: &TcpListener, expected: &'static str) -> Tes
     serve_tls_cookie_response(listener, expected, "", String::new()).await
 }
 
+#[expect(deprecated, reason = "全工程只链接 ring")]
 async fn serve_tls_cookie_response(
     listener: &TcpListener,
     expected: &'static str,
