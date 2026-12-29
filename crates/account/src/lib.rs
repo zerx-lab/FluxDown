@@ -7,6 +7,7 @@ mod assets;
 mod avatar;
 mod avatar_crop;
 mod billing;
+mod community;
 mod controller;
 mod device_list;
 mod dialogs;
@@ -76,6 +77,11 @@ pub enum AccountCommand {
     },
     /// 局域网直连配对与已配对设备（`agent.link.*`）。
     Link {
+        method: &'static str,
+        params: serde_json::Value,
+    },
+    /// 社区加速（`agent.community.*`）。
+    Community {
         method: &'static str,
         params: serde_json::Value,
     },

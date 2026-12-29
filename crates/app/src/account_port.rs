@@ -27,6 +27,7 @@ impl AccountPort for AgentAccountPort {
             | AccountCommand::Referral { method, params }
             | AccountCommand::Sync { method, params }
             | AccountCommand::Link { method, params }
+            | AccountCommand::Community { method, params }
             | AccountCommand::CloudEndpoint { method, params } => (method, params),
         };
         client.call(method, Some(params))

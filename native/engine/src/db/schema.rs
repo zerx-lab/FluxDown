@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS task_segments (
     start_byte INTEGER NOT NULL,
     end_byte INTEGER NOT NULL,
     downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    peer_content TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (task_id, segment_index),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
@@ -452,6 +453,7 @@ CREATE TABLE IF NOT EXISTS task_segments (
     start_byte BIGINT NOT NULL,
     end_byte BIGINT NOT NULL,
     downloaded_bytes BIGINT NOT NULL DEFAULT 0,
+    peer_content TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (task_id, segment_index),
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
@@ -777,6 +779,9 @@ impl Db {
             .await?;
         self.add_column_if_missing("rss_items", "enclosure_type", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        // 分段里有其他用户设备提供的数据时，是哪个文件的：整文件校验不过时只重下这些分段。
+        self.add_column_if_missing("task_segments", "peer_content", "TEXT NOT NULL DEFAULT ''")
+            .await?;
         self.add_column_if_missing("rss_items", "fetch_failures", "BIGINT NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("rss_items", "retry_after", "BIGINT NOT NULL DEFAULT 0")
@@ -1038,7 +1043,7 @@ impl Db {
         // 覆盖一起折算成 librqbit 上传上限，见 download_manager。
         self.add_column_if_missing("queues", "upload_limit_kbps", "BIGINT NOT NULL DEFAULT 0")
             .await?;
-        // 加速来源累计字节（多 CDN / 智能代理 / 多网卡；源站 = 已下载 − 三者之和）。
+        // 加速来源累计字节（多 CDN / 智能代理 / 多网卡 / 社区；源站 = 已下载 − 各项之和）。
         // 与 `downloaded_bytes` 同步复位：见 `update_task_progress(_, 0)` /
         // `delete_segments` / `reset_segments_progress`。
         self.add_column_if_missing("tasks", "src_cdn_bytes", "BIGINT NOT NULL DEFAULT 0")
@@ -1046,6 +1051,8 @@ impl Db {
         self.add_column_if_missing("tasks", "src_proxy_bytes", "BIGINT NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "src_nic_bytes", "BIGINT NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "src_peer_bytes", "BIGINT NOT NULL DEFAULT 0")
             .await?;
         // 换源标记（SourceChange）：0 已结算，1 待比较文件大小，2 原 HLS 任务待确认新源。
         self.add_column_if_missing("tasks", "source_changed", "INTEGER NOT NULL DEFAULT 0")

@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::blob_store::BlobStore;
+use crate::community::{Community, CommunityFactory};
 use crate::config::{DaemonConfig, bt_config_from_map};
 use crate::event_hub::{DaemonEngineEventSink, DaemonEventHub};
 use crate::http::{load_or_create_token, serve};
@@ -137,17 +138,21 @@ async fn bind_control_plane(addr: SocketAddr, fallback: bool) -> std::io::Result
 pub async fn run(
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_with(DaemonConfig::from_env()?, cancel, None).await
+    let community = crate::community::factory()?;
+    run_with(DaemonConfig::from_env()?, cancel, None, community).await
 }
 
 /// 与 [`run`] 相同，但使用显式配置；控制面开始监听后通过 `ready` 报告真实地址与 token。
 ///
 /// 进程租约已被其它 daemon 持有时：`ready` 为 `None`（独立进程）按原语义静默返回 `Ok(())`；
 /// `ready` 为 `Some`（嵌入方）返回错误，让嵌入方能够暴露该失败而不是永远等不到 ready。
+///
+/// `community`：社区加速的数据面，见 [`crate::community`]。
 pub async fn run_with(
     process_config: DaemonConfig,
     cancel: CancellationToken,
     ready: Option<oneshot::Sender<DaemonReady>>,
+    community: Option<CommunityFactory>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let data_dir =
         fluxdown_engine::data_dir::resolve_data_dir(process_config.data_dir_override.as_deref())?;
@@ -221,6 +226,10 @@ pub async fn run_with(
     )
     .await?;
     apply_manager_settings(&mut engine, &all_config);
+    let community = community.map(|factory| Community::new(factory, data_dir.join("community")));
+    engine
+        .manager
+        .set_peer_source(community.as_ref().map(Community::source));
     // 引擎随后被 actor 独占：先取走租约句柄，供下面的心跳在引擎之外校验。
     let lease_guard = engine.write_guard();
 
@@ -293,7 +302,8 @@ pub async fn run_with(
         #[cfg(feature = "plugins")]
         service_plugin_manager,
     )
-    .with_demo_url(process_config.demo_url.clone());
+    .with_demo_url(process_config.demo_url.clone())
+    .with_community(community.clone());
     #[cfg(feature = "bt")]
     let service = service.with_bt_guard(service_bt_guard);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -469,6 +479,9 @@ pub async fn run_with(
         }
     }
     cancel.cancel();
+    if let Some(community) = community {
+        community.shutdown().await;
+    }
     match sweep_task.await {
         Ok(()) => {}
         Err(error) if error.is_cancelled() => {

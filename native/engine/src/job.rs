@@ -281,6 +281,9 @@ pub struct DownloadParams {
     /// [`crate::multi_nic::MultiNicInput`]）。`None` = 功能关闭，多段路径零
     /// 行为变化。
     pub multi_nic: Option<std::sync::Arc<crate::multi_nic::MultiNicInput>>,
+    /// 对端数据源（见 [`crate::peer_source`]）。`None` = 宿主未装配，或任务的出口、
+    /// 来源不适合使用对端；只有多段 HTTP 下载读取它。
+    pub peer_source: Option<std::sync::Arc<dyn crate::peer_source::PeerSource>>,
     /// 无人值守任务（`tasks.unattended`，RSS/免打扰接管创建）：HLS/DASH
     /// 画质选择跳过 `HostSelection` 弹窗，直接取最高码率（与超时默认值
     /// 一致）。仅 HLS/DASH 路径读取；BT 文件选择在创建时已落库，不经此。

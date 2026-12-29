@@ -66,6 +66,7 @@ pub struct AccountView {
     sync_now_hold: BusyHold,
     /// 同步页的范围树 / 待处理 / 变更记录视图。
     sync_scope: Entity<SyncScopeView>,
+    community: Entity<pages::community::CommunityView>,
     /// 「退出登录」在途：按钮置灰并拒绝重入。
     signing_out: bool,
     /// 头像上传 / 移除在途：入口置灰并拒绝重入。
@@ -110,6 +111,7 @@ impl AccountView {
                 }
             });
         let sync_scope = cx.new(|cx| SyncScopeView::new(host.clone(), cx));
+        let community = cx.new(|cx| pages::community::CommunityView::new(host.clone(), cx));
         let mut this = Self {
             translator,
             host,
@@ -128,6 +130,7 @@ impl AccountView {
             sync_now_busy: false,
             sync_now_hold: BusyHold::default(),
             sync_scope,
+            community,
             signing_out: false,
             avatar_busy: false,
             had_session,
@@ -857,6 +860,9 @@ impl Render for AccountView {
         };
 
         let logged_in = session.is_some();
+        if self.community.read(cx).visible() {
+            column = column.child(self.community.clone());
+        }
         if let Some(session) = &session {
             column = column.child(pages::security::render(
                 &translator,

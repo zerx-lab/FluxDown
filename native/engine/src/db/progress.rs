@@ -48,6 +48,7 @@ impl Db {
                  src_cdn_bytes = CASE WHEN $2 = 0 THEN 0 ELSE src_cdn_bytes END,
                  src_proxy_bytes = CASE WHEN $3 = 0 THEN 0 ELSE src_proxy_bytes END,
                  src_nic_bytes = CASE WHEN $4 = 0 THEN 0 ELSE src_nic_bytes END,
+                 src_peer_bytes = CASE WHEN $1 = 0 THEN 0 ELSE src_peer_bytes END,
                  http_single_resume_bytes = CASE WHEN $1 = 0 THEN 0 ELSE http_single_resume_bytes END
              WHERE id = $5",
         )
@@ -100,7 +101,7 @@ impl Db {
             "UPDATE tasks SET http_checksum_discard = '', downloaded_bytes = 0,
                  http_single_resume_bytes = 0, http_resume_identity = '', source_changed = 0,
                  orig_etag = '', orig_last_modified = '', http_partial_name = '',
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0 WHERE id = $1",
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0 WHERE id = $1",
         )
         .bind(task_id)
         .execute(&mut *tx)
@@ -112,7 +113,8 @@ impl Db {
     /// 读取任务持久化的加速来源累计字节；任务不存在按全 0 处理。
     pub async fn load_task_source_bytes(&self, task_id: &str) -> Result<SourceBytes, DbError> {
         let row = sqlx::query(
-            "SELECT src_cdn_bytes, src_proxy_bytes, src_nic_bytes FROM tasks WHERE id = $1",
+            "SELECT src_cdn_bytes, src_proxy_bytes, src_nic_bytes, src_peer_bytes
+             FROM tasks WHERE id = $1",
         )
         .bind(task_id)
         .fetch_optional(&self.pool)
@@ -121,6 +123,7 @@ impl Db {
             cdn: r.try_get("src_cdn_bytes").unwrap_or_default(),
             proxy: r.try_get("src_proxy_bytes").unwrap_or_default(),
             nic: r.try_get("src_nic_bytes").unwrap_or_default(),
+            peer: r.try_get("src_peer_bytes").unwrap_or_default(),
         }))
     }
 
@@ -135,12 +138,14 @@ impl Db {
         sqlx::query(
             "UPDATE tasks SET src_cdn_bytes = src_cdn_bytes + $1,
                  src_proxy_bytes = src_proxy_bytes + $2,
-                 src_nic_bytes = src_nic_bytes + $3
-             WHERE id = $4 AND segments_epoch = $5",
+                 src_nic_bytes = src_nic_bytes + $3,
+                 src_peer_bytes = src_peer_bytes + $4
+             WHERE id = $5 AND segments_epoch = $6",
         )
         .bind(delta.cdn)
         .bind(delta.proxy)
         .bind(delta.nic)
+        .bind(delta.peer)
         .bind(task_id)
         .bind(epoch)
         .execute(&self.pool)

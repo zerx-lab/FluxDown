@@ -10,9 +10,28 @@
 //! - **请求建立延迟**：发出请求到收到响应头的 EWMA（含建连与跳转），供拆分判据
 //!   估计「帮手开始收字节前要等多久」。
 
+use crate::http_exchange::DownloadSpec;
+use crate::http_request::RequestTrace;
+use crate::peer_source::OriginHop;
+use reqwest::header::ETAG;
+use reqwest::{Client, Method, StatusCode, Url};
+use std::net::SocketAddr;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// 记录的不同跳数上限。超出说明源站在不断换地址，视为未知。
+const MAX_ROUTE_HOPS: usize = 256;
+const LEARN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Route {
+    /// 全部请求经过的各跳，失败的也算。
+    hops: Vec<OriginHop>,
+    /// 至少有一次成功的请求从原始 URL 出发，跳转链因此完整。
+    whole: bool,
+    overflowed: bool,
+}
 
 #[derive(Default)]
 pub(super) struct RequestPath {
@@ -20,6 +39,7 @@ pub(super) struct RequestPath {
     reuse_disabled: AtomicBool,
     /// 请求建立延迟 EWMA（微秒）；0 = 尚无样本。
     setup_micros: AtomicU64,
+    route: StdMutex<Route>,
 }
 
 impl RequestPath {
@@ -51,6 +71,67 @@ impl RequestPath {
         self.reuse_disabled.store(true, Ordering::Relaxed);
         if let Ok(mut target) = self.redirect_target.lock() {
             *target = None;
+        }
+    }
+
+    /// 记录一次请求经过的各跳。`whole` = 请求从原始 URL 发出且得到了数据；其余只作补充，
+    /// 不能代替完整的跳转链。
+    pub(super) fn record_route(&self, hops: &[(Url, Option<SocketAddr>)], whole: bool) {
+        let Ok(mut route) = self.route.lock() else {
+            return;
+        };
+        route.whole |= whole && !hops.is_empty();
+        for (url, address) in hops {
+            let address = address.map(|address| address.ip());
+            if route
+                .hops
+                .iter()
+                .any(|hop| hop.address == address && hop.url == url.as_str())
+            {
+                continue;
+            }
+            if route.hops.len() == MAX_ROUTE_HOPS {
+                route.overflowed = true;
+                return;
+            }
+            route.hops.push(OriginHop {
+                url: url.to_string(),
+                address,
+            });
+        }
+    }
+
+    /// 从原始 URL 起的全部跳；还不完整时为 `None`。
+    pub(super) fn route(&self) -> Option<Vec<OriginHop>> {
+        let route = self.route.lock().ok()?;
+        (route.whole && !route.overflowed).then(|| route.hops.clone())
+    }
+
+    /// 文件已经完整时没有数据请求，跳转链也就未知：取一个字节来得到它。
+    /// 源站的版本已经不同，或请求失败时什么也不记录。
+    pub(super) async fn learn_route(
+        &self,
+        spec: &DownloadSpec,
+        client: &Client,
+        url: &str,
+        etag: &str,
+        total: i64,
+    ) {
+        let (target, used) = spec.request_for(url);
+        let mut trace = RequestTrace::default();
+        let sent = crate::http_exchange::build_request(client, &target, Method::GET, &used)
+            .header("Range", "bytes=0-0")
+            .send_tracked(&mut trace);
+        match tokio::time::timeout(LEARN_TIMEOUT, sent).await {
+            Ok(Ok(resp)) => {
+                let headers = resp.headers();
+                let same = resp.status() == StatusCode::PARTIAL_CONTENT
+                    && crate::http_resume::parse_content_range_total(headers) == Some(total)
+                    && headers.get(ETAG).is_some_and(|given| given == etag);
+                self.record_route(&trace.hops, same);
+            }
+            Ok(Err(error)) => tracing::debug!(%error, "the origin route is unknown"),
+            Err(_) => tracing::debug!("the origin route is unknown: request timed out"),
         }
     }
 
@@ -97,6 +178,28 @@ mod tests {
         assert_eq!(path.redirect_target(), None);
         path.learn_redirect("https://a/x", "https://cdn/x?sig=2");
         assert_eq!(path.redirect_target(), None, "失败过的任务不再复用终点");
+    }
+
+    #[test]
+    fn a_route_needs_one_request_from_the_original_url() {
+        let hop = |url: &str, port: u16| {
+            let address = std::net::SocketAddr::from(([203, 0, 113, 7], port));
+            (reqwest::Url::parse(url).unwrap(), Some(address))
+        };
+        let path = RequestPath::default();
+        path.record_route(&[hop("https://cdn/x", 1)], false);
+        path.record_route(&[], true);
+        assert_eq!(path.route(), None);
+        path.record_route(&[hop("https://a/x", 1), hop("https://cdn/x", 1)], true);
+        // 同一地址换端口不是新的一跳。
+        path.record_route(&[hop("https://cdn/x", 2)], false);
+        path.record_route(&[hop("https://cdn2/x", 1)], false);
+        let urls: Vec<_> = path.route().unwrap().into_iter().map(|h| h.url).collect();
+        assert_eq!(urls, ["https://cdn/x", "https://a/x", "https://cdn2/x"]);
+        for n in 0..300 {
+            path.record_route(&[hop(&format!("https://cdn/{n}"), 1)], false);
+        }
+        assert_eq!(path.route(), None);
     }
 
     #[test]

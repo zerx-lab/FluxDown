@@ -131,6 +131,8 @@ pub(crate) mod pac_route;
 pub mod path_guard;
 /// 多路径分段调度的纯判据（稳态速率采样、竞争集、均衡拆分、完成时间抢占）。
 pub(crate) mod path_scheduler;
+/// 对端数据源端口：由宿主装配，未装配时下载主链路不变。
+pub mod peer_source;
 /// 插件系统（可选、可失败的下载中间层）。仅 `plugins` feature 下编译。
 #[cfg(feature = "plugins")]
 pub mod plugin;

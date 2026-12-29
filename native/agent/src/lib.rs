@@ -18,6 +18,7 @@ pub mod cdn_worker;
 pub mod clipboard_watch;
 pub mod cloud;
 pub mod cloud_notify;
+mod community;
 pub mod daemon_client;
 mod demo;
 mod device_identity;

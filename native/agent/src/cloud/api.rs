@@ -600,6 +600,80 @@ impl CloudApi {
             .await
     }
 
+    /// `GET /fluxlink/me`（账号鉴权）：本账号的社区加速状态与贡献。
+    /// `POST /fluxlink/catalog/complaints`；不要求开启社区功能。
+    pub(crate) async fn fluxlink_complain(
+        &self,
+        report: &fluxdown_protocol::CommunityReportParams,
+    ) -> Result<Value, CloudError> {
+        self.authed(
+            Method::POST,
+            "/api/v1/fluxlink/catalog/complaints",
+            Some(report),
+        )
+        .await
+    }
+
+    pub(crate) async fn fluxlink_me<R: serde::de::DeserializeOwned>(
+        &self,
+        app_id: u32,
+    ) -> Result<R, CloudError> {
+        self.authed_as(
+            Method::GET,
+            &format!("/api/v1/fluxlink/me?appId={app_id}"),
+            None::<&Value>,
+        )
+        .await
+    }
+
+    /// 代发社区加速数据面的控制面请求，返回状态码与正文。
+    pub(crate) async fn fluxlink_forward(
+        &self,
+        call: &fluxdown_protocol::CommunityCallDto,
+    ) -> Result<(u16, Vec<u8>), CloudError> {
+        /// 实现的 FluxLink 接入规范版本。
+        const SPEC: (&str, &str) = ("X-Fluxlink-Spec", "1");
+        const MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let method = match call.method.as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "DELETE" => Method::DELETE,
+            _ => return Err(CloudError::local("unexpected community method".to_owned())),
+        };
+        // 令牌只能用在这组接口上。
+        let known = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_');
+        if !call.path.bytes().all(known) {
+            return Err(CloudError::local("unexpected community path".to_owned()));
+        }
+        let request = super::client::ForwardRequest {
+            method,
+            path: &format!("/api/v1/fluxlink/{}", call.path),
+            query: &call.query,
+            header: SPEC,
+            body: call.body.as_ref(),
+            signed_in: call.signed_in,
+            timeout: std::time::Duration::from_secs(call.wait_secs.min(60)) + MARGIN,
+        };
+        self.client
+            .forward_epoch(request, self.request_epoch())
+            .await
+    }
+
+    /// `GET /fluxlink/config`：公开端点。
+    pub(crate) async fn fluxlink_config<R: serde::de::DeserializeOwned>(
+        &self,
+        app_id: u32,
+    ) -> Result<R, CloudError> {
+        self.client
+            .public(
+                Method::GET,
+                &format!("/api/v1/fluxlink/config?appId={app_id}"),
+                None::<&Value>,
+            )
+            .await
+    }
+
     // ---- 云端推送通知（契约 §3，`/api/v1/notifications/*`）----
 
     /// `GET /notifications/catalog`：公开接口（匿名），返回管理员启用的渠道种类（固定顺序）。
@@ -845,6 +919,13 @@ impl CloudApi {
         epoch: super::client::RequestEpoch,
     ) -> Result<(), CloudError> {
         self.client.revoke_session_epoch(reason, epoch).await
+    }
+
+    pub(crate) async fn forget_account_epoch(
+        &self,
+        epoch: super::client::RequestEpoch,
+    ) -> Result<(), CloudError> {
+        self.client.forget_account_epoch(epoch).await
     }
 
     /// 当前登录账号 id；未登录为 `None`。

@@ -56,6 +56,8 @@ pub struct AccountHost {
     pub(crate) sent_codes: SentCodes,
     /// 设置侧栏是否显示「推介有奖」页的设备本地偏好（由 app 从偏好投影，缺省 `false`）。
     show_referral: bool,
+    /// 当前宿主带社区加速（由 app 从会话能力投影）；没有时账户页不显示该卡片。
+    community_supported: bool,
     /// 本机已批准、正等待已配对列表出现对端指纹的入站配对。
     awaited_pairings: Vec<AwaitedPairing>,
     /// 正在「让其下线」的云设备 id：对应按钮转菊花并拒绝重入。
@@ -79,6 +81,7 @@ impl AccountHost {
             pending_revocation: None,
             sent_codes: SentCodes::default(),
             show_referral: false,
+            community_supported: false,
             awaited_pairings: Vec::new(),
             disconnecting: HashSet::new(),
             avatar: None,
@@ -95,6 +98,19 @@ impl AccountHost {
     pub fn sync_show_referral(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.show_referral != value {
             self.show_referral = value;
+            cx.notify();
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn community_supported(&self) -> bool {
+        self.community_supported
+    }
+
+    /// 会话能力变化后的投影；值未变时不通知。
+    pub fn set_community_supported(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.community_supported != value {
+            self.community_supported = value;
             cx.notify();
         }
     }

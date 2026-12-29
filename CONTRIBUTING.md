@@ -15,14 +15,11 @@
 
 ## 自动审查与合并 / Automated Review & Merge
 
-PR 由维护机器人 [@ZerxLabBot](https://github.com/ZerxLabBot) 自动审查：新开或从草稿转为可审查时审查一次；之后推送新提交**不会**自动重审，修改完成后在 PR 下评论 `@ZerxLabBot review` 即可请求复审（同一 PR 15 分钟内一次、每天最多 5 次）。
-PRs are reviewed automatically by [@ZerxLabBot](https://github.com/ZerxLabBot): once when opened or marked ready for review. New pushes do **not** trigger another review — comment `@ZerxLabBot review` on the PR when you are ready (at most once per 15 minutes and 5 times per day per PR).
+PR 由维护机器人 [@ZerxLabBot](https://github.com/ZerxLabBot) 自动审查：可审查的 PR 每次有新提交都会重新审查，草稿不审查，不需要评论触发。需要修改时，意见会以 review 形式发在 PR 下。
+PRs are reviewed automatically by [@ZerxLabBot](https://github.com/ZerxLabBot): every new commit on a ready PR is reviewed again, drafts are skipped, and no comment is needed to trigger it. Requested changes are posted as a review on the PR.
 
-不涉及 UI、改动规模适中且 CI 全绿的 PR，在审查与独立复核都通过后会进入短暂的等待期，然后自动合并；涉及界面、构建 / 发布流程、依赖或 CI 覆盖不到的平台代码时，交由维护者人工审查。勾选 PR 侧栏的 “Allow edits by maintainers” 后，与 `main` 的合并冲突可由机器人代为解决。
-Non-UI PRs of moderate size with green CI are merged automatically after the review and an independent second check pass, following a short waiting period. Changes touching the UI, build/release tooling, dependencies, or platform code that CI cannot build go to a maintainer. Enabling “Allow edits by maintainers” lets the bot resolve merge conflicts with `main` for you.
-
-`PR Review Title` 每 10 分钟同步已有 `roost-bot[bot]` 有效审核的开放 PR。最近一次审核有阻塞问题、有合并冲突，或 PR 当前提交的 CI 有失败，任一成立即标 `【待处理】`；否则，审核只有非阻塞问题或没有问题时标 `【待合并】`。自动修订通知不算审核。CI 仍在跑不算失败，`【待合并】` 不代表 CI 已通过或 PR 已获准合并。
-Every 10 minutes, `PR Review Title` updates open PRs that have a substantive `roost-bot[bot]` review. A blocking review finding, a merge conflict, or a CI failure on the current head means `【待处理】`. Otherwise, a review with only non-blocking findings or none means `【待合并】`. Automation notices are not reviews. Running checks are not failures, and `【待合并】` does not imply passing CI or approval to merge.
+改动小、不涉及界面和敏感代码的 PR，在审查与独立复核都通过、CI 全绿后可能自动合并；其他 PR 由维护者决定是否合并。勾选 PR 侧栏的 “Allow edits by maintainers” 后，机器人可以直接修复小问题和与 `main` 的冲突。
+Small PRs that do not touch the UI or sensitive code may be merged automatically once the review, an independent second check and CI all pass; a maintainer decides on everything else. Enabling “Allow edits by maintainers” lets the bot fix small issues and conflicts with `main` for you.
 
 ## GPUI 桌面开发 / GPUI Desktop Development
 

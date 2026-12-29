@@ -8,6 +8,7 @@ pub use fluxdown_engine::WORKER_STACK_SIZE;
 
 pub mod actor;
 pub mod blob_store;
+pub mod community;
 pub mod config;
 mod directory_check;
 mod disk_free;

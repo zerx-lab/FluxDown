@@ -359,6 +359,7 @@ async fn run_agent(
         None => effects,
     };
     let effects = effects.with_quiet_batches(shell.quiet_batches());
+    let downloading = effects.downloading();
     let effects_task = tokio::spawn(effects.run(cancel.clone()));
 
     let shared_state = Arc::new(tokio::sync::Mutex::new(state));
@@ -558,8 +559,24 @@ async fn run_agent(
         store.clone(),
     ));
     let offline_task = tokio::spawn(offline.clone().run(cancel.clone()));
+    let community = cfg!(feature = "community").then(|| {
+        Arc::new(crate::community::CommunityService::new(
+            cloud_api.clone(),
+            shared_state.clone(),
+            store.clone(),
+        ))
+    });
+    let community_task = tokio::spawn({
+        let (community, daemon, cancel) =
+            (community.clone(), daemon.as_ref().clone(), cancel.clone());
+        async move {
+            if let Some(community) = community {
+                community.run(daemon, downloading, cancel).await;
+            }
+        }
+    });
     let cloud = Arc::new(cloud_api);
-    let gateway = GatewayService::new(
+    let mut gateway = GatewayService::new(
         daemon.clone(),
         events.clone(),
         auth,
@@ -588,6 +605,9 @@ async fn run_agent(
     .with_link(link.clone())
     .with_assistant(assistant.clone())
     .with_offline(offline);
+    if let Some(community) = community {
+        gateway = gateway.with_community(community);
+    }
     let gateway_service = Arc::new(gateway);
     // 助手的本机工具经网关调用 daemon / agent；账号登出 / 切换时由它的后台循环清空状态。
     assistant.attach_tools(gateway_service.clone());
@@ -719,6 +739,7 @@ async fn run_agent(
         ("BT guard", bt_guard_task),
         ("cloud notify", notify_task),
         ("offline downloads", offline_task),
+        ("community", community_task),
         ("assistant", assistant_task),
         ("cloud sync", sync_task),
         ("remote tasks", remote_task),

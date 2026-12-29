@@ -757,7 +757,7 @@ pub(super) async fn do_segment_with_retry(
             //   • 没有任何可保留进度：立即返回，让 coordinator 快速回退单流；
             //   • 已有进度（含恢复前历史进度）：按瞬时 200 重试，避免一次响应
             //     波动清掉大文件断点。
-            Err(e @ DownloadError::RangeNotSupported(_)) if byte_counts.retained() == 0 => {
+            Err(e @ DownloadError::RangeNotSupported(_)) if byte_counts.origin_bytes() == 0 => {
                 return Err(e);
             }
             // 插件在凭据刷新阶段以 `onFailure: "fail"` 中止任务：重试不会改变插件的决定，
@@ -1179,6 +1179,10 @@ pub(super) async fn do_segment(
         // 单 GET 探测保留的首响应（一次性 URL 的唯一一次请求）：首连接直接消费它，不再发请求。
         // 只有零进度的 plain 首连接会取；重试 / 其余分段照常发 Range 请求。
         if plain_first && let Some(held) = spec.take_held_response() {
+            // 探测没有留下跳转链；没有跳转时它就是全部，否则只作补充。
+            let landing = held.url().clone();
+            let whole = reqwest::Url::parse(url).is_ok_and(|start| start == landing);
+            request_path.record_route(&[(landing, held.remote_addr())], whole);
             break (held, used);
         }
         let mut req = if let Some(target) = direct.as_deref() {
@@ -1238,6 +1242,7 @@ pub(super) async fn do_segment(
             }
         };
         request_path.record_setup(sent_at.elapsed());
+        request_path.record_route(&trace.hops, direct.is_none() && resp.status().is_success());
         match spec
             .escape_bot_challenge(&used, &resp, &trace, db, task_id)
             .await
@@ -1443,7 +1448,7 @@ pub(super) async fn do_segment(
             }
             // 历史或本轮任一成功 Range 都证明该主机具备 Range 能力；偶发 200
             // 不能把整个域名标记成单连接。HTML 错误页同样说明不了 Range 能力。
-            if sys_lease && safe_for_reuse && byte_counts.retained() == 0 {
+            if sys_lease && safe_for_reuse && byte_counts.origin_bytes() == 0 {
                 record_single_conn_domain_persist(url, db);
             }
             return Err(DownloadError::RangeNotSupported(RangeRejection::Http(

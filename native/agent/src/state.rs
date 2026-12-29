@@ -222,6 +222,55 @@ pub struct CloudNotifyPrefs {
     pub include_save_dir: bool,
 }
 
+/// 社区加速的设备本地设置；不进配置同步。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct CommunityPrefs {
+    /// 上传总速度上限（字节/秒）。
+    pub upload_limit_bytes: u64,
+    /// 每日上传上限（字节），`0` = 不限。
+    pub daily_upload_bytes: u64,
+    /// 同意「帮助其他用户」的账号 → 同意时的说明版本。
+    pub consents: BTreeMap<String, u32>,
+    /// 已经注销、daemon 还没有删除其本机记录的账号。
+    pub forgotten: BTreeSet<String>,
+}
+
+impl Default for CommunityPrefs {
+    fn default() -> Self {
+        Self {
+            upload_limit_bytes: fluxdown_protocol::COMMUNITY_DEFAULT_UPLOAD_LIMIT,
+            daily_upload_bytes: fluxdown_protocol::COMMUNITY_DEFAULT_DAILY_UPLOAD,
+            consents: BTreeMap::new(),
+            forgotten: BTreeSet::new(),
+        }
+    }
+}
+
+impl CommunityPrefs {
+    /// 账号同意过当前版本的说明；说明有实质变化后，旧的同意不再算数。
+    #[must_use]
+    pub fn consented(&self, user_id: &str) -> bool {
+        self.consents.get(user_id) == Some(&crate::community::CONSENT_VERSION)
+    }
+
+    pub fn set_consent(&mut self, user_id: &str, enabled: bool) {
+        if enabled {
+            self.consents
+                .insert(user_id.to_owned(), crate::community::CONSENT_VERSION);
+        } else {
+            self.consents.remove(user_id);
+        }
+    }
+
+    /// 账号已经注销：同意作废，它的本机记录等 daemon 删除。
+    pub fn forget(&mut self, user_id: &str) {
+        self.set_consent(user_id, false);
+        self.forgotten.insert(user_id.to_owned());
+    }
+}
+
 /// agent 可恢复状态；不包含 daemon 下载快照或捕获 header/cookie。
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,6 +318,8 @@ pub struct AgentState {
     pub cloud_base_url_override: Option<String>,
     /// 云端推送的设备本地偏好（上报开关 / 隐私字段）；不进配置同步，换号不重置。
     pub cloud_notify: CloudNotifyPrefs,
+    /// 社区加速的设备本地设置与按账号保存的同意。
+    pub community: CommunityPrefs,
     /// 逐项同步选择（范围键 → 是否同步）；未选择的项按目录默认值决定，见 [`sync_key_is_local`]。
     /// 设备本地，不随账号切换。
     pub sync_choices: BTreeMap<String, bool>,

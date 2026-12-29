@@ -987,6 +987,14 @@ impl DownloadManager {
                 .await;
         }
 
+        if task.status == 3
+            && !adopted
+            && let Some(source) = &self.peer_source
+        {
+            let path = std::path::Path::new(&task.save_dir).join(&task.file_name);
+            source.finished(task_id, &path);
+        }
+
         // Webhook 语义生命周期事件——与插件通知平面同点位。`task.failed`
         // 只在自动重试**彻底放弃**后发出（重试期间保持静默），否则一次
         // 网络抖动会给用户连发四条失败通知。

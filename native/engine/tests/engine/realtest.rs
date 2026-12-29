@@ -1129,6 +1129,7 @@ async fn run_coord_opts(
         allow_uncap,
         None,
         None,
+        None,
     )
     .await;
     drop(tx);
@@ -1347,6 +1348,7 @@ async fn single_stream_resume_uses_plain_range_without_if_range() {
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
     })
     .await;
 
@@ -2264,6 +2266,7 @@ async fn resume_after_cancel_is_byte_exact() {
         false,
         None,
         None,
+        None,
     )
     .await;
     drop(tx);
@@ -2309,6 +2312,7 @@ async fn resume_after_cancel_is_byte_exact() {
         fluxdown_engine::segment_coordinator::ReportScope::whole_task(),
         1,
         false,
+        None,
         None,
         None,
     )
@@ -2596,6 +2600,7 @@ async fn run_full_with_spec(
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 0, // 测试不裁剪 advisor
         task_id: task_id.to_string(),
         url: url.to_string(),
@@ -2696,6 +2701,7 @@ async fn run_full_server_time(
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 0,
         task_id: task_id.to_string(),
         url: url.to_string(),
@@ -2866,6 +2872,7 @@ async fn use_server_time_uses_new_last_modified_after_version_change() {
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 0,
         task_id: "mt-swap".to_string(),
         url,
@@ -4603,6 +4610,7 @@ async fn resume_of_unverified_hint_task_stays_plain_get() {
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 16,
         task_id: "rp".to_string(),
         url,
@@ -4924,6 +4932,7 @@ async fn manual_real_url_hint_download() {
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 16, // 与桌面 App 默认 user_cap 一致
         task_id: "manual".to_string(),
         url,
@@ -5062,6 +5071,7 @@ async fn an_html_error_page_range_keeps_the_checkpoint() -> Result<(), Box<dyn s
             fluxdown_engine::segment_coordinator::ReportScope::whole_task(),
             0,
             false,
+            None,
             None,
             None,
         )
@@ -5204,6 +5214,7 @@ async fn assert_coordinated_resume_byte_exact(tag: &str, mislabelled: bool) {
         fluxdown_engine::segment_coordinator::ReportScope::whole_task(),
         0,
         false,
+        None,
         None,
         None,
     )

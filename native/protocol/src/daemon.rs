@@ -2198,7 +2198,7 @@ pub struct TaskDto {
     /// Non-secret task overrides from the unified property editor.
     #[serde(default, skip_serializing_if = "crate::TaskPropertiesDto::is_empty")]
     pub properties: crate::TaskPropertiesDto,
-    /// 加速来源累计字节（多 CDN / 智能代理 / 多网卡）；源站 = 已下载 − 三者之和。
+    /// 加速来源累计字节（多 CDN / 智能代理 / 多网卡 / 社区）；源站 = 已下载 − 各项之和。
     #[serde(default, skip_serializing_if = "is_default_source_bytes")]
     pub source_bytes: crate::TaskSourceBytesDto,
     /// 队列内启动顺序（0 = 未显式排序，按创建时间；>0 = 显式顺序）。

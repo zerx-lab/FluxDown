@@ -492,6 +492,8 @@ pub struct Snapshot {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+// 最常见的 `TaskChanged` 就是最大的变体，装箱只会给它多一次分配。
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonEvent {
     TaskRuntimeChanged(crate::TaskRuntimeDto),
     TaskActivityAdded(crate::TaskActivityDto),
@@ -582,6 +584,8 @@ pub enum DaemonEvent {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+// 同 [`DaemonEvent`]。
+#[allow(clippy::large_enum_variant)]
 pub enum AgentEvent {
     Daemon(DaemonEvent),
     DaemonSnapshotReplaced(DaemonSnapshot),

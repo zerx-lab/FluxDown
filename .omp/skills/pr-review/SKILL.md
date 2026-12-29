@@ -29,6 +29,10 @@ description: >-
 
 永远不做：force push、推 `main`/`stable`、打 tag、`gh pr merge --admin` 绕过检查、合并 base ≠ `main` 的 PR、`--no-verify`。
 
+### noop 无人值守运行
+
+noop 的定时任务只取本 skill 的评审标准（§1、§3、§4 分级、§5 命令、§8 写法），授权与合并以 `.omp/knowledge/ops.md`「仓库维护自动化（noop）」为准，不适用本节授权和 §6：主审与复核只写内部评审；合并只经 `pr-flow.ts merge`；外部 PR 的代码不在本机执行；拿不准就发决策卡，不用 `ask`。
+
 ## 1. 预检（不拉代码先筛）
 
 ```bash
@@ -36,7 +40,7 @@ $S info <N>
 gh pr view <N> --json body,comments,reviews,closingIssuesReferences
 ```
 
-- draft → 不处理，告诉用户。
+- draft → 不处理，告诉用户。例外：本仓 `agent/*` 分支的草稿是 noop 自己开的，按正常 PR 评审，通过后先 `gh pr ready <N>` 再合并。
 - base 是 `stable` → 违反分支模型；`gh pr edit <N> --base main` 改 base 后按正常流程走（改后冲突按 §4 处理）。
 - 读 PR 描述、关联 issue、已有评论与 review：**上一轮已提的意见先核对是否已处理**，不重复提。
 - 作者后续又推了新提交 → 只增量审查新提交（`git log`/`git diff <上次审查的 oid>..HEAD`），但结论按全量 diff 下。
@@ -71,6 +75,7 @@ Rust 构建复用主目录 target 免全量编译：worktree 内每条 cargo 命
 - DB：N+1 查询、缺索引、循环内逐条事务。
 
 ### 完整性
+- 修复新坑同回合补 `.omp/knowledge/pitfalls.md`（带坐标）；PR 自己写明「未验证」的部分逐条判断是否影响合并。
 - 测试：新行为、边界、回归有测试且能抓住真实 bug；无测源码文本 / mock 回显 / 只测不 panic 的伪测试。
 - 镜像契约（`AGENTS.md` §5 索引的 `.omp/rules/mirror-*.md`，按改动文件命中各规则 `globs` 逐条核对）：改了一侧没改另一侧即不完整（RSS filter、排序/来源构成 Web 镜像、webhook 事件名、protocol ↔ `web/src/lib/rpc/protocol`、UniFFI DTO ↔ Kotlin/Swift 等）。
 - i18n：新增文案 en + zh 基线对齐（`assets/i18n/{en,zh}.json`），无硬编码文案；`assets/i18n` 的其余语言不要求补（合入 main 后由 `i18n-mt.yml` qwen-mt 自动翻译）；扩展 `ru.ts` / `zh-TW.ts` 允许是 en 文本占位。
@@ -97,16 +102,19 @@ flowchart TD
 |级别|判定（满足任一）|处置|
 |---|---|---|
 |**拒绝**（方向）|违反产品决策/红线：恢复已退役的 Flutter/hub 工程或已移除的旧 headless 宿主 `native/server`、新增遥测点或采集下载信息、下载页侧栏独立「分类」分区、与既有功能重复、不该进本项目的范围；架构方向错（绕过 `fluxdown_engine`/protocol 边界、在 UI 里实现引擎逻辑）；可疑/恶意代码|`gh pr comment <N> --body-file -` 说明原因与可接受的替代方向，再 `gh pr close <N>`|
-|**退回**（实现）|核心逻辑错误、需重写主体、有多种修法需作者取舍、需作者补信息（复现、平台实测）、安全问题要重设计、夹带无关改动需拆分、修复量超直修阈值|`gh pr review <N> --request-changes --body-file -`，不代修，结束 review|
-|**直修**|PR 方向与主体实现确认正确，问题属机械性或局部：fmt/clippy、与 main 的冲突、缺几条测试、i18n 漏 zh/en、镜像契约漏同步、openapi 未重生成、局部边界 bug、`{e:#}`、`unwrap→?`、漏 `no_console_window`、调试残留、文档坐标|自己修，推回 PR 分支，合并|
-|**建议**（nit）|风格偏好、可选优化，不影响正确性|写进评论，不阻塞合并、不代改|
+|**退回**（实现）|**只有作者能处理**：核心逻辑错误需重写主体、安全问题要重设计、夹带大块无关改动需拆分、修复量超直修阈值、需要只有作者才有的信息（如复现环境）、涉及法律或授权（许可证、代码来源、CLA）|`gh pr review <N> --request-changes --body-file -`，不代修，结束 review|
+|**直修**|PR 方向与主体实现确认正确，问题属机械性或局部：fmt/clippy、与 main 的冲突、缺几条测试、i18n 漏 zh/en、镜像契约漏同步、openapi 未重生成、局部边界 bug、`{e:#}`、`unwrap→?`、漏 `no_console_window`、调试残留、文档坐标、评审自己挑出且值得改的小问题、**PR 描述与代码不符**|自己修，推回 PR 分支，合并；描述直接在 GitHub 上改|
+|**建议**（nit）|风格偏好、可选优化，不影响正确性，也不值得改|只写进汇报或内部评审，不发给作者|
 
-**直修阈值**（全部满足才直修，否则退回）：修法唯一且确定；不改 PR 的设计、公开接口或用户可见语义（让行为符合 PR 描述的 bug 修复除外）；净改动约 ≤150 行且不超过 PR 自身改动量的 1/3（补测试可放宽，测试本身不算设计变更）。
+**直修阈值**（全部满足才直修，否则退回）：修法确定（有几种等价写法时取最保守的，不问作者）；不改 PR 的设计、公开接口或用户可见语义（让行为符合 PR 描述的 bug 修复除外）；净改动约 ≤150 行（补测试可放宽，测试本身不算设计变更）。
+
+**不给作者派小活**：我们能改的就自己改，评论只说明改了什么，不写「请更新描述」「建议改名」之类的要求。是否有意取舍属于产品决定，问用户。
 
 **拿不准方向**（例如新增依赖、新功能是否符合路线图、产品取舍）→ 用 `ask` 问用户，不自行拒绝或放行。
 
 ### 直修流程
 
+- PR 描述：只替换与代码不符的句子，其余原样保留（`gh api -X PATCH repos/zerx-lab/FluxDown/pulls/<N> -F body=@<文件>`）。作者关于许可证、代码来源、CLA 和自己测试结果的声明不代改。
 - 冲突：在 worktree 内 `git merge origin/main` 解决后提交（**禁 rebase**，rebase 需 force push）；冲突落在作者核心逻辑且需语义判断 → 退回。
 - 每类修复一个 commit，遵循 `skill://commit`（Conventional Commits，中文 subject，不加 AI 署名 trailer）。
 - 验证（§5）全部通过后 `$S push <N>`。退出码 3 或推送被拒 → 不再尝试其它途径，`git format-patch origin/pr/<N>..HEAD --stdout` 的内容放进评论 `<details>` 里，request changes 请作者应用。
@@ -153,7 +161,7 @@ $S cleanup <N>          # worktree 里有未推送的改动仍要丢弃时用 --
 ## 8. 评论写法
 
 - 语言跟随 PR 描述语言（英文 PR 用英文，中文 PR 用中文）。
-- 结构：**结论**（approve / 已代修并合并 / 需修改 / 关闭）→ **问题**（`path:line` + 现象 + 依据 + 期望修法，按严重度排序）→ **已代修**（commit 短 hash + 一句话）→ **建议**（非阻塞）。
+- 结构：**结论**（approve / 已代修并合并 / 需修改 / 关闭）→ **问题**（`path:line` + 现象 + 依据 + 期望修法，按严重度排序）→ **已代修**（commit 短 hash + 一句话，含改过的描述）。
 - 具体、可执行，引用代码行与项目规则；不客套、不重复已有 review 意见。
 - 正文用 heredoc 经 `--body-file -` 传入，避免 shell 转义。
 
