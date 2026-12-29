@@ -77,6 +77,7 @@ pub(super) fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
             cdn: row.try_get("src_cdn_bytes").unwrap_or_default(),
             proxy: row.try_get("src_proxy_bytes").unwrap_or_default(),
             nic: row.try_get("src_nic_bytes").unwrap_or_default(),
+            peer: row.try_get("src_peer_bytes").unwrap_or_default(),
         },
         properties: serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
@@ -86,7 +87,7 @@ pub(super) fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
     })
 }
 
-pub(super) const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, edit_properties, html_only, hls_hint, exists_decision, request_method, offline_failure_revision";
+pub(super) const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, src_peer_bytes, edit_properties, html_only, hls_hint, exists_decision, request_method, offline_failure_revision";
 
 impl Db {
     /// 读取批量建任务的幂等记录；`None` = 该 `batch_id` 尚未提交过。

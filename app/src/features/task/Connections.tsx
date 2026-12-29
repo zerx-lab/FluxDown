@@ -172,6 +172,7 @@ const SOURCES: Readonly<Partial<Record<SourceKind, { label: MessageKey; fill: st
   cdn: { label: "sourceCdn", fill: "bg-success" },
   proxy: { label: "sourceProxy", fill: "bg-warning" },
   nic: { label: "sourceNic", fill: "bg-muted-foreground" },
+  community: { label: "sourceCommunity", fill: "bg-primary-soft" },
 };
 
 /** 已下载的数据各来自哪里。只有源站时一句话说完，不画图。 */

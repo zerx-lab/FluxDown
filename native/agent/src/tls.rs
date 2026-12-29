@@ -72,6 +72,7 @@ mod imp {
         }
     }
 
+    #[expect(deprecated, reason = "全工程只链接 ring")]
     fn build() -> Result<ClientConfig, String> {
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()

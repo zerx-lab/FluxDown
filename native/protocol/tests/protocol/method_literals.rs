@@ -31,6 +31,7 @@ fn canonical_capability_literals_are_exact_and_unique() {
         "agent.openTaskFiles",
         "agent.copyTaskFiles",
         "agent.offline",
+        "agent.community",
     ];
     let client = &[
         "client.selections",

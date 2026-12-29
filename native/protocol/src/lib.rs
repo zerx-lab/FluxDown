@@ -12,6 +12,7 @@ pub mod cloud_notify;
 pub mod cloud_offline;
 pub mod cloud_theme;
 pub mod coalesce;
+pub mod community;
 pub mod daemon;
 pub mod daemon_config;
 mod digest;
@@ -118,6 +119,14 @@ pub use cloud_offline::{
 pub use cloud_theme::{
     CloudThemeContentDto, CloudThemeDto, CloudThemeGetParams, CloudThemeListDto, CloudThemeMineDto,
     CloudThemeReviewStatus, CloudThemeShareParams, CloudThemeSubmissionDto,
+};
+pub use community::{
+    COMMUNITY_CALLS_WAIT_SECS, COMMUNITY_DAILY_UPLOAD_RANGE, COMMUNITY_DEFAULT_DAILY_UPLOAD,
+    COMMUNITY_DEFAULT_UPLOAD_LIMIT, COMMUNITY_UPLOAD_LIMIT_RANGE, CommunityAccelerationDto,
+    CommunityAccountDto, CommunityAnswerDto, CommunityAnswerParams, CommunityBlockDto,
+    CommunityCallDto, CommunityCallsDto, CommunityConfigureParams, CommunityFileDto,
+    CommunityFilesDto, CommunityFilesParams, CommunityLimitsParams, CommunityMonthDto,
+    CommunityReportParams, CommunitySessionDto, CommunitySharingParams, CommunityStateDto,
 };
 pub use daemon::{
     AddTaskWebSeedParams, BT_FILE_PRIORITY_HIGH, BT_FILE_PRIORITY_MAXIMUM, BT_FILE_PRIORITY_NORMAL,

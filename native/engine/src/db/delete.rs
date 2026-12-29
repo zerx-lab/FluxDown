@@ -444,7 +444,7 @@ impl Db {
         // Discard representation evidence with the bytes it described.
         sqlx::query(
             "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0,
-                 http_resume_identity = '', src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
+                 http_resume_identity = '', src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0
              WHERE id = $1",
         )
         .bind(task_id)

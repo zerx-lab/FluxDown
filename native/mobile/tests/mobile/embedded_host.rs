@@ -47,7 +47,7 @@ impl Daemon {
             root.join("engine"),
             Some(root.join("downloads").display().to_string()),
         );
-        let task = tokio::spawn(run_with(config, cancel.clone(), Some(ready_tx)));
+        let task = tokio::spawn(run_with(config, cancel.clone(), Some(ready_tx), None));
         let ready = tokio::time::timeout(STEP, ready_rx)
             .await
             .expect("daemon ready timeout")
