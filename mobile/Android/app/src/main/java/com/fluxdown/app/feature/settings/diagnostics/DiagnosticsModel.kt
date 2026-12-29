@@ -122,6 +122,103 @@ internal class DiagnosticOperations(private val current: () -> Boolean) {
     }
 }
 
+/**
+ * 环境检查与修复。只随主机会话切换或授权撤销重建；设置、任务与队列变化不取消操作，也不清空结果。
+ */
+@Stable
+internal class EnvironmentModel(
+    private val context: Context,
+    private val container: AppContainer,
+    private val owner: HostSession,
+    private val scope: CoroutineScope,
+    stillBound: () -> Boolean,
+) {
+    private var disposed = false
+    private val current = { !disposed && stillBound() }
+    private val operations = DiagnosticOperations(current)
+    val busy get() = operations.busy
+    val notice get() = operations.notice
+    var device by mutableStateOf<List<MobileCheck>?>(null)
+        private set
+    var host by mutableStateOf<HostReport?>(null)
+        private set
+    var isRunning by mutableStateOf(false)
+        private set
+    var repairingTag by mutableStateOf<String?>(null)
+        private set
+    var lastRunAtMs by mutableStateOf<Long?>(null)
+        private set
+    val hasRun get() = host != null
+    val issueCount get() = MobileChecks.issueCount(device.orEmpty()) + (host?.let { DiagnosticsLogic.issueCount(it.checks) } ?: 0)
+
+    /** [onDenied] 在凭据失效时调用，让下载诊断一并收回报告。 */
+    private fun perform(onDenied: () -> Unit, block: suspend () -> Unit) {
+        operations.perform(scope, { e ->
+            val failure = diagnosticFailure(e, null)
+            operations.notice = failure.notice
+            if (failure.retireReport) host = null
+            if (e.code == HostErrorCode.Unauthorized) onDenied()
+        }, block)
+    }
+
+    fun run(onDenied: () -> Unit) = perform(onDenied) {
+        isRunning = true
+        host = null
+        try {
+            val checks = MobileCheckRunner.run(context, container) { context.str(R.string.androidDiagOffline) }
+            if (!current()) return@perform
+            device = checks
+            if (container.store.state.value.connection != Connection.Live) return@perform
+            val result = DiagnosticsReportDto.fromJson(owner.callJson(HostMethod.agentDiagnosticsRun))
+            if (!current()) return@perform
+            val env = try {
+                DaemonDiagnosticsDescribe.fromJson(owner.callJson(HostMethod.daemonDiagnosticsDescribe))
+            } catch (e: HostException) {
+                if (e.code == HostErrorCode.Unauthorized) throw e
+                null
+            }
+            if (!current()) return@perform
+            host = HostReport(result, DiagnosticsLogic.visibleChecks(result.checks), env)
+            lastRunAtMs = System.currentTimeMillis()
+            if (!host?.checks.isNullOrEmpty()) {
+                DiagnosticsSummary.record(container.host, container.store.state.value.snapshotGeneration, issueCount)
+            }
+        } finally {
+            isRunning = false
+        }
+    }
+
+    fun repair(check: DiagnosticCheckDto, tag: String, onDenied: () -> Unit) {
+        if (host?.checks?.none { it === check } != false) return
+        val action = DiagnosticsLogic.repair(check) { context.stringByKey(it) != null } ?: return
+        perform(onDenied) {
+            repairingTag = tag
+            try {
+                owner.callUnit(HostMethod.agentDiagnosticsRepair, action.toJson())
+                if (current()) {
+                    host = null
+                    operations.notice = R.string.androidDiagRecheck
+                }
+            } finally {
+                repairingTag = null
+            }
+        }
+    }
+
+    /** 凭据失效：主机结果不再可信。 */
+    fun deny() {
+        host = null
+    }
+
+    fun dispose() {
+        disposed = true
+        operations.stop()
+    }
+
+    fun counts(env: DaemonDiagnosticsDescribe): String =
+        context.str(R.string.mobileDiagEnvCounts, "tasks" to env.tasks, "queues" to env.queues, "groups" to env.groups)
+}
+
 /** One page/scope generation. All RPCs, including cancellation, use the original session. */
 @Stable
 internal class DiagnosticsModel(
@@ -131,6 +228,7 @@ internal class DiagnosticsModel(
     private val scope: CoroutineScope,
     private val taskId: String?,
     private val queues: DiagnosticQueueWatch,
+    private val environment: EnvironmentModel,
     stillBound: () -> Boolean,
 ) {
     private var disposed = false
@@ -151,19 +249,8 @@ internal class DiagnosticsModel(
     var preview by mutableStateOf(false)
     var queueReport by mutableStateOf<DownloadReport?>(null)
     private val recheck = DiagnosticRecheck()
-    var device by mutableStateOf<List<MobileCheck>?>(null)
-        private set
-    var host by mutableStateOf<HostReport?>(null)
-        private set
-    var isRunning by mutableStateOf(false)
-        private set
-    var repairingTag by mutableStateOf<String?>(null)
-        private set
-    var lastRunAtMs by mutableStateOf<Long?>(null)
-        private set
-    val hasRun get() = host != null
-    val issueCount get() = MobileChecks.issueCount(device.orEmpty()) + (host?.let { DiagnosticsLogic.issueCount(it.checks) } ?: 0)
-    val isBusy get() = busy || plan != null || prompt != null
+    private val occupied get() = busy || plan != null || prompt != null
+    val isBusy get() = occupied || environment.busy
 
     private fun perform(planning: DownloadCheck? = null, block: suspend () -> Unit) {
         operations.perform(scope, { e ->
@@ -171,19 +258,20 @@ internal class DiagnosticsModel(
             notice = failure.notice
             if (failure.retireReport) {
                 retireReport()
-                host = null
             }
+            if (e.code == HostErrorCode.Unauthorized) environment.deny()
         }) {
             preview = false
             block()
         }
     }
 
+    /** 只读快照可与环境检查同时进行：上下文变化后要立即重取，不等环境检查结束。 */
     fun refresh() {
-        if (!isBusy) perform { snapshot() }
+        if (!occupied) perform { snapshot() }
     }
 
-    private fun retireReport() {
+    fun retireReport() {
         observation = null
         collectedAt = null
         queueReport = null
@@ -271,51 +359,4 @@ internal class DiagnosticsModel(
             Log.i("FluxDiagnostics", "ticket cancellation unavailable: $code")
         }
     }
-
-    fun runEnvironment() = perform {
-        isRunning = true
-        host = null
-        try {
-            val checks = MobileCheckRunner.run(context, container) { context.str(R.string.androidDiagOffline) }
-            if (!current()) return@perform
-            device = checks
-            if (container.store.state.value.connection != Connection.Live) return@perform
-            val result = DiagnosticsReportDto.fromJson(owner.callJson(HostMethod.agentDiagnosticsRun))
-            if (!current()) return@perform
-            val env = try {
-                DaemonDiagnosticsDescribe.fromJson(owner.callJson(HostMethod.daemonDiagnosticsDescribe))
-            } catch (e: HostException) {
-                if (e.code == HostErrorCode.Unauthorized) throw e
-                null
-            }
-            if (!current()) return@perform
-            host = HostReport(result, DiagnosticsLogic.visibleChecks(result.checks), env)
-            lastRunAtMs = System.currentTimeMillis()
-            if (!host?.checks.isNullOrEmpty()) {
-                DiagnosticsSummary.record(container.host, container.store.state.value.snapshotGeneration, issueCount)
-            }
-        } finally {
-            isRunning = false
-        }
-    }
-
-    fun repair(check: DiagnosticCheckDto, tag: String) {
-        if (host?.checks?.none { it === check } != false) return
-        val action = DiagnosticsLogic.repair(check) { context.stringByKey(it) != null } ?: return
-        perform {
-            repairingTag = tag
-            try {
-                owner.callUnit(HostMethod.agentDiagnosticsRepair, action.toJson())
-                if (current()) {
-                    host = null
-                    notice = R.string.androidDiagRecheck
-                }
-            } finally {
-                repairingTag = null
-            }
-        }
-    }
-
-    fun counts(env: DaemonDiagnosticsDescribe): String =
-        context.str(R.string.mobileDiagEnvCounts, "tasks" to env.tasks, "queues" to env.queues, "groups" to env.groups)
 }

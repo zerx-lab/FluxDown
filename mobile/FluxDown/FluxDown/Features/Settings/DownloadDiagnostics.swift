@@ -119,6 +119,15 @@ nonisolated struct DiagnosticScope: Equatable {
 
     var canRead: Bool { live && supported && !loading && (selected == nil || stage != nil) }
 
+    /// 环境检查与日志只认主机会话；设置、任务、断线与快照更新不影响它们。
+    func sameSession(as other: DiagnosticScope) -> Bool {
+        hostID == other.hostID && generation == other.generation
+    }
+
+    @MainActor func sameSession(as container: AppContainer) -> Bool {
+        hostID == container.host.id && generation == container.sessionGeneration
+    }
+
     @MainActor func matches(_ container: AppContainer) -> Bool {
         guard let queueWatch, queueWatch.store === container.store else { return false }
         return self == DiagnosticScope(container: container, selected: selected, queueWatch: queueWatch)

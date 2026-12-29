@@ -116,8 +116,18 @@ internal fun DiagnosticsPage() {
     val logScope = key(hostRef.id) { rememberCoroutineScope() }
     val logModel = key(hostRef.id) { rememberLogExportModel() }
     var logs by remember(hostRef.id) { mutableStateOf(focus.pendingItemKey == LOGS_ITEM_KEY) }
+    // 环境检查同样不看设置、任务与队列：只随会话切换或授权撤销重建。
+    val context = LocalContext.current
+    val environment = key(owner, revocation) {
+        val scope = rememberCoroutineScope()
+        val issued = revocation
+        val tools = remember(context) {
+            EnvironmentModel(context, container, owner, scope) { container.session === owner && revocation == issued }
+        }
+        DisposableEffect(tools) { onDispose { tools.dispose() } }
+        tools
+    }
     key(owner, selected, generation, revocation, queueRevision) {
-        val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val bound = generation
         val issued = revocation
@@ -128,7 +138,7 @@ internal fun DiagnosticsPage() {
                     route.diagnosticScope === selected && container.store.state.value.downloadContext(taskId) == bound
             }
         }
-        val model = remember(context) { DiagnosticsModel(context, container, owner, scope, taskId, queues, current) }
+        val model = remember(environment) { DiagnosticsModel(context, container, owner, scope, taskId, queues, environment, current) }
         val live = bound.connection == Connection.Live
         val supported = bound.supported
         val loading = bound.loading && taskId != null
@@ -157,8 +167,10 @@ internal fun DiagnosticsPage() {
         val hostName = hostRef.localizedName()
         val legacyMessage = str(if (live) R.string.androidDiagLegacyPrompt else R.string.androidDiagPhonePrompt, "host" to hostName)
         val legacyTitle = str(R.string.androidDiagOther)
-        fun environment() {
-            if (current() && !model.isBusy) model.prompt = DiagnosticPrompt(legacyTitle, legacyMessage, model::runEnvironment)
+        fun runEnvironment() {
+            if (current() && !model.isBusy) {
+                model.prompt = DiagnosticPrompt(legacyTitle, legacyMessage) { environment.run(model::retireReport) }
+            }
         }
         SettingsPageFrame(title = str(R.string.downloadDiagTitle), onBack = { nav.pop() }, state = listState) {
             var index = 0
@@ -208,21 +220,22 @@ internal fun DiagnosticsPage() {
             }
             flowItem(index++, gate, "environment") {
                 GlassSection(title = legacyTitle, footer = str(R.string.mobileDiagDesc)) {
-                    if (model.hasRun) row { SummaryContent(model) }
+                    if (environment.hasRun) row { SummaryContent(environment) }
                     row {
                         SettingRowBox(ctx, "diagnostics.run", null) {
                             FluxActionRow(
-                                title = str(if (model.isRunning) R.string.doctorRunning else R.string.doctorRun),
-                                onClick = ::environment,
+                                title = str(if (environment.isRunning) R.string.doctorRunning else R.string.doctorRun),
+                                onClick = ::runEnvironment,
                                 icon = FluxIcons.Stethoscope,
-                                loading = model.isRunning,
+                                loading = environment.isRunning,
                                 enabled = !model.isBusy,
                             )
                         }
                     }
+                    environment.notice?.let { message -> custom(padded = true) { FluxText(str(message)) } }
                 }
             }
-            val checks = model.device
+            val checks = environment.device
             if (checks != null) {
                 flowItem(index++, gate, DEVICE_KEY) {
                     GlassSection(title = str(R.string.mobileDiagSectionDevice)) {
@@ -251,13 +264,13 @@ internal fun DiagnosticsPage() {
                     }
                 }
             }
-            model.host?.let { report ->
+            environment.host?.let { report ->
                 flowItem(index++, gate, HOST_KEY) {
                     GlassSection(title = str(R.string.mobileDiagSectionHost, "name" to hostName)) {
                         if (report.checks.isEmpty()) custom(padded = true) { FluxText(str(R.string.downloadDiagUnknown)) }
                         report.checks.forEachIndexed { i, check ->
                             val tag = DiagnosticsLogic.repairTag(i, check)
-                            row { HostCheckRow(ctx, model, check, tag, live, hostName) }
+                            row { HostCheckRow(ctx, model, environment, check, tag, live, hostName) }
                         }
                     }
                 }
@@ -273,7 +286,7 @@ internal fun DiagnosticsPage() {
                             row {
                                 FluxKeyValue(
                                     str(R.string.doctorCheckDaemon),
-                                    "${env.service.serviceVersion} · ${model.counts(env)}",
+                                    "${env.service.serviceVersion} · ${environment.counts(env)}",
                                 )
                             }
                             row {
@@ -299,6 +312,7 @@ internal fun DiagnosticsPage() {
 private fun HostCheckRow(
     ctx: SettingsCtx,
     model: DiagnosticsModel,
+    environment: EnvironmentModel,
     check: DiagnosticCheckDto,
     tag: String,
     live: Boolean,
@@ -313,13 +327,15 @@ private fun HostCheckRow(
             level = check.level,
             hint = context.hintText(check).orEmpty(),
             repairTitle = context.repairLabel(check),
-            repairBusy = model.repairingTag == tag,
+            repairBusy = environment.repairingTag == tag,
             repairEnabled = !model.isBusy && live,
             onRepair = {
                 val title = context.repairLabel(check)
                 if (title != null && !model.isBusy) {
                     val message = context.str(R.string.androidDiagRepairPrompt, "host" to hostName)
-                    model.prompt = DiagnosticPrompt(title, "$message\n${check.target}") { model.repair(check, tag) }
+                    model.prompt = DiagnosticPrompt(title, "$message\n${check.target}") {
+                        environment.repair(check, tag, model::retireReport)
+                    }
                 }
             },
         )
@@ -329,7 +345,7 @@ private fun HostCheckRow(
 // ───────────────────────────── 汇总 ─────────────────────────────
 
 @Composable
-private fun SummaryContent(model: DiagnosticsModel) {
+private fun SummaryContent(model: EnvironmentModel) {
     val c = FluxTheme.colors
     val t = FluxTheme.type
     val issues = model.issueCount

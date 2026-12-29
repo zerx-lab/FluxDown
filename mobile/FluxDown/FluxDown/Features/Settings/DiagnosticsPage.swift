@@ -94,12 +94,14 @@ struct DiagnosticsPage: View {
             guard visible else { return }
             if let route, !route.keepsNetworkEditor(in: next) { self.route = nil }
             exporting = false
-            tools.clear()
             prompt = nil
+            if !old.sameSession(as: next) {
+                tools.clear()
+                showLogs = false
+            }
             if old.hostID != next.hostID || old.generation != next.generation || old.snapshot != next.snapshot || !next.live {
                 reconnectFailed = false
                 picker = false
-                showLogs = false
             }
             if let selected, selected.hostID != next.hostID {
                 self.selected = nil

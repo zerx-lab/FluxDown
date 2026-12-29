@@ -88,6 +88,26 @@ struct DownloadGuidanceTests {
         #expect(mismatch.action == nil)
     }
 
+    @Test func environmentToolsOutliveSettingsAndTaskChangesButNotAnotherSession() {
+        var state = HostState()
+        state.connection = .live
+        let task = DownloadTask(taskId: "a", url: "https://host/a", fileName: "a", status: .downloading, createdAt: 7, queueId: "q")
+        state.tasks = [task]
+        func scope(host: String = "host", generation: UInt64 = 1, snapshot: UInt64 = 1) -> DiagnosticScope {
+            DiagnosticScope(state: state, host: host, generation: generation, snapshot: snapshot, switching: false,
+                            selected: DiagnosticTask(task, hostID: "host"))
+        }
+        let started = scope()
+        state.tasks[0].status = .completed
+        #expect(scope() != started)
+        #expect(scope().sameSession(as: started))
+        #expect(scope(snapshot: 2).sameSession(as: started))
+        state.connection = .connecting
+        #expect(scope().sameSession(as: started))
+        #expect(!scope(generation: 2).sameSession(as: started))
+        #expect(!scope(host: "other").sameSession(as: started))
+    }
+
     @Test func selectionAndQueueMustStillBelongToTheOriginalTask() {
         var state = HostState()
         state.connection = .live
