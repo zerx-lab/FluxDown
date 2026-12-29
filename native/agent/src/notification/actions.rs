@@ -14,18 +14,19 @@ pub(super) struct CompletionActions {
 impl CompletionActions {
     #[cfg(all(target_os = "macos", feature = "desktop"))]
     pub(super) fn activate(&self, action: &str) {
-        if let Err(error) = self.try_activate(action) {
+        if let Err(error) = self.try_activate(action, None) {
             tracing::warn!(%error, action, "notification file action failed");
         }
     }
 
+    /// `data_dir`：读取用户设置的目录；`None` 表示由本进程环境推断。
     #[cfg(any(windows, all(target_os = "macos", feature = "desktop")))]
-    pub(super) fn try_activate(&self, action: &str) -> Result<(), String> {
+    pub(super) fn try_activate(&self, action: &str, data_dir: Option<&Path>) -> Result<(), String> {
         let (path, reveal) = action_target(&self.path, action)?;
         let opened = if action == "open-file" {
             crate::platform::open_file(&path)
         } else {
-            crate::platform::open_path(&path, reveal)
+            crate::platform::open_path_for(&path, reveal, data_dir)
         };
         opened.map_err(|error| error.to_string())
     }

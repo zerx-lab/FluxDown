@@ -11,16 +11,24 @@ use std::process::{Command, Stdio};
 pub(crate) const REVEAL_FILE_CMD_PREF: &str = "reveal_file_cmd";
 
 /// 用户设置的命令。从已落盘的 agent 状态读取：Windows 打开文件夹的一次性进程与系统通知回调
-/// 都没有内存中的 agent 状态，各入口走同一来源才不会漏掉设置。
-pub(super) fn configured() -> Option<String> {
-    let data_dir = match crate::runtime::resolve_agent_data_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            tracing::warn!(%error, "could not locate the file manager setting");
-            return None;
-        }
+/// 都没有内存中的 agent 状态，各入口走同一来源才不会漏掉设置。`data_dir` 为 `None` 时按本进程的
+/// 环境推断；由系统拉起的进程不继承 agent 的环境变量，须传入 agent 登记的目录。
+pub(super) fn configured(data_dir: Option<&Path>) -> Option<String> {
+    let resolved;
+    let data_dir = match data_dir {
+        Some(dir) => dir,
+        None => match crate::runtime::resolve_agent_data_dir() {
+            Ok(dir) => {
+                resolved = dir;
+                resolved.as_path()
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not locate the file manager setting");
+                return None;
+            }
+        },
     };
-    crate::state::persisted_text_preference(&data_dir, REVEAL_FILE_CMD_PREF)
+    crate::state::persisted_text_preference(data_dir, REVEAL_FILE_CMD_PREF)
         .filter(|command| !command.trim().is_empty())
 }
 
@@ -48,6 +56,10 @@ pub(super) fn launch(template: &str, path: &Path) -> std::io::Result<()> {
     if let Err(error) = std::thread::Builder::new()
         .name("fluxdown-file-manager".to_owned())
         .spawn(move || match child.wait() {
+            // 有些文件管理器正常使用也返回非零码：只记录，不据此改用系统默认。
+            Ok(status) if !status.success() => {
+                tracing::warn!(%status, "custom file manager exited unsuccessfully");
+            }
             Ok(status) => tracing::debug!(%status, "custom file manager exited"),
             Err(error) => tracing::warn!(%error, "failed to reap the custom file manager"),
         })

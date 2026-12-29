@@ -172,33 +172,59 @@ pub fn reveal_task(
     task: &fluxdown_protocol::TaskDto,
     custom_manager: bool,
 ) -> Result<(), PlatformError> {
-    reveal_task_file(Path::new(&task.save_dir), &task.file_name, custom_manager)
+    reveal_task_file(Path::new(&task.save_dir), &task.file_name, custom_manager).map(|_| ())
 }
 
 fn reveal_task_file(
     save_dir: &Path,
     file_name: &str,
     custom_manager: bool,
-) -> Result<(), PlatformError> {
+) -> Result<Shown, PlatformError> {
     let (path, reveal) = reveal_target(save_dir, file_name)?;
     if custom_manager {
-        show_in_file_manager(&path, reveal)
+        show_in_file_manager(&path, reveal, None)
     } else {
-        launch_path(&path, reveal)
+        launch_path(&path, reveal).map(|()| Shown::AsConfigured)
+    }
+}
+
+/// 文件管理器打开成功后的实际情况；一次性进程没有日志，据此选择退出码。
+#[derive(Clone, Copy)]
+enum Shown {
+    /// 用户设置的命令，或未设置时的平台默认。
+    AsConfigured,
+    /// 用户设置的命令无法启动，改用了平台默认。
+    DefaultInstead,
+}
+
+impl Shown {
+    fn exit_code(self) -> i32 {
+        use fluxdown_protocol::shell_open::{EXIT_OK, EXIT_OK_DEFAULT_MANAGER};
+        match self {
+            Self::AsConfigured => EXIT_OK,
+            Self::DefaultInstead => EXIT_OK_DEFAULT_MANAGER,
+        }
     }
 }
 
 /// 打开目录或定位文件：优先用户设置的文件管理器命令，未设置或启动失败时走平台默认。
-fn show_in_file_manager(path: &Path, reveal: bool) -> Result<(), PlatformError> {
-    if LAUNCHES_PATHS && let Some(command) = file_manager::configured() {
+/// `data_dir` 见 [`file_manager::configured`]。
+fn show_in_file_manager(
+    path: &Path,
+    reveal: bool,
+    data_dir: Option<&Path>,
+) -> Result<Shown, PlatformError> {
+    let mut shown = Shown::AsConfigured;
+    if LAUNCHES_PATHS && let Some(command) = file_manager::configured(data_dir) {
         match file_manager::launch(&command, path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(shown),
             Err(error) => {
                 tracing::warn!(%error, "custom file manager command failed; using the platform default");
+                shown = Shown::DefaultInstead;
             }
         }
     }
-    launch_path(path, reveal)
+    launch_path(path, reveal).map(|()| shown)
 }
 
 /// 任务状态码「已完成」（`TaskDto::status`：0=pending, 1=downloading, 2=paused, 3=completed …）。
@@ -255,12 +281,12 @@ fn write_clipboard_files(_paths: &[PathBuf]) -> Result<(), PlatformError> {
     ))
 }
 
-/// 用系统默认的目录处理程序打开已存在的目录；不存在时报错，不交给系统命令静默失败。
-fn open_dir(dir: &Path) -> Result<(), PlatformError> {
+/// 用文件管理器打开已存在的目录；不存在时报错，不交给系统命令静默失败。
+fn open_dir(dir: &Path) -> Result<Shown, PlatformError> {
     if !dir.is_dir() {
         return Err(PlatformError::NotFound(dir.to_path_buf()));
     }
-    show_in_file_manager(dir, false)
+    show_in_file_manager(dir, false, None)
 }
 
 /// 一次性系统打开模式（见 [`fluxdown_protocol::shell_open`]）。`args` 不含 argv[0]；首个参数
@@ -276,18 +302,20 @@ pub fn run_shell_open(args: &[String]) -> Option<i32> {
 
     let (flag, rest) = args.split_first()?;
     let outcome = match (flag.as_str(), rest) {
-        (OPEN_TASK_ARG, [save_dir, file_name]) => open_task_file(Path::new(save_dir), file_name),
-        (REVEAL_TASK_ARG, [save_dir, file_name]) => {
-            reveal_task_file(Path::new(save_dir), file_name, true)
+        (OPEN_TASK_ARG, [save_dir, file_name]) => {
+            open_task_file(Path::new(save_dir), file_name).map(|()| EXIT_OK)
         }
-        (OPEN_DIR_ARG, [dir]) => open_dir(Path::new(dir)),
+        (REVEAL_TASK_ARG, [save_dir, file_name]) => {
+            reveal_task_file(Path::new(save_dir), file_name, true).map(Shown::exit_code)
+        }
+        (OPEN_DIR_ARG, [dir]) => open_dir(Path::new(dir)).map(Shown::exit_code),
         (INSTALL_BROWSER_EXTENSION_ARG, [browser]) => {
             let Some(kind) = BrowserKind::parse(browser) else {
                 return Some(EXIT_USAGE);
             };
             match browser_extension::install(kind) {
-                Ok(result) if result.external_registered => Ok(()),
-                Ok(_) => return Some(EXIT_OK_STORE_ONLY),
+                Ok(result) if result.external_registered => Ok(EXIT_OK),
+                Ok(_) => Ok(EXIT_OK_STORE_ONLY),
                 Err(error) => Err(error),
             }
         }
@@ -297,7 +325,7 @@ pub fn run_shell_open(args: &[String]) -> Option<i32> {
         _ => return None,
     };
     Some(match outcome {
-        Ok(()) => EXIT_OK,
+        Ok(code) => code,
         Err(PlatformError::NotFound(_)) => EXIT_NOT_FOUND,
         Err(PlatformError::Unsupported(_)) => EXIT_UNSUPPORTED,
         Err(
@@ -339,8 +367,17 @@ pub(crate) fn open_file(path: &Path) -> Result<(), PlatformError> {
 
 /// 用系统默认程序打开 `path`；`path` 是目录或 `reveal` 为 true 时改用文件管理器。
 pub fn open_path(path: &Path, reveal: bool) -> Result<(), PlatformError> {
+    open_path_for(path, reveal, None)
+}
+
+/// 同 [`open_path`]，文件管理器命令从 `data_dir` 读取，见 [`file_manager::configured`]。
+pub(crate) fn open_path_for(
+    path: &Path,
+    reveal: bool,
+    data_dir: Option<&Path>,
+) -> Result<(), PlatformError> {
     if reveal || path.is_dir() {
-        return show_in_file_manager(path, reveal);
+        return show_in_file_manager(path, reveal, data_dir).map(|_| ());
     }
     launch_path(path, false)
 }

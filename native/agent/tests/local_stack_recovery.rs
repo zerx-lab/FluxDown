@@ -358,6 +358,37 @@ async fn reveal_task_starts_the_configured_file_manager() {
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
+/// 命令无法启动时改用系统默认，并以专用退出码告知界面：一次性进程自己没有日志。
+#[test]
+fn reveal_task_reports_when_the_configured_file_manager_cannot_start() {
+    use fluxdown_protocol::shell_open::{EXIT_OK, EXIT_OK_DEFAULT_MANAGER, REVEAL_TASK_ARG};
+
+    let root = std::env::temp_dir().join(format!("fluxdown-no-manager-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("create data dir");
+    // 代替系统的 `xdg-open` / `open`，测试不拉起真实文件管理器。
+    for name in ["xdg-open", "open"] {
+        let stub = root.join(name);
+        std::fs::write(&stub, "#!/bin/sh\n").expect("write stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    std::fs::write(root.join("a.zip"), b"done").expect("write download");
+    let missing = format!("\"{}\" {{path}}", root.join("missing").display());
+    for (command, expected) in [("", EXIT_OK), (missing.as_str(), EXIT_OK_DEFAULT_MANAGER)] {
+        let state =
+            json!({ "preferences": { "revision": 1, "values": { "reveal_file_cmd": command } } });
+        std::fs::write(root.join("agent-state.json"), state.to_string()).expect("write state");
+        let status = Command::new(env!("CARGO_BIN_EXE_fluxdown-agent"))
+            .arg(REVEAL_TASK_ARG)
+            .args([root.as_os_str(), "a.zip".as_ref()])
+            .env("FLUXDOWN_AGENT_DATA_DIR", &root)
+            .env("PATH", &root)
+            .status()
+            .expect("run agent");
+        assert_eq!(status.code(), Some(expected), "{command:?}");
+    }
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
 async fn assert_full_quit(scheduled: bool) {
     let daemon_binary = PathBuf::from(
         std::env::var_os("FLUXDOWN_TEST_DAEMON_BIN").expect("FLUXDOWN_TEST_DAEMON_BIN is required"),

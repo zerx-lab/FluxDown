@@ -1,4 +1,4 @@
-use super::{split_arguments, split_command_line};
+use super::{configured, split_arguments, split_command_line};
 
 #[test]
 fn placeholders_stay_one_argument_and_are_never_interpreted() {
@@ -71,4 +71,19 @@ fn windows_arguments_keep_the_quoting_the_user_wrote() {
         assert_eq!(line.is_some(), started, "{program}");
         assert!(split_command_line(&template, path, r"D:\").is_some());
     }
+}
+
+/// 系统拉起的通知回调进程没有 agent 的环境变量：命令须取自传入的目录，而不是默认安装的目录。
+#[test]
+fn command_is_read_from_the_given_data_directory() {
+    let dir = std::env::temp_dir().join(format!("fluxdown-fm-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (saved, expected) in [("fm {path}", Some("fm {path}")), ("  ", None)] {
+        let state = serde_json::json!({
+            "preferences": { "revision": 1, "values": { "reveal_file_cmd": saved } }
+        });
+        std::fs::write(dir.join("agent-state.json"), state.to_string()).unwrap();
+        assert_eq!(configured(Some(&dir)).as_deref(), expected);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
