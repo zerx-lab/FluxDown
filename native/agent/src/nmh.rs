@@ -879,7 +879,7 @@ impl NmhService {
             return PipeResponse::error(msg_id, "task is not completed");
         }
         let outcome = if reveal {
-            crate::platform::reveal_task(&task)
+            crate::platform::reveal_task(&task, true)
         } else {
             crate::platform::open_task(&task)
         };

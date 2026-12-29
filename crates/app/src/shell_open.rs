@@ -12,8 +12,8 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use fluxdown_protocol::browser_extension::BrowserKind;
 use fluxdown_protocol::shell_open::{
-    EXIT_NOT_FOUND, EXIT_OK, EXIT_OK_STORE_ONLY, EXIT_UNSUPPORTED, INSTALL_BROWSER_EXTENSION_ARG,
-    OPEN_DIR_ARG,
+    EXIT_NOT_FOUND, EXIT_OK, EXIT_OK_DEFAULT_MANAGER, EXIT_OK_STORE_ONLY, EXIT_UNSUPPORTED,
+    INSTALL_BROWSER_EXTENSION_ARG, OPEN_DIR_ARG,
 };
 use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData};
 
@@ -32,7 +32,7 @@ pub(crate) async fn task(
     run(crate::downloads_port::shell_task_args(client, task_id, reveal).await?).await
 }
 
-/// 用系统默认的目录处理程序打开已存在的目录。
+/// 用文件管理器打开已存在的目录：优先用户设置的命令，未设置时用系统默认。
 pub(crate) async fn directory(path: String) -> Result<(), RpcErrorData> {
     run([OPEN_DIR_ARG.to_owned(), path]).await
 }
@@ -96,6 +96,12 @@ async fn spawn_and_wait<const N: usize>(args: [String; N]) -> Result<ExitStatus,
 fn outcome(status: ExitStatus) -> Result<(), RpcErrorData> {
     let code = match status.code() {
         Some(EXIT_OK) => return Ok(()),
+        Some(EXIT_OK_DEFAULT_MANAGER) => {
+            log::warn!(
+                "the file manager command from settings could not be started; the system default was used"
+            );
+            return Ok(());
+        }
         Some(EXIT_NOT_FOUND) => ApplicationErrorCode::NotFound,
         Some(EXIT_UNSUPPORTED) => ApplicationErrorCode::Unsupported,
         _ => {
