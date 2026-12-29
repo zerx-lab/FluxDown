@@ -139,7 +139,8 @@ iOS job 跑在 `runs-on: xcode-27`（GitHub 的 Xcode 27 镜像）：工程是 X
 **不在本仓库里**：noop 运行在 `zero-pc`（用户级 systemd 服务 `noop.service`，数据目录 `~/.noop/data`），GitHub 身份 = 协作者账号 `ZerxLabBot`（write，无管理员权限）。2026-12-29 起取代旧的 OpenHands 部署，旧的 `@ZerxLabBot` 评论指令全部失效。
 
 - **PR 流程**（用户 2026-12-29 决定：低风险自动合并，其余发卡给维护者）：主审 `pr-review`（只读）→ 独立复核 `pr-verify` → `pr-steward` 直修、向作者发意见、转为可审查、合并或发卡。结论记在 `~/.noop/data/reviews/zerx-lab__fluxdown#<N>.md`，绑定 head 提交，有新提交就重审。外部草稿不处理，noop 自己的草稿（本仓 `agent/*` 分支）照常评审。
-- **长期授权**（`.omp/RULES.md`「Git 写操作按动作授权」的例外）：`pr-steward` 可推 PR 分支、发评审、转可审查，并只经 `pr-flow.ts merge` 合并。不含推 main / stable、打 tag、强推、关闭他人 PR。
+- **不给作者派小活**（用户 2026-12-29 决定）：小问题、缺的测试和过时的 PR 描述由 `pr-steward` 直接改；只有核心重写、安全重设计、法律或授权问题、只有作者才有的信息才退回。同一外部 PR 直修满 3 轮仍有问题就发卡给维护者。
+- **长期授权**（`.omp/RULES.md`「Git 写操作按动作授权」的例外）：`pr-steward` 可推 PR 分支、改 PR 描述、发评审、转可审查，并只经 `pr-flow.ts merge` 合并。不含推 main / stable、打 tag、强推、关闭他人 PR。
 - **合并判定**在 `~/.noop/data/scripts/pr-flow{,-rules}.ts`，不靠提示词：两次不同任务的通过结论、PR 与 main 的 CI 全绿、无冲突、无未撤销的「要求修改」；自动合并另须只碰允许清单内的低风险路径、非测试改动 noop ≤150 / 外部 ≤400 行、等待 30 分钟（只含测试或知识文档）或 2 小时、不在 00:00–08:30（UTC+8）、main 未在分支分出后改过同一目录（改过先同步再重审）、外部作者已有合入的 PR。自动合并后 main CI 失败，由 `pr-steward` 优先排查并开回退 PR。一次合一个，用 merge commit。标签 `no-automerge` 暂停该 PR。
 - **模式**：`~/.noop/data/pr-flow.json` 的 `mode`，`trial` 只把「本来会合并」记到 `reports/pr-flow/trial.md`，`auto` 才真正合并（用户 2026-12-29 放开）；只由维护者改，改回 `trial` 即停止自动合并。
 - **不可信代码**：外部 PR 不在 zero-pc 编译或运行，只读代码并依赖 CI。
