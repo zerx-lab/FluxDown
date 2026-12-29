@@ -448,6 +448,7 @@ const CONVERT_MANIFEST: &str = r#"{
   "contributes": { "commands": [{ "id": "convert", "title": "Convert" }] }
 }"#;
 
+#[cfg(unix)]
 const CONVERT_JS: &str = r#"
 const run = (taskId, name) => flux.ffmpeg
   .run({ taskId, args: ["-i", "movie.mp4", name] })

@@ -4275,7 +4275,6 @@ fn internal_error(message: String) -> RpcErrorObject {
     )
 }
 
-#[cfg(feature = "components")]
 fn conflict_error(message: &str) -> RpcErrorObject {
     RpcErrorObject::application(
         message,

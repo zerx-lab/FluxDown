@@ -494,8 +494,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
+      # QuickJS 绑定要用 NDK 自带的 libclang；runner 默认的 NDK 27 在 lib/ 下没有它。
       - name: Gradle test + assemble + lint
         run: >-
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           ./gradlew --no-daemon -Pfluxdown.abis=arm64-v8a -Pfluxdown.ciMavenCentralMirror=true
           :core:testDebugUnitTest :bridge:testDebugUnitTest :app:testDebugUnitTest
           :app:assembleDebug :app:lintDebug
