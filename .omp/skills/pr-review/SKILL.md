@@ -29,6 +29,10 @@ description: >-
 
 永远不做：force push、推 `main`/`stable`、打 tag、`gh pr merge --admin` 绕过检查、合并 base ≠ `main` 的 PR、`--no-verify`。
 
+### noop 无人值守运行
+
+noop 的定时任务只取本 skill 的评审标准（§1、§3、§4 分级、§5 命令、§8 写法），授权与合并以 `.omp/knowledge/ops.md`「仓库维护自动化（noop）」为准，不适用本节授权和 §6：主审与复核只写内部评审；合并只经 `pr-flow.ts merge`；外部 PR 的代码不在本机执行；拿不准就发决策卡，不用 `ask`。
+
 ## 1. 预检（不拉代码先筛）
 
 ```bash
@@ -36,7 +40,7 @@ $S info <N>
 gh pr view <N> --json body,comments,reviews,closingIssuesReferences
 ```
 
-- draft → 不处理，告诉用户。
+- draft → 不处理，告诉用户。例外：本仓 `agent/*` 分支的草稿是 noop 自己开的，按正常 PR 评审，通过后先 `gh pr ready <N>` 再合并。
 - base 是 `stable` → 违反分支模型；`gh pr edit <N> --base main` 改 base 后按正常流程走（改后冲突按 §4 处理）。
 - 读 PR 描述、关联 issue、已有评论与 review：**上一轮已提的意见先核对是否已处理**，不重复提。
 - 作者后续又推了新提交 → 只增量审查新提交（`git log`/`git diff <上次审查的 oid>..HEAD`），但结论按全量 diff 下。
@@ -71,6 +75,7 @@ Rust 构建复用主目录 target 免全量编译：worktree 内每条 cargo 命
 - DB：N+1 查询、缺索引、循环内逐条事务。
 
 ### 完整性
+- 修复新坑同回合补 `.omp/knowledge/pitfalls.md`（带坐标）；PR 自己写明「未验证」的部分逐条判断是否影响合并。
 - 测试：新行为、边界、回归有测试且能抓住真实 bug；无测源码文本 / mock 回显 / 只测不 panic 的伪测试。
 - 镜像契约（`AGENTS.md` §5 索引的 `.omp/rules/mirror-*.md`，按改动文件命中各规则 `globs` 逐条核对）：改了一侧没改另一侧即不完整（RSS filter、排序/来源构成 Web 镜像、webhook 事件名、protocol ↔ `web/src/lib/rpc/protocol`、UniFFI DTO ↔ Kotlin/Swift 等）。
 - i18n：新增文案 en + zh 基线对齐（`assets/i18n/{en,zh}.json`），无硬编码文案；`assets/i18n` 的其余语言不要求补（合入 main 后由 `i18n-mt.yml` qwen-mt 自动翻译）；扩展 `ru.ts` / `zh-TW.ts` 允许是 en 文本占位。

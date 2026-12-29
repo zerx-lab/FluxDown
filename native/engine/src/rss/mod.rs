@@ -947,8 +947,14 @@ impl RssManager {
             referrer: plan.referrer.clone(),
             ..crate::request_spec::RequestSpec::empty_get()
         };
-        let fetch =
-            torrent_fetch_future(plan.url.clone(), user_agent, &plan.proxy_url, spec, proxy);
+        let fetch = torrent_fetch_future(
+            plan.url.clone(),
+            user_agent,
+            &plan.proxy_url,
+            Ok(None),
+            spec,
+            proxy,
+        );
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = fetch.await;
@@ -1680,21 +1686,33 @@ async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, String> {
 ///
 /// 与 feed 抓取同一套 Auto 失败转移：靠候选代理才连得上的站点，其 `.torrent` 下载同样需要。
 /// `proxy_url` 为空 = 跟随全局；`spec` 携带 Cookie / Referer 等请求身份，出口由这里填写。
+/// `fixed_proxy` 是协议代理设置：`proxy_url` 为空且链接未命中站点规则时固定走它，不做 Auto
+/// 失败转移；重定向各跳仍按站点规则换出口。设置无效（`Err`）时报错，不退回全局出口：请求带着
+/// 站点凭据，不能改道发出。
 pub(crate) fn torrent_fetch_future(
     url: String,
     user_agent: &str,
     proxy_url: &str,
+    fixed_proxy: Result<Option<ProxyConfig>, String>,
     mut spec: crate::request_spec::RequestSpec,
     proxy: &ProxyConfig,
 ) -> impl Future<Output = Result<Vec<u8>, String>> + Send + use<> {
     let user_agent = user_agent.to_owned();
     let route = resolve_route(proxy_url, proxy, &url, &user_agent);
-    let eligible = proxy_url.is_empty() && proxy.mode == ProxyMode::Auto && !route.rule_hit;
-    let direct_proxy = route.proxy;
+    let follows_settings = proxy_url.is_empty() && !route.rule_hit;
+    let fixed_proxy = if follows_settings {
+        fixed_proxy
+    } else {
+        Ok(None)
+    };
+    let eligible =
+        follows_settings && proxy.mode == ProxyMode::Auto && matches!(fixed_proxy, Ok(None));
+    let default_proxy = route.proxy;
     spec.egress = route.egress;
     let global_proxy = proxy.clone();
     async move {
-        fetch_with_auto_failover(direct_proxy, eligible, &global_proxy, |proxy_cfg| {
+        let first_proxy = fixed_proxy?.unwrap_or(default_proxy);
+        fetch_with_auto_failover(first_proxy, eligible, &global_proxy, |proxy_cfg| {
             fetch_torrent(&url, &user_agent, &spec, proxy_cfg)
         })
         .await
