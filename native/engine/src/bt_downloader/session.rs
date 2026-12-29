@@ -202,6 +202,30 @@ pub(super) fn probe_listener_port(port: u16) -> std::io::Result<()> {
     }
 }
 
+/// 配置的监听端口全部不可用时，改用系统分配端口的尝试次数（探测后到绑定前可能被抢走）。
+const SYSTEM_PORT_ATTEMPTS: usize = 4;
+
+/// 在一个端口上创建会话的结果。
+enum PortAttempt {
+    Started(Arc<Session>),
+    /// 端口不可用，可以换一个。
+    Unavailable(anyhow::Error),
+    /// 与端口无关的失败，换端口没有意义。
+    Failed(anyhow::Error),
+}
+
+/// 系统当前可分配的空闲端口。
+fn system_listener_port() -> std::io::Result<u16> {
+    let any_ip: [std::net::IpAddr; 2] = [
+        std::net::Ipv4Addr::UNSPECIFIED.into(),
+        std::net::Ipv6Addr::UNSPECIFIED.into(),
+    ];
+    let addrs = any_ip.map(|ip| SocketAddr::new(ip, 0));
+    Ok(std::net::TcpListener::bind(&addrs[..])?
+        .local_addr()?
+        .port())
+}
+
 // ---------------------------------------------------------------------------
 // Shared BT Session — singleton owned by DownloadManager
 // ---------------------------------------------------------------------------
@@ -754,35 +778,65 @@ impl SharedBtSession {
             i2p: i2p.clone(),
             ..Default::default()
         };
+        let start_on_port = |dht: bool, port: u16| -> PortAttempt {
+            if let Err(error) = probe_listener_port(port) {
+                tracing::debug!("[BT] listener port {port} unavailable: {error}");
+                return PortAttempt::Unavailable(error.into());
+            }
+            let mut unavailable = None;
+            for ipv4_only in [false, true] {
+                match rt.block_on(Session::new_with_opts(
+                    save_dir.clone().into(),
+                    build_opts(dht, port, ipv4_only),
+                )) {
+                    Ok(session) => return PortAttempt::Started(session),
+                    Err(error) if !ipv4_only || is_retryable_listener_error(&error) => {
+                        let family = if ipv4_only { "IPv4" } else { "dual-stack" };
+                        tracing::debug!(
+                            "[BT] session candidate {family} port {port} unavailable: {error:#}"
+                        );
+                        unavailable = Some(error);
+                    }
+                    Err(error) => return PortAttempt::Failed(error),
+                }
+            }
+            PortAttempt::Unavailable(
+                unavailable.unwrap_or_else(|| anyhow::anyhow!("no BT listener candidate")),
+            )
+        };
         let start_session = |dht: bool| -> anyhow::Result<Arc<Session>> {
             let mut last_listener_error = None;
             for port in port_start..=port_end {
-                if let Err(error) = probe_listener_port(port) {
-                    tracing::debug!("[BT] listener port {port} unavailable: {error}");
-                    last_listener_error = Some(error.into());
-                    continue;
+                match start_on_port(dht, port) {
+                    PortAttempt::Started(session) => return Ok(session),
+                    PortAttempt::Unavailable(error) => last_listener_error = Some(error),
+                    PortAttempt::Failed(error) => return Err(error),
                 }
-                for ipv4_only in [false, true] {
-                    match rt.block_on(Session::new_with_opts(
-                        save_dir.clone().into(),
-                        build_opts(dht, port, ipv4_only),
-                    )) {
-                        Ok(session) => return Ok(session),
-                        Err(error) if !ipv4_only || is_retryable_listener_error(&error) => {
-                            let family = if ipv4_only { "IPv4" } else { "dual-stack" };
-                            tracing::debug!(
-                                "[BT] session candidate {family} port {port} unavailable: {error:#}"
-                            );
-                            last_listener_error = Some(error);
-                        }
-                        Err(error) => return Err(error),
+            }
+            let Some(error) = last_listener_error else {
+                return Err(anyhow::anyhow!("BT listener port range is empty"));
+            };
+            if !is_retryable_listener_error(&error) {
+                return Err(error);
+            }
+            // 默认范围只有一个端口：它被占用或被系统保留（Windows 10013）时，换系统分配的端口，
+            // 否则所有 BT 任务都无法启动（#1491）。只影响本次会话，不改用户配置。
+            for _ in 0..SYSTEM_PORT_ATTEMPTS {
+                let Ok(port) = system_listener_port() else {
+                    break;
+                };
+                match start_on_port(dht, port) {
+                    PortAttempt::Started(session) => {
+                        log_warn!(
+                            "[BT] listen ports {port_start}-{port_end} unavailable ({error:#}); using port {port} for this session"
+                        );
+                        return Ok(session);
                     }
+                    PortAttempt::Unavailable(_) => {}
+                    PortAttempt::Failed(error) => return Err(error),
                 }
             }
-            match last_listener_error {
-                Some(error) => Err(error),
-                None => Err(anyhow::anyhow!("BT listener port range is empty")),
-            }
+            Err(error)
         };
 
         // 降级阶梯：DHT 状态是**纯缓存**，绝不该让它把整个 BT 子系统锁死。
