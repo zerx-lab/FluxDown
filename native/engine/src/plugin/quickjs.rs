@@ -193,6 +193,8 @@ pub(super) async fn settle(
                     Poll::Ready(Ok(true)) => {}
                     Poll::Ready(Err(thrown)) => return Poll::Ready(Ok(thrown)),
                     Poll::Ready(Ok(false)) | Poll::Pending => {
+                        // 排队的任务已执行完，接下来是等宿主 future，不是死循环。
+                        past_budget = 0;
                         return match failure.take() {
                             Some(error) => Poll::Ready(Err(Err(error))),
                             None => Poll::Pending,
@@ -1912,6 +1914,47 @@ mod tests {
                 "expected Timeout, got: {err:?}"
             );
         }
+    }
+
+    /// 等宿主 future（如分块读取响应）期间每次唤醒都不算 JS 任务：唤醒再多也不能当成死循环。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_on_a_chatty_host_call_is_not_a_busy_loop() {
+        use super::*;
+
+        let rt = AsyncRuntime::new().expect("runtime");
+        let ctx = AsyncContext::full(&rt).await.expect("context");
+        let cpu = Arc::new(CpuBudget::new(Duration::from_millis(20)));
+        cpu.arm();
+        let host_cpu = cpu.clone();
+        let settled = ctx
+            .async_with(async move |ctx| {
+                let read = Function::new(
+                    ctx.clone(),
+                    Async(move || {
+                        let cpu = host_cpu.clone();
+                        async move {
+                            let started = Instant::now();
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            for _ in 0..3 * MAX_JOBS_PAST_BUDGET {
+                                tokio::task::yield_now().await;
+                            }
+                            cpu.credit(started);
+                        }
+                    }),
+                )?;
+                ctx.globals().set("read", read)?;
+                let promise: Promise = ctx.eval("read().then(() => 'done')")?;
+                watch_promise(&ctx, promise, |e| PluginError::Thrown(e.to_string()))
+            })
+            .await
+            .expect("script starts");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle(&rt, &cpu, settled, |e| PluginError::Thrown(e.to_string())),
+        )
+        .await
+        .expect("the call ends");
+        assert_eq!(result.expect("the call succeeds"), "done");
     }
 
     /// `await` 之后的 OOM 不可捕获，入口 Promise 不会有结果：立即报内存超限，不等墙钟超时。
