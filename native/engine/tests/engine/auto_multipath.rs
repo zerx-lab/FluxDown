@@ -349,6 +349,7 @@ async fn run_auto(tag: &str, origin: &TestServer, proxy: &TestServer) -> RunOutc
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: Some(Arc::new(auto_ctx(origin.port, proxy.port))),
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 0,
         task_id: task_id.clone(),
         url,

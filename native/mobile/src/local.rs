@@ -96,7 +96,7 @@ impl LocalHost {
         };
         let daemon_cancel = host_cancel.child_token();
         let mut daemon: DaemonTask = tokio::spawn(async move {
-            run_with(daemon_config, daemon_cancel, Some(ready_tx))
+            run_with(daemon_config, daemon_cancel, Some(ready_tx), None)
                 .await
                 .map_err(|error| format!("{error:#}"))
         });

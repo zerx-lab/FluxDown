@@ -2360,6 +2360,28 @@ async fn session_revoked_for_this_device_notifies_device_untrusted_before_the_se
 }
 
 #[tokio::test]
+async fn an_account_deleted_elsewhere_is_queued_for_removal_on_disk() {
+    let harness = Harness::new("revoked_deleted", command_mock).await;
+    let session = json!({
+        "user": { "id": "u1", "email": "" },
+        "device": { "id": "row1", "deviceId": "device-1" }
+    });
+    let mut state = harness.state.lock().await;
+    let credentials = state.credentials.as_mut().expect("signed in");
+    credentials.session = Some(serde_json::from_value(session).expect("session"));
+    drop(state);
+    harness
+        .service
+        .apply_remote_event(json!({"type": "session.revoked", "reason": "accountDeleted"}))
+        .await
+        .expect("account deleted");
+    let saved = harness.store.load().await.expect("saved state");
+    assert!(saved.credentials.is_none());
+    assert!(saved.community.forgotten.contains("u1"));
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn session_revoked_with_password_changed_reason_notifies_password_changed() {
     let harness = Harness::new("revoked_password", command_mock).await;
     let (mut receiver, _) = harness.service.events.subscribe_and_snapshot();

@@ -69,6 +69,38 @@ pub(crate) fn apply_extra_headers_where(
     req.headers(map)
 }
 
+/// 浏览器对任何人都会发送的请求头；不在此列的一律按可能含凭据处理。
+const PUBLIC_REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "accept-language",
+    "cache-control",
+    "dnt",
+    "origin",
+    "pragma",
+    "priority",
+    "referer",
+    "te",
+    "upgrade-insecure-requests",
+    "user-agent",
+];
+
+impl RequestSpec {
+    /// 请求是否可能带有账号身份：这样取得的内容不能当作公开文件。
+    #[must_use]
+    pub fn carries_credentials(&self) -> bool {
+        !self.is_get_like()
+            || self.body.is_some()
+            || !self.cookies.trim().is_empty()
+            || self.site_request_headers.is_some()
+            || !self.origin_headers.is_empty()
+            || self.offline_delivery.is_some()
+            || self.extra_headers.keys().any(|name| {
+                let name = name.trim().to_ascii_lowercase();
+                !name.starts_with("sec-") && !PUBLIC_REQUEST_HEADERS.contains(&name.as_str())
+            })
+    }
+}
+
 /// 插件显式指定、引擎自适应逻辑不得改动的请求身份字段。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestPins {

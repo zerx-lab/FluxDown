@@ -87,6 +87,9 @@ pub enum DownloadError {
     /// 时钟/格式差异，不触发本变体，改为记录一条警告后继续。
     #[error("file changed on server during download (validator mismatch, server returned {0})")]
     VersionChanged(String),
+    /// 整文件与对端提供的内容对不上，对端的分段已归零：只用源站补齐即可，其余进度有效。
+    #[error("peer data does not match the origin file")]
+    PeerContentRejected { total_bytes: i64 },
     #[error("{}", UNVERIFIED_SOURCE_ERROR)]
     UnverifiedSource,
     /// 服务器对 `Range: bytes=X-Y` 请求回了 `206 Partial Content`，但响应的

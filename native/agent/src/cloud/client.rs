@@ -95,6 +95,17 @@ pub(crate) enum RequestBody {
     },
 }
 
+/// 见 [`CloudClient::forward_epoch`]。
+pub(crate) struct ForwardRequest<'a> {
+    pub(crate) method: Method,
+    pub(crate) path: &'a str,
+    pub(crate) query: &'a [(String, String)],
+    pub(crate) header: (&'static str, &'static str),
+    pub(crate) body: Option<&'a Value>,
+    pub(crate) signed_in: bool,
+    pub(crate) timeout: Duration,
+}
+
 #[derive(Default)]
 struct SendOptions<'a> {
     epoch: Option<RequestEpoch>,
@@ -495,8 +506,16 @@ impl CloudClient {
         } else {
             response
         };
+        let status = response.status().as_u16();
         let result = decode(response).await.map_err(Uncertain);
-        drop(self.lock_epoch(epoch).await.map_err(Uncertain)?);
+        match self.lock_epoch(epoch).await {
+            Ok(state) => drop(state),
+            Err(mut ended) => {
+                // 让调用方分得清「云端已办成、随后会话换了」与「没有发出」。
+                ended.status = result.is_ok().then_some(status);
+                return Err(Uncertain(ended));
+            }
+        }
         result
     }
 
@@ -715,6 +734,19 @@ impl CloudClient {
             Some(epoch),
         )
         .await
+    }
+
+    /// 账号在别处注销：记下它的本机记录待删除，由随后的 [`Self::revoke_session_epoch`] 一并存盘。
+    pub(crate) async fn forget_account_epoch(&self, epoch: RequestEpoch) -> Result<(), CloudError> {
+        let mut state = self.lock_epoch(epoch).await?;
+        let session = state
+            .credentials
+            .as_ref()
+            .and_then(|it| it.session.as_ref());
+        if let Some(user_id) = session.map(|session| session.user.id.clone()) {
+            state.community.forget(&user_id);
+        }
+        Ok(())
     }
 
     /// 用户在本机删除当前设备或注销账号后清会话；不发 `SessionRevoked`。
@@ -1179,6 +1211,65 @@ impl CloudClient {
             error.retryable = false;
         }
         Err(error)
+    }
+
+    /// 代发一个请求并原样返回状态码与正文，不解释错误；正文可能是二进制。401 时单飞刷新令牌后重放一次。
+    ///
+    /// `signed_in` 为 `false` 时不带令牌与设备信息，云端无从把它与账号联系起来。
+    pub(crate) async fn forward_epoch(
+        &self,
+        request: ForwardRequest<'_>,
+        epoch: RequestEpoch,
+    ) -> Result<(u16, Vec<u8>), CloudError> {
+        if !request.signed_in {
+            return self.forward_once(&request, None, epoch).await;
+        }
+        let token = self.fresh_access_token(epoch).await?;
+        let (status, body) = self.forward_once(&request, Some(&token), epoch).await?;
+        if status != StatusCode::UNAUTHORIZED.as_u16() {
+            return Ok((status, body));
+        }
+        let token = self.refreshed_access_token(&token, epoch).await?;
+        self.forward_once(&request, Some(&token), epoch).await
+    }
+
+    async fn forward_once(
+        &self,
+        request: &ForwardRequest<'_>,
+        bearer: Option<&str>,
+        epoch: RequestEpoch,
+    ) -> Result<(u16, Vec<u8>), CloudError> {
+        let client = self
+            .http
+            .get()
+            .await
+            .map_err(|error| CloudError::local(format!("cloud HTTP client: {error:#}")))?;
+        let mut outgoing = {
+            // 持锁取地址：会话与云端地址不会在两者之间改变。
+            let state = self.lock_epoch(epoch).await?;
+            let url = format!("{}{}", self.current_base_url(), request.path);
+            let outgoing = client.request(request.method.clone(), url);
+            match bearer {
+                Some(token) => outgoing
+                    .bearer_auth(token)
+                    .header("X-FluxDown-Device-Id", state.device_id.as_str())
+                    .header("X-FluxDown-Device-Name", state.device_name.as_str())
+                    .header("X-FluxDown-Platform", state.platform.as_str())
+                    .header("X-FluxDown-Version", fluxdown_protocol::APP_VERSION),
+                None => outgoing,
+            }
+        };
+        outgoing = outgoing
+            .query(request.query)
+            .header(request.header.0, request.header.1)
+            .timeout(request.timeout);
+        if let Some(body) = request.body {
+            outgoing = outgoing.json(body);
+        }
+        let network = |error: reqwest::Error| CloudError::network(error_chain(&error));
+        let response = outgoing.send().await.map_err(network)?;
+        let status = response.status().as_u16();
+        Ok((status, response.bytes().await.map_err(network)?.into()))
     }
 
     pub(crate) fn session_changes(&self) -> watch::Receiver<u64> {

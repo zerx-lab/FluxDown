@@ -30,6 +30,7 @@
 
 mod conn_caps;
 mod file_sync;
+mod peer;
 mod ramp;
 mod report;
 mod split;
@@ -329,6 +330,8 @@ enum SegState {
     Pending,
     /// A worker is actively downloading this segment.
     Active,
+    /// 对端通道持有（见 [`peer`]）；不算 HTTP 连接，也不会被拆分。
+    External,
     /// Segment has been fully downloaded.
     Completed,
 }
@@ -448,6 +451,8 @@ pub async fn run_coordinated_download(
     // 多网卡聚合输入（None = 功能关闭）。额外链路在后台规划，首个完整 ramp
     // 窗口挂入节点池，不推迟首连接。
     multi_nic: Option<Arc<crate::multi_nic::MultiNicInput>>,
+    // 对端数据源（None = 只用源站）。
+    peer_source: Option<Arc<dyn crate::peer_source::PeerSource>>,
 ) -> Result<i64, DownloadError> {
     // ----- 0. Defensive checks ------------------------------------------------
     if total_bytes <= 0 {
@@ -788,6 +793,12 @@ pub async fn run_coordinated_download(
 
     // 加速来源累计基数：必须在上面的进度复位之后读取（复位同时清零计数）。
     // `source_flushed` 是本次运行已落库的部分，`source_peak` 是本次运行的单调累计。
+    // 节点池可能已被同一次下载的上一轮用过：它的累计已经落库，不能再算一次。
+    let carried = if nodes.is_multi() {
+        nodes.source_bytes(&multipath::in_flight(&nodes, &segments))
+    } else {
+        SourceBytes::default()
+    };
     let source_base = match db.load_task_source_bytes(task_id).await {
         Ok(v) => v,
         Err(e) => {
@@ -797,9 +808,10 @@ pub async fn run_coordinated_download(
             );
             SourceBytes::default()
         }
-    };
-    let mut source_peak = SourceBytes::default();
-    let mut source_flushed = SourceBytes::default();
+    }
+    .saturating_sub(carried);
+    let mut source_peak = carried;
+    let mut source_flushed = carried;
 
     // ----- 2. Pre-allocate file to full size --------------------------------
     // 平台策略（fallocate / SetFileInformationByHandle / set_len 回退）见
@@ -1022,6 +1034,60 @@ pub async fn run_coordinated_download(
     // 节点池，先验占优的路径起飞即被选中；非 Auto 任务只做窗口采样）----
     let mut multipath = multipath::Multipath::new(auto_proxy, multi_nic, url, &nodes, task_id);
 
+    let marked = db.peer_segments(task_id).await?;
+    let observer = peer_source.clone();
+    let mut peers = peer::PeerLanes::new(
+        peer::LaneCtx {
+            task_id: task_id.to_string(),
+            dest: dest.to_path_buf(),
+            db: db.clone(),
+            spawn_gen,
+            seg_states: seg_states.clone(),
+            byte_counts: byte_counts.clone(),
+            speed_limiter: speed_limiter.clone(),
+            sync_gate: sync_gate.clone(),
+            cancel: worker_cancel.clone(),
+            temp_file_guard: temp_file_guard.clone(),
+        },
+        // 替换校验逐段比对源站；写零文件系统上高偏移首写会填满整个间隙。
+        peer_source.filter(|_| !spec.verifies_replacement() && file_layout.preallocates()),
+        marked,
+    );
+    // 跳转链还不完整时为 `None`：资源是否公开无从判断，不得查询。
+    let peer_query = |total: i64| {
+        let route = request_path.route()?;
+        // 途中换发的凭据或改写的地址同样说明文件不公开。
+        if spec.current().carries_credentials() || spec.request_for(url).0 != url {
+            return None;
+        }
+        let latched = first_validators
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        let known = |given: &str, latched: String| {
+            if given.is_empty() {
+                latched
+            } else {
+                given.to_string()
+            }
+        };
+        Some(crate::peer_source::PeerQuery {
+            task_id: task_id.to_string(),
+            url: url.to_string(),
+            total_bytes: u64::try_from(total).unwrap_or(0),
+            etag: known(etag, latched.0),
+            last_modified: known(last_modified, latched.1),
+            route,
+        })
+    };
+    let notify_completed = |total: i64, peer_bytes: i64| {
+        if let Some(observer) = &observer
+            && let Some(query) = peer_query(total)
+        {
+            observer.completed(query, u64::try_from(peer_bytes).unwrap_or(0));
+        }
+    };
     // worker 生成上下文：启动与 ramp 扩容共用同一 spawn 路径。
     let ctx = WorkerSpawnCtx {
         event_tx,
@@ -1140,10 +1206,31 @@ pub async fn run_coordinated_download(
             &nodes,
             &mut segments,
             &seg_states,
+            byte_counts.peer_bytes(),
             source_base,
             &mut source_peak,
         );
         sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+        if peers.unconfirmed()
+            && request_path.route().is_none()
+            && let Some(client) = nodes.sys_client()
+        {
+            let learn = request_path.learn_route(spec, &client, url, etag, effective_total_bytes);
+            if cancel_token.run_until_cancelled(learn).await.is_none() {
+                return Err(DownloadError::Cancelled);
+            }
+        }
+        peers
+            .settle(
+                effective_total_bytes,
+                source_base.peer + byte_counts.peer_bytes(),
+                || peer_query(effective_total_bytes),
+            )
+            .await?;
+        notify_completed(
+            effective_total_bytes,
+            source_base.peer + byte_counts.peer_bytes(),
+        );
         return Ok(effective_total_bytes);
     }
 
@@ -1190,6 +1277,9 @@ pub async fn run_coordinated_download(
     let mut revives_used: u32 = 0;
     // 无并发证据的 429 只在退避及首个已验证响应之前临时串行。
     let mut probing_after_429 = false;
+    // 对端与 HTTP 共用下行：有对端流量的窗口里，HTTP 吞吐下跌不能归因于连接数。
+    let mut ramp_last_peer = byte_counts.peer_bytes();
+    let mut peer_in_last_window = false;
     // 上个 ramp tick 刚扩容，本 tick 用窗口吞吐评估扩容效果。
     let mut awaiting_ramp_eval = false;
     // 当前 awaiting 是否为软冻结 +1 试探窗（非倍增）。试探失败不写域名缓存。
@@ -1216,6 +1306,8 @@ pub async fn run_coordinated_download(
     let mut ramp_last_throttle_waits = speed_limiter.throttle_waits();
     let mut ramp_last_time = Instant::now();
     let mut ramp_interval = tokio::time::interval(Duration::from_secs(RAMP_TICK_SECS));
+    // 最近一个节拍的判断：对端现在能不能领取分段。
+    let mut peers_allowed = false;
     ramp_interval.tick().await; // consume the immediate first tick
 
     // UI 进度快照：coordinator 单点每 UI_REPORT_INTERVAL_MS 汇总 seg_states，
@@ -1845,7 +1937,7 @@ pub async fn run_coordinated_download(
                             matches!(error, DownloadError::RangeNotSupported(_));
                         // 是否存在任何可保留进度；这里允许历史进度参与，只用于决定
                         // 重试/清盘，不用于学习跨任务域名连接上限。
-                        let any_data = byte_counts.retained() > 0;
+                        let any_data = byte_counts.origin_bytes() > 0;
                         // Active 只代表当前 generation 请求仍在途；Completed 是历史
                         // 状态，绝不能作为“当前还有其它连接”的证据。
                         let other_in_flight = has_other_in_flight(&segments, seg_index);
@@ -2028,7 +2120,7 @@ pub async fn run_coordinated_download(
                             let any_alive = worker_assign_txs.iter().any(|tx| tx.is_some())
                                 || segments.values().any(|s| s.state == SegState::Active);
                             if !any_alive && !all_done(&segments) {
-                                let downloaded = byte_counts.retained();
+                                let downloaded = byte_counts.origin_bytes();
                                 let range_family =
                                     matches!(error, DownloadError::RangeNotSupported(_));
                                 let discard_ok = downloaded < RANGE_FAMILY_DISCARD_MAX;
@@ -2442,7 +2534,7 @@ pub async fn run_coordinated_download(
                             alive += 1;
                         }
                     }
-                    if alive == 0 && revive_at.is_none() && !all_done(&segments) {
+                    if alive == 0 && !peers.busy() && revive_at.is_none() && !all_done(&segments) {
                         log_info!(
                             "[coordinator] task {} 所有 worker 已退出但任务未完成，退出事件循环",
                             task_id
@@ -2462,6 +2554,16 @@ pub async fn run_coordinated_download(
                     0.0
                 };
                 ramp_last_bytes = sampled_bytes;
+                let peer_bytes = byte_counts.peer_bytes();
+                let peer_delta = peer_bytes - ramp_last_peer;
+                ramp_last_peer = peer_bytes;
+                let peer_traffic = peer_delta > 0 || peer_in_last_window;
+                peer_in_last_window = peer_delta > 0;
+                let peer_throughput = if elapsed > 0.0 {
+                    peer_delta.max(0) as f64 / elapsed
+                } else {
+                    0.0
+                };
                 // 与吞吐同窗：本窗口内限速器令牌耗尽的等待次数增量。
                 let limiter_waits_now = speed_limiter.throttle_waits();
                 let limiter_waits_delta =
@@ -2489,7 +2591,7 @@ pub async fn run_coordinated_download(
                 let limiter_throttled = window_app_limited(
                     speed_limiter.limit(),
                     limiter_waits_delta,
-                    throughput,
+                    throughput + peer_throughput,
                 );
                 sync_downloaded_from_shared(&mut segments, &seg_states);
                 // 多网卡聚合：后台规划完成后在本窗挂入额外链路（冷路径，随后
@@ -2557,6 +2659,35 @@ pub async fn run_coordinated_download(
                         alive += 1;
                     }
                 }
+                // 对端通道：只在源站此刻正常供数且允许随时重连时领取，否则退回的分段
+                // 无人能接。
+                if alive == 0 {
+                    peers.release_stragglers();
+                }
+                peers_allowed = range_ok_now
+                    && generation_evidence.has_active_response()
+                    && !serial_mode
+                    && reject_quota == usize::MAX
+                    && !limiter_throttled
+                    && !conn_sensitive.load(Ordering::Relaxed)
+                    && !reconnect_hostile.load(Ordering::Relaxed);
+                if peers_allowed {
+                    peers.poll_open(|| peer_query(effective_total_bytes)).await;
+                    match peers
+                        .feed(&mut segments, &mut next_index, effective_total_bytes, open_ended_streaming)
+                        .await
+                    {
+                        Ok(claimed) => for (child, parent) in claimed {
+                            send_split_event(sink, task_id, parent, child, &segments, false, scope);
+                        },
+                        Err(error) => {
+                            worker_cancel.cancel();
+                            for tx in &mut worker_assign_txs { *tx = None; }
+                            final_error = Some(error);
+                            break;
+                        }
+                    }
+                }
                 let quiet_tick = multipath.take_quiet_tick();
                 let migrating = mp_report.preempted > 0 || quiet_tick;
 
@@ -2596,7 +2727,10 @@ pub async fn run_coordinated_download(
                         awaiting_ramp_eval = false;
                         let was_probe = probe_window;
                         probe_window = false;
-                        let verdict = ramp_verdict(pre_grow_throughput, throughput);
+                        let verdict = match ramp_verdict(pre_grow_throughput, throughput) {
+                            RampVerdict::Collapse if peer_traffic => RampVerdict::Freeze,
+                            verdict => verdict,
+                        };
                         if was_probe {
                             // 试探窗：Improved → 恢复 Active；Freeze/Collapse → 回滚
                             // 且**绝不写域名缓存**（试探崩塌 ≠ 真 Collapse）。
@@ -2780,6 +2914,7 @@ pub async fn run_coordinated_download(
                         shrink_strikes = 0;
                     } else if !tail
                         && !migrating
+                        && !peer_traffic
                         && !shrink_disabled
                         && shrink_eval.is_none()
                         && should_shrink(
@@ -2937,12 +3072,74 @@ pub async fn run_coordinated_download(
                 //    不再触发 channel 关闭。若无存活 worker、任务未完成且上面的
                 //    补充循环也无法开工，退出事件循环——交由第 8 步完整性检查
                 //    报错，与旧实现 channel-close 路径语义等价。
-                if alive == 0 && revive_at.is_none() && !all_done(&segments) {
+                if alive == 0 && !peers.busy() && revive_at.is_none() && !all_done(&segments) {
                     log_info!(
                         "[coordinator] task {} 所有 worker 已退出但任务未完成，退出事件循环",
                         task_id
                     );
                     break;
+                }
+            }
+
+            // --- 对端通道结束 --------------------------------------------
+            (seg_index, end) = peers.next() => {
+                sync_downloaded_from_shared(&mut segments, &seg_states);
+                let done = matches!(end, peer::LaneEnd::Done);
+                if let peer::LaneEnd::Fatal(error) = end {
+                    worker_cancel.cancel();
+                    for tx in &mut worker_assign_txs { *tx = None; }
+                    final_error = Some(error);
+                    break;
+                }
+                let mut untouched = false;
+                if let Some(seg) = segments.get_mut(&seg_index) {
+                    untouched = seg.downloaded_bytes == 0;
+                    seg.state = if done || seg.remaining() == 0 {
+                        SegState::Completed
+                    } else {
+                        SegState::Pending
+                    };
+                }
+                let tidied = if untouched {
+                    peers.forget(seg_index).await
+                } else {
+                    peers.join_neighbours(&mut segments, seg_index).await
+                };
+                if let Err(error) = tidied {
+                    worker_cancel.cancel();
+                    for tx in &mut worker_assign_txs { *tx = None; }
+                    final_error = Some(error);
+                    break;
+                }
+                rebuild_seg_states(&segments, &seg_states);
+                if all_done(&segments) {
+                    for tx in &mut worker_assign_txs { *tx = None; }
+                    break;
+                }
+                // 不等下一个节拍：对端越快，空等的比例越大。
+                if done && peers_allowed {
+                    match peers
+                        .feed(&mut segments, &mut next_index, effective_total_bytes, open_ended_streaming)
+                        .await
+                    {
+                        Ok(claimed) => for (child, parent) in claimed {
+                            send_split_event(sink, task_id, parent, child, &segments, false, scope);
+                        },
+                        Err(error) => {
+                            worker_cancel.cancel();
+                            for tx in &mut worker_assign_txs { *tx = None; }
+                            final_error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                // HTTP 可能已因无事可做全部退休：退回的分段需要一条新连接。
+                if !done
+                    && revive_at.is_none()
+                    && worker_assign_txs.iter().all(Option::is_none)
+                {
+                    revive_at = Some(Instant::now());
+                    ramp_interval.reset_immediately();
                 }
             }
 
@@ -2963,7 +3160,7 @@ pub async fn run_coordinated_download(
                     &generation_evidence.tracker,
                 );
                 runtime.source_bytes = sample_run_source_bytes(
-                    &nodes, &mut segments, &seg_states, source_base, &mut source_peak,
+                    &nodes, &mut segments, &seg_states, byte_counts.peer_bytes(), source_base, &mut source_peak,
                 );
                 if progress_tx
                     .send(ProgressUpdate {
@@ -2989,7 +3186,7 @@ pub async fn run_coordinated_download(
             // 完成写仍由 worker 覆盖 fsync 后立即落库，不经本通道。
             _ = db_flush_interval.tick() => {
                 if sample_run_source_bytes(
-                    &nodes, &mut segments, &seg_states, source_base, &mut source_peak,
+                    &nodes, &mut segments, &seg_states, byte_counts.peer_bytes(), source_base, &mut source_peak,
                 )
                 .is_some()
                 {
@@ -3012,6 +3209,8 @@ pub async fn run_coordinated_download(
 
         }
     }
+
+    peers.stop(&mut final_error).await;
 
     // Drain events while joining: a stopped coordinator must not leave workers
     // blocked on a full event channel during cancellation or error cleanup.
@@ -3056,6 +3255,7 @@ pub async fn run_coordinated_download(
         &nodes,
         &mut segments,
         &seg_states,
+        byte_counts.peer_bytes(),
         source_base,
         &mut source_peak,
     );
@@ -3149,6 +3349,14 @@ pub async fn run_coordinated_download(
         )));
     }
 
+    peers
+        .settle(
+            effective_total_bytes,
+            source_base.peer + byte_counts.peer_bytes(),
+            || peer_query(effective_total_bytes),
+        )
+        .await?;
+
     // 确有嫌疑的多段下载（探测基线带 validator 却被分段 206 剥离 / 出现被容忍的
     // Last-Modified 漂移，见 `content_audit_warranted`）：HTTP 层无 ETag 可逐段比对
     // （If-Range 按设计不发），文件中途被替换会静默拼成新旧混合的损坏文件。以内容
@@ -3211,6 +3419,7 @@ pub async fn run_coordinated_download(
         &nodes,
         &mut segments,
         &seg_states,
+        byte_counts.peer_bytes(),
         source_base,
         &mut source_peak,
     );
@@ -3248,6 +3457,10 @@ pub async fn run_coordinated_download(
         record_domain_conn_hint_persist(url, hint_scale as i32, db);
     }
 
+    notify_completed(
+        effective_total_bytes,
+        source_base.peer + byte_counts.peer_bytes(),
+    );
     Ok(effective_total_bytes)
 }
 

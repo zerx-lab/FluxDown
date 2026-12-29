@@ -3,7 +3,7 @@
 
 import type { TaskProtocol } from './task'
 
-export type SourceKind = 'origin' | 'cdn' | 'proxy' | 'nic' | 'p2p'
+export type SourceKind = 'origin' | 'cdn' | 'proxy' | 'nic' | 'community' | 'p2p'
 
 export interface SourceSlice {
   kind: SourceKind
@@ -25,6 +25,7 @@ export interface SourceBytesInput {
   cdnBytes: number
   proxyBytes: number
   nicBytes: number
+  peerBytes?: number
 }
 
 const clamp = (n: number): number => (Number.isFinite(n) && n > 0 ? Math.floor(n) : 0)
@@ -38,13 +39,15 @@ export function composeSources(protocol: TaskProtocol, downloadedRaw: number, by
   let cdn = clamp(bytes?.cdnBytes ?? 0)
   let proxy = clamp(bytes?.proxyBytes ?? 0)
   let nic = clamp(bytes?.nicBytes ?? 0)
-  const accel = cdn + proxy + nic
+  let community = clamp(bytes?.peerBytes ?? 0)
+  const accel = cdn + proxy + nic + community
   if (accel > downloaded) {
     cdn = Math.floor((cdn * downloaded) / accel)
     proxy = Math.floor((proxy * downloaded) / accel)
     nic = Math.floor((nic * downloaded) / accel)
+    community = Math.floor((community * downloaded) / accel)
   }
-  const scaledAccel = cdn + proxy + nic
+  const scaledAccel = cdn + proxy + nic + community
   const origin = downloaded - scaledAccel
   const slices: SourceSlice[] = (
     [
@@ -52,6 +55,7 @@ export function composeSources(protocol: TaskProtocol, downloadedRaw: number, by
       ['cdn', cdn],
       ['proxy', proxy],
       ['nic', nic],
+      ['community', community],
     ] as const
   )
     .filter(([, b]) => b > 0)
