@@ -108,6 +108,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use worker::RANGE_FAMILY_DISCARD_MAX;
+use worker::RANGE_VERDICT_PROBING;
 use worker::RANGE_VERDICT_SUPPORTED;
 use worker::RANGE_VERDICT_UNKNOWN;
 use worker::RANGE_VERDICT_UNSUPPORTED;
@@ -1345,7 +1346,31 @@ pub async fn run_coordinated_download(
                             }
                         }
 
-                        let next_work = if serial_mode {
+                        // Range 裁决未确认支持（探针并发在途）时，Done 不得
+                        // 把 Pending 尾段以带 Range 的 assignment 派出去——
+                        // 只允许从 0 起的零进度段保持 plain GET 语义，其余
+                        // 退休本 worker 等裁决事件（支持 → ramp 补派；不支
+                        // 持 → RangeVerdict 处理吸收或单流回退）。
+                        let verdict_ok = range_verdict.load(Ordering::Relaxed)
+                            == RANGE_VERDICT_SUPPORTED;
+                        let next_work = if !verdict_ok {
+                            match find_next_pending_only(&mut segments) {
+                                Some(mut nw) if nw.assignment.actual_start == 0 => {
+                                    nw.assignment.open_ended = true;
+                                    nw.assignment.no_range = true;
+                                    Some(nw)
+                                }
+                                Some(nw) => {
+                                    if let Some(seg) =
+                                        segments.get_mut(&nw.assignment.seg_index)
+                                    {
+                                        seg.state = SegState::Pending;
+                                    }
+                                    None
+                                }
+                                None => None,
+                            }
+                        } else if serial_mode {
                             let other_active =
                                 segments.values().any(|s| s.state == SegState::Active);
                             if other_active {
@@ -1374,6 +1399,7 @@ pub async fn run_coordinated_download(
 
                         if let Some(next) = next_work {
                             let new_seg_idx = next.assignment.seg_index;
+                            let redispatch_open = next.assignment.open_ended;
 
                             // Persist new/updated segments to DB.
                             if let Err(error) = persist_segment_change(
@@ -1398,13 +1424,17 @@ pub async fn run_coordinated_download(
                             // or ranges may have changed due to split).
                             rebuild_seg_states(&segments, &seg_states);
 
-                            if let Some(Some(tx)) = worker_assign_txs.get(worker_id)
-                                && tx.send(next.assignment).await.is_err() {
+                            if let Some(Some(tx)) = worker_assign_txs.get(worker_id) {
+                                if tx.send(next.assignment).await.is_err() {
                                     // Worker died — reclaim segment.
                                     if let Some(seg) = segments.get_mut(&new_seg_idx) {
                                         seg.state = SegState::Pending;
                                     }
+                                } else if redispatch_open {
+                                    // plain/开放式语义的段重新成为可吸收的生命线。
+                                    open_ended_streaming = Some(new_seg_idx);
                                 }
+                            }
                         } else {
                             // No more work — retire this worker.
                             if let Some(slot) = worker_assign_txs.get_mut(worker_id) {
@@ -1619,11 +1649,12 @@ pub async fn run_coordinated_download(
                                     // plain/开放式语义的重飞段重新成为可吸收的
                                     // 生命线（初始派工同款跟踪）。
                                     open_ended_streaming = Some(new_seg_idx);
-                                    // 裁决先于扩容到达，那时尾段还不存在：在派工前补一次
-                                    // 吸收，由这条流一直下到文件尾，不再为尾段另发请求。
-                                    // 派工后再吸收会晚于小文件写到旧段尾。
+                                    // 尾段此刻才出现：只要裁决还不是「支持」（含探针在途），
+                                    // 就在派工前补一次吸收，由这条流一直下到文件尾。探针迟到
+                                    // 或不回时，尾段不能带 Range 派工，留着就没人下。之后判
+                                    // 支持再照常拆分。派工后再吸收会晚于小文件写到旧段尾。
                                     if range_verdict.load(Ordering::Relaxed)
-                                        == RANGE_VERDICT_UNSUPPORTED
+                                        != RANGE_VERDICT_SUPPORTED
                                     {
                                         absorb_pending_into_open_stream(
                                             db,
@@ -2149,6 +2180,10 @@ pub async fn run_coordinated_download(
                                 "[coordinator] task {} hint 首响应确认 Range 支持，放行多段扩容",
                                 task_id
                             );
+                            // 探测期间首段流被当作唯一生命线；判支持后解除，并立即扩容。
+                            if reconnect_hostile.swap(false, Ordering::Relaxed) {
+                                ramp_interval.reset_immediately();
+                            }
                         } else {
                             // 首响应无 Range 能力证据：本任务判定为 Range 敌对/
                             // 未知（配额型端点对 bounded Range 一律 400 且作废
@@ -2173,6 +2208,30 @@ pub async fn run_coordinated_download(
                                 &reconnect_hostile,
                             )
                             .await;
+                            // 探针裁决迟到于首段完成（并发探针 + hint 偏小
+                            // 扩容出的尾段）：已无活流可吸收、尾段又不能带
+                            // Range 派工——归一 RangeNotSupported 交
+                            // run_download_inner 单流 plain GET 回退（只停
+                            // worker 子令牌，主令牌保持存活）。
+                            let has_pending = segments
+                                .values()
+                                .any(|seg| seg.state == SegState::Pending);
+                            let has_active = segments
+                                .values()
+                                .any(|seg| seg.state == SegState::Active);
+                            if has_pending && !has_active && !all_done(&segments) {
+                                worker_cancel.cancel();
+                                for tx in &mut worker_assign_txs {
+                                    *tx = None;
+                                }
+                                final_error = Some(DownloadError::RangeNotSupported(
+                                    RangeRejection::Other(
+                                        "hint range probe rejected after first segment finished; falling back to single stream"
+                                            .to_owned(),
+                                    ),
+                                ));
+                                break 'coordinator;
+                            }
                         }
                     }
 
@@ -2303,7 +2362,10 @@ pub async fn run_coordinated_download(
                         // 还未裁决 Range 能力的首枪限流：重试同样的 plain GET，
                         // 不能在未验证的端点上改发有界 Range。
                         let plain_start = next.assignment.actual_start == 0
-                            && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_UNKNOWN;
+                            && matches!(
+                                range_verdict.load(Ordering::Relaxed),
+                                RANGE_VERDICT_UNKNOWN | RANGE_VERDICT_PROBING
+                            );
                         if plain_start {
                             next.assignment.no_range = true;
                             next.assignment.open_ended = true;
@@ -2511,7 +2573,8 @@ pub async fn run_coordinated_download(
 
                 // Range 裁决门（hint 模式）：首响应未到（UNKNOWN）或已判不支持
                 // （UNSUPPORTED，吸收合并已由 RangeVerdict 事件完成）时，跳过
-                // 扩容与补充——裁决前绝不发出任何带 Range 的请求。
+                // 扩容与补充——裁决前除首 worker 的一次 bytes=0-0 探针外，
+                // 绝不发出任何带 Range 的分段请求。
                 let range_ok =
                     range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_SUPPORTED;
                 if !serial_mode && !all_done(&segments) && range_ok {
