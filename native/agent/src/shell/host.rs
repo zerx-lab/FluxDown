@@ -882,6 +882,7 @@ mod windows_theme {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     use gtk::gio;
     use gtk::glib;
@@ -891,16 +892,23 @@ mod linux {
     use super::HostEvent;
 
     const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+    /// 交给 GIO 用默认的 D-Bus 调用超时（25 秒）。
+    const DEFAULT_CALL_TIMEOUT: i32 = -1;
 
     /// 监听 StatusNotifier 宿主出现，释放时停止监听。
     ///
-    /// 不用 `gio::bus_watch_name`：会话总线连不上或断开时 GIO 以空连接回调「名字消失」，
-    /// gio 0.18 对它 `unwrap`，在 C 回调里 panic 会中止整个进程。
+    /// 不用 `gio::bus_watch_name`：会话总线连不上时 GIO 以空连接回调「名字消失」，gio 0.18 对它
+    /// `unwrap`，在 C 回调里 panic 会中止整个进程。
     pub struct HostWatch(Option<(gio::DBusConnection, gio::SignalSubscriptionId)>);
 
     impl HostWatch {
         /// 会话总线连不上时返回 `None`：没有总线就不会有宿主。
         pub fn start(proxy: EventLoopProxy<HostEvent>) -> Option<Self> {
+            Self::start_with(move || notify(&proxy))
+        }
+
+        /// 宿主出现时在主线程的事件循环里调用 `appeared`，可能不止一次。
+        fn start_with(appeared: impl Fn() + 'static) -> Option<Self> {
             let connection = match gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
             {
                 Ok(connection) => connection,
@@ -909,7 +917,8 @@ mod linux {
                     return None;
                 }
             };
-            let on_change = proxy.clone();
+            let appeared = Rc::new(appeared);
+            let on_change = appeared.clone();
             let id = connection.signal_subscribe(
                 Some("org.freedesktop.DBus"),
                 Some("org.freedesktop.DBus"),
@@ -922,14 +931,30 @@ mod linux {
                         .get::<(String, String, String)>()
                         .is_some_and(|(_, _, new_owner)| !new_owner.is_empty())
                     {
-                        notify(&on_change);
+                        on_change();
                     }
                 },
             );
-            // 宿主可能在上次探测之后、订阅生效之前出现，此时不会再有信号。
-            if status_notifier_host_present() {
-                notify(&proxy);
-            }
+            // 宿主可能早已在总线上（上次探测超时），或在探测之后、订阅生效之前出现，此时不会再有
+            // 信号。总线卡顿时应答可能很晚才到，因此异步等待，不占住主线程。
+            connection.call(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                Some(&(WATCHER_NAME,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                DEFAULT_CALL_TIMEOUT,
+                gio::Cancellable::NONE,
+                move |reply| match reply {
+                    Ok(reply) if reply.get::<(bool,)>() == Some((true,)) => appeared(),
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not ask the session bus for a tray host");
+                    }
+                },
+            );
             Some(Self(Some((connection, id))))
         }
     }
@@ -1009,4 +1034,7 @@ mod linux {
             .and_then(|reply| reply.get::<(bool,)>())
             .is_some_and(|(present,)| present)
     }
+
+    #[cfg(test)]
+    mod tests;
 }
