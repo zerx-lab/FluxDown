@@ -20,34 +20,42 @@ use fluxdown_protocol::daemon::{CreateTaskRequest, TaskDto};
 // GID：task_id ↔ GID 编解码与反查
 // ---------------------------------------------------------------------------
 
-/// FluxDown `task_id`（UUID v4 字符串）→ aria2 兼容 GID：
-/// 去除连字符、转小写后取前 16 个十六进制字符。
-///
-/// 无状态、重启安全：GID 可随时由 `task_id` 重新推导，不需要额外映射表。
-pub(crate) fn task_id_to_gid(task_id: &str) -> String {
+/// GID 长度：aria2 的 GID 是 64 位值，写作 16 个十六进制字符。
+const GID_LEN: usize = 16;
+
+/// `task_id` 去除连字符并转小写。
+fn task_id_hex(task_id: &str) -> String {
     task_id
         .chars()
         .filter(|c| *c != '-')
         .collect::<String>()
         .to_ascii_lowercase()
-        .chars()
-        .take(16)
-        .collect()
+}
+
+/// FluxDown `task_id`（UUID 字符串）→ aria2 兼容 GID：
+/// 去除连字符、转小写后取**后** 16 个十六进制字符。
+///
+/// 不能取前 16 个：任务 ID 是 UUID v7，开头是毫秒时间戳，后接计数器高位，
+/// 同一毫秒内批量创建的任务前 16 个字符完全相同；逐个不同的计数器低位与
+/// 随机位都在后半段。
+///
+/// 无状态、重启安全：GID 可随时由 `task_id` 重新推导，不需要额外映射表。
+pub(crate) fn task_id_to_gid(task_id: &str) -> String {
+    let hex = task_id_hex(task_id);
+    let skip = hex.chars().count().saturating_sub(GID_LEN);
+    hex.chars().skip(skip).collect()
 }
 
 /// 按 GID（或其唯一前缀）在任务列表中反查任务（aria2 `GroupId::expandUnique`
 /// 语义）：命中 0 个 → not found；命中 ≥2 个 → not unique。
 ///
-/// 大小写不敏感；传入值本身也先去除连字符再匹配，因此完整 36 位 `task_id`
-/// （管理 API 使用的原生 ID）同样可直接作为 `gid` 传入。空串、含非十六进制
-/// 字符、或长度超过完整 GID（32 位无连字符 UUID）一律直接判定 not
+/// 大小写不敏感；传入值本身也先去除连字符再匹配，并同时按 `task_id` 的前缀
+/// 匹配，因此完整 36 位 `task_id`（管理 API 使用的原生 ID）以及客户端此前
+/// 保存的、取自 `task_id` 开头的 GID 同样可作为 `gid` 传入。空串、含非十六进制
+/// 字符、或长度超过完整 `task_id`（32 位无连字符 UUID）一律直接判定 not
 /// found，不进入前缀匹配——避免畸形输入被当成「空前缀命中全表」。
 pub(crate) fn resolve_gid<'a>(tasks: &'a [TaskDto], gid: &str) -> Result<&'a TaskDto, String> {
-    let needle: String = gid
-        .chars()
-        .filter(|c| *c != '-')
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let needle = task_id_hex(gid);
     // 详见上方文档;这里额外说明:不做该检查的话,空前缀会命中全表第一条,
     // 或因长度必然唯一而误判 unique。
     let is_malformed =
@@ -56,8 +64,8 @@ pub(crate) fn resolve_gid<'a>(tasks: &'a [TaskDto], gid: &str) -> Result<&'a Tas
         return Err(format!("GID {gid} is not found"));
     }
     let mut matches = tasks.iter().filter(|t| {
-        let stripped: String = t.task_id.chars().filter(|c| *c != '-').collect();
-        stripped.to_ascii_lowercase().starts_with(&needle)
+        task_id_to_gid(&t.task_id).starts_with(&needle)
+            || task_id_hex(&t.task_id).starts_with(&needle)
     });
     match (matches.next(), matches.next()) {
         (None, _) => Err(format!("GID {gid} is not found")),
@@ -830,9 +838,9 @@ mod tests {
     // -- GID -----------------------------------------------------------
 
     #[test]
-    fn task_id_to_gid_strips_hyphens_lowercases_and_truncates_to_16() {
-        let gid = task_id_to_gid("550E8400-e29b-41d4-a716-446655440000");
-        assert_eq!(gid, "550e8400e29b41d4");
+    fn task_id_to_gid_strips_hyphens_lowercases_and_keeps_last_16() {
+        let gid = task_id_to_gid("550E8400-e29b-41d4-A716-446655440000");
+        assert_eq!(gid, "a716446655440000");
         assert_eq!(gid.len(), 16);
     }
 
@@ -840,6 +848,30 @@ mod tests {
     fn task_id_to_gid_handles_short_ids_without_panicking() {
         assert_eq!(task_id_to_gid("abc"), "abc");
         assert_eq!(task_id_to_gid(""), "");
+    }
+
+    #[test]
+    fn tasks_created_in_the_same_millisecond_have_distinct_gids() {
+        // 一次批量建任务实际产生的 UUID v7：前 16 个十六进制字符相同。
+        let tasks = vec![
+            task("01a2b835-beaa-7452-9771-c9a01f65b63c", 1),
+            task("01a2b835-beaa-7452-9771-c9a1e32453d8", 1),
+            task("01a2b835-beaa-7452-9771-c9a20e5f864f", 0),
+        ];
+        for t in &tasks {
+            let gid = task_id_to_gid(&t.task_id);
+            assert_eq!(resolve_gid(&tasks, &gid).unwrap().task_id, t.task_id);
+        }
+    }
+
+    #[test]
+    fn resolve_gid_accepts_gid_taken_from_the_start_of_the_task_id() {
+        let tasks = vec![
+            task("01a2b835-beaa-7452-9771-c9a01f65b63c", 1),
+            task("01a2b836-0c11-7f03-8d20-5be1077ac94e", 1),
+        ];
+        let found = resolve_gid(&tasks, "01a2b835beaa7452").unwrap();
+        assert_eq!(found.task_id, tasks[0].task_id);
     }
 
     #[test]
@@ -860,8 +892,10 @@ mod tests {
     #[test]
     fn resolve_gid_matches_unique_prefix() {
         let tasks = vec![task("550e8400-e29b-41d4-a716-446655440000", 1)];
-        let found = resolve_gid(&tasks, "550e84").unwrap();
-        assert_eq!(found.task_id, tasks[0].task_id);
+        for prefix in ["a71644", "550e84"] {
+            let found = resolve_gid(&tasks, prefix).unwrap();
+            assert_eq!(found.task_id, tasks[0].task_id);
+        }
     }
 
     #[test]
@@ -1348,7 +1382,7 @@ mod tests {
             json!({
                 "jsonrpc": "2.0",
                 "method": "aria2.onDownloadStart",
-                "params": [{ "gid": "550e8400e29b41d4" }],
+                "params": [{ "gid": "a716446655440000" }],
             })
         );
     }

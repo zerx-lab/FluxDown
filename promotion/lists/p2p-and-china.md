@@ -94,7 +94,7 @@ aria2.onDownloadComplete aria2.onDownloadError    aria2.onBtDownloadComplete
 ### 2.6 协议细节（可写进 PR 描述，全部有出处）
 
 - `getVersion` 返回 `version: "1.37.0"`（`aria2.rs:624` `ARIA2_VERSION`），`enabledFeatures = ["Async DNS", "BitTorrent", "GZip", "HTTPS", "Message Digest"]`（`aria2.rs:628`）——**如实移除了不支持的 `Metalink`/`XML-RPC`/`Firefox3 Cookie`**。
-- GID = `task_id`（UUID v4）去连字符小写后取前 16 位十六进制，无状态可重推导（`aria2.rs:23`）；支持唯一前缀反查（aria2 `GroupId::expandUnique` 语义，`aria2.rs:38`）。
+- GID = `task_id`（UUID）去连字符小写后取后 16 位十六进制，无状态可重推导（`aria2.rs:35`）；支持唯一前缀反查（aria2 `GroupId::expandUnique` 语义，`aria2.rs:49`）。
 - 鉴权：`X-FluxDown-Token` 头 或 aria2 约定的 `params[0] = "token:xxx"`（`jsonrpc.rs:73`、`strip_token_prefix` L128）。`system.listMethods` / `system.listNotifications` **不鉴权**，对齐 aria2 重写 `execute()` 的行为（`jsonrpc.rs:99`）。`system.multicall` 信封本身不鉴权，token 由每个子调用各自携带（`jsonrpc.rs:106`、L213–216）。
 - 不校验 `Content-Type`（与真实 aria2 一致，兼容不带 `application/json` 头的脚本，`jsonrpc.rs:21`；回归测试见 `tests.rs:795`）。
 - 错误模型：协议层保留 `-32700`/`-32600`；一旦路由到具体方法，**业务失败统一 `code: 1`**，不用 `-32601`/`-32602`（`jsonrpc.rs:28`）。

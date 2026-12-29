@@ -42,12 +42,15 @@ use show_window::ShowWindowGuard;
 
 /// 非驻留模式下没有 UI、也没有任何待处理工作多久后完全退出。
 const IDLE_EXIT_GRACE: Duration = Duration::from_secs(15);
+/// 开机自启时等待托盘宿主出现的上限（#1498）；超时后宿主再出现仍会补建托盘。
+const AUTOSTART_TRAY_GRACE: Duration = Duration::from_secs(10);
 const CLOSE_TO_TRAY_KEY: &str = "close_to_tray";
 /// 官方 UI 的下载提示窗口开关（设备本地偏好，缺省开启）。
 const PROGRESS_WINDOW_PREF: &str = "desktop.progress_window";
 const COMPLETION_WINDOW_PREF: &str = "desktop.completion_window";
 
-/// 托盘可用性，在 runtime 启动前由宿主确定，进程生命周期内不变。
+/// 托盘可用性，在 runtime 启动前由宿主确定；此后只有 Linux 上晚到的 StatusNotifier 宿主会改变它
+/// （[`TrayAction::AvailabilityChanged`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAvailability {
     Available,
@@ -73,6 +76,8 @@ pub enum TrayAction {
     OpenUrls(Vec<String>),
     /// 系统注销 / 关机：执行完全退出。
     SessionEnd,
+    /// 启动时缺席的托盘宿主出现后，补建托盘的结果（仅 Linux）。
+    AvailabilityChanged(TrayAvailability),
 }
 
 #[cfg(all(feature = "desktop", any(windows, test)))]
@@ -395,7 +400,7 @@ fn lock_launches(launches: &Mutex<UiLaunches>) -> MutexGuard<'_, UiLaunches> {
 
 /// gateway / capture / 控制器共享的外壳状态。
 pub struct ShellState {
-    availability: TrayAvailability,
+    availability: Mutex<TrayAvailability>,
     ui_clients: AtomicUsize,
     resident: AtomicBool,
     tray_visible: AtomicBool,
@@ -423,7 +428,7 @@ impl ShellState {
     ) -> Arc<Self> {
         let status = events.inspect(|snapshot| snapshot.shell.clone());
         Arc::new(Self {
-            availability,
+            availability: Mutex::new(availability),
             ui_clients: AtomicUsize::new(0),
             resident: AtomicBool::new(status.resident),
             tray_visible: AtomicBool::new(status.tray_available && status.resident),
@@ -433,11 +438,26 @@ impl ShellState {
             daemon,
             events,
             changed: Arc::new(Notify::new()),
-            quiet_batches: (cfg!(feature = "desktop")
-                && availability == TrayAvailability::Available)
+            // 托盘宿主可能稍后才出现；能否记入回执在 `record_quiet_batch` 按当时的可用性判断。
+            quiet_batches: (cfg!(feature = "desktop") && has_desktop_session(availability))
                 .then(|| Arc::new(quiet_batches::QuietBatches::default())),
             ui_left: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    fn availability(&self) -> TrayAvailability {
+        *self
+            .availability
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 控制循环随后的 [`Self::refresh`] 重算驻留并发布。
+    fn set_availability(&self, availability: TrayAvailability) {
+        *self
+            .availability
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = availability;
     }
 
     /// Claim the intake receipt only when we can show it in the tray. System
@@ -447,6 +467,7 @@ impl ShellState {
             return false;
         };
         if requested == 0
+            || self.availability() != TrayAvailability::Available
             || !self
                 .events
                 .inspect(|snapshot| preference_bool(&snapshot.preferences, CLOSE_TO_TRAY_KEY, true))
@@ -473,11 +494,11 @@ impl ShellState {
 
     /// A system open must leave a way to reach the downloads on a desktop.
     fn needs_window_for_system_open(&self) -> bool {
-        has_desktop_session(self.availability)
+        has_desktop_session(self.availability())
             && self.ui_clients() == 0
-            && !self
-                .events
-                .inspect(|snapshot| shell_status(self.availability, &snapshot.preferences).resident)
+            && !self.events.inspect(|snapshot| {
+                shell_status(self.availability(), &snapshot.preferences).resident
+            })
     }
 
     /// 当前「最后一个官方 UI 已断开」的代数。
@@ -700,7 +721,7 @@ impl ShellState {
         resume_after: Option<u64>,
     ) {
         let mut launches = self.launches();
-        let enabled = has_desktop_session(self.availability)
+        let enabled = has_desktop_session(self.availability())
             && self
                 .events
                 .inspect(|snapshot| task_windows_enabled(&snapshot.preferences));
@@ -744,7 +765,7 @@ impl ShellState {
 
     /// 与确认窗口共享单飞进程、退出回调和静默期；剩余重试由已有控制循环节拍触发。
     fn reconcile_task_windows(&self, now: Instant) {
-        if self.ui_clients() > 0 || !has_desktop_session(self.availability) {
+        if self.ui_clients() > 0 || !has_desktop_session(self.availability()) {
             return;
         }
         let task_id = {
@@ -821,7 +842,7 @@ impl ShellState {
             self.launches().clear_tasks();
         }
         let (current, next) = self.events.inspect(|snapshot| {
-            let mut next = shell_status(self.availability, &snapshot.preferences);
+            let mut next = shell_status(self.availability(), &snapshot.preferences);
             // 全局快捷键状态由热键控制器发布，这里只推导托盘 / 驻留，不得覆盖它。
             next.global_shortcuts = snapshot.shell.global_shortcuts.clone();
             (snapshot.shell.clone(), next)
@@ -883,7 +904,11 @@ pub async fn run_controller(
 
     state.refresh().await;
     state.reconcile_selection(true).await;
-    if host.autostart {
+    // 开机自启时托盘宿主可能还没注册：先等它，超时再退回最小化窗口。
+    let mut autostart_deadline = host
+        .autostart
+        .then(|| Instant::now() + AUTOSTART_TRAY_GRACE);
+    if autostart_ready(&state, &mut autostart_deadline, Instant::now()) {
         start_from_autostart(&state);
     }
     #[cfg(feature = "desktop")]
@@ -920,7 +945,10 @@ pub async fn run_controller(
                 }
             }
             _ = tick.tick() => {
-                if should_idle_exit(&state, &events, &mut idle_since, Instant::now()) {
+                // 等待托盘宿主期间还没有任何入口，不算闲置。
+                if autostart_deadline.is_some() {
+                    idle_since = None;
+                } else if should_idle_exit(&state, &events, &mut idle_since, Instant::now()) {
                     tracing::info!("no UI and no pending work outside tray residency: quitting");
                     lifecycle.request_quit();
                 }
@@ -929,6 +957,9 @@ pub async fn run_controller(
         state.refresh().await;
         // 完全退出流程中不再拉起界面：桌面进程会把刚关停的后台重新拉起来。
         if !lifecycle.quit_requested() {
+            if autostart_ready(&state, &mut autostart_deadline, Instant::now()) {
+                start_from_autostart(&state);
+            }
             state.reconcile_prompt(Instant::now());
             state.reconcile_task_windows(Instant::now());
         }
@@ -1018,13 +1049,14 @@ async fn handle_action(
         }
         TrayAction::Quit | TrayAction::SessionEnd => lifecycle.request_quit(),
         TrayAction::Restart => restart_agent(lifecycle),
+        TrayAction::AvailabilityChanged(availability) => state.set_availability(availability),
         TrayAction::OpenUrls(urls) => {
             let (not_added, unknown, delivery_notice) =
                 submit_opened_urls(urls, |method, params| {
                     gateway.dispatch_local(method, params)
                 })
                 .await;
-            if has_desktop_session(state.availability) {
+            if has_desktop_session(state.availability()) {
                 if let Some(key) = delivery_notice {
                     gateway.notify_system_open_issue(key);
                 } else if not_added != 0 || unknown {
@@ -1122,6 +1154,22 @@ fn opened_capture_item(url: String) -> Option<fluxdown_protocol::capture_link::S
     }
 }
 
+/// 开机自启的入口（驻留托盘或最小化窗口）是否可以确定了；确定后清空 `deadline`，只返回一次 `true`。
+/// 仅在缺托盘宿主时等到 `deadline`。用户等不及自己打开了界面时不再拉起窗口。
+fn autostart_ready(state: &ShellState, deadline: &mut Option<Instant>, now: Instant) -> bool {
+    let Some(until) = *deadline else {
+        return false;
+    };
+    let ui_open = state.ui_clients() > 0;
+    let awaiting_host =
+        state.availability() == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+    if awaiting_host && !ui_open && now < until {
+        return false;
+    }
+    *deadline = None;
+    !ui_open
+}
+
 /// 开机自启：托盘可见（可用且驻留）时只驻留托盘，用户随时可从托盘打开窗口；托盘不可见时
 /// 没有其它入口，拉起最小化的主窗口。`start_minimized_to_tray` 只决定手动冷启动是否开窗。
 fn start_from_autostart(state: &ShellState) {
@@ -1142,7 +1190,7 @@ fn should_idle_exit(
     idle_since: &mut Option<Instant>,
     now: Instant,
 ) -> bool {
-    let eligible = state.availability
+    let eligible = state.availability()
         != TrayAvailability::Unavailable(TrayUnavailableReason::NotBuilt)
         && !state.resident()
         && state.ui_clients() == 0
@@ -1656,6 +1704,76 @@ mod tests {
             .expect("pending capture"),
         );
         assert!(needs_prompt_ui(&snapshot, false));
+    }
+
+    fn waiting_for_tray_host() -> (AgentEventHub, Arc<ShellState>) {
+        let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        let events = AgentEventHub::new(AgentSnapshot {
+            shell: shell_status(no_host, &AgentPreferencesDto::default()),
+            ..AgentSnapshot::default()
+        });
+        let state = ShellState::new(
+            no_host,
+            Arc::new(DaemonClient::disconnected()),
+            events.clone(),
+        );
+        (events, state)
+    }
+
+    #[tokio::test]
+    async fn late_tray_host_restores_residency_before_autostart_opens_a_window() {
+        let (events, state) = waiting_for_tray_host();
+        let start = Instant::now();
+        let mut deadline = Some(start + AUTOSTART_TRAY_GRACE);
+        assert!(!autostart_ready(&state, &mut deadline, start));
+        assert!(!state.resident());
+        assert!(!state.record_quiet_batch(1, 1));
+
+        state.set_availability(TrayAvailability::Available);
+        assert!(state.refresh().await);
+        let shell = events.inspect(|snapshot| snapshot.shell.clone());
+        assert!(shell.tray_available && shell.resident);
+        assert_eq!(shell.tray_unavailable_reason, None);
+        assert!(state.resident());
+        assert!(state.tray_visible.load(Ordering::Acquire));
+        assert_eq!(
+            state.record_quiet_batch(1, 1),
+            cfg!(feature = "desktop"),
+            "headless builds have no receipts to show"
+        );
+
+        assert!(autostart_ready(&state, &mut deadline, start));
+        assert!(!autostart_ready(&state, &mut deadline, start));
+    }
+
+    #[tokio::test]
+    async fn autostart_wait_for_a_tray_host_is_bounded_and_yields_to_an_open_ui() {
+        let (_, state) = waiting_for_tray_host();
+        let start = Instant::now();
+        let mut deadline = Some(start + AUTOSTART_TRAY_GRACE);
+        assert!(!autostart_ready(
+            &state,
+            &mut deadline,
+            start + AUTOSTART_TRAY_GRACE - Duration::from_millis(1)
+        ));
+        assert!(autostart_ready(
+            &state,
+            &mut deadline,
+            start + AUTOSTART_TRAY_GRACE
+        ));
+
+        let mut deadline = Some(start + AUTOSTART_TRAY_GRACE);
+        state.ui_connected().await;
+        assert!(!autostart_ready(&state, &mut deadline, start));
+        assert_eq!(deadline, None);
+
+        // 其它原因不会自行恢复，立即决定。
+        state.ui_disconnected().await;
+        state.set_availability(TrayAvailability::Unavailable(
+            TrayUnavailableReason::InitFailed,
+        ));
+        let mut deadline = Some(start + AUTOSTART_TRAY_GRACE);
+        assert!(autostart_ready(&state, &mut deadline, start));
     }
 
     #[tokio::test]
