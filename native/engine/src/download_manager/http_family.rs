@@ -1066,6 +1066,7 @@ pub(super) async fn prepare_request(
         let task_ctx = crate::intercept::ctx::task_ctx(params, kind);
         let notes = crate::intercept::ActivityNotes::of(params);
         let is_resume = params.is_resume;
+        let source_url = params.url.clone();
         let mut target = crate::intercept::RequestTarget {
             url: &mut params.url,
             spec: &mut params.spec,
@@ -1101,6 +1102,10 @@ pub(super) async fn prepare_request(
             }
         }
         params.sync_request_mirrors();
+        // 插件改写过的地址可能带有账号或时效信息，不能拿去查询对端。
+        if resolver_patch.is_some() || params.url != source_url {
+            params.peer_source = None;
+        }
         // 续传声明 ephemeral 却未给大小：沿用库中已知大小，避免以「大小未知」续传。
         if params.is_resume && params.hint_file_size == -1 {
             match params.db.load_task_by_id(&params.task_id).await {

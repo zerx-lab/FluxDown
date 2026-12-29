@@ -23,6 +23,8 @@ export const METHOD = {
   DAEMON_TASK_CREATE: 'daemon.task.create',
   DAEMON_TASK_RECORD_FLV: 'daemon.task.recordFlv',
   DAEMON_TASK_CREATE_FROM_TORRENT: 'daemon.task.createFromTorrent',
+  /** 取回 `.torrent` 链接并以其内容建 BT 任务；目前只有本机 API（MCP）使用。 */
+  DAEMON_TASK_CREATE_FROM_TORRENT_URL: 'daemon.task.createFromTorrentUrl',
   DAEMON_TASK_PREFLIGHT_CREATE: 'daemon.task.preflightCreate',
   /** 批量建任务（`DaemonCreateTasksParams`）：整块一个事务、一次 `tasksChanged` 事件，按 `batchId` 幂等。 */
   DAEMON_TASK_CREATE_MANY: 'daemon.task.createMany',
@@ -310,6 +312,12 @@ export const METHOD = {
   AGENT_OFFLINE_GET: 'agent.offline.get',
   AGENT_OFFLINE_DELETE: 'agent.offline.delete',
   AGENT_OFFLINE_FETCH: 'agent.offline.fetch',
+  AGENT_COMMUNITY_GET: 'agent.community.get',
+  AGENT_COMMUNITY_REFRESH: 'agent.community.refresh',
+  AGENT_COMMUNITY_SET_SHARING: 'agent.community.setSharing',
+  AGENT_COMMUNITY_SET_LIMITS: 'agent.community.setLimits',
+  AGENT_COMMUNITY_FILES: 'agent.community.files',
+  AGENT_COMMUNITY_REPORT: 'agent.community.report',
 
   // 以下方法读写宿主机路径 / 桌面集成，按连接能力门控（多数 Web 不使用）。
   AGENT_PLATFORM_OPEN_TASK: 'agent.platform.openTask',
@@ -416,5 +424,7 @@ export const CAPABILITY_AGENT_OPEN_TASK_FILES = 'agent.openTaskFiles';
 export const CAPABILITY_AGENT_COPY_TASK_FILES = 'agent.copyTaskFiles';
 /** 宿主支持 FluxCloud 离线下载（`agent.offline.*`）。 */
 export const CAPABILITY_AGENT_OFFLINE = 'agent.offline';
+/** 宿主带社区加速的数据面（`agent.community.*`）；没有时隐藏整张卡片。 */
+export const CAPABILITY_AGENT_COMMUNITY = 'agent.community';
 /** 客户端能力：可处理交互选择（HLS/BT/变体），放入握手 capabilities。 */
 export const CAPABILITY_CLIENT_SELECTIONS = 'client.selections';

@@ -21,16 +21,16 @@ export default {
     meta: {
       title: "Informativa sulla privacy - FluxDown",
       description:
-        "Informativa sulla privacy di FluxDown. Nessuna pubblicità, nessun tracciamento, account facoltativo. I dati di download rimangono sul tuo dispositivo; questa pagina elenca esattamente cosa inviano le app e l'account FluxDown opzionale.",
+        "Informativa sulla privacy di FluxDown. Niente pubblicità, niente tracciamento, account facoltativo. L'elenco dei tuoi download resta sul tuo dispositivo; questa pagina elenca esattamente cosa inviano le app, l'account FluxDown facoltativo e l'accelerazione della community.",
     },
     eyebrow: "Legale · Privacy",
     title: "Informativa sulla privacy <em>Policy</em>",
-    updated: "Novembre 2026",
+    updated: "29 dicembre 2026",
     intro:
       'FluxDown ("noi", "nostro" o "il software") è impegnato a proteggere la tua privacy. Questa Informativa sulla privacy spiega quali informazioni raccogliamo, quali non raccogliamo e come vengono trattati i tuoi dati quando utilizzi l\'applicazione desktop FluxDown, le app mobili FluxDown per iOS e Android, l\'estensione del browser, l\'Account FluxDown opzionale e questo sito web.',
     sections: [
       {
-        id: "raccogli",
+        id: "collect",
         title: "Informazioni che raccogliamo",
         body: "Raccogliamo il minimo indispensabile di informazioni necessarie per fornire e migliorare i nostri servizi:",
         items: [
@@ -42,7 +42,7 @@ export default {
         ],
       },
       {
-        id: "Account",
+        id: "account",
         title: "Account FluxDown opzionale",
         body: "Ogni funzione di download funziona senza account. Se scegli di creare o accedere a un account FluxDown, memorizziamo i seguenti dati sui nostri server per fornire le funzionalità dell'account:",
         items: [
@@ -84,16 +84,56 @@ export default {
         ],
       },
       {
-        id: "non-raccogliere",
+        id: "community",
+        title: "Accelerazione della community",
+        body: "Quando hai effettuato l'accesso e il tuo account è idoneo, FluxDown scarica parti dello stesso file pubblico dai dispositivi di altri utenti per velocizzare un download. Si applica automaticamente come parte del tuo account e si interrompe quando esci. Quando viene utilizzata, trattiamo quanto segue:",
+        items: [
+          "<strong>Cosa ci viene inviato:</strong> l'indirizzo, la dimensione e l'etichetta di versione (ETag) dei download pubblici, per trovare lo stesso file; e un identificativo del dispositivo usato da questa funzione, i tuoi indirizzi di rete e il numero di byte trasferiti, per collegare le due parti e conteggiare i contributi. L'indirizzo viene inviato indipendentemente dal fatto che venga trovata o meno una corrispondenza. Usiamo il tuo indirizzo IP per dedurre la tua zona geografica e il tuo operatore di rete. Gli indirizzi privati, gli indirizzi contenenti credenziali di accesso e i download effettuati tramite proxy non vengono mai inviati.",
+          "<strong>Risultati dei download:</strong> quando termina un download che ha usato la community, l'app ne comunica il risultato ai server di FluxDown (FluxCloud): l'indirizzo del download, la dimensione del file, il codice di controllo (checksum) del file, i byte provenienti dal server di origine e dalla community, l'ora di inizio, l'ora di fine e la durata, e l'esito della verifica del file. Usiamo questi dati per individuare registrazioni errate sui file e per migliorare il modo in cui vengono organizzati i download.",
+          "<strong>Risultati delle connessioni:</strong> dopo ogni tentativo di collegarsi a un altro dispositivo, l'app comunica se la connessione è riuscita, in che modo è avvenuta, la fase in cui è fallita, il tipo di rete (NAT) e il tempo impiegato da ciascuna fase. I nostri server conservano solo conteggi aggregati, che non sono collegati al tuo account, dispositivo o indirizzo.",
+          "<strong>Se i dati della community non corrispondono:</strong> quando i dati ricevuti dalla community differiscono da quelli del server di origine, l'app scarta i dati della community e scarica invece dal server di origine.",
+          "<strong>Cosa possono vedere gli altri utenti:</strong> il tuo indirizzo IP pubblico, quell'identificativo del dispositivo, l'app che usi, il tuo tipo di rete (NAT) e il file scambiato; gli utenti che si trovano dietro lo stesso indirizzo pubblico possono vedere anche i tuoi indirizzi della rete locale. L'identificativo non cambia finché continui a usare la funzione, quindi altri possono usarlo per collegare tra loro le attività dello stesso dispositivo; viene sostituito dopo 7 giorni di inutilizzo. I due dispositivi si collegano direttamente.",
+          "<strong>Aiutare gli altri:</strong> disattivato per impostazione predefinita; lo attivi dalla pagina dell'account. Quando è attivo, FluxDown segnala e carica (invia ad altri) i file pubblici che hai scaricato e che si trovano ancora nella cartella dei download. Questo consuma banda in upload e traffico dati, e il tuo fornitore di servizi internet potrebbe rallentare la tua connessione. I nomi dei file sono ricavati dall'indirizzo del download; i nomi e i percorsi dei file sul tuo dispositivo non vengono mai inviati. Puoi disattivarlo in qualsiasi momento.",
+          "<strong>Limiti di upload:</strong> sei tu a impostare la velocità di upload e la quantità giornaliera di dati caricati. FluxCloud non le limita e non le aumenta al posto tuo.",
+          "<strong>Conservazione:</strong> le registrazioni dei trasferimenti sono conservate per 180 giorni per impostazione predefinita. Le informazioni sul file in sé (indirizzo, dimensione, checksum ed esito della verifica) non sono collegate al tuo account e sono conservate più a lungo, in modo che lo stesso file possa essere ritrovato. Dopo l'eliminazione del tuo account, alcune registrazioni dei trasferimenti restano fino alla fine del periodo di conservazione, a fini di controllo e di gestione degli abusi.",
+        ],
+      },
+      {
+        id: "ai-assistant",
+        title: "AI Assistant",
+        body: "The AI assistant (in the desktop app, the web management interface and on this website) <strong>only sends data when you ask it a question</strong>; if you do not ask, nothing is sent. A conversation you start yourself is content you hand to the assistant to get an answer, not anonymous telemetry. When you ask, we process:",
+        items: [
+          "<strong>Your question and images:</strong> the text you type, the images you attach (only possible when the current model supports images), the interface language and, from the apps, the app version and platform. They are sent to FluxDown's servers (FluxCloud). Where intent classification is enabled, FluxCloud first sends the question text (not the images) to a classifier we operate and host on Alibaba Cloud Function Compute, which decides whether the question needs the model; the question and images are then forwarded to the third-party AI model provider we have configured to generate the answer.",
+          "<strong>Information the assistant reads on your device (desktop app and web management interface only):</strong> to answer questions about your own FluxDown, the assistant can have the app read information locally. The results can include task names, save paths (your home folder is replaced by <code>~</code>), download addresses (credentials removed; for torrents only the tracker's site is kept), settings (sensitive items such as passwords, tokens and keys are masked) and redacted logs, plus version, runtime and network status, installed plugins and components, and diagnostics. This only happens while it is answering a question you asked, and the results are sent to FluxCloud and on to the model provider. The assistant on this website cannot access anything on your device.",
+          "<strong>Actions that need your confirmation:</strong> tools that change something (create or manage tasks, change settings) or that connect to an address you specify or to a third party (such as a download route speed test) run only after you approve a confirmation card in the app.",
+          "<strong>Conversation history:</strong> your questions, the answers, tool calls and their results, and your thumbs-up/down ratings with optional comments are stored with your account on FluxCloud so you can continue and review them across devices and so we can diagnose problems and improve the assistant. Deleting a conversation (or clearing all of them) hides it from you immediately; the data stays on our servers and is deleted automatically once the retention period (90 days by default) ends. The question text passed to the intent classifier is logged separately, without your account, device or IP address, and is deleted after a retention period (90 days by default) as well.",
+          "<strong>Issue reports:</strong> the assistant can draft a bug report or feature request for you. Nothing is submitted until you confirm it (we may review it first); a submitted report is published as a GitHub Issue in our repository and is kept even if you delete the conversation.",
+          "<strong>Third parties:</strong> the AI model providers (and, where enabled, external tool services connected by our administrators) that process the content above are chosen and configured by FluxDown and may change; their handling is governed by their own privacy policies. We do not use your questions for advertising and do not sell them.",
+        ],
+      },
+      {
+        id: "offline-download",
+        title: "Cloud Offline Download",
+        body: "Cloud offline download lets FluxDown's servers (FluxCloud) download a link, magnet link or torrent for you and keep the result so you can fetch it to your devices later. <strong>It only runs when you are signed in and create an offline task yourself</strong>; nothing is sent otherwise. It is a service you ask for, not telemetry. When you use it, we process:",
+        items: [
+          "<strong>What you submit:</strong> the download link, magnet link or torrent file and the optional task name. They are stored with your account so the task can be carried out, shown to you and cleaned up. Your tasks, their sources and their files are only visible to your own account; another account can never list, open, fetch or delete them.",
+          "<strong>Request details for HTTP links:</strong> when a link only downloads with your browser session or a login (for example a link captured by the browser extension, or one you created with a cookie, custom request headers or an HTTP username and password), the app sends those details together with the link: cookies, request headers (such as User-Agent and Referer), the HTTP login, and for form downloads the request method and body. If you saved an HTTP login for that site in the app, it is included as well. FluxCloud stores these details encrypted, hands them only to the server that downloads your task, and deletes them as soon as the task finishes, fails or is deleted. They never appear in task lists, logs or the records below, and a task that carries such details is never reused for another user's task nor served from one.",
+          "<strong>Downloaded files:</strong> the files are downloaded by servers we rent from our cloud provider (Alibaba Cloud), stored in our cloud storage and delivered to your devices through short-lived signed addresses (about 15 minutes) over our download domains and CDN. Files are kept for the retention period of your plan (7 days if your plan does not set one) and are removed when the task expires or when you delete it. When identical content has already been stored for another task, it is stored only once and your task finishes immediately; the other user never sees your task, your link or your task name.",
+          "<strong>Fetching to your device:</strong> the app asks FluxCloud for a download address for each file and downloads it like a normal download. The app remembers which local download belongs to which offline file so that it can request a new address automatically when one expires; this mapping stays on your device.",
+          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
+          "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
+          "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
+        ],
+      },
+      {
+        id: "not-collect",
         title: "Informazioni che NON raccogliamo",
         body: "FluxDown è progettato con un'architettura local-first. Le app di FluxDown:",
         items: [
-          "NON raccolgono né archiviano la cronologia dei download su alcun server remoto. Le attività di download, i percorsi dei file e lo stato di avanzamento sono salvati localmente in un database SQLite sul tuo dispositivo. I link di download lasciano il tuo dispositivo solo quando li invii esplicitamente a un altro dei tuoi dispositivi oppure quando attivi le opzioni di notifica descritte sopra.",
+          "NON raccogliamo né memorizziamo la cronologia dei tuoi download su alcun server remoto, fatta eccezione per le registrazioni dell'accelerazione della community descritte nella sezione Accelerazione della community qui sopra. Le attività di download, i percorsi dei file e l'avanzamento sono memorizzati localmente in un database SQLite sul tuo dispositivo. Gli indirizzi dei download lasciano il tuo dispositivo solo quando invii un download a un altro dei tuoi dispositivi, attivi le opzioni di notifica descritte sopra, crei un'attività di download offline nel cloud (vedi la sezione Cloud Offline Download qui sopra), fai una domanda all'assistente IA (vedi la sezione AI Assistant qui sopra), condividi una regola di rilevamento con indirizzi di esempio, oppure usi l'accelerazione della community o aiuti gli altri con essa (vedi la sezione Accelerazione della community qui sopra). La rete di accelerazione CDN invia solo il nome di dominio del server e le misurazioni relative ai server CDN, mai l'indirizzo completo (vedi la sezione CDN Acceleration Network qui sopra).",
           "NON includono pubblicità, tracker di terze parti o segnalazioni di crash.",
           "NON richiedono un Account, l'accesso o la registrazione per scaricare File.",
           "NON vendono né condividono i tuoi dati personali con terze parti per scopi pubblicitari o di tracciamento.",
-          "<strong>Issue reports:</strong> the assistant can draft a bug report or feature request for you. Nothing is submitted until you confirm it (we may review it first); a submitted report is published as a GitHub Issue in our repository and is kept even if you delete the conversation.",
-          "<strong>Third parties:</strong> the AI model providers (and, where enabled, external tool services connected by our administrators) that process the content above are chosen and configured by FluxDown and may change; their handling is governed by their own privacy policies. We do not use your questions for advertising and do not sell them.",
         ],
       },
       {
@@ -105,94 +145,69 @@ export default {
           "L'accesso alla rete locale viene utilizzato solo per individuare e connettersi agli host FluxDown (il tuo computer, NAS o server) che aggiungi o associa. Le Connessioni ai tuoi host avvengono direttamente, senza passare dai nostri server.",
           "Face ID / Touch ID viene utilizzato solo sul dispositivo per proteggere le chiavi di accesso; i dati biometrici non lasciano mai il tuo dispositivo e non sono mai disponibili per noi.",
           "Le notifiche sui download completati o non riusciti vengono generate localmente sul tuo dispositivo.",
-          "<strong>Records:</strong> to prevent abuse and to meet legal obligations, we keep a log of offline download events (task created, finished, failed, deleted, download address issued) with your account, the source identifier, the IP address and the device the request came from. This log is kept for 180 days by default and then deleted.",
-          "<strong>Content rules:</strong> sources and files can be checked against content rules maintained by our administrators. Content that violates our terms or the law can be blocked, which stops the task and prevents the files from being fetched; administrators can review the records above when investigating abuse.",
-          "<strong>Your control:</strong> you can delete an offline task at any time in the app; this cancels it if it is still running and releases its storage. Files you have already fetched to your device are not affected.",
         ],
       },
       {
-        id: "estensione",
+        id: "extension",
         title: "Estensione del browser",
         body: "L'estensione del browser FluxDown comunica esclusivamente con l'applicazione desktop FluxDown tramite un endpoint HTTP locale (<code>localhost:19527</code>). In particolare:",
         items: [
           "Tutta la trasmissione dei dati avviene localmente sulla tua macchina, tra l'estensione del browser e l'applicazione desktop. Nessun dato viene inviato a server esterni.",
           "L'estensione memorizza le tue preferenze (opzione di intercettazione automatica, filtri per tipo di file, regole per dominio) nella memoria locale del tuo browser (<code>chrome.storage.sync/local</code>). Questi dati vengono sincronizzati solo tramite il meccanismo di sincronizzazione integrato del browser, se abilitato.",
           "L'estensione non accede, legge né modifica alcun contenuto delle pagine web, oltre a intercettare le richieste di download.",
-          "Do NOT sell or share your personal data with third parties for advertising or tracking.",
-        ],
-      },
-      {
-        id: "analisi",
-        title: "Analisi del sito web",
-        body: "The FluxDown apps for iOS and Android run the same download engine locally on your device:",
-        items: [
-          "Downloaded files and task records stay in the app's storage on your device until you delete them.",
-          "Local network access is used only to discover and connect to FluxDown hosts (your computer, NAS or server) that you add or pair with. Connections to your own hosts go directly to them, not through our servers.",
-          "Face ID / Touch ID is used only on the device to protect access keys; biometric data never leaves your device and is never available to us.",
-          "Notifications about finished or failed downloads are generated locally on your device.",
-        ],
-      },
-      {
-        id: "Archiviazione",
-        title: "Archiviazione dei dati e sicurezza",
-        body: "Tutti i dati relativi ai download (registri delle attività, percorsi dei file, progresso) vengono archiviati localmente sul tuo dispositivo in un database SQLite gestito dall'applicazione FluxDown. Non abbiamo accesso a questi dati. I dati dell'account vengono archiviati sui nostri server e trasmessi tramite HTTPS. I feedback sul sito web e i dati delle iscrizioni vengono archiviati negli Issue di GitHub all'interno del nostro repository, nel rispetto della politica sulla privacy di GitHub.",
-        items: [
-          "All data transfer between the browser extension and the desktop application occurs locally on your machine. Apart from the rule sharing described below, no data is sent to any external server.",
-          "The extension stores your preferences (auto-intercept toggle, file type filters, domain rules) in your browser's local storage (<code>chrome.storage.sync/local</code>). This data syncs only through your browser's built-in sync mechanism, if enabled.",
-          "The extension does not access, read, or modify any web page content beyond intercepting download requests.",
           "Sharing a sniffing rule is the only case in which data leaves your device because of the extension, and it happens only when you explicitly choose \"Share to community\" on a local rule. The extension then hands the rule, the title and description you entered, your sample URLs, and the tester cases and page URL you attached to the desktop application, which sends them to FluxCloud together with your signed-in FluxDown account so that the rule can be reviewed and, once approved, published in the community rule pack. Nothing is sent unless you share, and you can withdraw a share at any time from My Shares.",
         ],
       },
       {
-        id: "eliminazione",
+        id: "analytics",
+        title: "Analisi del sito web",
+        body: `Questo sito web utilizza due servizi di analisi per comprendere come i visitatori lo trovano e lo utilizzano. ${ext("https://www.cloudflare.com/web-analytics/", "Cloudflare Web Analytics")} conta le visualizzazioni aggregate delle pagine senza cookie. ${ext("https://policies.google.com/privacy", "Google Analytics 4")} registra le visualizzazioni delle pagine, i referrer, la posizione approssimativa, il tipo di dispositivo e browser, nonché le interazioni sulla pagina come scorrimenti e clic verso siti esterni; imposta cookie proprietari (<code>_ga</code>, <code>_ga_*</code>) per distinguere le visite. Google Analytics 4 non registra né memorizza indirizzi IP completi. Le analisi vengono eseguite solo su questo sito web — mai nelle app FluxDown o nell'estensione del browser — e non vedono mai ciò che scarichi. Puoi bloccarle con qualsiasi blocco contenuti o con ${ext("https://tools.google.com/dlpage/gaoptout", "Google Analytics opt-out add-on")}.`,
+        items: [],
+      },
+      {
+        id: "storage",
+        title: "Archiviazione dei dati e sicurezza",
+        body: "L'elenco dei tuoi download (registrazioni delle attività, percorsi dei file, avanzamento) è memorizzato localmente sul tuo dispositivo in un database SQLite gestito dall'applicazione FluxDown. Non abbiamo accesso a tale database. Quando un download usa l'accelerazione della community, o quando aiuti gli altri con essa, le informazioni descritte nella sezione Accelerazione della community vengono inviate anche ai nostri server. I dati dell'account sono memorizzati sui nostri server e trasmessi tramite HTTPS. I dati relativi ai commenti e alle iscrizioni inviati tramite il sito web sono memorizzati in GitHub Issues all'interno del nostro repository, nel rispetto dell'informativa sulla privacy di GitHub.",
+        items: [],
+      },
+      {
+        id: "deletion",
         title: "Le tue opzioni e l'eliminazione dell'account",
-        body: `This website uses two analytics services to understand how visitors find and use it. ${ext("https://www.cloudflare.com/web-analytics/", "Cloudflare Web Analytics")} counts aggregated page views without cookies. ${ext("https://policies.google.com/privacy", "Google Analytics 4")} records page views, referrers, approximate location, device and browser type, and on-page interactions such as scrolls and outbound clicks; it sets first-party cookies (<code>_ga</code>, <code>_ga_*</code>) to distinguish visits. Google Analytics 4 does not log or store full IP addresses. Analytics runs only on this website — never in the FluxDown apps or the browser extension — and never sees what you download. You can block it with any content blocker or the ${ext("https://tools.google.com/dlpage/gaoptout", "Google Analytics opt-out add-on")}.`,
-        items: [],
-      },
-      {
-        id: "terze parti",
-        title: "Servizi di terze parti",
-        body: "Il nostro sito web interagisce con i seguenti servizi di terze parti:",
-        items: [],
-      },
-      {
-        id: "bambini",
-        title: "Privacy dei bambini",
-        body: "FluxDown non raccoglie consapevolmente alcun dato personale da bambini di età inferiore ai 13 anni. Il download dei file non richiede un account e l'account opzionale memorizza solo i dati sopra descritti. Se ritieni che un bambino di età inferiore ai 13 anni abbia creato un account, contattaci e provvederemo a eliminarlo.",
+        body: "Mantieni il controllo sui dati sopra descritti:",
         items: [
-          "Sign out at any time, or remove individual devices from your account, in the app's account settings.",
-          "Turn settings sync, cloud notifications, the anonymous usage counters and the CDN acceleration network on or off in settings.",
+          "Esci in qualsiasi momento o rimuovi singoli dispositivi dal tuo account dalle impostazioni dell'account nell'app.",
+          "Attiva o disattiva la sincronizzazione delle impostazioni, le notifiche cloud e i contatori di utilizzo anonimi dalle Impostazioni.",
           "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
-          'Delete your FluxDown account at any time in the app: Settings → Account → Delete Account (confirmed with your password or an email code). This permanently removes your account, signed-in devices, synced settings, sent links, notification settings and private extension grants, and deletes your private extension download records. Administrators\' operation logs of granting and revoking access are kept for security auditing but are no longer linked to your account. Order records are kept only where we are legally required to. Files you downloaded stay on your device. If you cannot access the app, contact us through the <a href="{feedback}">Feedback page</a> from your account email.',
+          'Elimina il tuo account FluxDown in qualsiasi momento dall\'app: Impostazioni → Account → Elimina Account (conferma con la tua password o con un codice via email). Questa operazione rimuove definitivamente il tuo account, i dispositivi connessi, le impostazioni sincronizzate, i link inviati, le impostazioni delle notifiche e i permessi privati per le estensioni, e cancella i registri dei download effettuati tramite le estensioni private. I registri delle operazioni degli amministratori relative all\'assegnazione e alla revoca degli accessi vengono conservati ai fini dell\'audit di sicurezza, ma non sono più collegati al tuo account. I registri degli ordini vengono mantenuti solo nei casi previsti dalla legge. I file che hai scaricato rimangono sul dispositivo. Se non riesci ad accedere all\'app, contattaci tramite la <a href="{feedback}">pagina Feedback</a> utilizzando l\'email del tuo account.',
         ],
       },
       {
-        id: "modifiche",
-        title: "Modifiche alla presente Informativa",
-        body: "Potremmo aggiornare periodicamente la presente Informativa sulla privacy. Le modifiche saranno pubblicate su questa pagina con una data di revisione aggiornata. Ti invitiamo a consultare periodicamente questa pagina.",
+        id: "third-party",
+        title: "Servizi di terze parti",
+        body: "Il nostro sito web interagisce con i seguenti servizi di terze parti:",
         items: [
-          "<strong>GitHub API:</strong> Used server-side to fetch release information and process feedback submissions. Your IP address is not forwarded to GitHub.",
-          "<strong>Fonts:</strong> All web fonts are self-hosted on this website. No font requests are made to Google Fonts or any other third-party font service.",
+          "<strong>API di GitHub:</strong> Utilizzata lato server per recuperare le informazioni sulle release e gestire i feedback inviati. Il tuo indirizzo IP non viene trasmesso a GitHub.",
+          "<strong>Caratteri:</strong> Tutti i caratteri web sono ospitati direttamente su questo sito. Non vengono effettuate richieste di caratteri a Google Fonts o a qualsiasi altro servizio di caratteri di terze parti.",
           "<strong>AI model providers:</strong> Only when you ask the AI assistant a question, its content is forwarded through FluxDown's servers to the third-party AI model providers we have configured, to generate the answer. See the AI Assistant section above.",
           "<strong>Alibaba Cloud (Function Compute):</strong> Where intent classification is enabled, the intent classifier we operate runs as a function on Alibaba Cloud Function Compute. Only when you ask the AI assistant a question, the text of your question (without images, account, device or IP information) is sent to that function to be classified, and the result is returned to FluxDown's servers. See the AI Assistant section above.",
         ],
       },
       {
-        id: "contatto",
-        title: "Contatti",
-        body: "FluxDown does not knowingly collect any personal information from children under the age of 13. Downloading files does not require an account, and the optional account only stores the data described above. If you believe a child under 13 has created an account, contact us and we will delete it.",
+        id: "children",
+        title: "Privacy dei bambini",
+        body: "FluxDown non raccoglie consapevolmente alcun dato personale da bambini di età inferiore ai 13 anni. Il download dei file non richiede un account e l'account opzionale memorizza solo i dati sopra descritti. Se ritieni che un bambino di età inferiore ai 13 anni abbia creato un account, contattaci e provvederemo a eliminarlo.",
         items: [],
       },
       {
         id: "changes",
-        title: "Changes to This Policy",
-        body: "We may update this Privacy Policy from time to time. Changes will be posted on this page with an updated revision date. We encourage you to review this page periodically.",
+        title: "Modifiche alla presente Informativa",
+        body: "Potremmo aggiornare periodicamente la presente Informativa sulla privacy. Le modifiche saranno pubblicate su questa pagina con una data di revisione aggiornata. Ti invitiamo a consultare periodicamente questa pagina.",
         items: [],
       },
       {
         id: "contact",
-        title: "Contact Us",
-        body: 'If you have any questions about this Privacy Policy, please reach out to us through the <a href="{feedback}">Feedback page</a> on our website.',
+        title: "Contatti",
+        body: 'Se hai domande in merito alla presente Informativa sulla privacy, ti preghiamo di contattarci tramite la <a href="{feedback}">pagina Feedback</a> del nostro sito.',
         items: [],
       },
       {
@@ -211,18 +226,18 @@ export default {
     },
     eyebrow: "Legale · Termini",
     title: "Termini di <em>Servizio</em>",
-    updated: "Novembre 2026",
+    updated: "29 dicembre 2026",
     intro:
       'Ti invitiamo a leggere attentamente i presenti Termini di servizio ("Termini") prima di utilizzare il software FluxDown, l\'estensione del browser, i servizi cloud FluxCloud e il sito web (collettivamente, il "Servizio"). Utilizzando il Servizio, accetti di essere vincolato dai presenti Termini.',
     sections: [
       {
-        id: "accettazione",
+        id: "acceptance",
         title: "Accettazione dei Termini",
         body: "Scaricando, installando o utilizzando FluxDown, accetti i presenti Termini. Se non sei d'accordo, ti preghiamo di non utilizzare il Servizio. Ci riserviamo il diritto di aggiornare questi Termini in qualsiasi momento; la continuazione dell'utilizzo implica l'accettazione di eventuali modifiche.",
         items: [],
       },
       {
-        id: "licenza",
+        id: "license",
         title: "Licenza",
         body: "FluxDown è fornito come software gratuito. Fatti salvi i presenti Termini, ti concediamo una licenza non esclusiva, non trasferibile e revocabile per utilizzare il software a fini personali o commerciali. Puoi:",
         items: [
@@ -232,7 +247,7 @@ export default {
         ],
       },
       {
-        id: "uso-accettabile",
+        id: "acceptable-use",
         title: "Uso accettabile",
         body: "Accetti di utilizzare FluxDown solo per scopi leciti. Non devi utilizzare il Servizio per:",
         items: [
@@ -243,19 +258,32 @@ export default {
         ],
       },
       {
+        id: "community",
+        title: "Accelerazione della community",
+        body: "Quando hai effettuato l'accesso e il tuo account è idoneo, FluxDown scarica parti dello stesso file pubblico dai dispositivi di altri utenti per velocizzare un download. Si applica automaticamente come parte del tuo account e si interrompe quando esci. Utilizzandola accetti quanto segue:",
+        items: [
+          "<strong>Dati inviati a FluxDown:</strong> l'indirizzo, la dimensione e l'etichetta di versione dei download pubblici, un identificativo del dispositivo usato da questa funzione, i tuoi indirizzi di rete e il numero di byte trasferiti. Quando termina un download che ha usato la community, l'app ne comunica anche il risultato: l'indirizzo del download, la dimensione del file, il checksum del file, i byte provenienti dal server di origine e dalla community, l'ora di inizio, l'ora di fine e la durata, e l'esito della verifica del file, che usiamo per individuare registrazioni errate sui file e per migliorare l'organizzazione dei download. Dopo ogni tentativo di collegarsi a un altro dispositivo, comunica se e in che modo si è collegata, la fase in cui il tentativo è fallito, il tipo di rete (NAT) e il tempo impiegato da ciascuna fase; vengono conservati solo conteggi aggregati, non collegati al tuo account, dispositivo o indirizzo.",
+          "<strong>Visibile agli altri utenti:</strong> il tuo indirizzo IP pubblico, quell'identificativo del dispositivo, l'app che usi, il tuo tipo di rete (NAT) e il file scambiato; gli utenti che si trovano dietro lo stesso indirizzo pubblico possono vedere anche i tuoi indirizzi della rete locale. I due dispositivi si collegano direttamente.",
+          "<strong>Dati non corrispondenti:</strong> quando i dati ricevuti dalla community differiscono da quelli del server di origine, l'app li scarta e scarica invece dal server di origine.",
+          "<strong>Aiutare gli altri:</strong> disattivato per impostazione predefinita; lo attivi dalla pagina dell'account e puoi disattivarlo in qualsiasi momento. Quando è attivo, FluxDown segnala e carica (invia ad altri) i file pubblici che hai scaricato e che si trovano ancora nella cartella dei download; questo consuma banda in upload e traffico dati e potrebbe indurre il tuo fornitore di servizi internet a rallentare la tua connessione.",
+          "<strong>Limiti di upload:</strong> sei tu a impostare la velocità di upload e la quantità giornaliera di dati caricati. FluxCloud non le limita e non le aumenta al posto tuo.",
+          'Il modo in cui questi dati vengono trattati e per quanto tempo vengono conservati è descritto nell\'<a href="{privacy}#community">Informativa sulla privacy</a>.',
+        ],
+      },
+      {
         id: "ip",
         title: "Proprietà Intellettuale",
         body: "Il nome FluxDown, il logo e il marchio associato sono proprietà intellettuale del progetto FluxDown. Il codice sorgente del software è soggetto ai termini della rispettiva licenza. Tutti i contenuti di questo sito web, inclusi testo, grafica e design, sono di proprietà di FluxDown, salvo diversa indicazione.",
         items: [],
       },
       {
-        id: "garanzie",
+        id: "warranties",
         title: "Esclusione di Garanzie",
         body: 'FluxDown viene fornito "COSÌ COM\'È" e "COME DISPONIBILE" senza alcuna garanzia di alcun tipo, né espressa né implicita, incluse, a titolo esemplificativo ma non esaustivo, le garanzie implicite di commerciabilità, idoneità per uno scopo particolare e non violazione di diritti di terzi. Non garantiamo che il Servizio sarà ininterrotto, privo di errori o di componenti dannosi.',
         items: [],
       },
       {
-        id: "responsabilità",
+        id: "liability",
         title: "Limitazione di Responsabilità",
         body: "Nella massima misura consentita dalla legge applicabile, FluxDown e i suoi collaboratori non saranno responsabili per alcun danno indiretto, accidentale, speciale, consequenziale o punitivo, né per alcuna perdita di profitti o entrate, siano essi subiti direttamente o indirettamente, né per alcuna perdita di dati, di utilizzo, di avviamento commerciale o altre perdite immateriali derivanti dall'utilizzo del Servizio da parte dell'utente.",
         items: [],
@@ -267,13 +295,13 @@ export default {
         items: [],
       },
       {
-        id: "terminazione",
+        id: "termination",
         title: "Terminazione",
         body: "Puoi interrompere l'utilizzo di FluxDown in qualsiasi momento disinstallando il software e rimuovendo l'estensione del browser. Ci riserviamo il diritto di modificare o interrompere il Servizio in qualsiasi momento senza preavviso. Alla cessazione, tutte le disposizioni dei presenti Termini che, per loro natura, devono sopravvivere resteranno in vigore.",
         items: [],
       },
       {
-        id: "piani",
+        id: "plans",
         title: "Piani a pagamento, prezzi e fatturazione",
         body: 'Le app di FluxDown, l\'estensione del browser e ogni funzionalità di download locale sono gratuite. Vengono venduti solo i servizi cloud di FluxCloud, nelle due forme seguenti. I piani attuali, i prezzi e la durata dei periodi sono elencati nella <a href="{pricing}">pagina dei prezzi</a>; l\'importo visualizzato al momento del pagamento è l\'importo finale addebitato.',
         items: [
@@ -288,7 +316,7 @@ export default {
         ],
       },
       {
-        id: "rimborsi",
+        id: "refunds",
         title: "Rimborsi e cancellazione",
         body: "I piani e le carte sono servizi digitali attivati non appena il pagamento viene confermato. Le seguenti regole si applicano sia ai piani permanenti che alle tessere di abbonamento (incluse le rinnovazioni):",
         items: [
@@ -303,13 +331,13 @@ export default {
         ],
       },
       {
-        id: "modifiche",
+        id: "changes",
         title: "Modifiche alle presenti Condizioni",
         body: "Ci riserviamo il diritto di modificare le presenti Condizioni in qualsiasi momento. Le Condizioni aggiornate saranno pubblicate su questa pagina con una data revisionata. Il tuo utilizzo continuativo del Servizio dopo eventuali modifiche implica l'accettazione delle nuove Condizioni. Le modifiche non si applicano mai retroattivamente agli ordini già completati.",
         items: [],
       },
       {
-        id: "contatto",
+        id: "contact",
         title: "Contattaci",
         body: `Per questioni di fatturazione e rimborsi, invia un'email a ${BILLING_MAIL}. Per qualsiasi altra domanda relativa alle presenti Condizioni di servizio, contattaci tramite la <a href="{feedback}">pagina Feedback</a> sul nostro sito web.`,
         items: [],

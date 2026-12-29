@@ -199,9 +199,22 @@ impl DownloadManager {
                         && !self.runs.is_active(id)
                         && !self.runs.is_stopping(id)
                         && !self.uncommitted.contains_key(id)
-                        && let Err(error) = crate::recording::journal::reconcile(&self.db, id).await
+                        && !self
+                            .after_commits
+                            .get(id)
+                            .is_some_and(|done| !done.is_cancelled())
                     {
-                        tracing::warn!(%error, %id, "isolated unfinished recording publication");
+                        let db = self.db.clone();
+                        let task = id.to_owned();
+                        self.spawn_after_commit(
+                            id,
+                            crate::downloader::outcome::AfterCommit::recording(async move {
+                                if let Err(error) = crate::recording::journal::reconcile(&db, &task).await {
+                                    tracing::warn!(%error, task_id = %task, "isolated unfinished recording publication");
+                                }
+                            }),
+                            None,
+                        );
                     }
                 }
             }

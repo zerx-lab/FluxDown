@@ -49,6 +49,20 @@ impl FollowError {
         }
     }
 
+    // A failed request is not evidence that the live presentation ended.
+    // Only a repeated, explicit origin refusal can seal a saved recording.
+    fn refresh(error: DownloadError) -> Self {
+        use reqwest::StatusCode as Status;
+        if matches!(&error, DownloadError::Request(e) if matches!(
+            e.status(),
+            Some(Status::UNAUTHORIZED | Status::FORBIDDEN | Status::NOT_FOUND | Status::GONE)
+        )) {
+            Self::manifest(error)
+        } else {
+            Self::Transfer(error)
+        }
+    }
+
     fn manifest(error: DownloadError) -> Self {
         // Pause/delete and local persistence failures are not manifest endings.
         if matches!(error, DownloadError::Cancelled | DownloadError::Db(_)) {
@@ -441,14 +455,18 @@ impl Run<'_> {
             // Future entries are normal, not failed requests. Only a durable
             // media append renews a track's deadline, never an MPD refresh.
             let deadline = video.deadline(audio.as_ref());
-            snapshot = tokio::select! {
+            tokio::select! {
                 biased;
                 _ = self.p.cancel_token.cancelled() => return Err(DownloadError::Cancelled.into()),
                 _ = tokio::time::sleep_until(deadline) => return Err(FollowError::idle()),
-                next = async {
-                    tokio::time::sleep(interval).await;
-                    self.meter.refresh(self.p, self.spec, &snapshot.1).await
-                } => next.map_err(FollowError::manifest)?,
+                _ = tokio::time::sleep(interval) => {}
+            }
+            // An overdue network request is not an observed empty window.
+            snapshot = tokio::select! {
+                biased;
+                _ = self.p.cancel_token.cancelled() => return Err(DownloadError::Cancelled.into()),
+                _ = tokio::time::sleep_until(deadline) => return Err(invalid("manifest refresh timed out").into()),
+                next = self.meter.refresh(self.p, self.spec, &snapshot.1) => next.map_err(FollowError::refresh)?,
             };
             plan = selection
                 .plan(
@@ -697,8 +715,8 @@ pub(super) async fn record(
                 let snapshot = tokio::select! {
                     biased;
                     _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled.into()),
-                    _ = tokio::time::sleep_until(deadline) => return Err(FollowError::idle()),
-                    result = run.meter.refresh(p, spec, &p.url) => result.map_err(FollowError::manifest)?,
+                    _ = tokio::time::sleep_until(deadline) => return Err(invalid("manifest recovery timed out").into()),
+                    result = run.meter.refresh(p, spec, &p.url) => result.map_err(FollowError::refresh)?,
                 };
                 let plan = selection
                     .plan(

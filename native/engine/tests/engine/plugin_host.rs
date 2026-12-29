@@ -684,6 +684,40 @@ flux.rpc.handle("ping", () => "pong");
     .expect("a new host answers");
 }
 
+/// 死循环排在调用自己的微任务里：调用按预算结束，之后用新宿主照常应答。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_ends_a_call_whose_microtasks_never_end() {
+    for spin in [
+        "const spin = () => { Promise.resolve().then(spin); while (true) {} };",
+        "const spin = () => { Promise.resolve().then(spin); };",
+    ] {
+        let main_js = format!(
+            r#"{spin}
+flux.commands.register("convert", () => {{
+  Promise.resolve().then(spin);
+  return new Promise(() => {{}});
+}});
+flux.rpc.handle("ping", () => "pong");
+"#
+        );
+        let fx = fixture_with(CONVERT_MANIFEST, &main_js, &["ffmpeg", "tasks"], &[]).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+        )
+        .await
+        .expect("the call ends")
+        .expect_err("the call timed out");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while fx.pm.invoke(IDENTITY, "ping", Value::Null).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a new host answers");
+    }
+}
+
 /// 停用再启用后，旧宿主还没停下的死循环不会把新宿主一起停掉。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugin_main_runaway_of_an_old_host_leaves_the_new_one() {
@@ -1007,4 +1041,129 @@ async fn plugin_install_rejects_non_svg_view_icon() {
     let pm = engine.manager.plugin_manager().expect("pm installed");
     assert!(pm.install_from_dir(&src).await.is_err());
     assert!(pm.list().await.iter().all(|p| p.identity != IDENTITY));
+}
+
+/// 后台死循环写在 thenable 里：中断变成 Promise 拒绝，任务本身不报错，宿主仍要自己停下。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_background_thenables_that_never_end() {
+    let main_js = r#"
+const t = { then() { Promise.resolve().then(() => t); while (true) {} } };
+flux.commands.register("convert", () => {
+  flux.storage.get("x").then(() => {
+    flux.ui.toast("info", "spinning");
+    return t;
+  });
+});
+flux.rpc.handle("ping", () => "pong");
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    fx.sink
+        .wait_for(|event| match event {
+            EngineEvent::PluginToast { text, .. } if text == "spinning" => Some(()),
+            _ => None,
+        })
+        .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fx.pm.invoke(IDENTITY, "ping", Value::Null).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("a new host answers");
+}
+
+/// 等待之后的死循环没有重新排队：用尽 CPU 预算（2 秒）就结束，不等到 30 秒墙钟超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_stops_a_busy_loop_after_an_await() {
+    for wait in ["null", "flux.storage.get('x')"] {
+        let main_js = format!(
+            r#"flux.commands.register("convert", async () => {{ await {wait}; while (true) {{}} }});"#
+        );
+        let fx = fixture_with(CONVERT_MANIFEST, &main_js, &["ffmpeg", "tasks"], &[]).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+        )
+        .await
+        .expect("the call ends")
+        .expect_err("the call timed out");
+    }
+}
+
+/// 处理函数已经返回，没等的计算用尽 CPU 预算（2 秒）：调用照常成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_call_succeeds_while_unawaited_work_uses_up_the_budget() {
+    for background in [
+        // 分段计算，总时长超过预算。
+        "(async () => { for (let i = 0; i < 15; i++) { await null; busy(300); } })();",
+        // 不断重新排队的微任务。
+        "const spin = () => { Promise.resolve().then(spin); }; spin();",
+        // 排在调用结果之前的死循环。
+        "Promise.resolve().then(() => { for (;;) {} });",
+    ] {
+        let main_js = format!(
+            r#"
+const busy = (ms) => {{ const end = Date.now() + ms; while (Date.now() < end) {{}} }};
+flux.commands.register("convert", () => {{ {background} }});
+"#
+        );
+        let fx = fixture_with(CONVERT_MANIFEST, &main_js, &["ffmpeg", "tasks"], &[]).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+        )
+        .await
+        .expect("the call ends")
+        .unwrap_or_else(|error| panic!("{background}: {error:?}"));
+    }
+}
+
+/// 等过宿主调用之后内存耗尽：立即结束，不等到 30 秒墙钟超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_ends_a_call_that_runs_out_of_memory_after_a_host_call() {
+    let main_js = r#"
+flux.commands.register("convert", async () => {
+  await flux.storage.get("x");
+  const a = [];
+  for (;;) a.push(new Array(65536).fill(1));
+});
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+    )
+    .await
+    .expect("the call ends")
+    .expect_err("the call ran out of memory");
+}
+
+/// 后台计算超过一次连续执行的时长、但没用尽预算：跑完之后宿主照常接新调用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_answers_calls_after_background_work_that_yields() {
+    let main_js = r#"
+const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };
+let rounds = 0;
+flux.commands.register("convert", () => {
+  (async () => { while (rounds < 5) { await null; busy(60); rounds++; } })();
+});
+flux.rpc.handle("rounds", () => rounds);
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    let rounds = tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.pm.invoke(IDENTITY, "rounds", Value::Null),
+    )
+    .await
+    .expect("the host still answers")
+    .expect("rounds");
+    assert_eq!(rounds, json!(5));
 }

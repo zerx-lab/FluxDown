@@ -9,6 +9,11 @@ pub(crate) fn is_network_metered() -> bool {
     imp::is_network_metered()
 }
 
+/// 同 [`is_network_metered`]，但在没有实现的平台上返回 `None`。
+pub(crate) fn known_network_metered() -> Option<bool> {
+    cfg!(any(windows, all(target_os = "linux", feature = "desktop"))).then(is_network_metered)
+}
+
 #[cfg(windows)]
 mod imp {
     use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};

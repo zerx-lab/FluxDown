@@ -515,6 +515,51 @@ async fn a_torrent_folder_used_by_another_task_is_not_deleted()
     Ok(())
 }
 
+/// 同批里种子目录内的任务没删成：它的记录还在，种子目录也不能连它的文件一起删掉。
+#[tokio::test]
+async fn a_torrent_folder_is_kept_when_a_task_inside_it_fails_to_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let save_dir = dir.path().to_string_lossy().into_owned();
+    let folder = dir.path().join("Show");
+    // 产物路径上是一个目录：按文件删除必定失败。
+    let blocked = folder.join("other.bin");
+    std::fs::create_dir_all(&blocked)?;
+    std::fs::write(blocked.join("kept"), b"kept")?;
+    std::fs::write(folder.join("episode.mkv"), b"torrent")?;
+    let db = Db::connect("sqlite::memory:").await?;
+    db.insert_task(
+        "bt",
+        "torrent-file://show",
+        "Show",
+        &save_dir,
+        1,
+        7,
+        "",
+        "",
+        "",
+        0,
+    )
+    .await?;
+    db.update_task_status("bt", 3, "").await?;
+    insert_task_at_status(&db, "http", &folder.to_string_lossy(), "other.bin", 3).await;
+
+    let mut manager = sched_manager(&db, 1);
+    let ids = ["bt".to_owned(), "http".to_owned()];
+    let outcome = manager.delete_tasks_batch(&ids, true).await?;
+    assert_eq!((outcome.deleted, outcome.failed), (0, 2));
+    assert_eq!(std::fs::read(blocked.join("kept"))?, b"kept");
+    assert_eq!(std::fs::read(folder.join("episode.mkv"))?, b"torrent");
+
+    // 障碍清除后同一批可以全部删掉。
+    std::fs::remove_dir_all(&blocked)?;
+    std::fs::write(&blocked, b"another task")?;
+    let outcome = manager.delete_tasks_batch(&ids, true).await?;
+    assert_eq!((outcome.deleted, outcome.failed), (2, 0));
+    assert!(!folder.try_exists()?);
+    Ok(())
+}
+
 /// 同名的「稍后下载」任务没写过文件：删除已完成任务时文件要真的删掉。
 #[tokio::test]
 async fn a_task_that_never_ran_does_not_protect_a_finished_file()

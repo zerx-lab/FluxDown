@@ -1055,3 +1055,84 @@ async fn malformed_windows_are_rejected_before_any_segment_request() {
         assert!(!f.partial().exists());
     }
 }
+
+#[tokio::test]
+async fn transient_manifest_failure_on_resume_keeps_checkpoint_then_recovers() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, _) = serve(Arc::new(move |request| match request_target(request) {
+        "/m.mpd" => match count.fetch_add(1, Ordering::SeqCst) {
+            0 => (200, mpd(true, 0, 0, false, "first").into_bytes()),
+            1..=4 => (503, b"temporarily unavailable".to_vec()),
+            _ => (200, mpd(false, 0, 1, false, "tail").into_bytes()),
+        },
+        "/v-init" => (200, b"init".to_vec()),
+        "/v-0?sig=first" => (200, b"one".to_vec()),
+        "/v-2?sig=tail" => (200, b"two".to_vec()),
+        _ => (404, vec![]),
+    }))
+    .await;
+    let url = format!("http://{addr}/m.mpd");
+    let mut p = f.params(&url, false);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    p.progress_tx = tx.into();
+    let token = p.cancel_token.clone();
+    let control = Control::new(TASK);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run_dash_download_with_identity(p, None, &control), async {
+            while let Some(update) = rx.recv().await {
+                if update.status == 1 && update.downloaded_bytes == 7 {
+                    control.preserve();
+                    token.cancel();
+                }
+            }
+        });
+    })
+    .await
+    .unwrap();
+    let saved = f.db.get_config(PRIMARY).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_dash_download(f.params(&url, true)),
+    )
+    .await
+    .unwrap();
+    assert_ne!(f.status().await, 3);
+    assert_eq!(f.db.get_config(PRIMARY).await.unwrap(), saved);
+    assert_eq!(std::fs::read(f.partial()).unwrap(), b"initone");
+    assert!(f.db.recording_journal(TASK).await.unwrap().is_none());
+    run_dash_download(f.params(&url, true)).await;
+    f.completed(b"initonetwo").await;
+}
+
+#[tokio::test]
+async fn gateway_html_during_manifest_refresh_is_retried() {
+    let f = Fixture::new().await;
+    let count = AtomicUsize::new(0);
+    let (addr, hits) = serve(Arc::new(move |request| match request_target(request) {
+        "/m.mpd" => match count.fetch_add(1, Ordering::SeqCst) {
+            0 => (200, mpd(true, 0, 0, false, "first").into_bytes()),
+            1 => (200, b"<html><body>gateway error</body></html>".to_vec()),
+            _ => (200, mpd(false, 0, 1, false, "tail").into_bytes()),
+        },
+        "/v-init" => (200, b"init".to_vec()),
+        "/v-0?sig=first" => (200, b"one".to_vec()),
+        "/v-2?sig=tail" => (200, b"two".to_vec()),
+        _ => (404, vec![]),
+    }))
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        run_dash_download(f.params(&format!("http://{addr}/m.mpd"), false)),
+    )
+    .await
+    .unwrap();
+    f.completed(b"initonetwo").await;
+    assert_eq!(
+        hit_targets(&hits)
+            .iter()
+            .filter(|path| **path == "/m.mpd")
+            .count(),
+        3
+    );
+}

@@ -6,7 +6,8 @@
 //!   把展示状态投递回事件循环。
 //! - 系统注销 / 关机（Windows `WM_ENDSESSION`、macOS `applicationWillTerminate`）时 tao 发出
 //!   `LoopDestroyed` 后随即结束进程：在这里同步执行有时限的完全退出。
-//! - Linux 需要图形会话与 StatusNotifier 宿主；缺失时不建托盘，后台随界面退出。
+//! - Linux 需要图形会话与 StatusNotifier 宿主；缺失时不建托盘，后台随界面退出。宿主可能晚于开机
+//!   自启的 agent 注册（#1498）：没有宿主时监听总线，出现后补建托盘并通知 runtime。
 
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc as std_mpsc;
@@ -67,6 +68,9 @@ enum HostEvent {
     HotkeyApply(Vec<HotkeyBinding>),
     #[cfg(target_os = "macos")]
     ShowPanel,
+    /// 会话总线上出现了 StatusNotifier 宿主（仅 Linux）。
+    #[cfg(target_os = "linux")]
+    TrayHostAppeared,
 }
 
 struct ProxyPort(Mutex<EventLoopProxy<HostEvent>>);
@@ -155,6 +159,9 @@ where
     let mut done_rx: Option<std_mpsc::Receiver<()>> = None;
     let mut finished = false;
     let mut spawn_error: Option<std::io::Error> = None;
+    // 启动时没有托盘宿主才监听；托盘建成（或确定建不成）后释放。
+    #[cfg(target_os = "linux")]
+    let mut host_watch: Option<linux::HostWatch> = None;
     #[cfg(windows)]
     let mut theme_deadline = Instant::now() + THEME_POLL_INTERVAL;
     // 全局热键后端（Carbon / NSEvent，只能在主线程）；宿主要求时在这里创建，随循环结束释放。
@@ -180,14 +187,21 @@ where
                 let Some((run_runtime, actions_rx)) = pending.take() else {
                     return;
                 };
-                let availability = match TrayUi::create(&actions_tx, &proxy) {
+                let availability = match TrayUi::create_at_start(&actions_tx, &proxy) {
                     Ok(created) => {
                         ui = Some(created);
                         TrayAvailability::Available
                     }
                     Err(reason) => TrayAvailability::Unavailable(reason),
                 };
-                let port = (availability == TrayAvailability::Available)
+                let awaiting_host =
+                    availability == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+                #[cfg(target_os = "linux")]
+                if awaiting_host {
+                    host_watch = linux::HostWatch::start(proxy.clone());
+                }
+                // 等待宿主期间也交出端口：托盘建成前的展示状态会被丢弃，建成后可见性变化触发重发。
+                let port = (availability == TrayAvailability::Available || awaiting_host)
                     .then(|| Arc::new(ProxyPort(Mutex::new(proxy.clone()))) as Arc<dyn TrayPort>);
                 #[cfg(target_os = "macos")]
                 let hotkey_host: Option<Arc<dyn MainThreadHost>> =
@@ -270,6 +284,28 @@ where
                     && let Some(model) = ui.applied.as_deref().filter(|m| m.visible)
                 {
                     panel::toggle(&mut ui.panel, &ui.icon, model, &actions_tx);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(HostEvent::TrayHostAppeared) => {
+                if finished || host_watch.is_none() {
+                    return;
+                }
+                // 总线刚确认过宿主，不再探测：总线仍慢时会误判没有宿主，而之后不再有通知。
+                let availability = match TrayUi::create(&actions_tx, &proxy) {
+                    Ok(created) => {
+                        tracing::info!("StatusNotifier host appeared; tray enabled");
+                        ui = Some(created);
+                        TrayAvailability::Available
+                    }
+                    Err(reason) => TrayAvailability::Unavailable(reason),
+                };
+                host_watch = None;
+                if actions_tx
+                    .send(TrayAction::AvailabilityChanged(availability))
+                    .is_err()
+                {
+                    tracing::debug!("agent runtime closed before tray availability change");
                 }
             }
             Event::UserEvent(HostEvent::Apply(model)) => {
@@ -424,7 +460,8 @@ struct TrayUi {
 }
 
 impl TrayUi {
-    fn create(
+    /// 启动时建托盘；Linux 先探测会话总线上有没有宿主。
+    fn create_at_start(
         actions: &mpsc::UnboundedSender<TrayAction>,
         proxy: &EventLoopProxy<HostEvent>,
     ) -> Result<Self, TrayUnavailableReason> {
@@ -433,6 +470,13 @@ impl TrayUi {
             tracing::info!("no StatusNotifier host on the session bus; tray disabled");
             return Err(TrayUnavailableReason::NoHost);
         }
+        Self::create(actions, proxy)
+    }
+
+    fn create(
+        actions: &mpsc::UnboundedSender<TrayAction>,
+        proxy: &EventLoopProxy<HostEvent>,
+    ) -> Result<Self, TrayUnavailableReason> {
         // Linux 缺少 (ayatana-)appindicator 运行库时 tray-icon 直接 panic。
         let created = std::panic::catch_unwind(AssertUnwindSafe(Self::build));
         let ui = match created {
@@ -845,10 +889,96 @@ mod windows_theme {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     use gtk::gio;
     use gtk::glib;
     use gtk::glib::prelude::ToVariant;
+    use tao::event_loop::EventLoopProxy;
+
+    use super::HostEvent;
+
+    const WATCHER_NAME: &str = "org.kde.StatusNotifierWatcher";
+    /// 交给 GIO 用默认的 D-Bus 调用超时（25 秒）。
+    const DEFAULT_CALL_TIMEOUT: i32 = -1;
+
+    /// 监听 StatusNotifier 宿主出现，释放时停止监听。
+    ///
+    /// 不用 `gio::bus_watch_name`：会话总线连不上时 GIO 以空连接回调「名字消失」，gio 0.18 对它
+    /// `unwrap`，在 C 回调里 panic 会中止整个进程。
+    pub struct HostWatch(Option<(gio::DBusConnection, gio::SignalSubscriptionId)>);
+
+    impl HostWatch {
+        /// 会话总线连不上时返回 `None`：没有总线就不会有宿主。
+        pub fn start(proxy: EventLoopProxy<HostEvent>) -> Option<Self> {
+            Self::start_with(move || notify(&proxy))
+        }
+
+        /// 宿主出现时在主线程的事件循环里调用 `appeared`，可能不止一次。
+        fn start_with(appeared: impl Fn() + 'static) -> Option<Self> {
+            let connection = match gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::info!(%error, "no session bus; not waiting for a tray host");
+                    return None;
+                }
+            };
+            let appeared = Rc::new(appeared);
+            let on_change = appeared.clone();
+            let id = connection.signal_subscribe(
+                Some("org.freedesktop.DBus"),
+                Some("org.freedesktop.DBus"),
+                Some("NameOwnerChanged"),
+                Some("/org/freedesktop/DBus"),
+                Some(WATCHER_NAME),
+                gio::DBusSignalFlags::NONE,
+                move |_, _, _, _, _, parameters| {
+                    if parameters
+                        .get::<(String, String, String)>()
+                        .is_some_and(|(_, _, new_owner)| !new_owner.is_empty())
+                    {
+                        on_change();
+                    }
+                },
+            );
+            // 宿主可能早已在总线上（上次探测超时），或在探测之后、订阅生效之前出现，此时不会再有
+            // 信号。总线卡顿时应答可能很晚才到，因此异步等待，不占住主线程。
+            connection.call(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                Some(&(WATCHER_NAME,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                DEFAULT_CALL_TIMEOUT,
+                gio::Cancellable::NONE,
+                move |reply| match reply {
+                    Ok(reply) if reply.get::<(bool,)>() == Some((true,)) => appeared(),
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not ask the session bus for a tray host");
+                    }
+                },
+            );
+            Some(Self(Some((connection, id))))
+        }
+    }
+
+    fn notify(proxy: &EventLoopProxy<HostEvent>) {
+        if proxy.send_event(HostEvent::TrayHostAppeared).is_err() {
+            tracing::debug!("tray event loop closed before the tray host appeared");
+        }
+    }
+
+    impl Drop for HostWatch {
+        fn drop(&mut self) {
+            if let Some((connection, id)) = self.0.take() {
+                connection.signal_unsubscribe(id);
+            }
+        }
+    }
 
     /// 本进程托盘图标的临时目录，随托盘释放删除。
     ///
@@ -901,7 +1031,7 @@ mod linux {
                 "/org/freedesktop/DBus",
                 "org.freedesktop.DBus",
                 "NameHasOwner",
-                Some(&("org.kde.StatusNotifierWatcher",).to_variant()),
+                Some(&(WATCHER_NAME,).to_variant()),
                 Some(reply_type),
                 gio::DBusCallFlags::NONE,
                 1000,
@@ -911,4 +1041,7 @@ mod linux {
             .and_then(|reply| reply.get::<(bool,)>())
             .is_some_and(|(present,)| present)
     }
+
+    #[cfg(test)]
+    mod tests;
 }

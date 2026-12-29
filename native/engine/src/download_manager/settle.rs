@@ -518,15 +518,8 @@ impl DownloadManager {
 
     /// 终态已落库：发布终态帧，再开始清理。
     async fn publish_outcome(&mut self, task_id: &str, generation: u64, outcome: WorkerOutcome) {
-        let (frame, mut after_commit) = outcome.into_frame(&self.db, task_id).await;
-        if after_commit
-            .as_ref()
-            .is_some_and(AfterCommit::runs_before_notify)
-            && let Some(cleanup) = after_commit.take()
-        {
-            cleanup.run().await;
-        }
-        if let Some(mut frame) = frame {
+        let (mut frame, mut after_commit) = outcome.into_frame(&self.db, task_id).await;
+        if let Some(frame) = &mut frame {
             // 回执排队期间做种可能已被限制停下：以库为准。
             if frame.seeding_status != 0
                 && let Ok(Some(task)) = self.db.load_task_by_id(task_id).await
@@ -534,11 +527,23 @@ impl DownloadManager {
                 frame.seeding_status = task.seeding_status;
                 frame.seeding_message = task.seeding_message;
             }
-            let ending = self.progress_tx.bound(FrameSource::RunEnd(generation));
+        }
+        let ending = self.progress_tx.bound(FrameSource::RunEnd(generation));
+        if after_commit
+            .as_ref()
+            .is_some_and(AfterCommit::runs_before_notify)
+            && let Some(cleanup) = after_commit.take()
+        {
+            // Reconciliation may have to verify a remounted recording. Keep
+            // the completion notification behind it, but not the entire actor.
+            let deferred = frame.take().map(|frame| (ending.clone(), *frame));
+            self.spawn_after_commit(task_id, cleanup, deferred);
+        }
+        if let Some(frame) = frame {
             outcome::publish(&ending, *frame).await;
         }
         if let Some(cleanup) = after_commit {
-            self.spawn_after_commit(task_id, cleanup);
+            self.spawn_after_commit(task_id, cleanup, None);
         }
     }
 
@@ -784,7 +789,12 @@ impl DownloadManager {
     }
 
     /// 状态 3 之后的清理在后台做；同一任务重新起跑、归档或搬移前会等它结束。
-    fn spawn_after_commit(&mut self, task_id: &str, mut cleanup: AfterCommit) {
+    pub(super) fn spawn_after_commit(
+        &mut self,
+        task_id: &str,
+        mut cleanup: AfterCommit,
+        deferred: Option<(crate::job::ProgressSender, crate::job::ProgressUpdate)>,
+    ) {
         // 自动哈希、插件与改名紧接着就会访问成品，不能等后台清理才放开。
         cleanup.release_outputs();
         self.after_commits.retain(|_, done| !done.is_cancelled());
@@ -794,6 +804,9 @@ impl DownloadManager {
             // 清理 panic 也要放行等待者。
             let _done = done.drop_guard();
             cleanup.run().await;
+            if let Some((tx, frame)) = deferred {
+                outcome::publish(&tx, frame).await;
+            }
         });
     }
 
@@ -980,6 +993,14 @@ impl DownloadManager {
         {
             self.spawn_auto_file_hash(task_id, algorithm, source_mark)
                 .await;
+        }
+
+        if task.status == 3
+            && !adopted
+            && let Some(source) = &self.peer_source
+        {
+            let path = std::path::Path::new(&task.save_dir).join(&task.file_name);
+            source.finished(task_id, &path);
         }
 
         // Webhook 语义生命周期事件——与插件通知平面同点位。`task.failed`

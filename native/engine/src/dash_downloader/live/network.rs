@@ -10,6 +10,15 @@ use std::time::{Duration, Instant};
 
 const MANIFEST_LIMIT: usize = 16 * 1024 * 1024;
 const UNIT_LIMIT: usize = 128 * 1024 * 1024;
+type ManifestParser = fn(&[u8]) -> Result<dash_mpd::MPD, DownloadError>;
+
+fn explicit_refusal(error: &DownloadError) -> bool {
+    use reqwest::StatusCode as Status;
+    matches!(error, DownloadError::Request(error) if matches!(
+        error.status(),
+        Some(Status::UNAUTHORIZED | Status::FORBIDDEN | Status::NOT_FOUND | Status::GONE)
+    ))
+}
 
 fn is_error_document(value: &reqwest::header::HeaderValue) -> bool {
     let mime = value
@@ -100,8 +109,10 @@ impl Meter {
         spec: &DownloadSpec,
         url: &str,
     ) -> Result<Snapshot, DownloadError> {
-        let (base, raw) = self.fetch(p, spec, url, None, true).await?;
-        let mpd = super::parse_manifest(&raw)?;
+        let (base, raw, mpd) = self
+            .fetch(p, spec, url, None, Some(super::parse_manifest))
+            .await?;
+        let mpd = mpd.ok_or_else(|| invalid("missing parsed manifest"))?;
         Ok((mpd, base, raw.into()))
     }
 
@@ -111,14 +122,8 @@ impl Meter {
         spec: &DownloadSpec,
         segment: &DashSegment,
     ) -> Result<Vec<u8>, DownloadError> {
-        let (_, data) = self
-            .fetch(
-                p,
-                spec,
-                segment.fetch_url(),
-                segment.range.as_deref(),
-                false,
-            )
+        let (_, data, _) = self
+            .fetch(p, spec, segment.fetch_url(), segment.range.as_deref(), None)
             .await?;
         Ok(data)
     }
@@ -129,13 +134,15 @@ impl Meter {
         spec: &DownloadSpec,
         url: &str,
         range: Option<&str>,
-        manifest: bool,
-    ) -> Result<(String, Vec<u8>), DownloadError> {
+        parse: Option<ManifestParser>,
+    ) -> Result<(String, Vec<u8>, Option<dash_mpd::MPD>), DownloadError> {
+        let manifest = parse.is_some();
         if !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
             return Err(invalid("non-HTTP request"));
         }
         let ctx = request_ctx(p, spec, &p.url);
         let mut retries = 0;
+        let mut only_refusals = true;
         loop {
             if p.cancel_token.is_cancelled() {
                 return Err(DownloadError::Cancelled);
@@ -162,13 +169,25 @@ impl Meter {
                     } else {
                         body.await
                     };
-                    data.map(|data| (base, data))
+                    data.and_then(|data| {
+                        // A gateway can return a 200 HTML response or truncated
+                        // XML. Validate inside the same bounded retry loop.
+                        let mpd = parse
+                            .map(|parse| parse(&data))
+                            .transpose()
+                            .map_err(SendFailure::Transient)?;
+                        Ok((base, data, mpd))
+                    })
+                }
+                Err(SendFailure::Refused(error)) if manifest => {
+                    Err(SendFailure::Transient(error.into()))
                 }
                 Err(err) => Err(err),
             };
             match result {
                 Ok(output) => return Ok(output),
-                Err(SendFailure::Transient(_)) if retries < MAX_RETRIES => {
+                Err(SendFailure::Transient(error)) if retries < MAX_RETRIES => {
+                    only_refusals &= explicit_refusal(&error);
                     retries += 1;
                     tokio::select! {
                         _ = p.cancel_token.cancelled() => return Err(DownloadError::Cancelled),
@@ -177,7 +196,18 @@ impl Meter {
                 }
                 Err(error) => {
                     // Both request and status errors may carry a signed URL.
-                    return Err(match error.into_error() {
+                    let error = error.into_error();
+                    // A refusal mixed with network/parse/server failures is
+                    // not confirmation that a recording has gone away.
+                    if manifest
+                        && explicit_refusal(&error)
+                        && (!only_refusals || retries < MAX_RETRIES)
+                    {
+                        return Err(invalid(
+                            "manifest request repeatedly failed with mixed responses",
+                        ));
+                    }
+                    return Err(match error {
                         DownloadError::Request(err) => DownloadError::Request(err.without_url()),
                         other => other,
                     });

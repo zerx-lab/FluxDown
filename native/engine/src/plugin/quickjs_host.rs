@@ -23,7 +23,8 @@ use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::quickjs::{
-    CpuBudget, FLUX_PRELUDE, QUICKJS_STACK_SIZE, info_json, inject_bridge, set_json_global,
+    CpuBudget, FLUX_PRELUDE, JobProgress, Jobs, QUICKJS_STACK_SIZE, drive_until, info_json,
+    inject_bridge, poll_jobs, reply_when_settled, set_json_global,
 };
 use super::runtime::{
     HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginBridge, PluginError,
@@ -163,15 +164,18 @@ pub(super) async fn start(
 
 /// 后台任务连续这么多次用尽 CPU 预算就判定失控：不断重新排队的死循环自己不会停。
 const MAX_BACKGROUND_STRIKES: u32 = 3;
+/// 后台任务一直有事可做、从不停下来等宿主，最多这么久就算用尽一次预算。挂起的宿主调用会把
+/// 时长补回 CPU 预算，互相重叠时预算可能永远用不尽，排队的调用便一直等不到执行。
+const MAX_BACKGROUND_RUN: Duration = Duration::from_secs(5);
 
 /// 一次后台推进的结果。
 enum Background {
-    /// 用尽预算被打断。`drive` 不再执行排在它后面的任务，也不留唤醒，要重新推进。
+    /// 用尽预算被打断。排在它后面的任务还没执行，也不留唤醒，要重新推进。
     Interrupted,
-    /// 被打断之后又在预算内跑完了。
+    /// 被打断或让出线程之后，又在预算内跑完了：可以接新调用。
     Recovered,
-    /// 运行时已释放，等同于退出。
-    Ended,
+    /// 连续执行够久，让出线程；预算还没用尽。
+    Yielded,
 }
 
 /// actor：串行处理调用，直到句柄 dispose / drop、出现致命错误，或后台任务失控（调一次 `runaway`）。
@@ -185,27 +189,29 @@ async fn actor_main(
     runaway: impl FnOnce(),
 ) {
     let mut strikes = 0;
+    // 后台任务让出线程时还没执行完：下次接着用同一份预算。值为这一轮的开始时间。
+    let mut resuming: Option<Instant> = None;
     loop {
+        let yielded = resuming.is_some();
+        let mut run_started = resuming.unwrap_or_else(Instant::now);
         let message = {
-            let mut background = std::pin::pin!(rt.drive());
             let background = std::future::poll_fn(|cx| {
-                budget.arm();
-                let mut polled = background.as_mut().poll(cx);
-                // 微任务抛错时 `drive` 提前返回，也不留唤醒；在同一份预算内接着执行排在后面的。
-                while polled.is_pending() && !budget.expired() {
-                    let job = std::pin::pin!(rt.execute_pending_job()).poll(cx);
-                    if !matches!(job, Poll::Ready(Ok(true) | Err(_))) {
-                        break;
-                    }
-                    polled = background.as_mut().poll(cx);
+                if resuming.take().is_none() {
+                    // 挂起等宿主之后也从这里重新开始：空闲时间不算连续执行。
+                    run_started = Instant::now();
+                    budget.arm();
                 }
-                let expired = budget.expired();
+                let jobs = poll_jobs(&rt, &budget, 0, &mut JobProgress::default(), cx, |_| false);
+                let yielding = matches!(jobs, Jobs::Yielded);
+                let expired =
+                    budget.expired() || (yielding && run_started.elapsed() >= MAX_BACKGROUND_RUN);
+                if yielding && !expired {
+                    return Poll::Ready(Background::Yielded);
+                }
                 budget.disarm();
-                if polled.is_ready() {
-                    Poll::Ready(Background::Ended)
-                } else if expired {
+                if expired {
                     Poll::Ready(Background::Interrupted)
-                } else if strikes > 0 {
+                } else if strikes > 0 || yielded {
                     Poll::Ready(Background::Recovered)
                 } else {
                     Poll::Pending
@@ -214,10 +220,14 @@ async fn actor_main(
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => None,
-                // 刚被打断过时先不接新调用：调用期间会把排队的死循环一直跑下去，退不出来。
-                message = rx.recv(), if strikes == 0 => message,
+                // 刚被打断过或没执行完时先不接新调用：调用期间会把排队的死循环一直跑下去，退不出来。
+                message = rx.recv(), if strikes == 0 && !yielded => message,
                 step = background => match step {
-                    Background::Ended => None,
+                    Background::Yielded => {
+                        tokio::task::yield_now().await;
+                        resuming = Some(run_started);
+                        continue;
+                    }
                     Background::Recovered => {
                         strikes = 0;
                         continue;
@@ -244,7 +254,7 @@ async fn actor_main(
                 }
                 break;
             }
-            outcome = run_call(&ctx, &budget, &scope, call) => outcome,
+            outcome = run_call(&rt, &ctx, &budget, &scope, call) => outcome,
         };
         let fatal = matches!(
             outcome,
@@ -339,6 +349,7 @@ fn decode(kind: &str, value: serde_json::Value, started: StartedTasks) -> HostRe
 
 /// 执行一次调用（含预算与墙钟超时）。
 async fn run_call(
+    rt: &AsyncRuntime,
     ctx: &AsyncContext,
     budget: &CpuBudget,
     scope: &StartScope,
@@ -354,7 +365,8 @@ async fn run_call(
     );
     *scope_lock(scope) = page_call.then(StartedTasks::default);
     budget.arm();
-    let exec = ctx.async_with(async move |ctx| -> Result<String, PluginError> {
+    let (reply, done) = oneshot::channel();
+    let start = ctx.async_with(async move |ctx| -> Result<(), PluginError> {
         // 后台任务被打断时异常留在上下文里没人取，不清掉会算到这次调用头上。
         ctx.catch();
         let host_obj: Object = ctx
@@ -368,12 +380,16 @@ async fn run_call(
             .call((kind, payload))
             .catch(&ctx)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        promise
-            .into_future::<String>()
-            .await
-            .catch(&ctx)
-            .map_err(|e| PluginError::Runtime(e.to_string()))
+        reply_when_settled(&ctx, &promise, reply, |e| {
+            PluginError::Runtime(e.to_string())
+        })
+        .catch(&ctx)
+        .map_err(|e| PluginError::Runtime(e.to_string()))
     });
+    let exec = async {
+        start.await?;
+        drive_until(rt, budget, done).await?
+    };
     let raced = tokio::time::timeout(HOST_WALL_TIMEOUT, exec).await;
     budget.disarm();
     // 无论成败都结束本次归属：之后的 `flux.tasks.*` 不再记到这次页面调用上。
@@ -1272,5 +1288,119 @@ flux.rpc.handle("delivered", () => delivered);
         )
         .await
         .expect("client close completes");
+    }
+
+    /// 重叠的宿主调用不断补回 CPU 预算，后台循环从不停下：宿主仍要判定失控并停止，不能让排队的
+    /// 调用一直等下去。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_loop_kept_alive_by_credited_calls_is_stopped() {
+        let rt = AsyncRuntime::new().unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        let budget = Arc::new(CpuBudget::new(HOST_CPU_BUDGET));
+        rt.set_interrupt_handler(Some(budget.handler())).await;
+        let cpu = budget.clone();
+        ctx.with(|ctx| {
+            let slow = Function::new(
+                ctx.clone(),
+                Async(move || {
+                    let cpu = cpu.clone();
+                    async move { credited(&cpu, tokio::time::sleep(Duration::from_millis(500))).await }
+                }),
+            )?;
+            ctx.globals().set("slow", slow)?;
+            let quick = Function::new(ctx.clone(), Async(|| async {}))?;
+            ctx.globals().set("quick", quick)?;
+            ctx.eval::<(), _>(
+                r#"
+const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };
+(async () => { for (;;) { slow(); await quick(); busy(60); } })();
+"#,
+            )
+        })
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let host = QuickJsHost { tx, shutdown };
+        let (stopped, runaway) = oneshot::channel();
+        let on_runaway = move || stopped.send(()).unwrap();
+        let scope: StartScope = Arc::default();
+        let actor = tokio::spawn(actor_main(
+            rt,
+            ctx,
+            budget,
+            scope,
+            rx,
+            shutdown_rx,
+            on_runaway,
+        ));
+        tokio::time::timeout(Duration::from_secs(40), runaway)
+            .await
+            .expect("the loop is stopped")
+            .unwrap();
+        actor.await.unwrap();
+        drop(host);
+    }
+
+    /// 宿主空闲超过 [`MAX_BACKGROUND_RUN`] 之后才开始的后台计算：空闲时间不算连续执行，用尽两次
+    /// 预算后跑完，宿主照常接新调用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_time_does_not_count_against_later_background_work() {
+        let rt = AsyncRuntime::new().unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        let budget = Arc::new(CpuBudget::new(HOST_CPU_BUDGET));
+        rt.set_interrupt_handler(Some(budget.handler())).await;
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        ctx.with(|ctx| {
+            let idle = Function::new(
+                ctx.clone(),
+                Async(|| tokio::time::sleep(MAX_BACKGROUND_RUN + Duration::from_millis(500))),
+            )?;
+            ctx.globals().set("idle", idle)?;
+            let started = Function::new(ctx.clone(), move || started_tx.send(()).unwrap())?;
+            ctx.globals().set("started", started)?;
+            // 各段互不依赖：某一段被打断不影响其余的。总共约 5 秒，介于两次与三次预算之间。
+            ctx.eval::<(), _>(
+                r#"
+const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };
+let finished = false;
+globalThis.__fluxHost = { dispatch: async () => JSON.stringify({ ok: true, v: finished }) };
+idle().then(() => {
+  started();
+  for (let i = 0; i < 100; i++) Promise.resolve().then(() => busy(50));
+  Promise.resolve().then(() => { finished = true; });
+});
+"#,
+            )
+        })
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let host = QuickJsHost { tx, shutdown };
+        let scope: StartScope = Arc::default();
+        let actor = tokio::spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx, || {}));
+        // 计算开始之前不发调用：调用会重新开始计时，掩盖空闲阶段。
+        tokio::time::timeout(Duration::from_secs(20), started.recv())
+            .await
+            .expect("the idle phase ends")
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            host.call(HostCall::Invoke {
+                name: "finished".to_owned(),
+                args: json!({}),
+                page_url: None,
+            }),
+        )
+        .await
+        .expect("the host answers")
+        .expect("the host is still running");
+        host.dispose();
+        actor.await.unwrap();
+        match reply {
+            HostReply::Value { value, .. } => assert_eq!(value, json!(true)),
+            other => panic!("unexpected reply {other:?}"),
+        }
     }
 }

@@ -1920,6 +1920,18 @@ impl DownloadManager {
         let mut files_in_use = false;
         let check_moves = publication.is_some() && db.moving_outputs.has_live_paths();
         let mut undeleted = Vec::new();
+        // 种子目录里可能有同批任务的文件。并发删同一处，Windows 上会互相拒绝访问；
+        // 里面的任务没删成时，整个目录也不能删。
+        let nested_dirs: HashMap<String, PathBuf> =
+            if plans.values().any(|files| files.is_bt && files.owns_final) {
+                plans
+                    .iter()
+                    .map(|(id, files)| (id.clone(), PathBuf::from(&files.save_dir)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+        let mut containers = Vec::new();
         for task_id in task_ids {
             // A task may have completed while its worker wound down.
             if mode == BatchDeleteMode::Unfinished && !plans.contains_key(task_id) {
@@ -1963,13 +1975,51 @@ impl DownloadManager {
                 bt_session: self.bt_session.clone(),
                 file_permits: Arc::clone(&file_permits),
             };
-            workers.push((task_id, tokio::spawn(run_delete_cleanup(job))));
+            let container = job
+                .files
+                .as_ref()
+                .filter(|files| {
+                    files.is_bt && files.owns_final && files.mode != BatchDeleteMode::Records
+                })
+                .map(|files| Path::new(&files.save_dir).join(&files.file_name))
+                .filter(|path| nested_dirs.values().any(|dir| dir.starts_with(path)));
+            match container {
+                Some(path) => containers.push((task_id, path, job)),
+                None => workers.push((task_id, tokio::spawn(run_delete_cleanup(job)))),
+            }
+        }
+
+        let mut results = Vec::with_capacity(workers.len() + containers.len());
+        for (task_id, worker) in workers {
+            results.push((task_id, worker.await));
+        }
+        // 由深到浅：里层的种子目录先删。
+        containers.sort_by_key(|(_, path, _)| std::cmp::Reverse(path.components().count()));
+        for (task_id, path, mut job) in containers {
+            let kept_inside = undeleted
+                .iter()
+                .copied()
+                .chain(
+                    results
+                        .iter()
+                        .filter(|(_, result)| !matches!(result, Ok(Ok(_))))
+                        .map(|(id, _)| *id),
+                )
+                .any(|id| {
+                    nested_dirs
+                        .get(id.as_str())
+                        .is_some_and(|dir| dir.starts_with(&path))
+                });
+            if let Some(files) = &mut job.files {
+                files.holds_other_tasks |= kept_inside;
+            }
+            results.push((task_id, tokio::spawn(run_delete_cleanup(job)).await));
         }
 
         let mut deferred = HashMap::new();
-        let mut deleted = Vec::with_capacity(workers.len());
-        for (task_id, worker) in workers {
-            match worker.await {
+        let mut deleted = Vec::with_capacity(results.len());
+        for (task_id, result) in results {
+            match result {
                 Ok(Ok(outputs)) => {
                     deleted.push(task_id.clone());
                     if let Some(outputs) = outputs {
@@ -2196,6 +2246,11 @@ impl DownloadManager {
                     .is_err()
             {
                 tracing::warn!(task_id, "cleanup after completion is still running");
+                // Recording cleanup can still own temporary input paths.
+                // Do not retire a live journal underneath its reconciler.
+                if self.db.recording_journal(task_id).await?.is_some() {
+                    unfinished.insert(*task_id);
+                }
             }
         }
         Ok(unfinished)

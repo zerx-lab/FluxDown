@@ -106,6 +106,7 @@ pub fn source_bytes_to_dto(bytes: SourceBytes) -> fluxdown_protocol::TaskSourceB
         cdn_bytes: bytes.cdn,
         proxy_bytes: bytes.proxy,
         nic_bytes: bytes.nic,
+        peer_bytes: bytes.peer,
     }
 }
 

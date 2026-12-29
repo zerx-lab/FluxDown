@@ -10,6 +10,8 @@ pub struct SegmentInfo {
     pub start_byte: i64,
     pub end_byte: i64,
     pub downloaded_bytes: i64,
+    /// 含有其他用户设备提供、尚未经整文件校验的数据。
+    pub from_peer: bool,
 }
 
 impl Db {
@@ -115,7 +117,7 @@ impl Db {
 
     pub async fn load_segments(&self, task_id: &str) -> Result<Vec<SegmentInfo>, DbError> {
         let rows = sqlx::query(
-            "SELECT segment_index, start_byte, end_byte, downloaded_bytes
+            "SELECT segment_index, start_byte, end_byte, downloaded_bytes, peer_content
              FROM task_segments WHERE task_id = $1 ORDER BY segment_index",
         )
         .bind(task_id)
@@ -128,6 +130,7 @@ impl Db {
                 start_byte: row.try_get("start_byte")?,
                 end_byte: row.try_get("end_byte")?,
                 downloaded_bytes: row.try_get("downloaded_bytes")?,
+                from_peer: !row.try_get::<String, _>("peer_content")?.is_empty(),
             });
         }
         Ok(segs)
@@ -263,13 +266,112 @@ impl Db {
     /// Reset all segment progress for a task back to zero.
     pub async fn reset_segments_progress(&self, task_id: &str) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE task_segments SET downloaded_bytes = 0 WHERE task_id = $1")
+        sqlx::query(
+            "UPDATE task_segments SET downloaded_bytes = 0, peer_content = '' WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0,
+                 http_resume_identity = '', src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0
+             WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 标记分段含有其他用户设备提供的数据，`content` 是它们的文件标识；须先于写入这些数据。
+    pub(crate) async fn mark_segment_from_peer(
+        &self,
+        task_id: &str,
+        segment_index: i32,
+        content: &str,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE task_segments SET peer_content = $1 WHERE task_id = $2 AND segment_index = $3",
+        )
+        .bind(content)
+        .bind(task_id)
+        .bind(segment_index)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 清除标记：`segment_index` 为空 = 整个文件已通过校验，否则该分段没有写入对端数据。
+    pub(crate) async fn unmark_peer_segments(
+        &self,
+        task_id: &str,
+        segment_index: Option<i32>,
+    ) -> Result<(), DbError> {
+        let query = match segment_index {
+            Some(index) => sqlx::query(
+                "UPDATE task_segments SET peer_content = '' WHERE task_id = $1 AND segment_index = $2",
+            )
             .bind(task_id)
+            .bind(index),
+            None => sqlx::query("UPDATE task_segments SET peer_content = '' WHERE task_id = $1")
+                .bind(task_id),
+        };
+        query.execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// 把一个已完成的对端分段并入紧邻其前的另一个，单事务提交，不留重叠或缺口。
+    pub(crate) async fn join_peer_segments(
+        &self,
+        task_id: &str,
+        kept: i32,
+        end_byte: i64,
+        absorbed: i32,
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM task_segments WHERE task_id = $1 AND segment_index = $2")
+            .bind(task_id)
+            .bind(absorbed)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0,
-                 http_resume_identity = '', src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0
+            "UPDATE task_segments SET end_byte = $1, downloaded_bytes = $1 - start_byte + 1
+             WHERE task_id = $2 AND segment_index = $3",
+        )
+        .bind(end_byte)
+        .bind(task_id)
+        .bind(kept)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// 含有对端数据的分段，以及它们的文件标识。
+    pub(crate) async fn peer_segments(&self, task_id: &str) -> Result<Vec<(i32, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT segment_index, peer_content FROM task_segments WHERE task_id = $1 AND peer_content <> ''",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// 作废全部含有对端数据的分段，其余进度保留；任务级进度随之回退。
+    pub(crate) async fn reset_peer_segments(&self, task_id: &str) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE task_segments SET downloaded_bytes = 0, peer_content = ''
+             WHERE task_id = $1 AND peer_content <> ''",
+        )
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE tasks SET src_peer_bytes = 0, downloaded_bytes =
+                 (SELECT CAST(COALESCE(SUM(downloaded_bytes), 0) AS BIGINT)
+                    FROM task_segments WHERE task_id = $1)
              WHERE id = $1",
         )
         .bind(task_id)

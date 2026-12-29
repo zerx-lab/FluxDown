@@ -1080,8 +1080,13 @@ impl RemoteTaskService {
                 if target.is_none_or(|target| target == local) {
                     // 指向本设备（被删除 / 被替换）= 设备不再受信任；未指明设备（管理员撤销全部会话等）
                     // = 会话过期。`revoke_session` 先发 `SessionRevoked` 再投影 `SessionChanged(None)`。
-                    let password_changed =
-                        event.get("reason").and_then(Value::as_str) == Some("passwordChanged");
+                    let cause = event.get("reason").and_then(Value::as_str);
+                    let password_changed = cause == Some("passwordChanged");
+                    if cause == Some("accountDeleted")
+                        && let Err(error) = self.cloud.forget_account_epoch(epoch).await
+                    {
+                        tracing::debug!(%error, "the deleted account already signed out");
+                    }
                     let reason = if password_changed {
                         ErrorReason::PasswordChanged
                     } else if target.is_some() {

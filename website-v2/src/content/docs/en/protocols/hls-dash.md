@@ -60,7 +60,7 @@ DASH support is more basic than HLS: FluxDown parses the MPD manifest and downlo
 
 ## Recording a live stream
 
-For HLS and DASH, paste the playlist or manifest URL. Once **Recording** appears, **Stop and save recording** finishes the complete media received so far. Deleting the task instead can discard the recording. No file is completed if no playable media arrived.
+For HLS and DASH, paste the playlist or manifest URL. Once **Recording** appears, **Stop and save recording** finishes the complete media received so far. Deleting the task instead can discard the recording. No file is completed if no playable media arrived. On Windows, live recording (including HLS) requires sufficient permission to flush the output volume; recording is unavailable if that permission is denied.
 
 - **HLS:** Recording starts in the available window, skips gaps and uses complete segments rather than low-latency parts. An end marker closes the recording.
 - **Dynamic DASH:** Use a single period with a finite, explicit SegmentTimeline and SegmentTemplate. An accurate device clock is required. DRM and incompatible track changes are not supported.

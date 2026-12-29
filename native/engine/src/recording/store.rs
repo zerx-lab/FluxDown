@@ -114,6 +114,12 @@ fn committed<'a>(task: &str, key: &str, raw: &'a str) -> Option<(Position, Proof
     (proof.binding == binding(task, key, identity, pos)).then_some((pos, proof, identity))
 }
 
+// The checkpoint already contains the incremental digest of the exact committed
+// prefix. Callers must first verify the source identity against this checkpoint.
+pub(super) fn committed_digest(task: &str, key: &str, raw: &str) -> Option<[u8; 32]> {
+    committed(task, key, raw).map(|(_, proof, _)| proof.prefix)
+}
+
 pub(crate) fn committed_version(task: &str, key: &str, raw: &str) -> Option<Version> {
     committed(task, key, raw).map(|(_, proof, _)| proof.version)
 }

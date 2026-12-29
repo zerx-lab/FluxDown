@@ -1753,3 +1753,51 @@ async fn a_rejected_completion_write_is_retried() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn recording_completion_does_not_wait_on_reconciliation_in_actor() -> TestResult {
+    use crate::downloader::outcome::AfterCommit;
+    let db = Db::connect("sqlite::memory:").await?;
+    let mut manager = running(&db).await;
+    let mut frames = manager.take_progress_rx().ok_or("progress receiver")?;
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let mut outcome = completed();
+    if let WorkerOutcome::Completed(done) = &mut outcome {
+        done.after_commit = Some(AfterCommit::recording(async move {
+            wait.await.expect("release recording reconciliation");
+        }));
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        finish(&mut manager, outcome),
+    )
+    .await?;
+    assert_eq!(status(&db).await?.0, 3);
+    assert!(
+        frames.try_recv().is_err(),
+        "completion hooks remain behind reconciliation"
+    );
+    // A second worker can settle even while the first reconciliation waits.
+    insert_task_at_status(&db, "other", "/tmp", "b.bin", 1).await;
+    occupy_slot(&mut manager, "other", GENERATION + 1, "", false);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        manager.on_task_done(TaskDone::finished(
+            "other".to_owned(),
+            GENERATION + 1,
+            WorkerOutcome::completed("other".to_owned(), 2, String::new()),
+        )),
+    )
+    .await?;
+    assert_eq!(db.load_task_by_id("other").await?.ok_or("other")?.status, 3);
+    assert_eq!(frames.try_recv()?.task_id, "other");
+    release
+        .send(())
+        .map_err(|_| "reconciliation ended too early")?;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(1), frames.recv())
+        .await?
+        .ok_or("completion frame")?;
+    assert_eq!(frame.task_id, ID);
+    assert_eq!(frame.status, 3);
+    Ok(())
+}

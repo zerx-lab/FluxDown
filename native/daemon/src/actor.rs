@@ -439,6 +439,9 @@ pub enum ActorOperation {
     LinkProbe {
         url: String,
     },
+    /// 抓取 `.torrent` 链接的字节（off-actor），由服务层校验后再建 BT 任务。
+    #[cfg(feature = "bt")]
+    FetchTorrentUrl(fluxdown_engine::download_manager::TorrentUrlFetch),
     WebhookDeliveries,
     WebhookClear,
     WebhookSimulate,
@@ -479,6 +482,8 @@ pub enum ActorResult {
     ResolveSource(fluxdown_engine::plugin::resolve_source::SourceResolveOutcome),
     RssValidation(Box<RssValidateOutcome>),
     LinkProbe(fluxdown_protocol::LinkProbeResult),
+    #[cfg(feature = "bt")]
+    TorrentBytes(Result<Vec<u8>, String>),
     NetMeasure(fluxdown_protocol::NetMeasureResultDto),
     RssSources(Vec<RssSourceInfo>),
     WebhookDeliveries(Vec<fluxdown_engine::model::WebhookDelivery>),
@@ -1214,6 +1219,31 @@ async fn dispatch_operation(
                 }
             });
         }
+        #[cfg(feature = "bt")]
+        ActorOperation::FetchTorrentUrl(mut request) => {
+            // 与随后的建任务同一套代理校验与默认队列解析，队列级 User-Agent 才对得上。
+            let resolved = async {
+                let proxy_url = checked_proxy_url(&request.proxy_url)?;
+                let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
+                Ok((proxy_url, queue_id))
+            };
+            (request.proxy_url, request.queue_id) = match resolved.await {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    if ack.send(Err(error)).is_err() {
+                        tracing::debug!("torrent fetch caller disconnected before result");
+                    }
+                    return;
+                }
+            };
+            let future = engine.manager.torrent_url_fetch_future(request).await;
+            tokio::spawn(async move {
+                let result = ActorResult::TorrentBytes(future.await);
+                if ack.send(Ok(result)).is_err() {
+                    tracing::debug!("torrent fetch caller disconnected before result");
+                }
+            });
+        }
         ActorOperation::MeasureRoutes { request } => {
             match engine.manager.measure_routes_future(request).await {
                 Ok(future) => {
@@ -1424,6 +1454,12 @@ fn check_new_task_url(
     Ok(())
 }
 
+/// 单次代理与修改任务代理同一套校验：写错的地址在建任务时就报错。
+fn checked_proxy_url(proxy_url: &str) -> Result<String, ActorError> {
+    fluxdown_engine::proxy_config::ProxyConfig::normalize_task_url(proxy_url)
+        .map_err(ActorError::InvalidArgument)
+}
+
 /// 新建前的全部检查，不产生任何改动；通过之后只剩写库会失败。
 async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSpec, ActorError> {
     let NewTask {
@@ -1443,6 +1479,7 @@ async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSp
         torrent_file_bytes = decode_torrent_b64(request.torrent_b64.as_deref())?;
     }
     check_new_task_url(engine, &request.url, &torrent_file_bytes)?;
+    let proxy_url = checked_proxy_url(&request.proxy_url)?;
     let save_dir = resolve_save_dir(&engine.db, request.save_dir).await?;
     let queue_id = resolve_queue_id(&engine.db, request.queue_id).await?;
     Ok(NewTaskSpec {
@@ -1464,7 +1501,7 @@ async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSp
             )
         }),
         torrent_file_bytes,
-        proxy_url: request.proxy_url,
+        proxy_url,
         user_agent: request.user_agent,
         queue_id,
         checksum: request.checksum,
@@ -1907,6 +1944,7 @@ async fn execute_operation(
             category_route,
         } => {
             let common = *common;
+            let proxy_url = checked_proxy_url(&common.proxy_url)?;
             let save_dir = resolve_save_dir(&engine.db, common.save_dir).await?;
             let queue_id = resolve_queue_id(&engine.db, common.queue_id).await?;
             let extra_headers = common.headers.unwrap_or_default();
@@ -1923,7 +1961,7 @@ async fn execute_operation(
                     segments: common.segments,
                     cookies: common.cookies.clone(),
                     referrer: common.referrer.clone(),
-                    proxy_url: common.proxy_url.clone(),
+                    proxy_url: proxy_url.clone(),
                     user_agent: common.user_agent.clone(),
                     queue_id: queue_id.clone(),
                     checksum: item.checksum,
@@ -2354,6 +2392,7 @@ async fn execute_operation(
                     ));
                 }
             }
+            spec.proxy_url = checked_proxy_url(&spec.proxy_url)?;
             spec.queue_id = resolve_queue_id(&engine.db, spec.queue_id).await?;
             let created = engine
                 .manager
@@ -2374,6 +2413,8 @@ async fn execute_operation(
         ActorOperation::ResolvePreview { .. } => unreachable!("handled off actor"),
         #[cfg(feature = "plugins")]
         ActorOperation::ResolveSource(_) => unreachable!("handled off actor"),
+        #[cfg(feature = "bt")]
+        ActorOperation::FetchTorrentUrl(_) => unreachable!("handled off actor"),
         ActorOperation::RssListSources => {
             engine.manager.rss.load().await;
             return Ok(ActorResult::RssSources(
@@ -5818,6 +5859,301 @@ mod tests {
         };
         assert_eq!(selected_dir, save_dir);
         assert_eq!(files.len(), 2);
+    }
+
+    /// `daemon.task.createFromTorrentUrl`：取回种子时带上请求身份与已存站点凭据，并以种子内容建
+    /// BT 任务；取不到有效种子时不留下任务（#1415）。
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_url_rpc_creates_a_bt_task_from_the_fetched_metainfo() {
+        use std::sync::Arc;
+
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        use fluxdown_engine::{Engine, EngineConfig};
+        use fluxdown_protocol::{ApplicationErrorCode, RequestId, RpcRequest, RpcResponse, method};
+        use serde_json::json;
+
+        const TORRENT: &[u8] =
+            b"d4:infod6:lengthi5e4:name1:t12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee";
+        let app = Router::new()
+            .route(
+                "/seed.torrent",
+                get(|headers: HeaderMap| async move {
+                    let expected = [
+                        ("cookie", "session=1"),
+                        ("referer", "http://site.example/"),
+                        ("user-agent", "torrent-test"),
+                        // user:pass
+                        ("authorization", "Basic dXNlcjpwYXNz"),
+                    ];
+                    let authorized = expected.iter().all(|(name, value)| {
+                        headers.get(*name).is_some_and(|actual| actual == value)
+                    });
+                    if authorized {
+                        (StatusCode::OK, TORRENT)
+                    } else {
+                        (StatusCode::UNAUTHORIZED, b"".as_slice())
+                    }
+                }),
+            )
+            .route("/login.torrent", get(|| async { "<html>login</html>" }))
+            .route("/broken.torrent", get(|| async { "d4:infodee" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir =
+            std::env::temp_dir().join(format!("fluxdown-torrent-url-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        let engine = Engine::new(
+            EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            Arc::new(crate::event_hub::DaemonEngineEventSink(events.clone())),
+            Arc::new(selections.clone()),
+        )
+        .await
+        .unwrap();
+        let db = engine.db.clone();
+        db.set_config(
+            fluxdown_engine::site_auth::SITE_AUTH_CONFIG_KEY,
+            &json!({ base.as_str(): { "user": "user", "pass": "pass" } }).to_string(),
+        )
+        .await
+        .unwrap();
+        let (actor, actor_task) = super::spawn_actor(
+            engine,
+            selections.clone(),
+            events.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let blobs = Arc::new(
+            crate::blob_store::BlobStore::open(dir.join("blobs"))
+                .await
+                .unwrap(),
+        );
+        let service = crate::service::DaemonService::new(
+            crate::service_hello("torrent-url-test", Vec::new()),
+            events,
+            selections,
+            blobs,
+            actor.clone(),
+            db.clone(),
+            dir.clone(),
+            #[cfg(feature = "plugins")]
+            None,
+        );
+        let create = |path: &str| {
+            let params = json!({
+                "request": {
+                    "url": format!("{base}{path}"),
+                    "cookies": "session=1",
+                    "referrer": "http://site.example/",
+                    "userAgent": "torrent-test",
+                    "startPaused": true,
+                },
+                "unattended": true,
+            });
+            service.call(
+                "torrent-url-test",
+                true,
+                RpcRequest::new(
+                    RequestId::Integer(1),
+                    method::DAEMON_TASK_CREATE_FROM_TORRENT_URL,
+                    Some(params),
+                ),
+            )
+        };
+
+        let mut rejections = Vec::new();
+        for path in ["/missing.torrent", "/login.torrent", "/broken.torrent"] {
+            rejections.push((path, create(path).await));
+        }
+        let tasks_after_rejections = db.load_all_tasks().await.unwrap();
+        let created = create("/seed.torrent").await;
+        let tasks = db.load_all_tasks().await.unwrap();
+        let mut stored = Vec::new();
+        for task in &tasks {
+            stored.push(db.load_torrent_file_bytes(&task.task_id).await.unwrap());
+        }
+        actor.shutdown().await.unwrap();
+        assert_eq!(actor_task.await.unwrap().errors, Vec::<String>::new());
+        server.abort();
+        drop(service);
+        db.close().await;
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+
+        for (path, response) in rejections {
+            let RpcResponse::Failure(failure) = response else {
+                panic!("{path} must be rejected: {response:?}");
+            };
+            let data = failure.error.data.unwrap();
+            assert_eq!(data.code, ApplicationErrorCode::InvalidArgument, "{path}");
+            assert_eq!(data.field.as_deref(), Some("url"), "{path}");
+        }
+        assert!(tasks_after_rejections.is_empty());
+        let RpcResponse::Success(created) = created else {
+            panic!("torrent URL should create a BT task: {created:?}");
+        };
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(created.result["taskId"], tasks[0].task_id);
+        assert_eq!(tasks[0].url, "torrent-file://local");
+        assert_eq!(tasks[0].origin_url, format!("{base}/seed.torrent"));
+        assert_eq!(stored, [Some(TORRENT.to_vec())]);
+    }
+
+    /// 取种请求没指定队列时用默认队列的 User-Agent；写错的单次代理在每个建任务入口都被拒绝，
+    /// 源站收不到请求。
+    #[cfg(feature = "bt")]
+    #[tokio::test]
+    async fn torrent_fetch_uses_the_default_queue_and_bad_task_proxies_are_rejected() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{Router, http::HeaderMap, routing::get};
+        use fluxdown_engine::download_manager::{CreateGroupSpec, TorrentUrlFetch};
+        use fluxdown_engine::{Engine, EngineConfig};
+
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let seen = agents.clone();
+        let app = Router::new().route(
+            "/a.torrent",
+            get(move |headers: HeaderMap| async move {
+                let agent = headers["user-agent"].to_str().unwrap().to_owned();
+                seen.lock().unwrap().push(agent);
+                "de"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.torrent", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir =
+            std::env::temp_dir().join(format!("fluxdown-torrent-queue-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let save_dir = dir.to_string_lossy().into_owned();
+        let events = crate::event_hub::DaemonEventHub::new(Default::default(), 32);
+        let selections = crate::selection::DaemonSelection::new(events.clone());
+        let engine = Engine::new(
+            EngineConfig {
+                max_concurrent: 1,
+                speed_limit_bps: 0,
+                upload_limit_bps: 0,
+                default_save_dir: save_dir.clone(),
+                app_data_dir: save_dir.clone(),
+                bt_config: Default::default(),
+                proxy_config: Default::default(),
+                user_agent: String::new(),
+                data_dir_override: Some(dir.clone()),
+                database_url: None,
+            },
+            Arc::new(crate::event_hub::DaemonEngineEventSink(events.clone())),
+            Arc::new(selections.clone()),
+        )
+        .await
+        .unwrap();
+        let db = engine.db.clone();
+        let (actor, actor_task) = super::spawn_actor(
+            engine,
+            selections,
+            events,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        actor
+            .execute(ActorOperation::CreateQueue {
+                name: "preferred".to_owned(),
+                speed_limit_kbps: 0,
+                upload_limit_kbps: 0,
+                max_concurrent: 1,
+                default_save_dir: String::new(),
+                default_segments: 0,
+                default_user_agent: "queue-agent".to_owned(),
+            })
+            .await
+            .unwrap();
+        let queues = db.load_all_queues().await.unwrap();
+        let queue = queues.iter().find(|queue| queue.name == "preferred");
+        db.set_config("default_queue_id", &queue.unwrap().queue_id)
+            .await
+            .unwrap();
+        let fetch = |proxy_url: &str| {
+            actor.execute(ActorOperation::FetchTorrentUrl(TorrentUrlFetch {
+                url: url.clone(),
+                cookies: "session=1".to_owned(),
+                proxy_url: proxy_url.to_owned(),
+                ..Default::default()
+            }))
+        };
+        let fetched = fetch("").await;
+        let mut rejections = Vec::new();
+        for bad in ["http://bad host:80", "socks5://:1080", "http://"] {
+            let request: fluxdown_protocol::CreateTaskRequest =
+                serde_json::from_value(serde_json::json!({ "url": url, "proxyUrl": bad })).unwrap();
+            let items = serde_json::from_value(serde_json::json!([{ "url": url }])).unwrap();
+            rejections.push(fetch(bad).await);
+            rejections.push(
+                actor
+                    .execute(ActorOperation::CreateTasks {
+                        batch_id: format!("batch {bad}"),
+                        common: Box::new(request.clone()),
+                        items,
+                        category_route: None,
+                    })
+                    .await,
+            );
+            rejections.push(
+                actor
+                    .execute(ActorOperation::CreateTask(Box::new(super::NewTask::new(
+                        request,
+                        Vec::new(),
+                    ))))
+                    .await,
+            );
+            rejections.push(
+                actor
+                    .execute(ActorOperation::CreateGroup {
+                        spec: Box::new(CreateGroupSpec {
+                            source_url: url.clone(),
+                            proxy_url: bad.to_owned(),
+                            ..Default::default()
+                        }),
+                    })
+                    .await,
+            );
+        }
+        let tasks = db.load_all_tasks().await.unwrap();
+        actor.shutdown().await.unwrap();
+        assert_eq!(actor_task.await.unwrap().errors, Vec::<String>::new());
+        server.abort();
+        db.close().await;
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+
+        assert!(matches!(
+            fetched,
+            Ok(super::ActorResult::TorrentBytes(Ok(_)))
+        ));
+        for (index, rejection) in rejections.into_iter().enumerate() {
+            assert!(
+                matches!(
+                    &rejection,
+                    Err(super::ActorCallError::Operation(super::ActorError::InvalidArgument(code)))
+                        if code == "invalid-proxy"
+                ),
+                "entry {index} accepted an unusable proxy"
+            );
+        }
+        assert!(tasks.is_empty());
+        assert_eq!(*agents.lock().unwrap(), ["queue-agent"]);
     }
 
     /// `daemon.task.delete`：文件删不掉时回报「任务已保留」而不是成功，任务记录与文件都在

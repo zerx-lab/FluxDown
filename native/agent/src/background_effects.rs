@@ -8,7 +8,7 @@ use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, EventFrame, ServiceEvent, SnapshotBody, TaskDto,
     WsServerMsg,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,8 @@ pub struct BackgroundEffects {
     /// 下载失败通知的来源（桌面宿主）；`None` = 不发失败通知。
     failures: Option<FailureReceiver>,
     quiet_batches: Option<Arc<crate::shell::quiet_batches::QuietBatches>>,
+    /// 有任务正在下载。
+    downloading: watch::Sender<bool>,
     #[cfg(feature = "desktop")]
     translator: Option<fluxdown_ui_i18n::Translator>,
 }
@@ -70,6 +72,7 @@ impl BackgroundEffects {
             completion_sound_owned: false,
             failures: None,
             quiet_batches: None,
+            downloading: watch::Sender::new(false),
             #[cfg(feature = "desktop")]
             translator: match fluxdown_ui_i18n::I18nCatalog::load_embedded() {
                 Ok(catalog) => Some(catalog.translator(&fluxdown_ui_i18n::system_locale())),
@@ -79,6 +82,12 @@ impl BackgroundEffects {
                 }
             },
         }
+    }
+
+    /// 此刻有没有任务正在下载。
+    #[must_use]
+    pub(crate) fn downloading(&self) -> watch::Receiver<bool> {
+        self.downloading.subscribe()
     }
 
     /// 声明本宿主会播放「下载完成」提示音（见 [`crate::sound`]）：用户启用后完成通知改为静音，避免双重声音。
@@ -116,6 +125,7 @@ impl BackgroundEffects {
             let initial = agent_snapshot(snapshot);
             // 空镜像上的整表登记不会产生完成通知。
             tracker.rebuild(&initial);
+            self.downloading.send_replace(tracker.has_active());
             let hold = preference_bool(&initial, KEEP_AWAKE_PREF, KEEP_AWAKE_DEFAULT)
                 && tracker.has_active();
             reconcile_awake(hold, &mut awake).await;
@@ -163,6 +173,9 @@ impl BackgroundEffects {
                     let observed = self
                         .events
                         .inspect(|snapshot| observe(&mut tracker, snapshot, change));
+                    self.downloading.send_if_modified(|known| {
+                        std::mem::replace(known, tracker.has_active()) != tracker.has_active()
+                    });
                     if !observed.completed.is_empty() {
                         pending.push(observed.completed, observed.locale, Instant::now());
                     }

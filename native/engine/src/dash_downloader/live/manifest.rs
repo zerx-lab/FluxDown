@@ -104,9 +104,16 @@ fn lookup<'a>(
 pub(in crate::dash_downloader) fn parse_manifest(raw: &[u8]) -> Result<MPD, DownloadError> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_reader(raw);
+    let mut root_seen = false;
     loop {
         match reader.read_event().map_err(|_| invalid("malformed XML"))? {
             Event::Start(e) | Event::Empty(e) => {
+                if !root_seen {
+                    if e.local_name().as_ref() != b"MPD" {
+                        return Err(invalid("expected MPD root"));
+                    }
+                    root_seen = true;
+                }
                 for attr in e.attributes() {
                     let attr = attr.map_err(|_| invalid("malformed attribute"))?;
                     if !matches!(
@@ -141,6 +148,9 @@ pub(in crate::dash_downloader) fn parse_manifest(raw: &[u8]) -> Result<MPD, Down
             Event::Eof => break,
             _ => {}
         }
+    }
+    if !root_seen {
+        return Err(invalid("missing MPD root"));
     }
     let xml = std::str::from_utf8(raw).map_err(|_| invalid("non-UTF8 manifest"))?;
     dash_mpd::parse(xml).map_err(|_| invalid("invalid manifest"))

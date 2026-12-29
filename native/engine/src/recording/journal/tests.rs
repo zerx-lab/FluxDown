@@ -674,3 +674,64 @@ async fn changed_sidecar_blocks_retirement_of_matching_primary() -> Result<(), D
     f.db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn same_identity_reconciliation_does_not_reread_media() -> Result<(), DownloadError> {
+    let f = Fixture::new().await?;
+    f.publish().await?;
+    f.db.update_task_status(ID, 3, "").await?;
+    let mut record = Journal::decode(ID, &f.pending().await?)?;
+    let Phase::Landed(ref mut receipt) = record.phase else {
+        unreachable!()
+    };
+    let actual = synced_file(&f.target).await?;
+    // Raw publication reuses the writer's incremental hash.
+    assert_eq!(receipt.primary.digest, actual.digest);
+    // On the same device the full identity is sufficient: the optional
+    // remount digest is consulted only when the device number changes.
+    receipt.primary.digest = Some([0; 32]);
+    f.db.set_config("recording_seal_stream", &record.encode()?)
+        .await?;
+    reconcile(&f.db, ID).await?;
+    assert!(f.db.recording_journal(ID).await?.is_none());
+    assert_eq!(fs::read(&f.target)?, b"media");
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transformed_output_has_durable_exact_identity_without_hashing_again()
+-> Result<(), DownloadError> {
+    let f = Fixture::new().await?;
+    let delivery = f.start().await?;
+    // A muxed file is a different object, not a rename of the recorded track.
+    fs::write(&f.target, b"new muxed output")?;
+    landed(&f.db, ID, delivery, &f.target).await?;
+    f.db.update_task_status(ID, 3, "").await?;
+    let mut record = Journal::decode(ID, &f.pending().await?)?;
+    let Phase::Landed(ref mut receipt) = record.phase else {
+        unreachable!()
+    };
+    assert!(receipt.primary.digest.is_none());
+    let original = record.encode()?;
+    let Phase::Landed(ref mut receipt) = record.phase else {
+        unreachable!()
+    };
+    let PersistentFileVersion::Unix { device, .. } = &mut receipt.primary.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    f.db.set_config("recording_seal_stream", &record.encode()?)
+        .await?;
+    assert!(
+        reconcile(&f.db, ID).await.is_err(),
+        "no remount digest means no adoption"
+    );
+    f.db.set_config("recording_seal_stream", &original).await?;
+    reconcile(&f.db, ID).await?;
+    assert_eq!(fs::read(&f.target)?, b"new muxed output");
+    assert!(!f.video.try_exists()?);
+    assert!(f.db.recording_journal(ID).await?.is_none());
+    f.db.close().await;
+    Ok(())
+}

@@ -334,6 +334,16 @@ pub struct DaemonCreateFromTorrentParams {
     pub task_id: String,
 }
 
+/// Create a BT task from the `.torrent` that `request.url` points to. The request's cookies,
+/// referrer, user agent and proxy are used to fetch that file.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCreateFromTorrentUrlParams {
+    pub request: CreateTaskRequest,
+    #[serde(default)]
+    pub unattended: bool,
+}
+
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
 ///
 /// Callers also send the full create parameters as `recreate`. The host then validates them,
@@ -2185,7 +2195,7 @@ pub struct TaskDto {
     /// Non-secret task overrides from the unified property editor.
     #[serde(default, skip_serializing_if = "crate::TaskPropertiesDto::is_empty")]
     pub properties: crate::TaskPropertiesDto,
-    /// 加速来源累计字节（多 CDN / 智能代理 / 多网卡）；源站 = 已下载 − 三者之和。
+    /// 加速来源累计字节（多 CDN / 智能代理 / 多网卡 / 社区）；源站 = 已下载 − 各项之和。
     #[serde(default, skip_serializing_if = "is_default_source_bytes")]
     pub source_bytes: crate::TaskSourceBytesDto,
     /// 队列内启动顺序（0 = 未显式排序，按创建时间；>0 = 显式顺序）。

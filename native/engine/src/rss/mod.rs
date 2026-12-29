@@ -937,41 +937,27 @@ impl RssManager {
         proxy: &ProxyConfig,
         global_ua: &str,
     ) {
-        let request = FetchRequest {
-            source_id: plan.source_id.clone(),
-            provider_id: RSS_PROVIDER_ID.to_string(),
-            url: plan.url.clone(),
-            provider_config: String::new(),
-            cookies: plan.cookies.clone(),
-            user_agent: if plan.user_agent.is_empty() {
-                global_ua.to_string()
-            } else {
-                plan.user_agent.clone()
-            },
-            proxy_url: plan.proxy_url.clone(),
-            proxy: ProxyConfig::default(),
-            egress: None,
+        let user_agent = if plan.user_agent.is_empty() {
+            global_ua
+        } else {
+            &plan.user_agent
         };
-        let referrer = plan.referrer.clone();
-        // 与 feed 抓取同一套 Auto 失败转移：feed 靠候选代理才抓得到的站点，
-        // 其 `.torrent` 下载同样需要，否则整条 RSS→BT 链路在 Auto 下不可用。
-        let route = resolve_route(&plan.proxy_url, proxy, &plan.url, &request.user_agent);
-        let direct_proxy = route.proxy;
-        let route_egress = route.egress;
-        let eligible =
-            plan.proxy_url.is_empty() && proxy.mode == ProxyMode::Auto && !route.rule_hit;
-        let global_proxy = proxy.clone();
+        let spec = crate::request_spec::RequestSpec {
+            cookies: plan.cookies.clone(),
+            referrer: plan.referrer.clone(),
+            ..crate::request_spec::RequestSpec::empty_get()
+        };
+        let fetch = torrent_fetch_future(
+            plan.url.clone(),
+            user_agent,
+            &plan.proxy_url,
+            Ok(None),
+            spec,
+            proxy,
+        );
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result =
-                fetch_with_auto_failover(direct_proxy, eligible, &global_proxy, |proxy_cfg| {
-                    let mut req = request.clone();
-                    req.proxy = proxy_cfg;
-                    req.egress = route_egress.clone();
-                    let referrer = referrer.clone();
-                    async move { fetch_torrent(&req, &referrer).await }
-                })
-                .await;
+            let result = fetch.await;
             let (bytes, error) = match result {
                 Ok(bytes) => (bytes, String::new()),
                 Err(e) => (Vec::new(), e),
@@ -1696,24 +1682,66 @@ async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, String> {
     .map_err(|e| format!("feed parser worker failed: {e}"))?
 }
 
+/// 按任务 / 订阅的出口设置抓取 `.torrent` 字节；返回的 future 在 actor 之外 `await`。
+///
+/// 与 feed 抓取同一套 Auto 失败转移：靠候选代理才连得上的站点，其 `.torrent` 下载同样需要。
+/// `proxy_url` 为空 = 跟随全局；`spec` 携带 Cookie / Referer 等请求身份，出口由这里填写。
+/// `fixed_proxy` 是协议代理设置：`proxy_url` 为空且链接未命中站点规则时固定走它，不做 Auto
+/// 失败转移；重定向各跳仍按站点规则换出口。设置无效（`Err`）时报错，不退回全局出口：请求带着
+/// 站点凭据，不能改道发出。
+pub(crate) fn torrent_fetch_future(
+    url: String,
+    user_agent: &str,
+    proxy_url: &str,
+    fixed_proxy: Result<Option<ProxyConfig>, String>,
+    mut spec: crate::request_spec::RequestSpec,
+    proxy: &ProxyConfig,
+) -> impl Future<Output = Result<Vec<u8>, String>> + Send + use<> {
+    let user_agent = user_agent.to_owned();
+    let route = resolve_route(proxy_url, proxy, &url, &user_agent);
+    let follows_settings = proxy_url.is_empty() && !route.rule_hit;
+    let fixed_proxy = if follows_settings {
+        fixed_proxy
+    } else {
+        Ok(None)
+    };
+    let eligible =
+        follows_settings && proxy.mode == ProxyMode::Auto && matches!(fixed_proxy, Ok(None));
+    let default_proxy = route.proxy;
+    spec.egress = route.egress;
+    let global_proxy = proxy.clone();
+    async move {
+        let first_proxy = fixed_proxy?.unwrap_or(default_proxy);
+        fetch_with_auto_failover(first_proxy, eligible, &global_proxy, |proxy_cfg| {
+            fetch_torrent(&url, &user_agent, &spec, proxy_cfg)
+        })
+        .await
+    }
+}
+
+/// 请求失败的原因，带完整 source 链：代理连不上等根因只在链里。
+fn request_error_text(error: &dyn std::error::Error) -> String {
+    let source = error.source();
+    format!("{error}{}", crate::error::format_error_chain(source))
+}
+
 /// 抓取一个 `.torrent` 文件的原始字节。**只在 off-actor 任务里调用。**
 ///
-/// 带上订阅级 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
-/// （`send_referer` 开关的实际用武之地）。
-async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, String> {
-    let client = crate::http_client::build_client(&req.proxy, &req.user_agent)
+/// `spec` 带上 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
+/// （订阅 `send_referer` 开关的实际用武之地）。
+async fn fetch_torrent(
+    url: &str,
+    user_agent: &str,
+    spec: &crate::request_spec::RequestSpec,
+    proxy: ProxyConfig,
+) -> Result<Vec<u8>, String> {
+    let client = crate::http_client::build_client(&proxy, user_agent)
         .map_err(|e| format!("failed to build http client: {e}"))?;
-    let spec = crate::request_spec::RequestSpec {
-        cookies: req.cookies.clone(),
-        referrer: referrer.to_string(),
-        egress: req.egress.clone(),
-        ..crate::request_spec::RequestSpec::empty_get()
-    };
-    let resp = crate::http_exchange::build_request(&client, &req.url, reqwest::Method::GET, &spec)
+    let resp = crate::http_exchange::build_request(&client, url, reqwest::Method::GET, spec)
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| request_error_text(&e))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
@@ -1724,7 +1752,7 @@ async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, St
     {
         return Err("torrent file too large".to_string());
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().await.map_err(|e| request_error_text(&e))?;
     if bytes.len() > MAX_TORRENT_BYTES {
         return Err(format!("torrent file too large ({} bytes)", bytes.len()));
     }

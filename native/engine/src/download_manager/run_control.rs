@@ -1063,6 +1063,18 @@ impl DownloadManager {
     }
 
     pub(super) async fn recording_resume_allowed(&self, task_id: &str) -> bool {
+        if self
+            .after_commits
+            .get(task_id)
+            .is_some_and(|done| !done.is_cancelled())
+            && self
+                .db
+                .recording_journal(task_id)
+                .await
+                .is_ok_and(|journal| journal.is_some())
+        {
+            return false;
+        }
         if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
             tracing::warn!(%error, %task_id, "recording delivery blocks resume");
             if self

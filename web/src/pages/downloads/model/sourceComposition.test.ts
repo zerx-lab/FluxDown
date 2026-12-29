@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { composeSources, formatPercent } from './sourceComposition'
 
-const b = (cdnBytes = 0, proxyBytes = 0, nicBytes = 0) => ({ cdnBytes, proxyBytes, nicBytes })
+const b = (cdnBytes = 0, proxyBytes = 0, nicBytes = 0, peerBytes = 0) => ({ cdnBytes, proxyBytes, nicBytes, peerBytes })
 const bytesOf = (c: ReturnType<typeof composeSources>) => Object.fromEntries(c.slices.map((s) => [s.kind, s.bytes]))
 
 describe('composeSources', () => {
@@ -29,6 +29,12 @@ describe('composeSources', () => {
     const c = composeSources('hls', 100, b(0, 0, 10))
     expect(bytesOf(c)).toEqual({ origin: 90, nic: 10 })
   })
+  test('社区的字节算作加速', () => {
+    const c = composeSources('http', 1000, b(100, 0, 0, 400))
+    expect(bytesOf(c)).toEqual({ origin: 500, cdn: 100, community: 400 })
+    expect(formatPercent(c.acceleratedShare)).toBe('50.0%')
+  })
+
   test('已下载为 0 → empty', () => {
     expect(composeSources('http', 0, b()).empty).toBe(true)
   })

@@ -129,6 +129,7 @@ async fn coordinator_rejects_another_writer_before_truncating_stale_tail() {
         false,
         None,
         None,
+        None,
     )
     .await;
     assert!(matches!(
@@ -303,6 +304,7 @@ async fn coordinated_cancel_joins_readers_and_preserves_durable_prefixes() {
         false,
         None,
         None,
+        None,
     );
     tokio::pin!(download);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -466,6 +468,7 @@ async fn connection_cap_bounds_concurrent_workers() {
             crate::segment_coordinator::report::ReportScope::whole_task(),
             1,
             false,
+            None,
             None,
             None,
         ),
@@ -639,6 +642,7 @@ async fn coordinator_refreshes_rejected_segment_credentials() {
             crate::segment_coordinator::report::ReportScope::whole_task(),
             1,
             false,
+            None,
             None,
             None,
         ),
@@ -2284,13 +2288,14 @@ async fn source_bytes_sampling_is_monotonic_and_flushes_only_increments() {
         cdn: 1,
         proxy: 10,
         nic: 100,
+        peer: 0,
     };
     let mut peak = SourceBytes::default();
 
     // 单直连池：该路径不做来源归因。
     let single = NodePool::single(reqwest::Client::new());
     assert_eq!(
-        sample_run_source_bytes(&single, &mut segments, &seg_states, base, &mut peak),
+        sample_run_source_bytes(&single, &mut segments, &seg_states, 0, base, &mut peak),
         None
     );
 
@@ -2314,13 +2319,14 @@ async fn source_bytes_sampling_is_monotonic_and_flushes_only_increments() {
 
     // 在途 800 B 全部走代理；返回值 = 基数 + 本次运行累计。
     set_progress(800);
-    let live = sample_run_source_bytes(&pool, &mut segments, &seg_states, base, &mut peak);
+    let live = sample_run_source_bytes(&pool, &mut segments, &seg_states, 0, base, &mut peak);
     assert_eq!(
         live,
         Some(SourceBytes {
             cdn: 1,
             proxy: 810,
-            nic: 100
+            nic: 100,
+            peer: 0,
         })
     );
     let mut flushed = SourceBytes::default();
@@ -2333,7 +2339,7 @@ async fn source_bytes_sampling_is_monotonic_and_flushes_only_increments() {
 
     // 在途口径瞬时回落：峰值不回退，落库无新增。
     set_progress(300);
-    sample_run_source_bytes(&pool, &mut segments, &seg_states, base, &mut peak);
+    sample_run_source_bytes(&pool, &mut segments, &seg_states, 0, base, &mut peak);
     assert_eq!(peak.proxy, 800);
     flush_source_bytes(&db, "t", 7, peak, &mut flushed).await;
     assert_eq!(
@@ -2344,7 +2350,7 @@ async fn source_bytes_sampling_is_monotonic_and_flushes_only_increments() {
     // 租约结束回报 1200 B、在途清零后继续增长：只追加 400 B 增量。
     pool.record_transfer(&lease, 1_200);
     drop(lease);
-    sample_run_source_bytes(&pool, &mut segments, &seg_states, base, &mut peak);
+    sample_run_source_bytes(&pool, &mut segments, &seg_states, 0, base, &mut peak);
     assert_eq!(peak.proxy, 1_200);
     flush_source_bytes(&db, "t", 7, peak, &mut flushed).await;
     flush_source_bytes(&db, "t", 7, peak, &mut flushed).await;
@@ -2353,7 +2359,8 @@ async fn source_bytes_sampling_is_monotonic_and_flushes_only_increments() {
         SourceBytes {
             cdn: 0,
             proxy: 1_200,
-            nic: 0
+            nic: 0,
+            peer: 0,
         },
         "repeated flush of the same cumulative value must not double count"
     );

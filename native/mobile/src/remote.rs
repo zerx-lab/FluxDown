@@ -91,6 +91,7 @@ pub(crate) fn normalize_endpoint(endpoint: &str) -> Result<String, FluxError> {
 static CRYPTO_PROVIDER: Once = Once::new();
 
 /// 进程内只安装一次 rustls 默认加密提供者（依赖图里可能同时存在多个提供者）。
+#[expect(deprecated, reason = "全工程只链接 ring")]
 fn install_crypto_provider() {
     CRYPTO_PROVIDER.call_once(|| {
         if rustls::crypto::ring::default_provider()
@@ -102,6 +103,7 @@ fn install_crypto_provider() {
     });
 }
 
+#[expect(deprecated, reason = "全工程只链接 ring")]
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, FluxError> {
     install_crypto_provider();
     let roots = rustls::RootCertStore {

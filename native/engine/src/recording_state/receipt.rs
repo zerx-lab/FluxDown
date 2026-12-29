@@ -40,18 +40,6 @@ pub(crate) struct Receipt {
     pub(crate) artifacts: Vec<FileProof>,
 }
 
-impl Receipt {
-    pub(crate) fn verifies(&self, actual: &Self) -> bool {
-        self.primary.verifies(&actual.primary)
-            && self.artifacts.len() == actual.artifacts.len()
-            && self
-                .artifacts
-                .iter()
-                .zip(&actual.artifacts)
-                .all(|(expected, observed)| expected.verifies(observed))
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) enum Phase {

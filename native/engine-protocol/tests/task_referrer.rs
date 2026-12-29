@@ -116,6 +116,7 @@ fn task_dto_json_carries_persisted_source_bytes() -> Result<(), serde_json::Erro
             cdn: 1_000,
             proxy: 200,
             nic: 30,
+            peer: 5,
         },
         properties: Default::default(),
         html_only: false,
@@ -128,12 +129,15 @@ fn task_dto_json_carries_persisted_source_bytes() -> Result<(), serde_json::Erro
         (
             dto.source_bytes.cdn_bytes,
             dto.source_bytes.proxy_bytes,
-            dto.source_bytes.nic_bytes
+            dto.source_bytes.nic_bytes,
+            dto.source_bytes.peer_bytes
         ),
-        (1_000, 200, 30)
+        (1_000, 200, 30, 5)
     );
     let json = serde_json::to_string(&dto)?;
-    assert!(json.contains(r#""sourceBytes":{"cdnBytes":1000,"proxyBytes":200,"nicBytes":30}"#));
+    assert!(json.contains(
+        r#""sourceBytes":{"cdnBytes":1000,"proxyBytes":200,"nicBytes":30,"peerBytes":5}"#
+    ));
     Ok(())
 }
 
@@ -155,6 +159,7 @@ fn runtime_dto_distinguishes_no_attribution_from_zero_attribution() -> Result<()
             cdn: 5,
             proxy: 0,
             nic: 9,
+            peer: 5,
         }),
         ..TaskRuntime::default()
     });
@@ -165,6 +170,7 @@ fn runtime_dto_distinguishes_no_attribution_from_zero_attribution() -> Result<()
             cdn_bytes: 5,
             proxy_bytes: 0,
             nic_bytes: 9,
+            peer_bytes: 5,
         })
     );
     Ok(())

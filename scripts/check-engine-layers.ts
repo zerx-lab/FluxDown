@@ -10,7 +10,7 @@ import { dirname, join, normalize } from "node:path";
 export const LAYERS: readonly (readonly [name: string, modules: string])[] = [
   ["types", `bt_durability config_defaults credential_scope data_dir disk_space error events exclusive_rename
     ffmpeg_args file_exists file_hash logger mark_of_the_web mem_budget model naming net_failure path_guard
-    path_scheduler proc raster recording_state remux_scratch route segment_advisor selection site_auth site_request_headers
+    path_scheduler peer_source proc raster recording_state remux_scratch route segment_advisor selection site_auth site_request_headers
     site_user_agent speed_limiter speed_meter task_jobs temp_file_guard thunder tls transfer_activity
     ts_remux url_kind user_dirs write_leases`],
   ["storage", "auth conn_policy db publication queue_order speed_history task_activity"],

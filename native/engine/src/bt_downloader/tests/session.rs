@@ -24,6 +24,38 @@ fn magnet_with_trackers_round_trips_through_librqbit_parser() {
     assert_eq!(parsed.name.as_deref(), Some("ubuntu"));
 }
 
+/// 默认范围只有一个端口，被占用时会话仍要能启动，实际端口从状态里看得到（#1491）。
+#[test]
+fn shared_bt_session_falls_back_to_a_system_port_when_the_range_is_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work = tempfile::tempdir()?;
+    let work_string = work.path().to_string_lossy().into_owned();
+    let occupied = std::net::TcpListener::bind(("0.0.0.0", 0))?;
+    let port = occupied.local_addr()?.port();
+    let config = super::super::BtConfig {
+        enable_dht: false,
+        enable_upnp: false,
+        port_start: port,
+        port_end: port,
+        ..Default::default()
+    };
+    let session = crate::bt_downloader::session::SharedBtSession::new(
+        &work_string,
+        &work_string,
+        0,
+        0,
+        &config,
+        None,
+        None,
+    )?;
+    let listen_addr = session.session.listen_addr().ok_or("listener address")?;
+    assert_ne!(listen_addr.port(), port);
+    let status = session.port_status();
+    assert!(status.running);
+    assert_eq!(status.listen_port, listen_addr.port());
+    Ok(())
+}
+
 #[test]
 fn shared_bt_session_uses_next_port_when_range_start_is_occupied()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -66,7 +98,11 @@ fn shared_bt_session_uses_next_port_when_range_start_is_occupied()
             }
         };
         let listen_addr = session.session.listen_addr().ok_or("listener address")?;
-        assert_eq!(listen_addr.port(), port_end);
+        if listen_addr.port() != port_end {
+            // 端口被并行的测试占走时会话改用系统分配的端口，换一对再试。
+            last_error = Some(format!("listening on {listen_addr} instead of {port_end}"));
+            continue;
+        }
         let status = session.port_status();
         assert!(status.running);
         assert_eq!(status.listen_port, port_end);

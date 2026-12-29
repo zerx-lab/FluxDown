@@ -310,8 +310,7 @@ pub(crate) async fn prepare(db: &Db, patch: EditTask) -> Result<PreparedEdit, St
         updated.save_dir = value.trim().into();
     }
     if let Some(value) = patch.proxy_url {
-        validate_proxy(&value)?;
-        updated.proxy_url = value.trim().into();
+        updated.proxy_url = crate::proxy_config::ProxyConfig::normalize_task_url(&value)?;
     }
     if let Some(value) = patch.segments {
         if !(0..=512).contains(&value) {
@@ -436,31 +435,6 @@ pub(crate) async fn prepare(db: &Db, patch: EditTask) -> Result<PreparedEdit, St
         reconnect,
         relocate,
     })
-}
-
-pub(crate) fn validate_proxy(value: &str) -> Result<(), String> {
-    let value = value.trim();
-    if value.is_empty() || matches!(value, "direct://" | "system://") {
-        return Ok(());
-    }
-    let url = url::Url::parse(value).map_err(|_| "invalid-proxy")?;
-    if crate::proxy_config::ProxyType::parse_str(url.scheme()).is_none()
-        || url.host_str().is_none()
-        || !value.starts_with(url.scheme())
-        || value.ends_with('/')
-        || value
-            .rsplit(':')
-            .next()
-            .and_then(|s| s.parse::<u16>().ok())
-            .is_none_or(|p| p == 0)
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("invalid-proxy".into());
-    }
-    reqwest::Proxy::all(value).map_err(|_| "invalid-proxy")?;
-    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -610,7 +584,8 @@ impl Db {
                              downloaded_bytes = CASE WHEN status = 3 THEN downloaded_bytes ELSE 0 END,
                              src_cdn_bytes = CASE WHEN status = 3 THEN src_cdn_bytes ELSE 0 END,
                              src_proxy_bytes = CASE WHEN status = 3 THEN src_proxy_bytes ELSE 0 END,
-                             src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END
+                             src_nic_bytes = CASE WHEN status = 3 THEN src_nic_bytes ELSE 0 END,
+                             src_peer_bytes = CASE WHEN status = 3 THEN src_peer_bytes ELSE 0 END
                          WHERE id = $1 AND
                              (http_partial_name <> '' OR http_resume_identity <> '' OR http_single_resume_bytes <> 0)",
                     )

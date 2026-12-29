@@ -1171,6 +1171,91 @@ async fn manifest_singletons_only_reuse_their_selected_destination() {
 }
 
 #[tokio::test]
+async fn peer_segments_join_and_reset_without_touching_origin_progress() {
+    let (db, dir) = open_test_db().await;
+    assert_peer_segments(&db).await;
+    close_test_db(&db, dir).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running PostgreSQL instance (set PG_TEST_URL)"]
+async fn pg_smoke_peer_segments() {
+    let url =
+        std::env::var("PG_TEST_URL").expect("set PG_TEST_URL to a disposable PostgreSQL database");
+    let db = Db::connect(&url).await.expect("connect pg");
+    assert_peer_segments(&db).await;
+}
+
+async fn assert_peer_segments(db: &Db) {
+    // 超过 4 GiB 的偏移：字节列与参数在 pg 上都须是 BIGINT。
+    const BASE: i64 = 5 << 30;
+    let id = uuid::Uuid::new_v4().to_string();
+    db.insert_task(
+        &id,
+        "https://a.example/f",
+        "f",
+        "",
+        4,
+        BASE + 400,
+        "",
+        "",
+        "",
+        0,
+    )
+    .await
+    .expect("insert task");
+    db.insert_segments(
+        &id,
+        &[
+            (0, 0, BASE - 1),
+            (1, BASE, BASE + 99),
+            (2, BASE + 100, BASE + 199),
+            (3, BASE + 200, BASE + 399),
+        ],
+    )
+    .await
+    .expect("insert segments");
+    db.flush_segments_progress(&id, vec![(0, BASE), (1, 100), (2, 100)])
+        .await
+        .expect("progress");
+    for index in [1, 2, 3] {
+        db.mark_segment_from_peer(&id, index, "c")
+            .await
+            .expect("mark");
+    }
+    db.unmark_peer_segments(&id, Some(3)).await.expect("unmark");
+    db.join_peer_segments(&id, 1, BASE + 199, 2)
+        .await
+        .expect("join");
+    let rows = |rows: Vec<crate::db::SegmentInfo>| {
+        rows.into_iter()
+            .map(|r| (r.index, r.end_byte, r.downloaded_bytes, r.from_peer))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(db.load_segments(&id).await.expect("load")),
+        [
+            (0, BASE - 1, BASE, false),
+            (1, BASE + 199, 200, true),
+            (3, BASE + 399, 0, false),
+        ]
+    );
+    db.reset_peer_segments(&id).await.expect("reset");
+    assert!(db.peer_segments(&id).await.expect("marks").is_empty());
+    assert_eq!(
+        rows(db.load_segments(&id).await.expect("load"))[1],
+        (1, BASE + 199, 0, false)
+    );
+    let task = db.load_task_by_id(&id).await.expect("load").expect("task");
+    assert_eq!(task.downloaded_bytes, BASE);
+    db.mark_segment_from_peer(&id, 1, "c").await.expect("mark");
+    db.unmark_peer_segments(&id, None)
+        .await
+        .expect("unmark all");
+    assert!(db.peer_segments(&id).await.expect("marks").is_empty());
+}
+
+#[tokio::test]
 async fn fission_into_group_creates_group_and_copies_mother_context() {
     let (db, dir) = open_test_db().await;
     assert_fission_copies_mother_context(&db).await;
@@ -3995,6 +4080,34 @@ async fn update_segments_progress_batch_writes_and_guards_epoch() {
     close_test_db(&db, dir).await;
 }
 
+/// 重新下载已完成的任务从零计起，不带上次的来源字节。
+#[tokio::test]
+async fn restarting_a_finished_task_clears_every_source_counter() {
+    let (db, dir) = open_test_db().await;
+    insert_task(&db, "again").await;
+    db.set_segments_epoch("again", 1).await.expect("epoch");
+    let sources = SourceBytes {
+        cdn: 1,
+        proxy: 2,
+        nic: 3,
+        peer: 4,
+    };
+    db.add_task_source_bytes("again", 1, sources)
+        .await
+        .expect("sources");
+    db.update_task_status("again", 3, "").await.expect("done");
+    assert!(
+        db.reset_missing_task_for_restart("again", true)
+            .await
+            .expect("reset")
+    );
+    assert_eq!(
+        db.load_task_source_bytes("again").await.expect("load"),
+        SourceBytes::default()
+    );
+    close_test_db(&db, dir).await;
+}
+
 /// 加速来源累计：多次增量累加、旧 epoch 迟到写入被拒、`load_task_by_id`
 /// 与专用 getter 读到一致的值；进度复位（`update_task_progress(_, 0)` /
 /// `reset_segments_progress` / `delete_segments`）同步清零，非 0 进度写入不动它。
@@ -4012,11 +4125,13 @@ async fn task_source_bytes_accumulate_guard_epoch_and_reset_with_progress() {
         cdn: 100,
         proxy: 20,
         nic: 3,
+        peer: 5,
     };
     let second = SourceBytes {
         cdn: 50,
         proxy: 0,
         nic: 7,
+        peer: 5,
     };
     db.add_task_source_bytes("src1", 5, first)
         .await

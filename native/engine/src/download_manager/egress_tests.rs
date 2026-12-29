@@ -121,6 +121,28 @@ async fn task_level_proxy_ignores_rules_entirely() {
     assert_eq!(egress.route, crate::route::TASK_DIRECT);
 }
 
+/// 用不了的单次代理没有出口：既不退回全局出口，也不直连。
+#[tokio::test]
+async fn unusable_task_proxy_has_no_egress() {
+    let (_db, manager) = fixture(&[("proxy_mode", "none")]).await;
+    for bad in [
+        "http://bad host:80",
+        "socks5://:1080",
+        "http://",
+        "http://host:0",
+    ] {
+        let egress = manager.task_http_context(
+            ("https://a.test/x", DownloadProtocol::Http, None),
+            bad,
+            "",
+            MAIN_QUEUE_ID,
+            false,
+            None,
+        );
+        assert!(egress.is_err(), "{bad}");
+    }
+}
+
 #[tokio::test]
 async fn protocol_fallback_respects_task_and_site_precedence() {
     let (_db, manager) = fixture(&[
@@ -238,4 +260,128 @@ async fn protocol_override_never_fails_over_to_the_global_proxy() {
         !failover_pending_after_transport_error(crate::protocol_proxy::PROXY_ROUTE, "").await,
         "an in-flight fixed route is not an Auto route even after its setting is cleared"
     );
+}
+
+/// 只应答一种内容的 HTTP 端点，记录收到的请求头；既可当源站也可当 HTTP 代理。
+async fn torrent_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind endpoint");
+    let port = listener.local_addr().expect("endpoint address").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read_u8().await {
+                    Ok(byte) => head.push(byte),
+                    Err(_) => break,
+                }
+            }
+            seen.lock()
+                .expect("request log")
+                .push(String::from_utf8_lossy(&head).into_owned());
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nde";
+            if stream.write_all(reply).await.is_err() {
+                break;
+            }
+        }
+    });
+    (port, requests)
+}
+
+async fn fetch_torrent_url(
+    manager: &DownloadManager,
+    url: &str,
+    proxy_url: &str,
+) -> Result<Vec<u8>, String> {
+    manager
+        .torrent_url_fetch_future(crate::download_manager::TorrentUrlFetch {
+            url: url.to_owned(),
+            cookies: "session=1".to_owned(),
+            proxy_url: proxy_url.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .await
+}
+
+/// `.torrent` 链接的取种请求与普通 HTTP 任务同序选出口：单次代理 > 站点规则 > HTTP 协议代理 >
+/// 全局设置。协议代理是固定出口，Auto 模式下也不改道。
+#[tokio::test]
+async fn torrent_url_fetch_uses_the_http_protocol_proxy() {
+    let (origin, direct) = torrent_endpoint().await;
+    let (relay, relayed) = torrent_endpoint().await;
+    let url = format!("http://127.0.0.1:{origin}/dl/a.torrent");
+    // 环回地址总是绕过代理，所以经代理的用例换成解析不了的域名：没走代理就必然失败。
+    let remote = "http://torrent.invalid/dl/a.torrent";
+    let relay_port = relay.to_string();
+    let relay = format!("http://127.0.0.1:{relay_port}");
+    let dead = "http://127.0.0.1:9";
+    let rule = format!(
+        r#"[{{"id":"a","match":"regex","pattern":"/dl/","action":"custom","proxy":"{relay}"}}]"#
+    );
+    let count = |log: &Arc<Mutex<Vec<String>>>| log.lock().expect("request log").len();
+
+    let (_db, manager) = fixture(&[("proxy_mode", "none"), ("proxy_protocol_http", &relay)]).await;
+    assert_eq!(
+        fetch_torrent_url(&manager, remote, "").await,
+        Ok(b"de".to_vec())
+    );
+    assert_eq!((count(&direct), count(&relayed)), (0, 1), "protocol proxy");
+    let head = relayed.lock().expect("request log")[0].clone();
+    assert!(head.starts_with(&format!("GET {remote} ")), "{head}");
+    assert!(head.contains("session=1"), "{head}");
+
+    // Auto 的候选代理可用，仍不改道。
+    let (_db, manager) = fixture(&[
+        ("proxy_mode", "auto"),
+        ("proxy_type", "http"),
+        ("proxy_host", "127.0.0.1"),
+        ("proxy_port", &relay_port),
+        ("proxy_protocol_http", dead),
+    ])
+    .await;
+    let error = fetch_torrent_url(&manager, remote, "")
+        .await
+        .expect_err("the proxy is unreachable");
+    assert!(error.contains(" → "), "names the root cause: {error}");
+    assert_eq!((count(&direct), count(&relayed)), (0, 1), "no failover");
+
+    let (_db, manager) = fixture(&[("proxy_mode", "none"), ("proxy_protocol_http", "bad")]).await;
+    assert!(fetch_torrent_url(&manager, &url, "").await.is_err());
+    assert_eq!((count(&direct), count(&relayed)), (0, 1), "fails closed");
+    // 单次代理优先，无效的协议代理设置不参与。
+    assert!(fetch_torrent_url(&manager, remote, &relay).await.is_ok());
+    assert_eq!((count(&direct), count(&relayed)), (0, 2), "task proxy");
+
+    let (_db, manager) = fixture(&[
+        ("proxy_mode", "none"),
+        ("proxy_protocol_http", dead),
+        ("proxy_rules", &rule),
+    ])
+    .await;
+    assert!(fetch_torrent_url(&manager, remote, "").await.is_ok());
+    assert_eq!((count(&direct), count(&relayed)), (0, 3), "site rule");
+}
+
+/// 没指定队列的取种请求归入内置主队列，用它的 User-Agent。
+#[tokio::test]
+async fn torrent_url_fetch_without_a_queue_uses_the_main_queue_user_agent() {
+    let (origin, direct) = torrent_endpoint().await;
+    let (_db, mut manager) = fixture(&[("proxy_mode", "none")]).await;
+    manager.load_queues().await;
+    manager
+        .queue
+        .settings
+        .get_mut(MAIN_QUEUE_ID)
+        .expect("main queue")
+        .default_user_agent = "queue-agent".to_owned();
+    let url = format!("http://127.0.0.1:{origin}/a.torrent");
+    assert!(fetch_torrent_url(&manager, &url, "").await.is_ok());
+    let head = direct.lock().expect("request log")[0].to_ascii_lowercase();
+    assert!(head.contains("user-agent: queue-agent"), "{head}");
 }

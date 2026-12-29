@@ -11,15 +11,18 @@
 //!   `tokio::time::timeout`（不依赖 QuickJS 检查点，覆盖 await 挂起）。
 //! - 脚本以 **classic script** 加载（`Context::eval`，非 ESM），入口函数挂 `globalThis`。
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use rquickjs::{
-    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Context, Ctx, Function, Promise,
-    Runtime, prelude::Async,
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Context, Ctx, Exception, Function,
+    Promise, Runtime,
+    prelude::{Async, This},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 use super::runtime::{
     ArchiveRequest, ArchiveResult, AuthRequest, AuthResult, ExecutionBudget, FfmpegSpec,
@@ -117,6 +120,213 @@ impl CpuBudget {
         let cpu = self.clone();
         Box::new(move || cpu.expired())
     }
+}
+
+/// 预算用尽后，执行到队列清空或等待宿主之前，最多再执行这么多个任务。宿主 future 的频繁唤醒
+/// 也算任务，不能一用尽就结束；不断重新排队的死循环则自己不会停。
+pub(super) const MAX_JOBS_PAST_BUDGET: u32 = 1000;
+
+/// 一次 poll 连续执行这么久就让出线程，外层的墙钟超时与停用才有机会生效。
+const JOB_SLICE: Duration = Duration::from_millis(50);
+
+/// [`poll_jobs`] 停下的原因。
+pub(super) enum Jobs {
+    /// `done` 返回了 `true`。
+    Done,
+    /// 排队的任务已执行完，其余的在等宿主。
+    Waiting,
+    /// 连续执行满 [`JOB_SLICE`]，还有任务没执行。不留唤醒，由调用方安排再次推进。
+    Yielded,
+    /// 执行无法继续，原因在 [`JobProgress::fault`]；没有原因即预算用尽后仍不断有任务排队。
+    Failed,
+}
+
+/// 一次执行跨多次 [`poll_jobs`] 保留的状态。
+#[derive(Default)]
+pub(super) struct JobProgress {
+    past_budget: u32,
+    /// 有任务被打断或内存耗尽：等它的 Promise 不会再有结果。
+    fault: Option<PluginError>,
+}
+
+impl JobProgress {
+    fn into_error(self) -> PluginError {
+        self.fault.unwrap_or(PluginError::Timeout)
+    }
+}
+
+/// [`next_job`] 的结果。
+enum Job {
+    Ran,
+    Idle,
+    Failed(PluginError),
+}
+
+/// 执行一个排队的 JS 或宿主任务。任务自己抛的普通错误不影响其他任务，与执行成功同样对待。
+async fn next_job(rt: &AsyncRuntime) -> Job {
+    let context = match rt.execute_pending_job().await {
+        Ok(true) => return Job::Ran,
+        Ok(false) => return Job::Idle,
+        Err(error) => error.0,
+    };
+    context
+        .with(|ctx| match take_fault(&ctx) {
+            Some(fault) => Job::Failed(fault),
+            None => {
+                tracing::debug!("plugin background job threw an uncaught error");
+                Job::Ran
+            }
+        })
+        .await
+}
+
+/// 取走任务抛出的异常；可捕获的普通错误返回 `None`。
+fn take_fault(ctx: &Ctx<'_>) -> Option<PluginError> {
+    let thrown = ctx.catch();
+    // `null` 是内存紧贴上限时的 OOM 哨兵，见 [`caught_error`]。
+    if !thrown.is_uncatchable_error() && !thrown.is_null() {
+        return None;
+    }
+    // 内存耗尽与中断都不可捕获。
+    match reclassify_oom(caught_error(caught_value(thrown), PluginError::Thrown)) {
+        PluginError::Thrown(message) if message.contains("interrupted") => {
+            Some(PluginError::Timeout)
+        }
+        error => Some(error),
+    }
+}
+
+/// 逐个执行 `rt` 里的 JS 与宿主任务，每执行一个就检查一次 `done`、预算与连续执行时长。
+///
+/// 任务被打断后继续执行排在后面的：入口的结果可能就在其中。
+///
+/// 不能用 `AsyncContext::async_with`、`AsyncRuntime::drive` 或 `AsyncRuntime::idle` 代替：它们在
+/// 一次 poll 里执行完所有排队的任务，不断重新排队的死循环会让这次 poll 永不返回，外层的墙钟
+/// 超时也就没有机会触发。
+pub(super) fn poll_jobs(
+    rt: &AsyncRuntime,
+    budget: &CpuBudget,
+    max_past_budget: u32,
+    progress: &mut JobProgress,
+    cx: &mut std::task::Context<'_>,
+    mut done: impl FnMut(&mut std::task::Context<'_>) -> bool,
+) -> Jobs {
+    let started = Instant::now();
+    loop {
+        let idle = match std::pin::pin!(next_job(rt)).poll(cx) {
+            Poll::Ready(Job::Ran) => false,
+            Poll::Ready(Job::Failed(fault)) => {
+                progress.fault.get_or_insert(fault);
+                false
+            }
+            Poll::Ready(Job::Idle) | Poll::Pending => true,
+        };
+        if done(cx) {
+            return Jobs::Done;
+        }
+        if idle {
+            progress.past_budget = 0;
+            return if progress.fault.is_some() {
+                Jobs::Failed
+            } else {
+                Jobs::Waiting
+            };
+        }
+        if budget.expired() {
+            progress.past_budget += 1;
+            if progress.past_budget > max_past_budget {
+                return Jobs::Failed;
+            }
+        }
+        if started.elapsed() >= JOB_SLICE {
+            return Jobs::Yielded;
+        }
+    }
+}
+
+/// `promise` 有结果时直接从 JS 回调送进 `reply`。
+///
+/// 不能改用 `ctx.spawn` 等待 `promise`：宿主 future 只在 JS 队列为空时才被 poll，入口返回后还在
+/// 排队的后台计算会一直挡住结果。`promise` 不可能再有结果而被回收时，`reply` 随回调一起丢弃。
+pub(super) fn reply_when_settled<'js>(
+    ctx: &Ctx<'js>,
+    promise: &Promise<'js>,
+    reply: oneshot::Sender<Result<String, PluginError>>,
+    rejected: fn(CaughtError<'_>) -> PluginError,
+) -> Result<(), rquickjs::Error> {
+    let reply = Arc::new(std::sync::Mutex::new(Some(reply)));
+    let send = move |out: Result<String, PluginError>| {
+        let reply = reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if reply.is_some_and(|reply| reply.send(out).is_err()) {
+            tracing::debug!("plugin call settled after it ended");
+        }
+    };
+    let on_error = send.clone();
+    let resolve = Function::new(ctx.clone(), move |value: rquickjs::Value<'js>| {
+        let ctx = value.ctx().clone();
+        send(value.get::<String>().catch(&ctx).map_err(rejected));
+    })?;
+    let reject = Function::new(ctx.clone(), move |value: rquickjs::Value<'js>| {
+        on_error(Err(rejected(caught_value(value))));
+    })?;
+    promise
+        .then()?
+        .call::<_, ()>((This(promise.clone()), resolve, reject))
+}
+
+/// 推进 `rt` 里的 JS 与宿主任务，直到 `done` 收到结果；死循环按 [`PluginError::Timeout`] 结束。
+pub(super) async fn drive_until<T>(
+    rt: &AsyncRuntime,
+    budget: &CpuBudget,
+    mut done: oneshot::Receiver<T>,
+) -> Result<T, PluginError> {
+    let mut progress = JobProgress::default();
+    let settled = std::future::poll_fn(|cx| {
+        let mut settled = None;
+        let jobs = poll_jobs(rt, budget, MAX_JOBS_PAST_BUDGET, &mut progress, cx, |cx| {
+            if let Poll::Ready(result) = Pin::new(&mut done).poll(cx) {
+                settled = Some(result);
+            }
+            settled.is_some()
+        });
+        match (settled, jobs) {
+            // `None`：入口的 Promise 已被回收，等多久都不会有结果。
+            (Some(result), _) => Poll::Ready(result.ok()),
+            (None, Jobs::Failed) => Poll::Ready(None),
+            (None, Jobs::Yielded) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            (None, Jobs::Done | Jobs::Waiting) => Poll::Pending,
+        }
+    })
+    .await;
+    settled.ok_or_else(|| progress.into_error())
+}
+
+/// 推进 `rt` 直到没有剩余任务；死循环在预算用尽后放弃。
+async fn drain(rt: &AsyncRuntime, budget: &CpuBudget) {
+    let mut progress = JobProgress::default();
+    std::future::poll_fn(|cx| {
+        match poll_jobs(rt, budget, MAX_JOBS_PAST_BUDGET, &mut progress, cx, |_| {
+            false
+        }) {
+            Jobs::Failed => return Poll::Ready(()),
+            Jobs::Yielded => {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Jobs::Done | Jobs::Waiting => {}
+        }
+        match std::pin::pin!(rt.is_job_pending()).poll(cx) {
+            Poll::Ready(false) => Poll::Ready(()),
+            _ => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// v1 QuickJS 运行时实现。
@@ -265,7 +475,8 @@ impl QuickJsScriptRuntime {
         // 脚本墙钟里扣除的排队时间（yt-dlp 并发槽等待）。
         let wall_pause = Arc::new(super::runtime::WallPause::default());
         let wall_pause_bridge = wall_pause.clone();
-        let exec = ctx.async_with(async move |ctx| -> Result<String, PluginError> {
+        let (reply, done) = oneshot::channel();
+        let start = ctx.async_with(async move |ctx| -> Result<(), PluginError> {
             if entry_owned == "archive" {
                 // 归档回调只拿到日志：不注入任何网络 / 存储 / 任务 / 进程桥。
                 if let Some(bridge) = &bridge {
@@ -317,18 +528,18 @@ impl QuickJsScriptRuntime {
                 .eval(wrapper.as_bytes())
                 .catch(&ctx)
                 .map_err(|e| caught_error(e, PluginError::Runtime))?;
-            // `.catch(&ctx)`：promise 拒绝时取真实 JS 异常消息（否则 rquickjs 只给
-            // 泛化的 "exception generated by quickjs"，用户排错与 OOM 归一都失真）。
-            let out: String = promise
-                .into_future()
-                .await
-                .catch(&ctx)
-                .map_err(|e| caught_error(e, PluginError::Thrown))?;
-            Ok(out)
+            reply_when_settled(&ctx, &promise, reply, |e| {
+                caught_error(e, PluginError::Thrown)
+            })
+            .catch(&ctx)
+            .map_err(|e| caught_error(e, PluginError::Runtime))
         });
 
         let started = Instant::now();
-        let mut exec = Box::pin(exec);
+        let mut exec = Box::pin(async {
+            start.await?;
+            drive_until(&rt, &cpu, done).await?
+        });
         let outcome = loop {
             let deadline = started + budget.timeout + wall_pause.total();
             match tokio::time::timeout_at(deadline.into(), &mut exec).await {
@@ -352,7 +563,7 @@ impl QuickJsScriptRuntime {
                 // 脚本没等的宿主调用（漏写 `await`、`Promise.race` 的落选方）最多等到本次
                 // 执行的截止时间，到点随运行时一起丢弃。
                 let deadline = started + budget.timeout + wall_pause.total();
-                if tokio::time::timeout_at(deadline.into(), rt.idle())
+                if tokio::time::timeout_at(deadline.into(), drain(&rt, &cpu))
                     .await
                     .is_err()
                 {
@@ -806,6 +1017,14 @@ fn caught_error(e: CaughtError<'_>, wrap: fn(String) -> PluginError) -> PluginEr
             wrap(thrown_text(&v).unwrap_or_else(|| CaughtError::Value(v).to_string()))
         }
         e => wrap(e.to_string()),
+    }
+}
+
+/// 已取出的异常值，按 [`CatchResultExt::catch`] 的规则归类。
+fn caught_value(value: rquickjs::Value<'_>) -> CaughtError<'_> {
+    match value.clone().into_object().and_then(Exception::from_object) {
+        Some(exception) => CaughtError::Exception(exception),
+        None => CaughtError::Value(value),
     }
 }
 
@@ -1605,7 +1824,11 @@ mod tests {
         ) -> Result<BridgeHttpResponse, PluginError> {
             Err(PluginError::Runtime("no network in test".to_string()))
         }
-        async fn storage_get(&self, _plugin_id: &str, _key: &str) -> Option<String> {
+        async fn storage_get(&self, _plugin_id: &str, key: &str) -> Option<String> {
+            // 让脚本能在入口返回之后才收到回复。
+            if key == "later" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             None
         }
         async fn storage_set(
@@ -1748,6 +1971,351 @@ mod tests {
             matches!(err, PluginError::Timeout),
             "expected Timeout, got: {err:?}"
         );
+    }
+
+    /// 用 1 秒 CPU / 墙钟预算执行 `source`，返回结果与耗时。
+    async fn resolve_within_a_second(
+        source: &str,
+    ) -> (Result<Option<ResolveResult>, PluginError>, Duration) {
+        resolve_within(source, Duration::from_secs(1), Arc::new(NullBridge)).await
+    }
+
+    /// 以 `timeout` 为 CPU / 墙钟预算执行 `source`，返回结果与耗时；超出 10 秒没结束即失败。
+    ///
+    /// 执行放在单独的任务里：poll 永不返回时，与它同一任务的计时器也不会触发。
+    async fn resolve_within(
+        source: &str,
+        timeout: Duration,
+        bridge: Arc<dyn PluginBridge>,
+    ) -> (Result<Option<ResolveResult>, PluginError>, Duration) {
+        let rt = QuickJsScriptRuntime::new(1).expect("runtime");
+        let script = PluginScript {
+            identity: "test@stuck".to_string(),
+            source: source.to_string(),
+            entry_fn_hint: PluginEntryKind::Resolve,
+            version: "1.0.0".to_string(),
+            app_version: "0.0.0".to_string(),
+        };
+        let req = ResolveRequest {
+            task_id: "t1".to_string(),
+            url: "http://example.com/".to_string(),
+            auth_ref: String::new(),
+            cookies: String::new(),
+            referrer: String::new(),
+            user_agent: String::new(),
+            extra_headers: Default::default(),
+            resolver_item: String::new(),
+        };
+        let started = std::time::Instant::now();
+        let call = tokio::spawn(async move {
+            rt.invoke_resolve(
+                &script,
+                req,
+                "{}".to_string(),
+                bridge,
+                ExecutionBudget {
+                    timeout,
+                    memory_limit_bytes: 16 * 1024 * 1024,
+                },
+                HostContext::default(),
+            )
+            .await
+        });
+        let result = tokio::time::timeout(timeout + Duration::from_secs(10), call)
+            .await
+            .expect("the script is stopped")
+            .expect("the call does not panic");
+        (result, started.elapsed())
+    }
+
+    /// thenable 里的中断会变成 Promise 拒绝，任务本身不报错：这样不断重新排队也要按时结束，
+    /// 不能一直占着 worker 线程。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endless_thenables_are_reported_as_timeout() {
+        let (result, _) = resolve_within_a_second(
+            "const t = { then() { Promise.resolve().then(() => t); for (;;) {} } }; \
+             globalThis.resolve = () => new Promise(() => { Promise.resolve().then(() => t); });",
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PluginError::Timeout)),
+            "expected Timeout, got: {result:?}"
+        );
+    }
+
+    /// 入口已经返回结果，没等的宿主调用随后引出不断重新排队的死循环：放弃它们，结果照常可用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endless_microtasks_after_the_result_are_abandoned() {
+        for spin in [
+            "const spin = () => { Promise.resolve().then(spin); for (;;) {} };",
+            "const t = { then() { Promise.resolve().then(() => t); for (;;) {} } }; \
+             const spin = () => t;",
+        ] {
+            let (result, _) = resolve_within_a_second(&format!(
+                "{spin} globalThis.resolve = async () => {{ \
+                 flux.storage.get('later').then(spin); \
+                 return {{ url: 'http://example.com/file' }}; }};"
+            ))
+            .await;
+            let resolved = result.expect("the call succeeds").expect("a result");
+            assert_eq!(resolved.url, "http://example.com/file");
+        }
+    }
+
+    const BUSY: &str =
+        "const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };";
+
+    /// 入口已经返回结果，没等的 JS 计算用尽预算：结果照常可用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_work_that_uses_up_the_budget_keeps_the_result() {
+        for background in [
+            // 分段计算，总时长超过预算。
+            "(async () => { for (let i = 0; i < 15; i++) { await null; busy(300); } })();",
+            // 不断重新排队的微任务。
+            "const spin = () => { Promise.resolve().then(spin); }; spin();",
+            // 几轮之后、入口的结果送出之后才开始的死循环。
+            "(async () => { for (let i = 0; i < 8; i++) await null; for (;;) {} })();",
+            // 排在入口结果之前的死循环。
+            "Promise.resolve().then(() => { for (;;) {} });",
+        ] {
+            let (result, _) = resolve_within_a_second(&format!(
+                "{BUSY} globalThis.resolve = async () => {{ {background} \
+                 return {{ url: 'http://example.com/file' }}; }};"
+            ))
+            .await;
+            let resolved = result
+                .unwrap_or_else(|error| panic!("{background}: {error:?}"))
+                .expect("a result");
+            assert_eq!(resolved.url, "http://example.com/file");
+        }
+    }
+
+    /// 入口的 Promise 被回收、不可能再有结果：按超时结束，不报内部错误。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collected_entry_promise_is_reported_as_timeout() {
+        let (result, _) =
+            resolve_within_a_second("globalThis.resolve = () => new Promise(() => {});").await;
+        assert!(
+            matches!(result, Err(PluginError::Timeout)),
+            "expected Timeout, got: {result:?}"
+        );
+    }
+
+    /// 每轮留下一个没等的网络请求（挂起时长会补回 CPU 预算）、再读存储、再计算：任务队列始终
+    /// 不空，墙钟超时仍须按时生效。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wall_timeout_applies_while_jobs_never_run_out() {
+        let (result, elapsed) = resolve_within(
+            &format!(
+                "{BUSY} globalThis.resolve = async () => {{ for (;;) {{ \
+                 flux.fetch('http://example.com/').catch(() => {{}}); \
+                 await flux.storage.get('k'); busy(100); }} }};"
+            ),
+            Duration::from_secs(1),
+            Arc::new(SlowBridge),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PluginError::Timeout)),
+            "expected Timeout, got: {result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    }
+
+    /// 在预算 `limit` 下执行 `source`（求值为 Promise），推进到有结果。`read()` 是一次 40 毫秒、
+    /// 不补回预算的宿主调用。
+    async fn drive_script(source: &'static str, limit: Duration) -> Result<String, PluginError> {
+        use super::*;
+
+        let rt = AsyncRuntime::new().expect("runtime");
+        let ctx = AsyncContext::full(&rt).await.expect("context");
+        let cpu = Arc::new(CpuBudget::new(limit));
+        rt.set_interrupt_handler(Some(cpu.handler())).await;
+        let (reply, settled) = oneshot::channel();
+        ctx.with(move |ctx| -> Result<(), rquickjs::Error> {
+            let read = Function::new(
+                ctx.clone(),
+                Async(|| async { tokio::time::sleep(Duration::from_millis(40)).await }),
+            )?;
+            ctx.globals().set("read", read)?;
+            let promise: Promise = ctx.eval(source)?;
+            reply_when_settled(&ctx, &promise, reply, |e| {
+                PluginError::Thrown(e.to_string())
+            })
+        })
+        .await
+        .expect("script starts");
+        cpu.arm();
+        tokio::time::timeout(Duration::from_secs(5), drive_until(&rt, &cpu, settled))
+            .await
+            .expect("the call ends")?
+    }
+
+    /// 预算用尽后，微任务自己抛出的普通错误不影响还在等宿主的调用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uncaught_microtask_error_past_the_budget_does_not_end_the_call() {
+        let result = drive_script(
+            "read().then(() => { \
+             queueMicrotask(() => { throw new Error('server: out of memory'); }); \
+             return read(); }).then(() => 'ok')",
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(result.expect("the call succeeds"), "ok");
+    }
+
+    /// 预算用尽后，一次唤醒几百个回调不算死循环。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hundreds_of_callbacks_past_the_budget_all_run() {
+        let result = drive_script(
+            "(() => { const r = read(); let n = 0; \
+             return Promise.all(Array.from({ length: 300 }, () => r.then(() => { n++; }))) \
+             .then(() => String(n)); })()",
+            Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(result.expect("the call succeeds"), "300");
+    }
+
+    /// 等宿主 future（如分块读取响应）期间每次唤醒都不算 JS 任务：唤醒再多也不能当成死循环。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_on_a_chatty_host_call_is_not_a_busy_loop() {
+        use super::*;
+
+        let rt = AsyncRuntime::new().expect("runtime");
+        let ctx = AsyncContext::full(&rt).await.expect("context");
+        let cpu = Arc::new(CpuBudget::new(Duration::from_millis(20)));
+        cpu.arm();
+        let host_cpu = cpu.clone();
+        let (reply, settled) = oneshot::channel();
+        ctx.async_with(async move |ctx| -> Result<(), rquickjs::Error> {
+            let read = Function::new(
+                ctx.clone(),
+                Async(move || {
+                    let cpu = host_cpu.clone();
+                    async move {
+                        let started = Instant::now();
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        for _ in 0..3 * MAX_JOBS_PAST_BUDGET {
+                            tokio::task::yield_now().await;
+                        }
+                        cpu.credit(started);
+                    }
+                }),
+            )?;
+            ctx.globals().set("read", read)?;
+            let promise: Promise = ctx.eval("read().then(() => 'done')")?;
+            ctx.spawn(async move {
+                let out = promise.into_future::<String>().await;
+                if reply.send(out.map_err(|e| e.to_string())).is_err() {
+                    // 调用已超时放弃，由外层断言报告。
+                }
+            });
+            Ok(())
+        })
+        .await
+        .expect("script starts");
+        let result = tokio::time::timeout(Duration::from_secs(5), drive_until(&rt, &cpu, settled))
+            .await
+            .expect("the call ends");
+        assert_eq!(result.expect("driven").expect("the call succeeds"), "done");
+    }
+
+    /// `await` 之后的 OOM 不可捕获，入口 Promise 不会有结果：立即报内存超限，不等墙钟超时。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oom_after_an_await_is_reported_without_waiting() {
+        let (result, elapsed) = resolve_within(
+            "globalThis.resolve = async () => { await null; const a = []; \
+             for (;;) a.push(new Array(65536).fill(1)); };",
+            Duration::from_secs(10),
+            Arc::new(NullBridge),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PluginError::MemoryLimitExceeded)),
+            "expected MemoryLimitExceeded, got: {result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    }
+
+    /// 不断重新排队的微任务：每次被打断后又排上新的，执行仍须按预算结束，不能占住线程。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endless_microtasks_are_reported_as_timeout() {
+        for spin in [
+            "const spin = () => { Promise.resolve().then(spin); for (;;) {} };",
+            "const spin = () => { Promise.resolve().then(spin); };",
+        ] {
+            let rt = QuickJsScriptRuntime::new(1).expect("runtime");
+            let script = PluginScript {
+                identity: "test@spin".to_string(),
+                source: format!(
+                    "{spin} globalThis.resolve = () => {{ \
+                     Promise.resolve().then(spin); return new Promise(() => {{}}); }};"
+                ),
+                entry_fn_hint: PluginEntryKind::Resolve,
+                version: "1.0.0".to_string(),
+                app_version: "0.0.0".to_string(),
+            };
+            let req = ResolveRequest {
+                task_id: "t1".to_string(),
+                url: "http://example.com/".to_string(),
+                auth_ref: String::new(),
+                cookies: String::new(),
+                referrer: String::new(),
+                user_agent: String::new(),
+                extra_headers: Default::default(),
+                resolver_item: String::new(),
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                rt.invoke_resolve(
+                    &script,
+                    req,
+                    "{}".to_string(),
+                    Arc::new(NullBridge),
+                    ExecutionBudget {
+                        timeout: Duration::from_millis(200),
+                        memory_limit_bytes: 16 * 1024 * 1024,
+                    },
+                    HostContext::default(),
+                ),
+            )
+            .await
+            .expect("the call ends");
+            assert!(
+                matches!(result, Err(PluginError::Timeout)),
+                "{spin}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    /// 网络请求过半秒才失败，存储立即返回。
+    struct SlowBridge;
+
+    #[async_trait::async_trait]
+    impl PluginBridge for SlowBridge {
+        async fn http_request(
+            &self,
+            _plugin_id: &str,
+            _req: BridgeHttpRequest,
+        ) -> Result<BridgeHttpResponse, PluginError> {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Err(PluginError::Runtime("unreachable".to_string()))
+        }
+        async fn storage_get(&self, _plugin_id: &str, _key: &str) -> Option<String> {
+            None
+        }
+        async fn storage_set(
+            &self,
+            _plugin_id: &str,
+            _key: &str,
+            _value: String,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn log(&self, _plugin_id: &str, _level: PluginLogLevel, _message: &str) {}
+        fn request_retry(&self, _plugin_id: &str, _task_id: &str, _delay_ms: u64) {}
     }
 
     /// 永不返回的网络请求。

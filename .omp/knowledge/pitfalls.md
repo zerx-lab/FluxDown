@@ -12,6 +12,8 @@
 
 - **录制封卷不能把单独的 Unix ctime 变化直接当成内容替换，也不能忽略它**：iOS 停止保存时遇到过同一文件仅 ctime 后移。须锁定原对象、核对创建时间、长度、mtime、单链接和完整水位摘要，复查路径，水位版本与交付意图同事务更新；重挂载导致设备号变化时，仅同 inode、精确长度、出生时间及完整内容摘要可更新证明；无摘要的旧回执仍仅严格原身份匹配 → `native/engine/src/recording/store.rs::verify_source`、`native/engine/src/db/recording.rs::commit_recording_change`。
 
+- **直播录制的网络故障不能视作终态，交付不能反复读取大文件**：DASH 清单解析与网络请求同一有界重试；仅反复明确拒绝或已解析清单确认不兼容才封卷，混合错误、超时与 5xx 保留断点。交付意图复用水位增量摘要；原轨改名沿用摘要，新对象先按完整身份持久化回执（无摘要则重挂载保守隔离）。同身份退休不读全文，仅不同设备号的候选才验证内容；完成通知等后台核对，不阻塞其他任务 → `native/engine/src/dash_downloader/live.rs`、`recording/journal.rs`、`download_manager/settle.rs`。
+
 - **TS→MP4 重排视频不能从解码总长扣首帧偏移**：B 帧会让默认播放丢掉尾帧。断点对齐后按最终 `stts` 与 `ctts` 算呈现跨度，`mdhd` 仍取解码总长；校验默认解码的帧序列，不用忽略编辑列表的结果代替 → `native/engine/src/ts_remux/timing.rs::TrackTiming::finish_video`、`ts_remux::tests::b_frames_get_composition_offsets_and_edit_list`。
 
 - **DASH 静态尾窗的显式重复也受 Period 终点约束**：按每轨 timescale 和 presentationTimeOffset 换算终点，起点已到终点的片段不请求，跨终点的最后一段仍保留。见 `native/engine/src/dash_downloader/live/timeline.rs::expand_after`、`redirect_duplicate_window_and_static_tail_preserve_independent_tracks`。
@@ -33,6 +35,7 @@
 - **HLS 换源返回普通文件时先核对两轨断点**：HTTP 接管会清除断点并删除旧前缀；直播或模式不明的断点必须保留，不能凭断点存在就删除同名残片 → `hls_downloader/root.rs::RootRequest::replacement`、回归 `direct_file_cannot_discard_a_recording_or_a_replaced_partial`。
 
 - **组件 Release 回退以可用资产为准，不以 HTTP 200 为准**：yt-dlp 列表和安装共用平台二进制与校验资产检查；所有来源失败时保留各来源的错误，避免官网缓存缺 tag 掩盖直连 403 → `native/engine/src/components/{mod.rs,ytdlp.rs}`，回归 `unusable_mirror_falls_back_to_installable_windows_versions`、`github_403_uses_only_the_requested_cached_ytdlp_release`。
+- **yt-dlp 的 glibc / musl 构建按宿主选，不按 FluxDown 的编译目标选**：发行版是 musl 静态链接，曾因此在 glibc 系统（fnOS 等）上总装 `yt-dlp_musllinux`，缺 musl 加载器必然探版失败（#1413）。有 glibc 加载器先用 glibc 构建，探版失败再试另一种 → `native/engine/src/components/ytdlp.rs::platform_assets`，回归 `linux_prefers_the_build_matching_the_host_libc`。
 
 - **HLS 名称取自首次真实根清单，排队和稍后下载都不能先发 HEAD**：按 `DownloadProtocol::for_source` 同时覆盖后缀和捕获提示。URL 占位名标为推断，启动时让有效根响应定名，再分类和预订路径；子清单、分片和清单字节数不能决定成品名或大小。否则 `index.m3u8` 可能覆盖别集，一次性链接也可能在排队时失效 → `native/engine/src/hls_downloader/root.rs`、`download_manager/http_family.rs::finalize_start_file_name`、`download_manager/tests/hls_naming.rs`。
 - **HLS 根播放列表被 403 时要用协商 HTTP/2 的 client 重试，但默认不能换掉 HTTP/1.1**：带浏览器 UA（扩展转发）却只说 HTTP/1.1 的请求会被 Cloudflare 判为机器人，播放列表直接 403（surrit.com 实测：同一组 UA + Referer，HTTP/1.1 → 403，协商 HTTP/2 → 200）。默认下载 client 仍强制 HTTP/1.1（每分片一条连接、代理兼容更稳）；仅根列表 403 且尚未写盘时换 `HttpVersion::Any` 重取根清单，分片 / 子列表 403 不触发。`client_cache` 键含 HTTP 版本，规则路由 `with_http` 同步 → `hls_downloader::{root::prepare_root,root_playlist_forbidden,use_http2_transport}`、`downloader::build_http2_client`、`client_cache`、`rule_route::EgressRouter::with_http`；回归 `hls_downloader::tests::http2_fallback_triggers_only_on_root_playlist_403`。
@@ -41,6 +44,7 @@
 - **换源后先确认 HLS 任务的产物，再结算续传进度**。`hls_hint` 只描述当前来源，换链时清除。原有捕获证据或分片断点由 `SourceChange::Hls` 保留，重启和连续换链也要生效。复用根 GET 判定清单或文件，错误页和普通歌单不得覆盖断点。转文件时回放已读前缀、丢弃不兼容的分片，单流的剩余长度须加回前缀 → `native/engine/src/db/update.rs::update_task_url`、`hls_downloader/root.rs::inspect_replacement`、`download_manager/tests/hls_source_change.rs`。
 - **换源诊断与界面文案分开**：`hls_downloader/root.rs::inspect_replacement` 返回的无效响应和清单超限诊断由四端去除首尾空白后精确匹配，分别映射到共享 `taskErrorHlsReplacementInvalid` 和 `taskErrorHlsReplacementTooLarge`。带额外上下文的错误保留原文。修改诊断时同步 `crates/downloads/src/strings.rs`、Web `taskError.ts`、Android `TaskErrorMessage.kt` 和 iOS `Tasks.swift` 及各自的测试。
 - **换链接后的续传必须对新链接真实探测，并零容差比对新旧文件大小**：沿用库存大小当 hint 会跳过探测——任务被换成更小文件时分段越界、持续 416；新版本仅大几百 KB 时被当作 CDN 误差拼成坏文件。大小一致（如签名过期换新链接）才续传，否则清空分段与旧临时文件重下 → `native/engine/src/db/segments.rs::task_source_changed`、`native/engine/src/download_manager.rs`（`source_changed` 分支）、回归 `native/engine/tests/engine/change_url_resume.rs::switching_to_a_different_file_restarts_from_zero` / `switching_to_a_resigned_link_of_the_same_file_keeps_progress`。
+- **hint 一次性 Range 探针不得带 If-Range、不得阻塞首流**：首响应 200 未宣告 `Accept-Ranges` 时补发的 `bytes=0-0` 探针若附 `If-Range`，一次性签名 CDN 会把签名外请求头视为违规并作废 URL，探针本身反而杀死任务且挡住升级；版本一致性改后验比对探针 206 的 ETag / `Content-Range` 总大小与首响应。探针还必须与首段 body 读取并发（裁决未到保持 PROBING、ramp 门控），同步等探针会让 plain GET body 晾到探针超时、服务器可能掐流。`Accept-Ranges: none` 是明确拒绝，直接判不支持不探针。首段流跑满 `HINT_PROBE_DELAY` 且剩余时间仍长才探测，很快下完的任务保持零 Range 请求。hint 偏小扩容出的尾段在裁决未定时也要并入首段流，否则探针迟到时没人下、任务以「incomplete」失败（回归 `realtest::undersized_hint_finishes_whatever_the_probe_answers`）。取舍：对任何 Range 都作废 token 的端点，探针后暂停/resume 可能失败，不间断单流不受影响 → `segment_coordinator/worker.rs::{probe_hint_range_support,spawn_hint_range_probe}`、回归 `realtest::{hint_probe_without_if_range_upgrades_on_signed_cdn,hint_download_does_not_wait_for_hanging_probe,hint_accept_ranges_none_skips_probe,hint_probe_etag_mismatch_does_not_upgrade}`（#1493 / PR #1503）。
 - **纯 Range 续传也必须校验服务器版本标识**：不发 If-Range 时若不验 validator，会把旧任务进度与新文件分段静默拼接 → 回归 `native/engine/tests/engine/realtest.rs::validated_plain_range_rejects_changed_version`（`#[ignore]`，需 `--ignored`）。
 - **多段下载取消退出前要把已落库的分段进度单调回写任务级进度**：多段运行期只周期写任务级 `downloaded_bytes`，开头几秒内暂停会显示 0% 或旧值。回写受 `segments_epoch` 守卫，防止与「重新下载」删段归零交错复活旧进度 → `native/engine/src/db/segments.rs::sync_task_progress_from_segments`、回归 `db/tests.rs::task_progress_syncs_from_segments_monotonically`。
 - **HTTP 普通 GET 回退不覆盖深断点**：暂存产物校验、落名后，仍在 `TempFileGuard` 保护下清理旧断点；失败只记日志，不在引擎启动时跨任务重试。落名和写入完成状态之间崩溃时，允许留下旧断点或在恢复后产生重名副本。
@@ -158,6 +162,12 @@
 - **FTP 也要在发布前核对任务校验和**：曾只有 HTTP 核对，FTP 填了校验和的坏文件照样报完成。不符时连同进度丢弃临时文件，否则重试会命中「已满直接返回」反复核对同一份 → `downloader/checksum.rs::verify_partial`，回归 `ftp_checksum_is_verified_before_publishing`。
 - **便携版迁移先搬 WAL 再搬主库**：反过来在中间崩溃会丢最近提交 → `data_dir.rs`。
 
+- **任务之外替用户发的站点请求也要走协议代理**：`rss::torrent_fetch_future` 原先只看单次代理、站点规则与全局代理，MCP 添加 `.torrent` 链接时绕过 `proxy_protocol_http`，带着 Cookie 直连源站（#1514）。凡带用户 Cookie / 站点凭据的请求，出口顺序须与 `task_http_context` 相同：单次代理 > 站点规则 > 协议代理 > 全局；协议代理是固定出口，Auto 不换路，设置无效就报错，不得退回全局。队列级 User-Agent 要先按建任务的 `resolve_queue_id` 定队列，空值归主队列。已知未覆盖：RSS 的 `.torrent` 取种（`spawn_torrent_fetch` 传 `Ok(None)`）、插件预解析（`PluginManager::resolve` 的 `plan_for`），取种也不读系统 PAC → `native/engine/src/download_manager/rss.rs::torrent_url_fetch_future`、`native/engine/src/rss/mod.rs::torrent_fetch_future`、`native/daemon/src/actor.rs`（`FetchTorrentUrl`），回归 `download_manager::egress_tests::torrent_url_fetch_*`、`torrent_fetch_uses_the_default_queue_and_bad_task_proxies_are_rejected`。
+
+- **代理 client 构建失败不得退回全局 client**：单次代理写成 `http://bad host:80`、`socks5://:1080` 时，`task_http_context` 曾改用 `self.client`，任务带着 Cookie 从全局出口发出并显示完成；`http://` 这种没有主机、或端口为 0 的地址则被当成直连。现在都让任务失败，建任务、取种、`set_task_proxy` 与任务属性编辑共用 `ProxyConfig::normalize_task_url` 校验。校验要先规整再拒绝：`from_proxy_url` 一直接受省略端口（按 8080）、大写 scheme、密码里未转义的 `#` `/` `?`，直接用 `Url::parse` 判断会拒掉这些能用的地址，「重新下载」带上旧任务的代理时也会失败 → `native/engine/src/download_manager/change_url.rs::task_http_context`、`native/daemon/src/actor.rs::checked_proxy_url`；回归 `task_proxy_url_is_normalized_or_rejected`、`unusable_task_proxy_has_no_egress`、`unusable_task_proxy_fails_the_task_without_using_the_global_proxy`。已知未覆盖：订阅自带代理（`rss/mod.rs::resolve_route`）与插件调用（`call_egress.rs::plan_call`）遇到没有主机或端口的地址仍会直连。
+
+- **假服务器「已接受连接」不等于客户端已开始读**：内核先完成 TCP 连接，此时取消可能赶在 worker 的 `ensure_active` 之前，worker 正常退出并关闭连接，「控制连接必须保持打开」的断言因此在 CI 偶发失败（#1513）。停点尽量由客户端的动作触发（收到命令、数据连接关闭）；欢迎语阶段做不到，只在 worker 返回 `Cancelled` 时重试，「有一次成功就算过」会掩盖概率性的误关 → `native/engine/src/ftp_downloader/cancel_tests.rs`。
+
 ## BT / eD2K
 
 另见 AGENTS.md §4：BT 判定只认 `magnet:` 与 `torrent-file://`、「复制链接」读 `origin_url`、`dht.json` 撞端口排除区间。
@@ -168,6 +178,7 @@
 - **BT 磁盘续种不经过普通下载登记**：新会话从本地已完成数据恢复时，`DownloadManager::spawn_reseed_from_disk` 必须在挂载前复用 `register_bt_web_seeds`；否则详情会将未加载的已保存来源误报为拒绝。已有来源的重复添加也必须补回会话登记。
 
 - **随机默认监听端口只能在配置缺失时生成，并原子保存 BT 两个边界**：每次启动重随机会破坏手动 NAT / 防火墙规则；无差别迁移旧值会覆盖用户自选范围与 eD2K 的显式 `0`。只缺一个 BT 边界时沿用另一个，不能拼接随机值 → `native/engine/src/db/schema.rs::init_default_config`、回归 `default_listen_ports_*`（#872）。
+- **配置的 BT 监听端口全部不可用时要退到系统分配的端口**：默认范围只有一个随机端口，落在动态端口段；被别的程序占用，或被 Windows 保留（Hyper-V 等，绑定报 10013）时，会话建不起来，所有 BT 任务都失败。退让只对本次会话有效，不写回配置，实际端口看 `daemon.bt.portStatus`；与端口无关的错误不换端口重试 → `native/engine/src/bt_downloader/session.rs::system_listener_port`、回归 `shared_bt_session_falls_back_to_a_system_port_when_the_range_is_unavailable`（#1491）。
 
 - **Windows 子路径 NotFound 不保证父路径是目录**：BT 完成命名先检查目标目录本身，普通文件返回 NotADirectory，避免把其下的候选名误判为空闲 → `native/engine/src/bt_downloader.rs::dedup_name_in_dir`；回归 `completion_layout_propagates_destination_scan_error`。
 - **路径安全测试的 `Path` 解析跟随宿主平台**：Windows 上 `Path::new("a:b")` 会成为盘符前缀，即使传给校验函数的 `windows_rules` 为 false 也不是 `Normal` 组件；「非 Windows 可使用冒号」断言只在非 Windows 执行 → `native/engine/src/bt_downloader/tests.rs::torrent_path_guard_windows_rules_reject_drive_and_reserved`、`native/engine/src/bt_task_files.rs::rename_applies_windows_rules_only_when_asked`。
@@ -240,11 +251,19 @@
 
 - **`kill_on_drop` 只结束直接子进程**：yt-dlp 超时或取消后，它启动的 FFmpeg / qjs 会继续跑。桌面端官方 yt-dlp 是 PyInstaller 单文件包，外层进程之下还有一个真正的 yt-dlp。各端统一用 `proc::ProcessTree`（Unix 独立进程组，Windows `taskkill /T`）结束整棵树，守卫必须在 `Child` 之后声明。
 
-- **被中断的 JS 后台任务会污染下一次调用**：中断异常留在 `Ctx` 里没人取，下一次 `async_with` 会把它当成自己的错误（"interrupted" → `Timeout`，宿主随即被回收）；`drive` 也不再执行排在它后面的任务、不留唤醒。`native/engine/src/plugin/quickjs_host.rs`：`run_call` 开头先 `ctx.catch()`，`actor_main` 发现预算用尽就重新推进，连续 3 次用尽即停止宿主并按超时计入熔断（不断重新排队的死循环自己不会停）。
+- **被中断的 JS 后台任务会污染下一次调用**：中断异常留在 `Ctx` 里没人取，下一次 `async_with` 会把它当成自己的错误（"interrupted" → `Timeout`，宿主随即被回收）。`native/engine/src/plugin/quickjs.rs::poll_jobs` 会取走任务抛出的异常，但 `async_with` 自己执行的任务仍会留下，所以 `quickjs_host.rs::run_call` 开头先 `ctx.catch()`；后台推进（`actor_main`）预算用尽，或 `MAX_BACKGROUND_RUN` 内一直没停下来等宿主（重叠的宿主调用不断补回预算），即停下、不留唤醒，要重新推进，连续 3 次用尽即停止宿主并按超时计入熔断（不断重新排队的死循环自己不会停）。连续执行时长要在每次重新 `arm` 预算时一起重置：同一个 poll 可能先挂起再被唤醒，否则宿主空闲的时间也会算进去（回归 `idle_time_does_not_count_against_later_background_work`）。
 
 - **给 JS 补 CPU 预算不能直接累加挂起时长**：常驻宿主每次推进都会重新计时，工具跑 20 分钟后再加 20 分钟，其后的死循环就占住线程 20 分钟，停用插件也停不下。统一用 `native/engine/src/plugin/quickjs.rs::CpuBudget::credit`，剩余不超过一整份预算。
 
 - **`ffmpeg -n` 跳过已有文件时，新版退出码也是 0**：判断成败要看 stderr 的 `already exists` → `packages/plugin-sdk/examples/media-tools/src/formats.ts::convertError`。
+
+- **不能用 `async_with`、`AsyncRuntime::drive` 或 `idle` 等插件的 Promise**：它们在一次 poll 里执行完所有排队的任务，不断重新排队的死循环（包括写在 thenable 里、中断变成 Promise 拒绝而任务不报错的）让 poll 永不返回，CPU 预算和墙钟超时都拦不住（#1515）。`async_with` 里只发起调用；推进统一用 `native/engine/src/plugin/quickjs.rs::poll_jobs`（调用 `drive_until`，收尾 `drain`，后台 `quickjs_host.rs::actor_main`），它连续执行约 50 ms 就让出线程，调用方收到 `Jobs::Yielded` 要自己安排再次推进；回归 `endless_thenables_are_reported_as_timeout`、`endless_microtasks_after_the_result_are_abandoned`、`wall_timeout_applies_while_jobs_never_run_out`、`plugin_main_stops_background_thenables_that_never_end`。
+
+- **入口的结果要用 `promise.then` 的原生回调送出，不能用 `ctx.spawn` 等**：`execute_pending_job` 只在 JS 队列为空时才轮询 `ctx.spawn` 的 future，后台微任务会把它饿死，已返回的调用被误报超时。入口的 Promise 不可能再有结果时会被回收，回调连同 sender 一起丢弃，归为超时或内存超限 → `native/engine/src/plugin/quickjs.rs::reply_when_settled`、`drive_until`；回归 `unawaited_work_that_uses_up_the_budget_keeps_the_result`、`plugin_main_call_succeeds_while_unawaited_work_uses_up_the_budget`。
+
+- **`execute_pending_job` 返回 `Err` 不等于被中断**：`queueMicrotask` / `FinalizationRegistry` 回调的普通抛错也是 `Err`，要用 `is_uncatchable_error()` 区分，不能只看错误文本。所有 `InternalError`（含内存耗尽）都不可捕获，要先认 OOM 再认中断 → `native/engine/src/plugin/quickjs.rs::take_fault`。
+
+- **测试「poll 永不返回」时，`tokio::time::timeout` 不能与被测 future 在同一任务**：poll 不返回它也不会触发，用例会挂到 nextest 的 10 分钟上限；先 `tokio::spawn` 再对 `JoinHandle` 计时 → `native/engine/src/plugin/quickjs.rs::tests::resolve_within`。
 
 - **RPC 应答可能早于事件投影**：移动端事件按 100 ms 成批，应答不等。刚装好的插件在 `host.data` 里还不存在，不能把「没找到」当成「已处理」去关面板 → `app/src/features/plugins/manage/ConsentSheet.tsx`。
 
@@ -335,6 +354,9 @@
 - **删除队列后 `default_queue_id` 不能留着已删队列的 id**：任务会在同一事务里迁回主队列，但配置键没人清，设置页「默认下载队列」只能显示裸 id（#1393）。删除队列后、以及启动时（旧版本留下的悬空值）都把它改回主队列，并推进配置 revision、广播 `ConfigChanged` → `native/engine/src/db/queues.rs::repair_default_queue`、`native/daemon/src/actor.rs::repair_default_queue`、`runtime.rs::bootstrap_database`。
 - **agent 后台循环不得 `tokio::spawn` 游离子任务**：任何持有 `Arc<StateStore>`（含经 `CloudClient` / `CloudApi` 间接持有）的任务都会把 `agent.lock` 拖到关停之后；嵌入式 `EmbeddedAgent::shutdown` 只等 `tasks` 里的句柄，移动端随即重启同一目录得 `DataDirLocked`（CI 4 核 runner 上 `shutdown_closes_event_streams_and_releases_the_agent_data_directory` 高频偶发，本机难复现）。子循环用 `tokio::join!` 并入父任务或挂在 `JoinSet` 上、父循环返回前收回 → `native/agent/src/sync/mod.rs::run`（`observe_daemon` / `watch_peer_versions`）、`cdn_worker.rs::run`、`cloud_notify/mod.rs::run`。
 - **远程任务不能按 URL / 文件名相似度认领本机任务**：绑定丢失时，用户自己建的同 URL 任务会被认领，云端「删除并删文件」就删掉用户的文件。绑定只来自接单，落盘成功后才向云端上报 `accepted`；没有绑定的已接单任务过宽限后上报 `failed`（FluxCloud 现有状态机已允许 `accepted → failed`，无需改云端）→ `native/agent/src/remote.rs::save_unsaved_bindings`。
+- **aria2 GID 不能取 `task_id` 的前 16 位**：任务 ID 是 UUID v7（毫秒时间戳 + 计数器高位在前），同一毫秒批量创建的任务前 16 位相同，aria2 客户端按 GID 暂停 / 恢复 / 删除 / 查询都报 `is not unique`；改取后 16 位，反查仍兼容未重复的旧 GID → `native/api/src/aria2.rs::{task_id_to_gid,resolve_gid}`，回归 `tasks_created_in_the_same_millisecond_have_distinct_gids`。
+
+- **不要用 gio 0.18 的 `bus_watch_name` 监听总线名字**：会话总线连不上时（X11 容器、精简窗口管理器、`ssh -X`）GIO 以空连接回调「名字消失」，gio 0.18 对它 `unwrap`，在 C 回调里 panic 直接中止进程（退出码 134），`catch_unwind` 接不住。先 `bus_get_sync` 取连接，失败即不监听；成功后先订阅 `NameOwnerChanged` 再查一次 `NameHasOwner`，顺序反了会漏掉中间出现的宿主。探测超时不等于「没有宿主」：名字已被占用时不会再有信号，补查须异步并用默认超时；收到宿主通知后直接建托盘，不再做 1 秒的同步探测，否则总线仍慢时会判成没有宿主，而之后不再有通知。共享连接默认 `exit-on-close`，总线断开时进程收到 SIGTERM，不必也无法重新监听 → `native/agent/src/shell/host.rs::linux::HostWatch`（#1512），回归 `shell::host::linux::tests`（需要 `dbus-daemon` 与 `--features desktop`）。
 
 ## GPUI（gpui-fast 保留模式）
 

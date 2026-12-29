@@ -150,7 +150,7 @@ impl Db {
         sqlx::query(
             "UPDATE tasks SET audio_partial_name = '', downloaded_bytes = 0,
                  http_single_resume_bytes = 0, src_cdn_bytes = 0, src_proxy_bytes = 0,
-                 src_nic_bytes = 0 WHERE id = $1",
+                 src_nic_bytes = 0, src_peer_bytes = 0 WHERE id = $1",
         )
         .bind(task)
         .execute(&mut *tx)

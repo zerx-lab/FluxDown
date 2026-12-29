@@ -2016,15 +2016,16 @@ impl TaskDetailView {
             bytes.cdn_bytes,
             bytes.proxy_bytes,
             bytes.nic_bytes,
+            bytes.peer_bytes,
         );
         if composition.is_empty() {
             return None;
         }
 
-        // 主题没有第四种强调色：多网卡取 `info` 色相 +60°（蓝→紫），明度/饱和度
+        // 主题没有更多强调色：多网卡取 `info` 色相 +60°（蓝→紫），社区 +120°（蓝→粉），明度/饱和度
         // 沿用主题值，亮暗主题都与源站的主色蓝区分开。
-        let nic_color = Hsla {
-            h: (extended.colors.info.h + 60. / 360.).fract(),
+        let info_turned = |degrees: f32| Hsla {
+            h: (extended.colors.info.h + degrees / 360.).fract(),
             ..extended.colors.info
         };
         let color_of = |kind: SourceKind| -> Hsla {
@@ -2032,7 +2033,8 @@ impl TaskDetailView {
                 SourceKind::Origin | SourceKind::P2p => tokens.colors.primary,
                 SourceKind::Cdn => extended.colors.success,
                 SourceKind::Proxy => extended.colors.warning,
-                SourceKind::Nic => nic_color,
+                SourceKind::Nic => info_turned(60.),
+                SourceKind::Community => info_turned(120.),
             }
         };
         let input = RingInput {

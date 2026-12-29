@@ -24,7 +24,7 @@ const TASK: &str = "cancel-task";
 const BODY: usize = 1024;
 
 /// 假服务器停住的位置。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Stall {
     /// 连接后一个字节也不发。
     Welcome,
@@ -86,7 +86,7 @@ impl FakeFtp {
     }
 
     /// 客户端没有关闭控制连接：worker 仍阻塞在读上。空转要求读到 EOF，此时不可能发生。
-    async fn assert_control_still_open(&mut self) {
+    async fn control_stays_open(&mut self) -> bool {
         let closed = tokio::time::timeout(Duration::from_millis(300), async {
             while let Some(event) = self.events.recv().await {
                 if event == Event::ControlClosed {
@@ -95,7 +95,7 @@ impl FakeFtp {
             }
         })
         .await;
-        assert!(closed.is_err(), "control connection must stay open");
+        closed.is_err()
     }
 }
 
@@ -484,16 +484,48 @@ fn cancel_reaches_the_connection_opened_by_the_epsv_fallback() -> TestResult {
 
 #[test]
 fn cancel_returns_without_closing_control_where_replies_may_be_multi_line() -> TestResult {
+    // 停点由客户端的动作触发：收到停点时客户端必然已在读。
+    run(async {
+        let (_fixture, mut server) = cancel_single_at(Stall::FinalReply, false).await?;
+        if server.control_stays_open().await {
+            return Ok(());
+        }
+        Err("control connection must stay open while waiting for the final reply".into())
+    })
+}
+
+/// 欢迎语与登录应答可能有多行：取消不打断正在读它们的连接。
+///
+/// 停在欢迎语时服务器看不到客户端是否已开始读，取消可能赶在读之前，此时连接函数返回
+/// `Cancelled` 并正常关闭连接，换一条连接重试；其他结果都是读被错误打断。
+#[test]
+fn cancel_never_interrupts_the_welcome_or_login_reply() -> TestResult {
     for stall in [
         Stall::Welcome,
         Stall::PartialWelcome,
         Stall::Command("PASS"),
-        Stall::FinalReply,
     ] {
         run(async {
-            let (_fixture, mut server) = cancel_single_at(stall, false).await?;
-            server.assert_control_still_open().await;
-            Ok(())
+            for _ in 0..200 {
+                let mut server = FakeFtp::spawn(stall, false)?;
+                let url = ftp_url("127.0.0.1", server.port);
+                let (interrupter, sockets) = interrupt_pair();
+                let mut worker = tokio::task::spawn_blocking(move || {
+                    super::ftp_connect_sync(&url, None, false, &sockets).map(|_| ())
+                });
+                server.wait_for(Event::Stalled).await?;
+                interrupter.interrupt();
+                match tokio::time::timeout(Duration::from_millis(300), &mut worker).await {
+                    // 多行应答读到 EOF 会空转而不返回，因此还要看服务器一侧。
+                    Err(_) if server.control_stays_open().await => return Ok(()),
+                    Err(_) => return Err(format!("control closed at {stall:?}").into()),
+                    Ok(Ok(Err(DownloadError::Cancelled))) => {}
+                    Ok(other) => {
+                        return Err(format!("read interrupted at {stall:?}: {other:?}").into());
+                    }
+                }
+            }
+            Err(format!("cancel always beat the read at {stall:?}").into())
         })?;
     }
     Ok(())

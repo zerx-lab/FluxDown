@@ -92,7 +92,14 @@ pub(crate) async fn ensure_parent(path: &Path) -> Result<(), DownloadError> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
 async fn synced_file(path: &Path) -> Result<FileProof, DownloadError> {
+    inspect_file(path, true).await
+}
+
+// Capture and flush the exact identity; a full read is reserved for a remount
+// verification, or explicit test fixtures.
+async fn inspect_file(path: &Path, hash_content: bool) -> Result<FileProof, DownloadError> {
     let path = std::path::absolute(path)?;
     let version = PersistentFileVersion::capture(&path)
         .await?
@@ -126,7 +133,9 @@ async fn synced_file(path: &Path) -> Result<FileProof, DownloadError> {
         // A remount proof is only meaningful on Unix files with reliable
         // birthtime. Keep the exact-identity receipt elsewhere without a full
         // read of potentially very large media files.
-        let digest = if matches!(expected, PersistentFileVersion::Unix { .. }) && created.is_some()
+        let digest = if hash_content
+            && matches!(expected, PersistentFileVersion::Unix { .. })
+            && created.is_some()
         {
             let mut hash = Sha256::new();
             if std::io::copy(&mut file, &mut hash)? != expected.len() {
@@ -164,28 +173,115 @@ async fn source(
         .get_config(key)
         .await?
         .ok_or_else(|| isolated("missing or invalid track checkpoint"))?;
-    let proof = synced_file(path).await?;
+    let mut proof = inspect_file(path, false).await?;
+    // Source verification checks the durable watermark (and rehashes only
+    // when the same object drifted). Hashing the source a second time here adds
+    // no evidence. Carry its committed prefix digest into a rename receipt.
+    let digest = super::store::committed_digest(id, key, &raw);
     let refresh = super::store::verify_source(id, key, raw, &proof.path, &proof.version).await?;
+    if matches!(proof.version, PersistentFileVersion::Unix { .. }) && proof.created.is_some() {
+        proof.digest = digest;
+    }
     Ok((proof, refresh))
 }
 
-async fn receipt(db: &Db, id: &str, path: &Path) -> Result<Receipt, DownloadError> {
-    let primary = synced_file(path).await?;
+async fn receipt_paths(db: &Db, id: &str, path: &Path) -> Result<Vec<PathBuf>, DownloadError> {
+    let primary = std::path::absolute(path)?;
     let mut names = db.load_task_artifacts(id).await?;
     names.sort_unstable();
-    let mut artifacts = Vec::with_capacity(names.len());
+    let mut paths = vec![primary.clone()];
     for name in names {
         if !crate::intercept::patch::valid_file_name(&name)
             || Path::new(&name).file_name() != Some(name.as_ref())
         {
             return Err(isolated("invalid artifact name"));
         }
-        let artifact = primary.path.with_file_name(name);
-        if artifact != primary.path {
-            artifacts.push(synced_file(&artifact).await?);
+        let artifact = primary.with_file_name(name);
+        if artifact != primary {
+            paths.push(artifact);
         }
     }
+    Ok(paths)
+}
+
+async fn landed_proof(path: &Path, record: &Journal) -> Result<FileProof, DownloadError> {
+    let mut output = inspect_file(path, false).await?;
+    // A rename of a committed track preserves its inode, length, mtime and
+    // independent birthtime. Reuse the writer's durable incremental digest.
+    // A remux or copy is a new object; publish its exact identity immediately
+    // rather than risk losing the receipt during a lengthy shutdown read.
+    // Such outputs without a content digest cannot be adopted after a remount.
+    if let Some(input) = std::iter::once(&record.video)
+        .chain(record.audio.iter())
+        .find(|input| {
+            output.created.is_some()
+                && output.created == input.created
+                && input.version.same_after_rename(&output.version)
+        })
+    {
+        output.digest = input.digest;
+    }
+    Ok(output)
+}
+
+async fn receipt(
+    db: &Db,
+    id: &str,
+    path: &Path,
+    record: &Journal,
+) -> Result<Receipt, DownloadError> {
+    let mut paths = receipt_paths(db, id, path).await?.into_iter();
+    let primary = landed_proof(
+        &paths.next().ok_or_else(|| isolated("missing output"))?,
+        record,
+    )
+    .await?;
+    let mut artifacts = Vec::new();
+    for path in paths {
+        artifacts.push(landed_proof(&path, record).await?);
+    }
     Ok(Receipt { primary, artifacts })
+}
+
+async fn verify_receipt(
+    db: &Db,
+    id: &str,
+    path: &Path,
+    expected: &Receipt,
+) -> Result<bool, DownloadError> {
+    let paths = receipt_paths(db, id, path).await?;
+    if paths.len() != 1 + expected.artifacts.len() {
+        return Ok(false);
+    }
+    for (path, prior) in paths
+        .iter()
+        .zip(std::iter::once(&expected.primary).chain(&expected.artifacts))
+    {
+        if path != &prior.path {
+            return Ok(false);
+        }
+        let actual = inspect_file(path, false).await?;
+        if prior.version == actual.version
+            && prior
+                .created
+                .is_none_or(|created| actual.created == Some(created))
+        {
+            continue;
+        }
+        // A matching device is not a remount; changed identity must not be
+        // accepted merely because contents happen to match.
+        if !prior.version.remount_candidate(&actual.version)
+            || prior.created.is_none()
+            || prior.created != actual.created
+            || prior.digest.is_none()
+        {
+            return Ok(false);
+        }
+        if !prior.verifies(&inspect_file(path, true).await?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn commit(db: &Db, id: &str, change: RecordingChange<'_>) -> Result<(), DownloadError> {
@@ -311,7 +407,8 @@ pub(crate) async fn landed(
     if !matches!(record.phase, Phase::Intent) {
         return Err(isolated("delivery already recorded"));
     }
-    record.phase = Phase::Landed(receipt(db, id, path).await?);
+    let landed = receipt(db, id, path, &record).await?;
+    record.phase = Phase::Landed(landed);
     sync_record_dirs(&record).await?;
     commit(
         db,
@@ -338,7 +435,7 @@ pub(crate) async fn reconcile(db: &Db, id: &str) -> Result<(), DownloadError> {
         .await?
         .ok_or_else(|| isolated("completion not confirmed"))?;
     let path = std::path::absolute(Path::new(&dir).join(&name))?;
-    if path != expected.primary.path || !expected.verifies(&receipt(db, id, &path).await?) {
+    if path != expected.primary.path || !verify_receipt(db, id, &path, expected).await? {
         return Err(isolated("completed output does not match receipt"));
     }
     sync_record_dirs(&record).await?;
