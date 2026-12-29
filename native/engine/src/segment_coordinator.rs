@@ -1649,11 +1649,12 @@ pub async fn run_coordinated_download(
                                     // plain/开放式语义的重飞段重新成为可吸收的
                                     // 生命线（初始派工同款跟踪）。
                                     open_ended_streaming = Some(new_seg_idx);
-                                    // 裁决先于扩容到达，那时尾段还不存在：在派工前补一次
-                                    // 吸收，由这条流一直下到文件尾，不再为尾段另发请求。
-                                    // 派工后再吸收会晚于小文件写到旧段尾。
+                                    // 尾段此刻才出现：只要裁决还不是「支持」（含探针在途），
+                                    // 就在派工前补一次吸收，由这条流一直下到文件尾。探针迟到
+                                    // 或不回时，尾段不能带 Range 派工，留着就没人下。之后判
+                                    // 支持再照常拆分。派工后再吸收会晚于小文件写到旧段尾。
                                     if range_verdict.load(Ordering::Relaxed)
-                                        == RANGE_VERDICT_UNSUPPORTED
+                                        != RANGE_VERDICT_SUPPORTED
                                     {
                                         absorb_pending_into_open_stream(
                                             db,
@@ -2179,6 +2180,10 @@ pub async fn run_coordinated_download(
                                 "[coordinator] task {} hint 首响应确认 Range 支持，放行多段扩容",
                                 task_id
                             );
+                            // 探测期间首段流被当作唯一生命线；判支持后解除，并立即扩容。
+                            if reconnect_hostile.swap(false, Ordering::Relaxed) {
+                                ramp_interval.reset_immediately();
+                            }
                         } else {
                             // 首响应无 Range 能力证据：本任务判定为 Range 敌对/
                             // 未知（配额型端点对 bounded Range 一律 400 且作废

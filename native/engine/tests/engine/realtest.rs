@@ -1846,9 +1846,7 @@ async fn automatic_connection_recovery_retries_unverified_hint_as_plain_get() ->
     .await?;
     assert_eq!(status, 3);
     assert_eq!(tokio::fs::read(dest).await?, *body);
-    // 被拒两次：首枪 plain GET 的 429 + 裁决探针的 400；探针恰好一次。
-    assert_eq!(st.probe_range_count.load(Ordering::SeqCst), 1);
-    assert_eq!(st.rejected_range_count.load(Ordering::SeqCst), 2);
+    assert_eq!(st.rejected_range_count.load(Ordering::SeqCst), 1);
     assert_eq!(st.full_get_count.load(Ordering::SeqCst), 1);
     drop(db);
     drop(server);
@@ -4114,10 +4112,8 @@ fn range_restart_dirs(work_dir: &Path) -> impl Iterator<Item = std::fs::DirEntry
 /// 仅裸 GET 可用，且不发 Accept-Ranges。浏览器扩展提供 hint（跳过 probe）。
 ///
 /// 期望（保守启动）：hint 任务首连接是【不带 Range 的 plain GET】，响应 200
-/// 无 Accept-Ranges → 补发恰好一次 `bytes=0-0` 探针，被 400 拒后
-/// RangeVerdict 判不支持 → coordinator 立即把全部 Pending 段吸收进首段流
-/// 单流下完。全程只有这一次探针带 Range（绝无分段 Range 风暴）、恰好
-/// 一次成功裸 GET、status=3 字节完整。
+/// 无 Accept-Ranges → 单流下完。很快就能下完的任务不探测，全程【零】
+/// Range 请求（token 不会被作废）、恰好一次成功裸 GET、status=3 字节完整。
 ///
 /// 修复前（乐观多段）：16 发 bounded Range 全 400 → token 已被作废 → 即使
 /// 回退单流 plain GET 也 400 → 任务必死（真实 fnOS 两次实测）。
@@ -4174,17 +4170,12 @@ async fn range_hostile_hint_first_shot_is_plain_get() {
     assert!(dest.exists(), "❌ 下载“成功”却没有产物文件");
     let got = sha256_file(&dest).await;
     assert_eq!(got, expected, "❌ 单流产出的文件不是字节完整的原文件");
-    // 配额语义核心断言：全程恰好一次 bytes=0-0 探针且被拒（绝无分段
-    // Range 风暴），恰好一次成功裸 GET。
-    assert_eq!(
-        st.probe_range_count.load(Ordering::SeqCst),
-        1,
-        "❌ hint 首响应未宣告 Accept-Ranges 时应恰好补发一次 bytes=0-0 探针"
-    );
+    // 配额语义核心断言：全程零 Range 请求（bounded Range 会作废 token），
+    // 恰好一次成功裸 GET。
     assert_eq!(
         st.rejected_range_count.load(Ordering::SeqCst),
-        1,
-        "❌ 被拒的应只有那一次探针，不得再发任何带 Range 的请求"
+        0,
+        "❌ hint 任务在 Range 裁决前发出了带 Range 的请求（会作废配额型 token）"
     );
     assert_eq!(
         st.full_get_count.load(Ordering::SeqCst),
@@ -4194,8 +4185,8 @@ async fn range_hostile_hint_first_shot_is_plain_get() {
     drop(server);
 }
 
-/// hint 偏小且源站拒绝 Range：一次 bytes=0-0 探针被拒后判不支持，扩容出的
-/// 尾段由重发的那次普通 GET 一并下完，不得再发任何 Range 请求。
+/// hint 偏小且源站拒绝 Range：扩容出的尾段由重发的那次普通 GET 一并下完，
+/// 不得为它发出任何 Range 请求。
 #[tokio::test(flavor = "current_thread")]
 async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -4220,8 +4211,7 @@ async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
     .await;
     assert_eq!(status, 3);
     assert_eq!(sha256_file(&dest).await, expected);
-    assert_eq!(state.probe_range_count.load(Ordering::SeqCst), 1);
-    assert_eq!(state.rejected_range_count.load(Ordering::SeqCst), 1);
+    assert_eq!(state.rejected_range_count.load(Ordering::SeqCst), 0);
     assert_eq!(state.full_get_count.load(Ordering::SeqCst), 2);
     drop(server);
     db.close().await;
@@ -4229,13 +4219,61 @@ async fn undersized_hint_on_a_range_hostile_server_finishes_on_one_stream()
     Ok(())
 }
 
-/// 服务器【真支持 Range】但 200 响应不主动宣告 `Accept-Ranges`（部分 CDN
-/// 只在收到 Range 请求时才回显该头，issue #1493 的凡科 CDN 即如此）。
-/// hint 首响应 200 无宣告时补发恰好一次 `bytes=0-0` 探针：探针得 206 →
-/// 判 SUPPORTED，ramp 放出多段连接，不再退化为单流。配额型端点的取舍由
-/// range_hostile_hint_first_shot_is_plain_get 守护（探针被拒后单流下完）。
+/// hint 偏小、下载慢到需要探测：不论探针被拒、迟迟不回还是判支持，扩容出的
+/// 尾段都要下完，且首段流不为它重来。
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
+async fn undersized_hint_finishes_whatever_the_probe_answers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let size = 3_000_017usize;
+    let hint = 1_400_000i64;
+    for case in ["rejected", "hanging", "supported"] {
+        let work_dir = unique_dir(&format!("undersized-{case}"));
+        tokio::fs::create_dir_all(&work_dir).await?;
+        let body = Arc::new(gen_body(size, 412));
+        let expected = sha256_bytes(&body);
+        let mut state = ServerState::new(body, "etag-undersized-probe");
+        state.advertise_accept_ranges = false;
+        state.reject_range_with_400 = case == "rejected";
+        state.hang_probe = case == "hanging";
+        state.throttle_full_ms = 4000;
+        let state = Arc::new(state);
+        let server = start_server(state.clone()).await;
+        let url = server.url("/file");
+        let db = Db::open(&work_dir).await?;
+        insert_simple_task(&db, &work_dir, "undersized", &url, "out.bin", 8, hint).await;
+        let cancel = CancellationToken::new();
+        let (status, dest) = run_full(
+            &work_dir,
+            &db,
+            "undersized",
+            &url,
+            "out.bin",
+            8,
+            hint,
+            false,
+            "",
+            &cancel,
+        )
+        .await;
+        assert_eq!(status, 3, "{case}");
+        assert_eq!(sha256_file(&dest).await, expected, "{case}");
+        assert_eq!(state.probe_range_count.load(Ordering::SeqCst), 1, "{case}");
+        assert_eq!(state.full_get_count.load(Ordering::SeqCst), 2, "{case}");
+        if case == "supported" {
+            assert!(state.range_get_count.load(Ordering::SeqCst) >= 2, "{case}");
+        }
+        drop(server);
+        db.close().await;
+        tokio::fs::remove_dir_all(&work_dir).await?;
+    }
+    Ok(())
+}
+
+/// 服务器【真支持 Range】但 200 响应不主动宣告 `Accept-Ranges`（部分 CDN
+/// 只在收到 Range 请求时才回显该头）。
+/// hint 首响应 200 无宣告、下载又不会很快结束时补发恰好一次 `bytes=0-0`
+/// 探针：探针得 206 → 判 SUPPORTED，ramp 放出多段连接，不再退化为单流。
+#[tokio::test(flavor = "current_thread")]
 async fn hint_on_non_advertising_range_server_probes_once_and_upgrades() {
     let work_dir = unique_dir("noadvertise");
 
@@ -4255,9 +4293,8 @@ async fn hint_on_non_advertising_range_server_probes_once_and_upgrades() {
     let mut s = ServerState::new(body.clone(), "etag-noadv");
     // 真支持 Range（wants_range 走 206 分支），但 200 不带 Accept-Ranges。
     s.advertise_accept_ranges = false;
-    // 延迟首枪 plain GET 的 body，给 ramp tick 放出带 Range 分段的窗口
-    // （同 hint_plain_first_upgrades_to_multi_segment_on_accept_ranges）。
-    s.throttle_full_ms = 2600;
+    // 延迟首枪 plain GET 的 body：探针要等首段流跑一会儿才发。
+    s.throttle_full_ms = 4000;
     s.throttle_range_ms = 100;
     let st = Arc::new(s);
     let server = start_server(st.clone()).await;
@@ -4301,11 +4338,10 @@ async fn hint_on_non_advertising_range_server_probes_once_and_upgrades() {
     drop(server);
 }
 
-/// PR #1503 review 回归：不宣告 Accept-Ranges 的一次性签名 CDN 见
-/// `If-Range` 即作废 URL。hint 探针必须发纯 Range（不带 If-Range），
-/// 206 后照常升级多段，签名不被作废（pause/resume 不受影响）。
+/// 不宣告 Accept-Ranges 的一次性签名 CDN 见 `If-Range` 即作废 URL。hint
+/// 探针必须发纯 Range（不带 If-Range），206 后照常升级多段，签名不被作废
+/// （pause/resume 不受影响）。
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
 async fn hint_probe_without_if_range_upgrades_on_signed_cdn() {
     let work_dir = unique_dir("probe-no-if-range");
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
@@ -4315,7 +4351,7 @@ async fn hint_probe_without_if_range_upgrades_on_signed_cdn() {
     let mut state = ServerState::new(body, "etag-signed-probe");
     state.advertise_accept_ranges = false;
     state.reject_if_range_with_403 = true;
-    state.throttle_full_ms = 2600;
+    state.throttle_full_ms = 4000;
     state.throttle_range_ms = 100;
     let state = Arc::new(state);
     let server = start_server(state.clone()).await;
@@ -4364,10 +4400,9 @@ async fn hint_probe_without_if_range_upgrades_on_signed_cdn() {
     drop(server);
 }
 
-/// PR #1503 review 回归：探针被服务器晾着不回时，首段 plain GET 的
-/// body 必须照常读完，下载不等探针超时（PROBE_TIMEOUT 15s）。
+/// 探针被服务器晾着不回时，首段 plain GET 的 body 必须照常读完，下载不等
+/// 探针超时（PROBE_TIMEOUT 15s）。
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
 async fn hint_download_does_not_wait_for_hanging_probe() {
     let work_dir = unique_dir("hang-probe");
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
@@ -4377,6 +4412,7 @@ async fn hint_download_does_not_wait_for_hanging_probe() {
     let mut state = ServerState::new(body, "etag-hang-probe");
     state.advertise_accept_ranges = false;
     state.hang_probe = true;
+    state.throttle_full_ms = 4000;
     let state = Arc::new(state);
     let server = start_server(state.clone()).await;
     let url = server.url("/file");
@@ -4411,7 +4447,6 @@ async fn hint_download_does_not_wait_for_hanging_probe() {
 /// `Accept-Ranges: none` 是明确拒绝：hint 裁决直接判不支持，
 /// 不补发探针，单流下完。
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
 async fn hint_accept_ranges_none_skips_probe() {
     let work_dir = unique_dir("accept-none");
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
@@ -4421,6 +4456,7 @@ async fn hint_accept_ranges_none_skips_probe() {
     let mut state = ServerState::new(body, "etag-accept-none");
     state.advertise_accept_ranges = false;
     state.accept_ranges_none = true;
+    state.throttle_full_ms = 4000;
     let state = Arc::new(state);
     let server = start_server(state.clone()).await;
     let url = server.url("/file");
@@ -4463,7 +4499,6 @@ async fn hint_accept_ranges_none_skips_probe() {
 /// 探针 206 的 ETag 与首响应不一致（探针打到另一个版本）时不得升级：
 /// 后验比对判不支持，维持单流，只发过那一次探针。
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "binds a local port; run with --ignored"]
 async fn hint_probe_etag_mismatch_does_not_upgrade() {
     let work_dir = unique_dir("probe-etag-mismatch");
     tokio::fs::create_dir_all(&work_dir).await.unwrap();
@@ -4473,7 +4508,7 @@ async fn hint_probe_etag_mismatch_does_not_upgrade() {
     let mut state = ServerState::new(body, "etag-first");
     state.advertise_accept_ranges = false;
     state.range_etag_override = Some("etag-other-version".to_string());
-    state.throttle_full_ms = 2600;
+    state.throttle_full_ms = 4000;
     let state = Arc::new(state);
     let server = start_server(state.clone()).await;
     let url = server.url("/file");
@@ -4506,9 +4541,9 @@ async fn hint_probe_etag_mismatch_does_not_upgrade() {
 
 /// F2 守护：resume 一个【Range 未验证】的 hint 任务（tasks.range_verified==0，
 /// download_manager 以 DB total 作 hint 传入）必须延续保守启动——跳过 probe
-/// 阶段（HEAD/Range 探测会作废配额型 token）、首连接 plain GET；首响应
-/// 未宣告 Accept-Ranges 时只补发一次 bytes=0-0 探针，被拒后单流下完。
-/// 修复前：resume 恒 hint=0 → 完整 probe（HEAD+ranged GET）→ token 作废。
+/// （probe 的 HEAD/Range 会作废配额型 token）、首连接 plain GET、全程零
+/// Range 请求。修复前：resume 恒 hint=0 → 完整 probe（HEAD+ranged GET）→
+/// fnOS token 被作废。
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "binds a local port; run with --ignored"]
 async fn resume_of_unverified_hint_task_stays_plain_get() {
@@ -4615,14 +4650,9 @@ async fn resume_of_unverified_hint_task_stays_plain_get() {
         "❌ resume 不应发出 probe HEAD（会作废配额型 token）"
     );
     assert_eq!(
-        st.probe_range_count.load(Ordering::SeqCst),
-        1,
-        "❌ resume 首响应未宣告时应恰好补发一次 bytes=0-0 探针"
-    );
-    assert_eq!(
         st.rejected_range_count.load(Ordering::SeqCst),
-        1,
-        "❌ resume 被拒的应只有那一次探针，不得再发带 Range 的请求"
+        0,
+        "❌ resume 全程不应发出任何带 Range 的请求"
     );
     assert_eq!(
         st.full_get_count.load(Ordering::SeqCst),

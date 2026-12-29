@@ -58,14 +58,16 @@ use tokio_util::sync::CancellationToken;
 /// hint 模式（probe 被跳过、Range 从未验证）从 UNKNOWN 起步：首连接发不带
 /// Range 的 plain GET，从首响应学习——206 或 `Accept-Ranges: bytes` 直接判
 /// 支持，`Accept-Ranges: none` 是明确拒绝、直接判不支持；200 且未宣告
-/// `Accept-Ranges` 时补发【恰好一次】`Range: bytes=0-0` 探针（见
-/// [`probe_hint_range_support`]），206 才判支持。探针与首段 body 读取并发
+/// `Accept-Ranges` 时，若下载持续了 [`HINT_PROBE_DELAY`] 且剩余时间仍长，
+/// 补发【恰好一次】`Range: bytes=0-0` 探针（见
+/// [`probe_hint_range_support`]），206 才判支持；很快就能下完的任务不探测，
+/// 按不支持处理。探针与首段 body 读取并发
 /// 进行（PROBING 期间裁决未定，ramp 不放行任何带 Range 的分段），首流不
 /// 等探针。裁决前除这一次 1 字节探针外绝不发出任何带 Range 的请求——
 /// 配额型端点（fnOS multiple-download）对 bounded Range 一律 400 且
 /// 【作废 token】（实测），一次 Range 风暴 = 任务判死。
 ///
-/// 取舍（#1493 / PR #1503 review）：对「任何 Range 请求都作废 token」的
+/// 取舍：对「任何 Range 请求都作废 token」的
 /// 端点，这一次探针同样可能作废 token。已建立的 plain GET 流不受影响、
 /// 不间断下载照常单流下完；但探针之后暂停再 resume（或首流中途断开
 /// 重连）可能因 token 已作废而失败——这是修复「不宣告 Accept-Ranges 的
@@ -81,6 +83,32 @@ pub(super) const RANGE_VERDICT_UNSUPPORTED: u8 = 2;
 /// 一次性探针已发出、裁决未到。CAS 占位保证每任务至多一个探针在途，
 /// 其余 worker 见到 PROBING 不再重复探针、也不提前裁决。
 pub(super) const RANGE_VERDICT_PROBING: u8 = 3;
+
+/// 首响应未宣告 Range 能力时，等首段流跑这么久再决定是否探测。
+const HINT_PROBE_DELAY: Duration = Duration::from_secs(2);
+
+/// 按当前速度预计剩余不足这么久就不探测：多段省不下多少时间，不值得冒
+/// 作废 token 的风险。
+const HINT_PROBE_MIN_REMAINING: Duration = Duration::from_secs(10);
+
+/// 各段合计的（已下载，剩余）字节数。
+fn hint_progress(seg_states: &StdMutex<Vec<SegmentProgressInfo>>) -> Option<(i64, i64)> {
+    let states = seg_states.lock().ok()?;
+    Some(states.iter().fold((0, 0), |(done, left), s| {
+        let len = s.end_byte - s.start_byte + 1;
+        (
+            done + s.downloaded_bytes,
+            left + (len - s.downloaded_bytes).max(0),
+        )
+    }))
+}
+
+/// `elapsed` 内下载了 `moved` 字节、还剩 `left` 字节时，是否值得发探针。
+fn hint_probe_worthwhile(moved: i64, left: i64, elapsed: Duration) -> bool {
+    left > 0
+        && left as f64 * elapsed.as_secs_f64()
+            > moved.max(0) as f64 * HINT_PROBE_MIN_REMAINING.as_secs_f64()
+}
 
 /// Below this threshold the existing fallback can discard the partial file.
 /// A deeper checkpoint is kept until a full-stream replacement is verified.
@@ -790,18 +818,6 @@ pub(super) async fn do_segment_with_retry(
                 // 续传），而带 Range 会作废配额型 token（fnOS 实测）——不重试，
                 // 直接上报（fail-loud + 数据保留），把"是否重下"留给用户决策，
                 // 绝不替端点烧掉可能仍有效的 token。
-                // 探针裁决未到（PROBING）时先等它落地再决定是否带 Range
-                // 重连——裁决前重连等于在未验证端点上发 bounded Range。
-                // 探针自带 PROBE_TIMEOUT 上限，等待有界；取消立即退出。
-                while no_range
-                    && actual_start > seg_start
-                    && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_PROBING
-                {
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
-                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                    }
-                }
                 if no_range
                     && actual_start > seg_start
                     && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_UNSUPPORTED
@@ -826,6 +842,18 @@ pub(super) async fn do_segment_with_retry(
                     if actual_start > seg_end {
                         // Segment completed during previous attempt.
                         return Ok(seg.downloaded_bytes);
+                    }
+                }
+                // 从偏移处重连必须带 Range：裁决未到（PROBING）时先等它落地，不在
+                // 未验证的端点上发 bounded Range。等待以 HINT_PROBE_DELAY +
+                // PROBE_TIMEOUT 为界，取消立即退出。
+                while no_range
+                    && actual_start > seg_start
+                    && range_verdict.load(Ordering::Relaxed) == RANGE_VERDICT_PROBING
+                {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                     }
                 }
                 // 预算按「连续无实质进展的失败」计：本次尝试落盘超过
@@ -884,7 +912,7 @@ pub(super) async fn do_segment_with_retry(
 /// hint 首响应为 200 且未宣告 `Accept-Ranges` 时的一次性 Range 探针。
 ///
 /// 不宣告不等于不支持：不少 CDN 对 plain GET 不发 `Accept-Ranges`，收到
-/// Range 却照常回 206（issue #1493）。只发【一次】`GET Range: bytes=0-0`
+/// Range 却照常回 206。只发【一次】`GET Range: bytes=0-0`
 /// （与后续分段请求同形：经 `spec.request_for` + `build_request` 带齐捕获的
 /// Cookie / 请求头 / UA）。
 ///
@@ -896,7 +924,7 @@ pub(super) async fn do_segment_with_retry(
 /// validator / 首响应无 Content-Length 时不误判），对不上判不支持，
 /// 不把另一个版本的 Range 能力学到本任务头上。
 ///
-/// 仅 206 且 `Content-Range` 起点为 0 且上述比对通过判支持；200 / 416 /
+/// 仅 206、未压缩、`Content-Range` 起点为 0 且上述比对通过判支持；200 / 416 /
 /// 其它状态 / 传输错误 / 超时一律判不支持——维持既有单流，探针永不拆掉
 /// 已建立的 plain GET 流。取消返回 `None`（不裁决，resume 时重新判定）。
 /// 响应体（至多 1 字节）直接丢弃。
@@ -922,6 +950,8 @@ async fn probe_hint_range_support(
     };
     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
         || crate::http_resume::parse_content_range_start(resp.headers()) != Some(0)
+        || crate::http_resume::detect_content_encoding(resp.headers()).is_some()
+        || crate::http_resume::unsupported_content_encoding(resp.headers()).is_some()
     {
         return Some(false);
     }
@@ -946,7 +976,8 @@ async fn probe_hint_range_support(
     Some(true)
 }
 
-/// 把一次性探针放到独立任务里与首段 body 读取并发执行，裁决到达时再经
+/// 把一次性探针放到独立任务里与首段 body 读取并发执行：先等
+/// [`HINT_PROBE_DELAY`]，很快就能下完的任务不发探针、直接判不支持。裁决到达时再经
 /// CAS（PROBING → SUPPORTED / UNSUPPORTED）+ `RangeVerdict` 事件送达
 /// coordinator。首流绝不等探针：探针被服务器晾着不回（PROBE_TIMEOUT
 /// 内）时 body 照常读，任务甚至可以先于裁决下完——那时事件发往已收尾
@@ -964,18 +995,36 @@ fn spawn_hint_range_probe(
     cancel: CancellationToken,
     range_verdict: Arc<AtomicU8>,
     event_tx: mpsc::Sender<WorkerEvent>,
+    seg_states: Arc<StdMutex<Vec<SegmentProgressInfo>>>,
 ) {
     tokio::spawn(async move {
-        let Some(supports_range) =
-            probe_hint_range_support(client, spec, url, first_etag, first_total, cancel).await
-        else {
+        let started = Instant::now();
+        let before = hint_progress(&seg_states).map_or(0, |(done, _)| done);
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(HINT_PROBE_DELAY) => {}
+        }
+        if event_tx.is_closed() {
             return;
-        };
-        log_info!(
-            "[coordinator] task {} hint 首响应 200 未宣告 Accept-Ranges，bytes=0-0 探针裁决 supports_range={}",
-            task_id,
+        }
+        let worthwhile = hint_progress(&seg_states).is_some_and(|(done, left)| {
+            hint_probe_worthwhile(done - before, left, started.elapsed())
+        });
+        let supports_range = if worthwhile {
+            let Some(supports_range) =
+                probe_hint_range_support(client, spec, url, first_etag, first_total, cancel).await
+            else {
+                return;
+            };
+            log_info!(
+                "[coordinator] task {} hint 首响应 200 未宣告 Accept-Ranges，bytes=0-0 探针裁决 supports_range={}",
+                task_id,
+                supports_range
+            );
             supports_range
-        );
+        } else {
+            false
+        };
         let verdict = if supports_range {
             RANGE_VERDICT_SUPPORTED
         } else {
@@ -1253,9 +1302,9 @@ pub(super) async fn do_segment(
     // 依据首个成功响应：206（服务器履行了 Range）或携带
     // `Accept-Ranges: bytes`（plain GET 下服务器自述支持）→ SUPPORTED，
     // 不发探针；`Accept-Ranges: none` 是明确拒绝 → UNSUPPORTED，同样
-    // 不发探针。200 且未宣告只说明服务器没自述、不说明不支持（issue
-    // #1493：凡科等 CDN 不宣告但照常回 206）——CAS 占位 PROBING 后把
-    // 恰好一次 `Range: bytes=0-0` 探针放到独立任务与 body 读取并发，
+    // 不发探针。200 且未宣告只说明服务器没自述、不说明不支持（部分 CDN
+    // 不宣告但照常回 206）——CAS 占位 PROBING 后把
+    // 至多一次 `Range: bytes=0-0` 探针放到独立任务与 body 读取并发，
     // 裁决到达时再送事件；首流绝不等探针（探针被晾着不回时 body 照常
     // 读，PROBING 期间 ramp 门控不放行任何带 Range 的分段）。即时裁决
     // 的事件在进入写循环【之前】送出——UNSUPPORTED 时 coordinator 要赶
@@ -1283,6 +1332,8 @@ pub(super) async fn do_segment(
                 )
                 .is_ok()
             {
+                // 裁决落地前这条流就是唯一生命线：放宽停滞容忍、不拆分。
+                reconnect_hostile.store(true, Ordering::Relaxed);
                 let first_etag = resp
                     .headers()
                     .get(reqwest::header::ETAG)
@@ -1304,6 +1355,7 @@ pub(super) async fn do_segment(
                     cancel.clone(),
                     Arc::clone(range_verdict),
                     event_tx.clone(),
+                    Arc::clone(seg_states),
                 );
             }
         } else {
