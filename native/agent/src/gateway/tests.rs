@@ -5586,3 +5586,87 @@ async fn changing_the_access_key_disconnects_old_key_sessions_except_the_changer
 
     host.finish().await;
 }
+
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[tokio::test]
+async fn controller_keeps_agent_alive_through_long_host_loss_then_recovers() {
+    use fluxdown_protocol::TrayUnavailableReason;
+
+    use crate::shell::{ShellHost, ShellServices, ShellState, TrayAvailability, run_controller};
+
+    let harness = TestGateway::new_bound_link(
+        "shell_tray_recovery",
+        false,
+        false,
+        "127.0.0.1:0",
+        false,
+        false,
+        GatewayTestExtras {
+            tray_receipts: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let events = harness.service.events.clone();
+    let daemon = harness.service.daemon.clone();
+    let available = TrayAvailability::Available;
+    let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+    let state = ShellState::new(available, daemon.clone(), events.clone());
+    let (changes, receiver) = tokio::sync::watch::channel(available);
+    let host = ShellHost {
+        availability: available,
+        port: None,
+        actions: None,
+        autostart: false,
+        hotkey_host: None,
+        tray_changes: Some(receiver),
+    };
+    let lifecycle = harness.service.local.lifecycle.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let controller = tokio::spawn(run_controller(
+        ShellServices {
+            state: state.clone(),
+            lifecycle: lifecycle.clone(),
+            power: harness.service.local.power.clone(),
+            game_mode: harness.service.local.game_mode.clone(),
+            daemon,
+            events: events.clone(),
+            gateway: harness.service.clone(),
+            agent_data_dir: std::env::temp_dir(),
+        },
+        host,
+        cancel.clone(),
+    ));
+
+    // 初始驻留：托盘可用。
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(state.resident());
+    assert!(!lifecycle.quit_requested());
+
+    // 宿主消失超过宽限 + 空闲窗口：不退出、不关 daemon，等待宿主恢复。
+    changes.send(no_host).expect("controller listening");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !lifecycle.quit_requested(),
+        "host loss must not idle-exit after the tray has been available"
+    );
+    assert!(!cancel.is_cancelled());
+    let shell = events.inspect(|snapshot| snapshot.shell.clone());
+    assert!(!shell.tray_available);
+    assert!(
+        shell.resident,
+        "agent stays resident while waiting for the tray host to return"
+    );
+
+    // 宿主回归：恢复可用与驻留，控制器仍存活。
+    changes.send(available).expect("controller listening");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!lifecycle.quit_requested());
+    let shell = events.inspect(|snapshot| snapshot.shell.clone());
+    assert!(shell.tray_available && shell.resident);
+    assert!(state.resident());
+
+    cancel.cancel();
+    controller.await.expect("controller exits on cancel");
+    harness.finish().await;
+}

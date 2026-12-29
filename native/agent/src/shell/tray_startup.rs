@@ -7,7 +7,10 @@ use fluxdown_protocol::TrayUnavailableReason;
 use super::TrayAvailability;
 
 /// 等待托盘宿主出现的上限；覆盖启动时桌面面板晚于 agent 的情况。
+#[cfg(not(test))]
 pub(super) const TRAY_GRACE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(super) const TRAY_GRACE: Duration = Duration::from_millis(100);
 
 /// 登录阶段的最终开窗动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,12 +19,14 @@ pub(super) enum LoginAction {
     LaunchMinimized,
 }
 
-/// 一次性的登录意图与运行期宿主丢失后的短暂恢复宽限。
+/// 一次性的登录意图与等待宿主出现的宽限。
+///
+/// 运行期宿主消失不需要这里处理：`ShellState::effective_status` 在进程内托盘曾可用时
+/// 保持 `resident`，从而暂停非驻留空闲退出并等待宿主恢复；这里只决定登录首轮开窗。
 #[derive(Debug)]
 pub(super) struct TrayStartup {
     login_pending: bool,
     deadline: Option<Instant>,
-    was_visible: bool,
 }
 
 impl TrayStartup {
@@ -29,11 +34,10 @@ impl TrayStartup {
         Self {
             login_pending: autostart,
             deadline: None,
-            was_visible: false,
         }
     }
 
-    /// 当前等待（登录宽限或运行期恢复宽限）的截止时刻。
+    /// 当前登录宽限的截止时刻。
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -53,63 +57,35 @@ impl TrayStartup {
         if quitting {
             self.login_pending = false;
             self.deadline = None;
-            self.was_visible = false;
+            return None;
+        }
+        if !self.login_pending {
+            // 登录意图已落定：运行期宿主变化不补开窗口、不续登录宽限。
             return None;
         }
         let visible_now = availability == TrayAvailability::Available && close_to_tray;
-        if self.login_pending {
-            if ui_claimed {
-                self.login_pending = false;
-                self.deadline = None;
-                self.was_visible = visible_now;
-                return None;
-            }
-            if visible_now {
-                return Some(self.finish_login(LoginAction::StayInTray));
-            }
-            let host_waiting = watching
-                && availability == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
-            if host_waiting && close_to_tray {
-                let deadline = *self.deadline.get_or_insert(now + TRAY_GRACE);
-                if now < deadline {
-                    self.was_visible = false;
-                    return None;
-                }
-            }
-            return Some(self.finish_login(LoginAction::LaunchMinimized));
-        }
-
-        // 运行期宿主短暂缺失：只暂停空闲退出，不补开窗口、不重新置登录意图。
-        if visible_now {
+        if ui_claimed {
+            self.login_pending = false;
             self.deadline = None;
-            self.was_visible = true;
             return None;
         }
+        if visible_now {
+            return Some(self.finish_login(LoginAction::StayInTray));
+        }
         let host_waiting = watching
-            && availability == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost)
-            && close_to_tray;
-        if host_waiting {
-            if let Some(deadline) = self.deadline {
-                if now < deadline {
-                    self.was_visible = false;
-                    return None;
-                }
-                self.deadline = None;
-            } else if self.was_visible {
-                self.deadline = Some(now + TRAY_GRACE);
-                self.was_visible = false;
+            && availability == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        if host_waiting && close_to_tray {
+            let deadline = *self.deadline.get_or_insert(now + TRAY_GRACE);
+            if now < deadline {
                 return None;
             }
         }
-        self.deadline = None;
-        self.was_visible = false;
-        None
+        Some(self.finish_login(LoginAction::LaunchMinimized))
     }
 
     fn finish_login(&mut self, action: LoginAction) -> LoginAction {
         self.login_pending = false;
         self.deadline = None;
-        self.was_visible = action == LoginAction::StayInTray;
         action
     }
 }
@@ -130,8 +106,8 @@ mod tests {
         let start = Instant::now();
         for (name, arrival) in [
             ("ready", None),
-            ("600ms", Some(Duration::from_millis(600))),
-            ("4s", Some(Duration::from_secs(4))),
+            ("early", Some(TRAY_GRACE / 10)),
+            ("late", Some(TRAY_GRACE * 8 / 10)),
             ("deadline", Some(TRAY_GRACE)),
         ] {
             let mut startup = TrayStartup::new(true);
@@ -255,14 +231,7 @@ mod tests {
             None
         );
         assert_eq!(
-            startup.advance(
-                start + Duration::from_secs(1),
-                true,
-                NO_HOST,
-                true,
-                true,
-                false
-            ),
+            startup.advance(start + TRAY_GRACE / 2, true, NO_HOST, true, true, false),
             None
         );
         // 界面又断开（ui_claimed 仍为历史标记）或宿主迟到，都不再自动开窗。
@@ -285,14 +254,7 @@ mod tests {
             None
         );
         assert_eq!(
-            startup.advance(
-                start + Duration::from_secs(1),
-                true,
-                NO_HOST,
-                true,
-                false,
-                true
-            ),
+            startup.advance(start + TRAY_GRACE / 2, true, NO_HOST, true, false, true),
             None
         );
         assert_eq!(startup.deadline(), None);
@@ -311,16 +273,10 @@ mod tests {
             None
         );
         let deadline = start + TRAY_GRACE;
-        for second in 1..5 {
+        for step in 1..5 {
+            let elapsed = TRAY_GRACE * step / 10;
             assert_eq!(
-                startup.advance(
-                    start + Duration::from_secs(second),
-                    true,
-                    NO_HOST,
-                    true,
-                    false,
-                    false
-                ),
+                startup.advance(start + elapsed, true, NO_HOST, true, false, false),
                 None
             );
             assert_eq!(startup.deadline(), Some(deadline));
@@ -328,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_loss_pauses_idle_for_one_grace_without_relaunching_or_closing() {
+    fn runtime_host_loss_does_not_schedule_anything_after_login() {
         let start = Instant::now();
         let mut startup = TrayStartup::new(true);
         // 登录完成：托盘可见。
@@ -336,40 +292,16 @@ mod tests {
             startup.advance(start, true, AVAILABLE, true, false, false),
             Some(LoginAction::StayInTray)
         );
+        // 运行期宿主消失与恢复都不再有期限、不补开窗。
         let lost = start + Duration::from_secs(10);
         assert_eq!(
             startup.advance(lost, true, NO_HOST, true, false, false),
             None
         );
-        assert_eq!(startup.deadline(), Some(lost + TRAY_GRACE));
-        // 新宿主在宽限内恢复：清期限，不补开窗。
-        assert_eq!(
-            startup.advance(
-                lost + Duration::from_secs(2),
-                true,
-                AVAILABLE,
-                true,
-                false,
-                false
-            ),
-            None
-        );
-        assert_eq!(startup.deadline(), None);
-        // 再次丢失只有新一轮宽限；长时间缺失到期后回到既有非驻留规则。
-        let lost_again = lost + Duration::from_secs(20);
-        assert_eq!(
-            startup.advance(lost_again, true, NO_HOST, true, false, false),
-            None
-        );
-        assert_eq!(startup.deadline(), Some(lost_again + TRAY_GRACE));
-        assert_eq!(
-            startup.advance(lost_again + TRAY_GRACE, true, NO_HOST, true, false, false),
-            None
-        );
         assert_eq!(startup.deadline(), None);
         assert_eq!(
             startup.advance(
-                lost_again + TRAY_GRACE + Duration::from_secs(30),
+                lost + TRAY_GRACE + Duration::from_secs(60),
                 true,
                 NO_HOST,
                 true,
@@ -381,7 +313,7 @@ mod tests {
         assert_eq!(startup.deadline(), None);
         assert_eq!(
             startup.advance(
-                lost_again + TRAY_GRACE + Duration::from_secs(60),
+                lost + TRAY_GRACE + Duration::from_secs(61),
                 true,
                 AVAILABLE,
                 true,
@@ -401,70 +333,26 @@ mod tests {
             None
         );
         assert_eq!(
-            startup.advance(
-                start + Duration::from_secs(1),
-                true,
-                NO_HOST,
-                false,
-                false,
-                false
-            ),
+            startup.advance(start + TRAY_GRACE / 2, true, NO_HOST, false, false, false),
             Some(LoginAction::LaunchMinimized)
         );
         assert_eq!(startup.deadline(), None);
         assert_eq!(
-            startup.advance(
-                start + Duration::from_secs(1),
-                true,
-                NO_HOST,
-                true,
-                false,
-                false
-            ),
+            startup.advance(start + TRAY_GRACE / 2, true, NO_HOST, true, false, false),
             None
         );
     }
 
     #[test]
-    fn preference_or_init_failure_clears_recovery_grace() {
-        let start = Instant::now();
-        let mut startup = TrayStartup::new(true);
-        assert_eq!(
-            startup.advance(start, true, AVAILABLE, true, false, false),
-            Some(LoginAction::StayInTray)
-        );
-        let lost = start + Duration::from_secs(1);
-        assert_eq!(
-            startup.advance(lost, true, NO_HOST, true, false, false),
-            None
-        );
-        assert!(startup.deadline().is_some());
-        assert_eq!(
-            startup.advance(
-                lost + Duration::from_secs(1),
-                true,
-                NO_HOST,
-                false,
-                false,
-                false
-            ),
-            None
-        );
-        assert_eq!(startup.deadline(), None);
-
-        assert_eq!(
-            startup.advance(start, true, AVAILABLE, true, false, false),
-            None
-        );
-        assert_eq!(
-            startup.advance(lost, true, INIT_FAILED, true, false, false),
-            None
-        );
-        assert_eq!(startup.deadline(), None);
-        assert_eq!(
-            startup.advance(lost, true, NO_DISPLAY, true, false, false),
-            None
-        );
-        assert_eq!(startup.deadline(), None);
+    fn preference_off_or_init_failed_during_login_launches_minimized_immediately() {
+        let now = Instant::now();
+        for (availability, close_to_tray) in [(NO_HOST, false), (INIT_FAILED, true)] {
+            let mut startup = TrayStartup::new(true);
+            assert_eq!(
+                startup.advance(now, true, availability, close_to_tray, false, false),
+                Some(LoginAction::LaunchMinimized)
+            );
+            assert_eq!(startup.deadline(), None);
+        }
     }
 }

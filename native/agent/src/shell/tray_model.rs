@@ -300,6 +300,7 @@ fn format_remaining(total_secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::sync::Mutex;
 
     use super::*;
@@ -512,8 +513,10 @@ mod tests {
         assert_eq!(TrayIconSource::Default, TrayIconSource::Default);
     }
 
+    #[cfg(target_os = "linux")]
     struct RecordingPort(Mutex<Vec<TrayModel>>);
 
+    #[cfg(target_os = "linux")]
     impl TrayPort for RecordingPort {
         fn apply(&self, model: &TrayModel) {
             self.0
@@ -523,6 +526,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl RecordingPort {
         fn models(&self) -> Vec<TrayModel> {
             self.0

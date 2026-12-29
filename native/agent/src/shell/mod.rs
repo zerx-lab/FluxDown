@@ -42,7 +42,15 @@ use prompt_launch::UiLaunches;
 use show_window::ShowWindowGuard;
 
 /// 非驻留模式下没有 UI、也没有任何待处理工作多久后完全退出。
+#[cfg(not(test))]
 const IDLE_EXIT_GRACE: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const IDLE_EXIT_GRACE: Duration = Duration::from_millis(50);
+/// 外壳控制循环轮询间隔（Linux 托盘变化和登录期限走异步唤醒）。
+#[cfg(not(test))]
+const CONTROLLER_TICK: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const CONTROLLER_TICK: Duration = Duration::from_millis(10);
 const CLOSE_TO_TRAY_KEY: &str = "close_to_tray";
 /// 官方 UI 的下载提示窗口开关（设备本地偏好，缺省开启）。
 const PROGRESS_WINDOW_PREF: &str = "desktop.progress_window";
@@ -468,6 +476,8 @@ pub struct ShellState {
     ui_clients: AtomicUsize,
     resident: AtomicBool,
     tray_visible: AtomicBool,
+    /// 本进程内托盘曾可用（Linux 动态宿主恢复语义：缺失后仍驻留等待宿主）。
+    tray_seen: AtomicBool,
     /// 登录宽限期间是否已有用户可见界面接管（握手 / 显示窗口 / 设置 / 新建下载 / 确认拉起）。
     login_ui_claimed: AtomicBool,
     /// 为待确认交互 / 下载提示窗口拉起的桌面进程及待交付意图；回收线程在进程退出时更新。
@@ -500,6 +510,7 @@ impl ShellState {
             ui_clients: AtomicUsize::new(0),
             resident: AtomicBool::new(status.resident),
             tray_visible: AtomicBool::new(status.tray_available && status.resident),
+            tray_seen: AtomicBool::new(availability == TrayAvailability::Available),
             login_ui_claimed: AtomicBool::new(false),
             launches: Arc::new(Mutex::new(UiLaunches::default())),
             show_window: Arc::new(Mutex::new(ShowWindowGuard::default())),
@@ -576,9 +587,29 @@ impl ShellState {
         let availability = self.availability();
         has_desktop_session(availability)
             && self.ui_clients() == 0
-            && !self
-                .events
-                .inspect(|snapshot| shell_status(availability, &snapshot.preferences).resident)
+            && !self.events.inspect(|snapshot| {
+                self.effective_status(availability, &snapshot.preferences)
+                    .resident
+            })
+    }
+
+    /// 由可用性与偏好推导外壳状态，并在动态宿主场景下保留「曾可用即驻留」：
+    /// Linux 托盘宿主消失（`NoHost`）时不再因非驻留而空闲退出并连带关停 daemon，
+    /// 继续等待宿主恢复；`close_to_tray` 关闭或从未出现过宿主时仍按原规则不驻留。
+    fn effective_status(
+        &self,
+        availability: TrayAvailability,
+        preferences: &AgentPreferencesDto,
+    ) -> ShellStatusDto {
+        let mut status = shell_status(availability, preferences);
+        if !status.resident
+            && self.tray_seen.load(Ordering::Acquire)
+            && availability == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost)
+            && preference_bool(preferences, CLOSE_TO_TRAY_KEY, true)
+        {
+            status.resident = true;
+        }
+        status
     }
 
     /// 当前「最后一个官方 UI 已断开」的代数。
@@ -927,8 +958,11 @@ impl ShellState {
             self.launches().clear_tasks();
         }
         let availability = self.availability();
+        if availability == TrayAvailability::Available {
+            self.tray_seen.store(true, Ordering::Release);
+        }
         let (current, next) = self.events.inspect(|snapshot| {
-            let mut next = shell_status(availability, &snapshot.preferences);
+            let mut next = self.effective_status(availability, &snapshot.preferences);
             // 全局快捷键状态由热键控制器发布，这里只推导托盘 / 驻留，不得覆盖它。
             next.global_shortcuts = snapshot.shell.global_shortcuts.clone();
             (snapshot.shell.clone(), next)
@@ -1028,7 +1062,7 @@ pub async fn run_controller(
     }
 
     let mut idle_since: Option<Instant> = None;
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(CONTROLLER_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let startup_deadline = startup
@@ -1875,7 +1909,7 @@ mod tests {
             &state,
             &events,
             &mut idle_since,
-            start + IDLE_EXIT_GRACE - Duration::from_secs(1)
+            start + IDLE_EXIT_GRACE / 2
         ));
         state.ui_connected().await;
         assert!(!should_idle_exit(
@@ -2006,14 +2040,15 @@ mod tests {
         let ServiceEvent::Agent(AgentEvent::ShellChanged(status)) = &frame.event else {
             panic!("expected shell change");
         };
-        assert!(!status.tray_available && !status.resident);
+        // 本进程托盘曾可用：宿主消失后仍驻留等待恢复，只是托盘不可用。
+        assert!(!status.tray_available && status.resident);
         assert_eq!(
             status.tray_unavailable_reason,
             Some(TrayUnavailableReason::NoHost)
         );
         assert_eq!(status.global_shortcuts.backend, GlobalShortcutBackend::X11);
         assert!(!state.record_quiet_batch(1, 0));
-        assert!(state.needs_window_for_system_open());
+        assert!(!state.needs_window_for_system_open());
         assert!(!state.refresh().await);
         assert!(matches!(
             frames.try_recv(),
@@ -2030,6 +2065,31 @@ mod tests {
         assert_eq!(status.global_shortcuts.backend, GlobalShortcutBackend::X11);
         assert_eq!(state.record_quiet_batch(1, 0), cfg!(feature = "desktop"));
         assert!(!state.needs_window_for_system_open());
+    }
+
+    #[tokio::test]
+    async fn tray_loss_before_any_host_keeps_non_resident_exit() {
+        let no_host = TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
+        let events = AgentEventHub::new(AgentSnapshot {
+            shell: shell_status(no_host, &AgentPreferencesDto::default()),
+            ..AgentSnapshot::default()
+        });
+        let state = ShellState::new(
+            no_host,
+            Arc::new(DaemonClient::disconnected()),
+            events.clone(),
+        );
+        state.refresh().await;
+        assert!(!state.resident());
+        let mut idle_since = None;
+        let start = Instant::now();
+        assert!(!should_idle_exit(&state, &events, &mut idle_since, start));
+        assert!(should_idle_exit(
+            &state,
+            &events,
+            &mut idle_since,
+            start + IDLE_EXIT_GRACE
+        ));
     }
 
     #[tokio::test]
@@ -2079,7 +2139,7 @@ mod tests {
             &state,
             &events,
             &mut idle_since,
-            deadline + IDLE_EXIT_GRACE - Duration::from_secs(1)
+            deadline + IDLE_EXIT_GRACE / 2
         ));
         assert!(should_idle_exit(
             &state,
