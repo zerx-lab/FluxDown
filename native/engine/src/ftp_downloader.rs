@@ -3647,6 +3647,7 @@ mod tests {
         listener: tokio::net::TcpListener,
         replace: bool,
     ) -> std::io::Result<()> {
+        use std::io::ErrorKind;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let data = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -3659,7 +3660,21 @@ mod tests {
             let mut lines = BufReader::new(reader).lines();
             writer.write_all(b"220 Ready\r\n").await?;
             let mut offset = 0;
-            while let Some(command) = lines.next_line().await? {
+            let mut finished_rest_probe = false;
+            loop {
+                let command = match lines.next_line().await {
+                    Ok(Some(command)) => command,
+                    Ok(None) => break,
+                    // The REST-at-EOF probe aborts without waiting for 226.
+                    // Closing its control socket with that reply unread can
+                    // reset the connection instead of delivering QUIT.
+                    Err(error)
+                        if finished_rest_probe && error.kind() == ErrorKind::ConnectionReset =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let reply = match command.as_str() {
                     "USER anonymous" => "331 Password\r\n".into(),
                     "PASS anonymous@" => "230 OK\r\n".into(),
@@ -3690,10 +3705,27 @@ mod tests {
                         stream.shutdown().await?;
                         "226 Done\r\n".into()
                     }
-                    "QUIT" => "221 Bye\r\n".into(),
+                    "QUIT" => {
+                        match writer.write_all(b"221 Bye\r\n").await {
+                            Ok(()) => {}
+                            Err(error)
+                                if finished_rest_probe
+                                    && matches!(
+                                        error.kind(),
+                                        ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                                    ) =>
+                            {
+                                // The aborting probe may read the pending 226
+                                // as its QUIT response and close before 221.
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        break;
+                    }
                     _ => return Err(std::io::Error::other(command)),
                 };
                 writer.write_all(reply.as_bytes()).await?;
+                finished_rest_probe = command == "RETR /f.bin" && offset == 7;
             }
         }
     }
