@@ -213,7 +213,16 @@ pub(crate) fn spec_without_browser_ua(spec: &RequestSpec) -> RequestSpec {
 }
 
 // 创建和恢复任务时，捕获 UA 也可能是 client 默认值，仅删除请求头会重新发出它。
-fn probe_ua_fallback(spec: &RequestSpec) -> RequestSpec {
+fn probe_ua_fallback(spec: &RequestSpec, url: &str) -> RequestSpec {
+    if spec.initial_captured_user_agent
+        && !spec.pins.user_agent
+        && site_header_sets_user_agent(spec, url)
+    {
+        // 交回逐跳选择：本站用站点请求头里的 UA，跳往别站时用队列 / 全局 UA。
+        let mut fallback = spec_without_browser_ua(spec);
+        fallback.explicit_user_agent = false;
+        return fallback;
+    }
     if spec.initial_captured_user_agent
         && let Some(configured) = spec.initial_capture_fallback_ua.as_deref()
         && !configured.trim().is_empty()
@@ -229,6 +238,16 @@ fn probe_ua_fallback(spec: &RequestSpec) -> RequestSpec {
     } else {
         spec_without_browser_ua(spec)
     }
+}
+
+/// 用户是否在「按站点请求头」里为该地址设了 UA。
+fn site_header_sets_user_agent(spec: &RequestSpec, url: &str) -> bool {
+    spec.site_request_headers.as_ref().is_some_and(|rules| {
+        reqwest::Url::parse(url)
+            .ok()
+            .and_then(|url| rules.headers_for(&url))
+            .is_some_and(|headers| headers.contains_key(reqwest::header::USER_AGENT))
+    })
 }
 
 /// 换成中性下载器 UA（[`DEFAULT_UA`]）并显式写进请求头：既覆盖扩展传入的浏览器
@@ -1695,6 +1714,7 @@ pub(crate) async fn adapt_probe_request(
                         attempt_spec.extra_headers.clone(),
                         attempt_spec.referrer.clone(),
                         attempt_spec.cookies.clone(),
+                        attempt_spec.explicit_user_agent,
                     )
                 });
 
@@ -1713,7 +1733,14 @@ pub(crate) async fn adapt_probe_request(
                                 &attempt_spec.extra_headers,
                             )
                                 == crate::http_request::selected_user_agent(&spec.extra_headers);
-                            if preserve_task_ua
+                            // 插件整表替换掉 UA 后，捕获值只经 client 发出，补 Referer 前
+                            // 还没有以完整的浏览器身份试过。
+                            let captured_ua_from_client = spec.initial_captured_user_agent
+                                && crate::http_request::selected_user_agent(
+                                    &attempt_spec.extra_headers,
+                                )
+                                .is_none();
+                            if (preserve_task_ua || captured_ua_from_client)
                                 && original_ua_still_sent
                                 && inferred.referrer != attempt_spec.referrer
                             {
@@ -1727,7 +1754,7 @@ pub(crate) async fn adapt_probe_request(
                             } else {
                                 // A rejected original identity may fall back, but
                                 // never replace a task UA for transport errors alone.
-                                let mut fallback = probe_ua_fallback(attempt_spec);
+                                let mut fallback = probe_ua_fallback(attempt_spec, url);
                                 if attempt > 0 || preserve_task_ua {
                                     fill_inferred_referrer(&mut fallback, url);
                                 }
@@ -1761,7 +1788,7 @@ pub(crate) async fn adapt_probe_request(
                     } else if has_task_ua && !preserve_task_ua && attempt + 2 == max_attempts {
                         // 首次捕获的浏览器 UA 可以在最后一轮传输错误兜底时降级。
                         let base = current_adapted.as_ref().unwrap_or(spec);
-                        current_adapted = Some(probe_ua_fallback(base));
+                        current_adapted = Some(probe_ua_fallback(base, url));
                     }
                     if let Some(adapted) = &mut current_adapted {
                         adapted.temporary_adapted_user_agent |= temporary_ua;
@@ -1769,12 +1796,16 @@ pub(crate) async fn adapt_probe_request(
 
                     // 锁定（插件指定 UA / Referer）后自适应阶梯可能原样重发：下一轮请求身份
                     // 与刚发出的相同则立即停止，不白耗一次性令牌。
-                    if let Some((sent_headers, sent_referrer, sent_cookies)) = sent_identity {
+                    if let Some((sent_headers, sent_referrer, sent_cookies, sent_explicit_ua)) =
+                        sent_identity
+                    {
                         let next = current_adapted.as_ref().unwrap_or(spec);
                         if rejection.is_some()
                             && next.extra_headers == sent_headers
                             && next.referrer == sent_referrer
                             && next.cookies == sent_cookies
+                            // 从 client 里的捕获 UA 换到站点 UA 时，请求头表可以不变。
+                            && next.explicit_user_agent == sent_explicit_ua
                             // Clearing a site-rule UA changes the wire identity even if
                             // the explicit headers and the pinned Referer are unchanged.
                             && !(rejected.site_ua && next.site_user_agent_rules.is_none())

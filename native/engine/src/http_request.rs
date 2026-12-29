@@ -551,7 +551,11 @@ impl<'a> HopHeaders<'a> {
                 });
             }
         }
-        if self.spec.explicit_user_agent {
+        // 首次捕获的 UA 同时是 client 默认值：插件移除它，或它被拒后交回站点设置时，
+        // 不能再落到 client 默认值，否则会把刚去掉的捕获值重新发出去。
+        let drops_captured_ua = self.spec.initial_captured_user_agent
+            && (self.spec.pins.user_agent || !self.spec.explicit_user_agent);
+        if self.spec.explicit_user_agent && !drops_captured_ua {
             return None;
         }
         // A site request header is scoped to one exact origin, so it outranks a domain rule.
@@ -559,14 +563,25 @@ impl<'a> HopHeaders<'a> {
         if let Some(ua) = self.defaults.and_then(|headers| headers.get(USER_AGENT)) {
             return Some(UserAgent::SiteDefault(ua));
         }
-        if self.spec.pins.user_agent {
-            return None;
+        if !self.spec.pins.user_agent
+            && let Some(ua) = self
+                .spec
+                .site_user_agent_rules
+                .as_ref()
+                .and_then(|rules| rules.for_url(self.url))
+        {
+            return Some(UserAgent::SiteRule(ua));
         }
-        self.spec
-            .site_user_agent_rules
-            .as_ref()
-            .and_then(|rules| rules.for_url(self.url))
-            .map(UserAgent::SiteRule)
+        drops_captured_ua.then(|| {
+            UserAgent::Header(
+                self.spec
+                    .initial_capture_fallback_ua
+                    .as_deref()
+                    .filter(|ua| !ua.trim().is_empty())
+                    .and_then(|ua| HeaderValue::from_str(ua).ok())
+                    .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_UA)),
+            )
+        })
     }
 }
 
@@ -1887,6 +1902,142 @@ mod tests {
                 Some(DEFAULT_UA)
             ]
         );
+        Ok(())
+    }
+
+    fn site_ua_headers(
+        port: u16,
+        ua: &str,
+    ) -> std::sync::Arc<crate::site_request_headers::SiteRequestHeaders> {
+        let rules = serde_json::json!([{
+            "origin": format!("http://retry.ua.test:{port}"),
+            "headers": {"User-Agent": ua},
+        }]);
+        std::sync::Arc::new(
+            crate::site_request_headers::SiteRequestHeaders::parse(&rules.to_string()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn rejected_first_capture_uses_the_site_header_ua_before_the_global_ua()
+    -> anyhow::Result<()> {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        let (port, log) = serve(|seen, port| match seen.header("user-agent") {
+            Some("Site-UA") if seen.path == "/moved.bin" => redirect(
+                "302 Found",
+                &format!("http://other.ua.test:{port}/file.bin"),
+                "",
+            ),
+            Some("Site-UA") if seen.host == "retry.ua.test" => probe_data(),
+            Some("Global-UA") if seen.host == "other.ua.test" => probe_data(),
+            _ => response("403 Forbidden", "", ""),
+        })
+        .await;
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .user_agent(DEFAULT_BROWSER_UA)
+                .resolve("retry.ua.test", SocketAddr::from(([127, 0, 0, 1], port)))
+                .resolve("other.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+            false,
+        )
+        .build()?;
+        let captured = RequestSpec {
+            initial_capture_fallback_ua: Some("Global-UA".into()),
+            site_request_headers: Some(site_ua_headers(port, "Site-UA")),
+            ..retry_probe_spec(true)
+        };
+        // 插件整表替换请求头并固定 Referer：捕获值只由 client 发出，换到站点 UA 时
+        // 请求头表不变，不能被当成重复请求而停止。
+        let mut replaced = captured.clone();
+        replaced.extra_headers.clear();
+        replaced.referrer = format!("http://retry.ua.test:{port}/");
+        replaced.pins.referrer = true;
+        for (spec, path, expected) in [
+            (
+                &captured,
+                "/file.bin",
+                &[Some(DEFAULT_BROWSER_UA), Some("Site-UA")][..],
+            ),
+            (
+                &replaced,
+                "/file.bin",
+                &[Some(DEFAULT_BROWSER_UA), Some("Site-UA")][..],
+            ),
+            (
+                &captured,
+                "/moved.bin",
+                &[Some(DEFAULT_BROWSER_UA), Some("Site-UA"), Some("Global-UA")][..],
+            ),
+        ] {
+            log.lock().unwrap().clear();
+            let url = format!("http://retry.ua.test:{port}{path}");
+            let (info, _, _) =
+                crate::downloader::resolve_file_info_held(&client, &url, spec).await?;
+            assert_eq!(info.total_bytes, 4);
+            let seen = hops(&log);
+            assert_eq!(
+                seen.iter()
+                    .map(|hop| hop.header("user-agent"))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn removing_the_first_captured_ua_does_not_resend_it_from_the_client() {
+        use super::{HttpRequest, Method, USER_AGENT, snapshot_user_agent};
+        use crate::http_client::{DEFAULT_BROWSER_UA, DEFAULT_UA};
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent(DEFAULT_BROWSER_UA)
+            .build()
+            .unwrap();
+        let url = "http://retry.ua.test:80/file.bin";
+        for (site, configured, expected) in [
+            (None, Some("Global-UA"), "Global-UA"),
+            (None, Some(""), DEFAULT_UA),
+            (None, None, DEFAULT_UA),
+            (Some("Site-UA"), Some("Global-UA"), "Site-UA"),
+        ] {
+            // 与 `removeHeaders: ["User-Agent"]` 的补丁结果相同。
+            let mut spec = retry_probe_spec(true);
+            spec.extra_headers.clear();
+            spec.pins.user_agent = true;
+            spec.initial_capture_fallback_ua = configured.map(str::to_owned);
+            spec.site_request_headers = site.map(|ua| site_ua_headers(80, ua));
+            let request = HttpRequest::new(&client, url, Method::GET, &spec).first_hop();
+            assert_eq!(request.headers()[USER_AGENT], expected);
+            assert_eq!(
+                snapshot_user_agent(&spec, url, DEFAULT_BROWSER_UA),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replaced_headers_try_the_captured_ua_with_inferred_referrer() -> anyhow::Result<()> {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        let (port, log) = serve(|seen, port| {
+            if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA)
+                && seen.header("referer") == Some(format!("http://retry.ua.test:{port}/").as_str())
+            {
+                probe_data()
+            } else {
+                response("403 Forbidden", "", "")
+            }
+        })
+        .await;
+        let client = retry_probe_client(port)?;
+        let url = format!("http://retry.ua.test:{port}/file.bin");
+        let mut spec = retry_probe_spec(true);
+        spec.extra_headers.clear();
+        spec.initial_capture_fallback_ua = Some("Global-UA".into());
+        let (info, _, _) = crate::downloader::resolve_file_info_held(&client, &url, &spec).await?;
+        assert_eq!(info.total_bytes, 4);
+        assert_eq!(hops(&log).len(), 2);
         Ok(())
     }
 
