@@ -46,7 +46,8 @@ pub(super) async fn prepare(
             }
             let torrent = if !include_torrent {
                 None
-            } else if share.info_hash_v2.is_empty() {
+            } else if share.info_hash_v2.is_empty() || !is_magnet(&url) {
+                // 用户提供的种子原样导出：缺分片层也是它本来的样子，下载时再向对端补齐。
                 Some(bytes)
             } else {
                 Some(export_torrent_bytes(
@@ -84,6 +85,7 @@ pub(super) async fn prepare(
     .map_err(|error| LocalSeedError::Operation(format!("torrent share worker: {error}")))?
 }
 
+/// 磁力任务的快照：补齐分片层后导出，补不齐则拒绝。
 fn export_torrent_bytes(
     task_id: &str,
     url: &str,
@@ -102,9 +104,6 @@ fn export_torrent_bytes(
     }
     let missing =
         || LocalSeedError::Operation("cannot export torrent: missing v2 piece layers".to_owned());
-    if !is_magnet(url) {
-        return Err(missing());
-    }
     // 会话缓存可能带有临时追加的 tracker；只借用已校验的层，出口仍取自原磁力。
     if let Some(handle) = handle {
         match handle.with_metadata(|meta| meta.torrent_bytes.clone()) {
@@ -134,4 +133,63 @@ fn export_torrent_bytes(
         return Err(missing());
     }
     restore_magnet(&cached, url).map_err(LocalSeedError::Operation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// 两个分片的纯 v2 种子，没有根级 `piece layers`。
+    fn torrent_without_layers() -> (Vec<u8>, String) {
+        let root = Sha256::digest([0xff_u8; 64]);
+        let info = [
+            b"d9:file treed1:ad0:d6:lengthi32768e11:pieces root32:".as_slice(),
+            &root,
+            b"eee12:meta versioni2e4:name1:a12:piece lengthi16384ee",
+        ]
+        .concat();
+        let magnet = format!(
+            "magnet:?xt=urn:btmh:1220{}",
+            hex::encode(Sha256::digest(&info))
+        );
+        ([b"d4:info".as_slice(), &info, b"e"].concat(), magnet)
+    }
+
+    #[tokio::test]
+    async fn missing_layers_only_block_exporting_a_magnet_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().into_owned();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let (bytes, magnet) = torrent_without_layers();
+        for (id, url) in [
+            ("file", "torrent-file://local"),
+            ("magnet", magnet.as_str()),
+        ] {
+            db.insert_task(id, url, "a", &data_dir, 1, 32768, "", "", "", 0)
+                .await
+                .unwrap();
+            db.save_torrent_file_bytes(id, &bytes).await.unwrap();
+        }
+        let export = |id: &str| {
+            prepare(
+                db.clone(),
+                id.to_owned(),
+                true,
+                Vec::new(),
+                None,
+                data_dir.clone(),
+            )
+        };
+
+        let (share, torrent) = export("file").await.unwrap();
+        assert!(!share.info_hash_v2.is_empty());
+        assert_eq!(torrent.as_deref(), Some(bytes.as_slice()));
+
+        let error = export("magnet").await.unwrap_err();
+        assert!(
+            matches!(&error, LocalSeedError::Operation(message) if message.contains("missing v2 piece layers")),
+            "{error:?}"
+        );
+    }
 }
