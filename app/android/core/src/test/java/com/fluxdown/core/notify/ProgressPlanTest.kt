@@ -107,6 +107,18 @@ class ProgressPlanTest {
         assertFalse(planner.plan(LocalActivity(pending = 2), cardsEnabled = true).promote)
     }
 
+    @Test fun pluginToolsKeepTheProcessAliveWithoutADownload() {
+        val working = LocalActivity(localWork = 1)
+        assertTrue(working.busy)
+        assertTrue(working.needsCpu)
+        assertFalse(working.transferring)
+        assertEquals(ProgressPlan.Summary.Working, planner.plan(working, cardsEnabled = true).summary)
+        assertEquals(
+            ProgressPlan.Summary.Counting(active = 0, waiting = 1, downBps = 0),
+            planner.plan(working.copy(pending = 1), cardsEnabled = true).summary,
+        )
+    }
+
     @Test fun exportAloneKeepsTheServiceBusy() {
         val export = ExportActivity("a.zip", copied = 1, total = 2, waiting = 0)
         val activity = LocalActivity(export = export)

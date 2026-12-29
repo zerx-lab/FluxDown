@@ -5,6 +5,7 @@ scope: "tool:edit, tool:write"
 globs:
   - '**/crates/theme/src/**'
   - '**/website-v2/src/lib/gpui-theme/**'
+  - '**/packages/plugin-ui/src/gpui/theme.ts'
   - '**/crates/icon_pack/**'
   - '**/assets/icon-packs/**'
   - '**/web/src/lib/icon-pack/**'
@@ -20,6 +21,10 @@ interruptMode: never
 ## `crates/theme` 的 token 注册表 / 解析 / 迁移 / 导出（`registry.rs`、`resolve.rs`、`migrate.rs`、`document.rs`、`flutter.rs`）
 
 → 重跑 `cargo run -p fluxdown_ui_theme --example gen_theme_registry` → `website-v2/src/lib/gpui-theme/registry.json` + `website-v2/public/schemas/gpui-theme.v2.json` + fixtures `*.resolved.json`；`website-v2/src/lib/gpui-theme/*.ts` 逐项对齐并过 `cd website-v2 && bun test tests`。token **只加不改**，改名只走声明式 rename 迁移，已发布 fixtures 永不删除
+
+## `crates/theme/src/manager.rs::project_onto_kit`（主题令牌 → gpui-component 组件配色）
+
+→ `packages/plugin-ui/src/gpui/theme.ts` 的 `hosted` / `colors` / `kitColors` / `bodySize`，以及按 `hosted()` 分支的按钮与表格（`components/button.tsx`、`components/data/{datatable,table}.tsx`）：旧桌面脚本在 Web 上靠它与桌面端同色
 
 ## `crates/icon_pack`（`pack.rs` 解析 / `svg_is_safe` / 匹配，`registry.rs` 回退链）、`assets/icon-packs/*`（内置包由 `bun scripts/gen_icon_packs.ts` 生成，勿手改；`kinds.json` 扩展名 → 大类）
 

@@ -101,6 +101,19 @@ async function openScreen(fake: FakeHost, entry: string, options: ScreenOptions 
   return { app, fake, says, until: (text) => app.waitUntil(() => says(text)) };
 }
 
+/** 按 `selector`；它被底栏挡住时先往下滚，和用户一样。 */
+export async function pressScrolling(app: App, selector: string): Promise<void> {
+  for (let tries = 0; tries < 10; tries += 1) {
+    try {
+      return await app.press(selector);
+    } catch (error) {
+      if (!String(error).includes("is covered")) throw error;
+      await app.scroll(selector, 120);
+    }
+  }
+  await app.press(selector);
+}
+
 /** `T` 里推动界面运行的操作；其余的都是同步读取。 */
 type StepsOf<T> = { [K in keyof T as T[K] extends (...args: never[]) => Promise<unknown> ? K : never]: true };
 

@@ -160,6 +160,8 @@ impl PluginManager {
         let host = HostContext {
             ffmpeg_permitted,
             ffmpeg_root: if file_stage { file_root } else { None },
+            finished_tasks: None,
+            inflight: None,
             ytdlp_permitted,
             auth_permitted: manifest.has_permission(PERMISSION_AUTH),
             private_network_allowed: dev_mode,

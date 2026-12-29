@@ -27,7 +27,7 @@ export function actionLabel(action: RemoteAction): string {
   }
 }
 
-export function statusText(task: RemoteTaskDto): string {
+function statusText(task: RemoteTaskDto): string {
   switch (task.status) {
     case "pending":
       return t("appRemotePending");
@@ -54,10 +54,14 @@ export function sizeText(view: DownloadTaskView): string {
   return `${fmt.bytes(view.downloadedBytes)} / ${fmt.bytes(view.sizeBytes)}`;
 }
 
+/** 任务状态；设备不在线或不知道在不在线（`live` 为 false）时，「下载中」写成最后回报的状态。 */
+export const reportedStatus = (task: RemoteTaskDto, live: boolean): string =>
+  task.status === "downloading" && !live ? t("appRemoteLastKnown", { status: statusText(task) }) : statusText(task);
+
 /** 设备离线时速度与剩余时间是最后一次的数值，不显示。 */
 function detailOf(task: RemoteTaskDto, view: DownloadTaskView, live: boolean): string {
   const downloading = task.status === "downloading";
-  const parts = !downloading ? [statusText(task)] : live ? [] : [t("appRemoteLastKnown", { status: statusText(task) })];
+  const parts = downloading && live ? [] : [reportedStatus(task, live)];
   parts.push(sizeText(view));
   if (downloading && live) {
     if (view.speed) parts.push(fmt.speed(view.speed));
@@ -81,7 +85,7 @@ export function TaskRow(props: {
   const name = () => taskName(props.task);
   const actions = () => actionsFor(props.task);
   const primary = () => actions().find((action) => action !== "delete");
-  const live = () => props.device.receiver.online === true && props.phone.data()?.readonly() === false;
+  const live = () => props.device.receiver.online === true;
 
   effect(() => {
     const { task } = props;
@@ -118,7 +122,7 @@ export function TaskRow(props: {
 
   return (
     <View class={PAGE_COLUMN}>
-      <ContextMenu title={name()} items={menu()}>
+      <ContextMenu title={name()} surface={props.margin === "page" ? "background" : "card"} items={menu()}>
         <Row
           title={name()}
           description={commandText(props.task, props.device.name) ?? (props.task.status === "failed" ? undefined : detailOf(props.task, view(), live()))}

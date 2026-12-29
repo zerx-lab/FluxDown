@@ -12,6 +12,7 @@ import {
   type NewTaskSource,
   newTaskSources,
   openInBrowser,
+  type PickedFiles,
   reasonOf,
   router,
   settleCapture,
@@ -54,18 +55,29 @@ import { linkText } from "./formLinks";
 import { FolderGuide, needsFolderGuide } from "./guide";
 import { type LinkResult, publish, useLateResults } from "./late";
 import { InputSection } from "./InputSection";
-import { DEFAULT_OPTIONS, optionNames } from "./options/model";
+import { DEFAULT_OPTIONS, type OptionId, optionNames } from "./options/model";
 import { OptionsSection } from "./options/OptionsSection";
 import { type OwnedOptions, siteKey } from "./options/scoped";
 import { SummaryRows } from "./options/SummaryRows";
 import { allowed, createdToast, elsewhereToast, keptText, viewAction } from "./outcome";
-import { isBlocked, optionBlocker, type Remedy, underwayBlocker } from "./readiness";
+import { useLinkFiles } from "./linkFiles";
+import { isBlocked, optionBlocker, type Remedy, targetBlocker, underwayBlocker } from "./readiness";
 import { onlyLinks, recognize } from "./recognize";
 import { isInSeries, seriesOf } from "./series";
 import { DeliveryNotes } from "./results/DeliveryNotes";
 import { useDuplicates } from "./results/duplicates";
 import { ResultsSection, UnusedText } from "./results/ResultsSection";
-import { type How, type Repick, submit, type Submission, takeSubmission } from "./submit";
+import {
+  type Grouped,
+  groupReason,
+  type How,
+  isScheduled,
+  type Repick,
+  submit,
+  submitPicked,
+  type Submission,
+  takeSubmission,
+} from "./submit";
 
 /** 停止改动这么久之后存一次草稿；应用随时可能被系统回收。 */
 const DRAFT_DELAY_MS = 800;
@@ -130,6 +142,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
       ? []
       : recognize({ text: capture.text, literalUrls: new Set() }).issues.filter((issue) => issue.reason === "unused");
   const duplicates = useDuplicates(form, active);
+  const files = useLinkFiles(form);
   const restored = signal<{ trimmed: boolean } | null>(draft);
   const optionsOpen = signal(false);
   /** 磁贴没有读到链接时面板是空的，要说明原因。 */
@@ -239,6 +252,8 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
   // -- 剪贴板与其他来源 --
 
   const leave = () => {
+    // 查到一半关掉：迟到的结果不再建任务。
+    const wasLooking = files.cancel();
     keepDraft();
     releaseDraft(me);
     late.stop();
@@ -260,7 +275,13 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
       return;
     }
     // 外部确认窗里没有提示条。
-    if (returning || keepsDraft || alone) return;
+    if (returning || alone) return;
+    // 按过下载，要说明没有开始。
+    if (wasLooking) {
+      offerBack(t("appNewClosed"));
+      return;
+    }
+    if (keepsDraft) return;
     const now = content();
     if (now !== "" && now !== pristine) offerBack(t("appNewClosed"));
   };
@@ -362,9 +383,10 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
     fail(problem, changeFolder);
     return false;
   };
-  const send = async (how: How) => {
+  /** `checked`：已经查过、按单个文件建的那份内容。 */
+  const send = async (how: How, checked?: string) => {
     // 连按两次时第二次什么也不做。
-    if (untracked(form.busy) || untracked(() => isBlocked(form))) return;
+    if (untracked(form.busy) || untracked(files.checking) !== null || untracked(() => isBlocked(form))) return;
     const problem = untracked(() => optionBlocker(form));
     if (problem !== null) {
       optionsOpen.set(true);
@@ -378,6 +400,12 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
     // 从这里起只用取下来的这一份：等确认、等主机期间，界面上的改动不会混进来。
     const submission = takeSubmission(form, how);
     if (submission === null) return;
+    const query = files.query();
+    if (query !== null && query !== checked) {
+      // 查的时候表单还能改：重新取一份，目录、队列等按现在的。
+      if ((await files.look(query, submission.groups[0]![0]!.request)) === "single") await send(how, query);
+      return;
+    }
     // 提交之后表单会变，先记下要说的话。
     const elsewhere = untracked(() => elsewhereToast(form));
     sent.set(false);
@@ -432,11 +460,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
       if (gone) reportKept(submission, outcome.left, told);
       return;
     }
-    submitted = true;
-    settleBatch();
-    restored.set(null);
-    if (keepsDraft) dropDraft(me);
-    if (capture !== null && !gone) settleCapture(capture.id, "created");
+    settleSubmitted(gone);
     if (outcome.kind === "running") {
       const { notice: text, left } = outcome;
       batchNotice = text;
@@ -452,12 +476,24 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
       toast.show({ text: outcome.text, action: elsewhere === null ? viewAction([outcome.taskId]) : elsewhere.action });
       return;
     }
+    complete(outcome, how, elsewhere);
+  };
+  /** 内容已经交出去：草稿与批次清掉，关闭时不再提示。 */
+  const settleSubmitted = (gone: boolean) => {
+    submitted = true;
+    settleBatch();
+    restored.set(null);
+    if (keepsDraft) dropDraft(me);
+    if (capture !== null && !gone) settleCapture(capture.id, "created");
+  };
+  /** 全部建好了：收起面板，高亮新任务或说明它在哪里。面板已经关掉时直接说。 */
+  const complete = ({ taskIds, notice: text, startAt }: Grouped, how: How, elsewhere: ToastOptions | null) => {
+    const gone = !untracked(active);
     void Haptics.notification("success");
-    if (outcome.notice !== null && launch.surface === "capture") {
-      notice.set(outcome.notice);
+    if (text !== null && launch.surface === "capture") {
+      notice.set(text);
       return;
     }
-    const { taskIds, notice: text, startAt } = outcome;
     // 任务在别的主机上时，这里打不开它。
     const said: ToastOptions | null =
       text === null ? elsewhere : { tone: "warning", text, action: elsewhere === null ? viewAction(taskIds) : elsewhere.action };
@@ -468,6 +504,54 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
     };
     if (gone) announce();
     else props.sheet.onClose();
+  };
+  /** 挑好的一批文件：按表单现在的去处建成一组。 */
+  const createPicked = async (picked: PickedFiles, later: boolean) => {
+    if (untracked(form.busy)) return;
+    const how: How = { later, again: false };
+    const submission = takeSubmission(form, how);
+    if (submission === null || submission.destination.kind !== "host") return;
+    const { hostId } = submission.destination;
+    const elsewhere = untracked(() => elsewhereToast(form));
+    sent.set(false);
+    form.busy.set(true);
+    form.failure.set(null);
+    files.error.set(null);
+    try {
+      if (!(await allowed(form)) || !(await writable(submission))) {
+        // 原因写在表单里，挑选面板让开。
+        if (untracked(form.failure) !== null) files.open.set(false);
+        return;
+      }
+      sent.set(true);
+      const made = await submitPicked(submission, picked);
+      settleSubmitted(!untracked(active));
+      files.open.set(false);
+      complete(made, how, elsewhere);
+    } catch (error) {
+      const reason = groupReason(error, hostId);
+      void Haptics.notification("error");
+      if (untracked(active)) files.error.set(reason);
+      else {
+        form.failure.set(reason);
+        reportKept(submission, submission.links.map((link) => link.url));
+      }
+    } finally {
+      form.busy.set(false);
+    }
+  };
+  /** 挑选面板里现在不能提交的原因。 */
+  const pickingBlocked = (): string | null =>
+    targetBlocker(form)?.text ?? (form.target.data()?.readonly() === false ? null : t("mobileHostConnStale"));
+  /** 这个链接填过、按一批文件下载时带不上的项。 */
+  const pickingIgnored = (): string => {
+    const [only] = form.links();
+    if (only === undefined) return "";
+    const { checksum, user } = form.optionsOf(only.url);
+    const ids: OptionId[] = [];
+    if (checksum.trim() !== "" || only.checksum !== "") ids.push("checksum");
+    if (user.trim() !== "") ids.push("auth");
+    return optionNames(ids);
   };
   /**
    * 面板关掉之后才知道没有成功：内容还在，点「查看」接着处理。`all` 是还没有交出去的链接，
@@ -626,6 +710,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
       remedy={remedyNow()}
       overdue={overdue()}
       unsent={unsent()}
+      checking={files.checking()}
       onLeave={capture === null ? leaveFor : undefined}
       onSettings={capture === null ? (target) => void leaveForSettings(target) : undefined}
       onShowTask={launch.surface === "capture" ? undefined : showTask}
@@ -646,6 +731,8 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           onLater={() => go(true)}
           onPasteAndStart={() => void pasteAndStart()}
           onStop={() => stop()}
+          checking={files.checking() !== null}
+          onCancelCheck={() => void files.cancel()}
         />
       </>
     );
@@ -717,7 +804,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           onPick={(source) => void pick(source)}
         />
         <If when={typing()}>{notes()}</If>
-        <If when={movesLater()}>
+        <If when={movesLater() && files.checking() === null}>
           <LaterButton form={form} onLater={() => go(true)} />
         </If>
         <If when={notices().length > 0}>
@@ -752,6 +839,24 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
         onCancel={() => guiding.set(null)}
       />
       <FolderSheet picker={folder} />
+      <If when={files.found()}>
+        {(found) => {
+          const Picker = found().picker;
+          return (
+            <Picker
+              open={files.open() && props.sheet.open}
+              onClose={() => files.open.set(false)}
+              onExited={() => files.found.set(null)}
+              busy={form.busy()}
+              blocked={pickingBlocked()}
+              error={files.error()}
+              scheduled={isScheduled(form.options())}
+              ignored={pickingIgnored()}
+              onConfirm={(picked, later) => void createPicked(picked, later)}
+            />
+          );
+        }}
+      </If>
     </Sheet>
   );
 }

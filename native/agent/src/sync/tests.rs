@@ -1080,6 +1080,8 @@ impl Harness {
         if let Some((rpc, _)) = daemon {
             service = service.with_rpc(rpc);
         }
+        // 固定成发布版号:本地构建的版本对 `minAppVersion` 从宽放行。
+        service.app_version = "1.0.0";
         let service = Arc::new(service);
         Self {
             service,

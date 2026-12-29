@@ -3,7 +3,7 @@ title: 钩子指南
 description: 响应下载生命周期事件：通知、重试、用 ffmpeg 后处理、取消时清理，以及调用 yt-dlp。
 section: plugins
 order: 4
-sourceHash: "e0a7561ab0fe"
+sourceHash: "bd0df48d9292"
 ---
 
 钩子（hook）是 FluxDown 在下载发生变化时运行的小脚本：任务开始、元数据探测完成、下载完成、下载失败、任务被取消。钩子不能修改任务本身，但可以做出反应——发送通知、安排重试、用 ffmpeg 转换成品文件，或者释放临时资源。
@@ -125,11 +125,11 @@ async function onDone(ctx) {
 | `flux.fetch`、`flux.storage`、`flux.fs`、`flux.logger` / `console`、`flux.settings`、`flux.info` | 无 | 所有钩子 |
 | `flux.task.requestRetry({ delayMs })` | 无 | 仅 `onError` |
 | `flux.task.recordArtifact(name)` | 无 | 仅 `onDone` |
-| `flux.ffmpeg`、`flux.ffprobe` | `ffmpeg` | 仅 `onDone`（其他钩子里对象存在，但 `run` 会被拒绝） |
+| `flux.ffmpeg`、`flux.ffprobe` | `ffmpeg` | 仅 `onDone`（其他钩子里对象存在，但 `run` 会被拒绝）。要在钩子之外处理已完成的任务，用[带 `taskId` 的 `main`](/docs/zh/plugins/api-reference/#fluxffmpeg) |
 | `flux.ytdlp` | `ytdlp` | 所有钩子 |
 | `flux.auth` | `auth` | 所有钩子 |
 
-`flux.tasks`、`flux.ui` 等常驻脚本的门面在钩子里**不可用**。在不合适的位置调用会记一条警告（`flux.task.requestRetry 仅 onError 钩子可用，已忽略`），或者以错误拒绝（`flux.task.recordArtifact 仅 onDone 钩子可用`）。
+`flux.tasks`、`flux.ui` 等常驻脚本的门面在钩子里**不可用**。在不合适的位置调用会记一条警告（`flux.task.requestRetry 仅 onError 钩子可用，已忽略`），或者以错误拒绝（`flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用`）。
 
 声明 `ffmpeg` 或 `ytdlp` 后，安装时 FluxDown 会请用户授权；同时也会提高时间预算（见上文），并把该插件的钩子移到单独的排队池。只声明 `ffmpeg` 时，长预算只对 `onDone` 生效，该插件的其他钩子仍是 5 秒。详见[权限](/docs/zh/plugins/permissions/)。
 
@@ -398,7 +398,7 @@ async function onDone(ctx) {
 
 需要牢记的规则（完整表格见 [API 参考](/docs/zh/plugins/api-reference/)）：
 
-- **权限与事件。** 只有 `permissions` 里有 `"ffmpeg"` 时才存在 `flux.ffmpeg`/`flux.ffprobe`，并且 `run` 只在 `onDone` 里能用。在别处会以 `flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用` 拒绝。ffmpeg 还必须真正装好（设置 → 扩展 → 组件），否则报 `ffmpeg 未安装或不可用`；可以先用 `flux.ffmpeg.available()` 探测。ffprobe 随 ffmpeg 一起安装，缺失时报 `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）`。
+- **权限与事件。** 只有 `permissions` 里有 `"ffmpeg"` 时才存在 `flux.ffmpeg`/`flux.ffprobe`，并且在各个钩子里，`run` 只在 `onDone` 里能用。在 `main` 里还要有 `tasks` 权限，并用 `taskId` 指定一个已完成的任务，否则以 `flux.ffmpeg.run 在 main 中需要 taskId（已完成的任务）` 拒绝。ffmpeg 还必须真正装好（设置 → 扩展 → 组件），否则报 `ffmpeg 未安装或不可用`；可以先用 `flux.ffmpeg.available()` 探测。ffprobe 随 ffmpeg 一起安装，缺失时报 `ffprobe 未安装或不可用（随 ffmpeg 组件一并安装）`。
 - **牢笼目录。** 工作目录就是成品文件所在的文件夹，进程无法走出这个目录。请使用**相对**文件名。
 - **参数筛查。** 启动前会逐个检查参数。被拒绝的有：URL 和协议前缀（`http://…`、`file:…`、`concat:…`）、绝对路径和盘符、`..` 路径段、跟在 `=` 或 `:` 后面内嵌的绝对路径（`subtitles=/etc/x`）、`tee` 复用器、从文件读取取值的选项（`-/…`、`-filter_script`、`-filter_complex_script`）、`-safe`，以及 `-protocol_whitelist`/`-protocol_blacklist`。`30000/1001`、`0:a`、`-c:v`、`scale=1280:720` 这类正常语法可以通过。被拒时的报错形如 `ffmpeg 参数 '<arg>' 被拒: <原因>`。`args` 不能为空，最多 512 项，每项最多 8 KB。
 - **超时。** `timeoutMs` 默认 300 000（5 分钟），上限 1 800 000（30 分钟）；超时后进程被杀死，`timedOut` 为 `true`。整个钩子最长可以运行约 30 分钟。全局同时最多运行两个 ffmpeg/ffprobe 进程，批量处理时会排队。

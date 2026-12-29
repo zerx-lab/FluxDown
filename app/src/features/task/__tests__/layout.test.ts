@@ -22,6 +22,24 @@ test("从准备到开始下载、再到取得大小，主按钮不移位", async
   }
 });
 
+test("原位编辑时键盘弹出：操作区让开，编辑区连同「保存」都看得见；收起后操作区回来", async () => {
+  const { app } = await openTask("t-paused", undefined, { width: 390, height: 844, clock: {} });
+  for (const key of ["limit", "tags"]) {
+    await app.press(`id:task-${key}`);
+    await app.type(`id:task-${key}-input`, "2");
+    await app.setKeyboardHeight(336);
+    await app.wait(600);
+    expect(app.shows("id:task-main-action")).toBe(false);
+    const save = app.layout(`id:task-${key}-editor-save`);
+    expect(save !== null && save.y + save.height <= 844 - 336).toBe(true);
+    await app.setKeyboardHeight(0);
+    await app.wait(600);
+    expect(app.shows("id:task-main-action")).toBe(true);
+    await app.press("role:button[取消]");
+    await app.waitFor(`id:task-${key}-editor`, { state: "gone" });
+  }
+});
+
 const LONG_URL = `https://cdn.example.com/${"a1b2c3d4".repeat(40)}/file.bin?token=${"x".repeat(200)}`;
 const PLANNED = { ...PROPERTIES, scheduledAt: 4_102_444_800 };
 

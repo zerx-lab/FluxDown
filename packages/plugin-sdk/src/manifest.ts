@@ -54,6 +54,9 @@ export const PAGE_SCRIPT_MAX_BYTES = 384 * 1024;
 export const PACKAGE_MAX_BYTES = 10 * 1024 * 1024;
 export const PACKAGE_MAX_ENTRIES = 200;
 export const PACKAGE_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
+export const UI_PACKAGE_MAX_BYTES = 4 * 1024 * 1024;
+export const UI_PACKAGE_MAX_FILES = 512;
+export const UI_PACKAGE_MAX_DEPTH = 8;
 
 const RSS_PROVIDER_ID = "rss";
 
@@ -185,14 +188,16 @@ function unknownKeys(errors: string[], where: string, value: Obj, allowed: reado
   }
 }
 
+// 只有缺省（`undefined`）取默认值：Rust 侧非 `Option` 字段写 `null` 会解析失败，本文件的字符串、
+// 布尔与数组字段同样拒绝；`Option` 字段才把 `null` 当缺省。
 function checkOptionalString(errors: string[], where: string, value: unknown) {
-  if (value !== undefined && value !== null && typeof value !== "string") {
+  if (value !== undefined && typeof value !== "string") {
     errors.push(`${where} 须为字符串`);
   }
 }
 
 function checkOptionalBool(errors: string[], where: string, value: unknown) {
-  if (value !== undefined && value !== null && typeof value !== "boolean") {
+  if (value !== undefined && typeof value !== "boolean") {
     errors.push(`${where} 须为布尔`);
   }
 }
@@ -200,7 +205,8 @@ function checkOptionalBool(errors: string[], where: string, value: unknown) {
 /** Package file set; `null` = unknown, so existence checks are skipped. */
 type Files = Set<string> | null;
 
-const inPackage = (files: Files, path: string) => files === null || files.has(path.replaceAll("\\", "/"));
+// 包内文件名一律 `/` 分隔，清单路径按原样匹配：写 `\` 的路径只在 Windows 上装得上。
+const inPackage = (files: Files, path: string) => files === null || files.has(path);
 
 /** Entry path: safe relative path; in strict mode it must also exist in the package. */
 function checkEntry(
@@ -253,7 +259,7 @@ function checkMain(errors: string[], manifest: Obj, files: Files, permissions: u
     if (!hasExtension(main.entry, [".js"])) errors.push(`main entry '${main.entry}' 扩展名须为 .js`);
     if (!inPackage(files, main.entry)) errors.push(`包内缺少文件 '${main.entry}'`);
   }
-  const events = main.events ?? [];
+  const { events = [], imageHosts = [] } = main;
   if (!stringArray(events)) errors.push("main.events 须为字符串数组");
   else {
     for (const ev of events) {
@@ -262,12 +268,11 @@ function checkMain(errors: string[], manifest: Obj, files: Files, permissions: u
       }
     }
   }
-  if (main.background !== undefined && main.background !== null && typeof main.background !== "boolean") {
+  if (main.background !== undefined && typeof main.background !== "boolean") {
     errors.push("main.background 须为布尔");
   } else if (main.background === true && !hasPermission(permissions, "background")) {
     errors.push("main.background 为 true 时 permissions 必须包含 background");
   }
-  const imageHosts = main.imageHosts ?? [];
   if (!Array.isArray(imageHosts)) errors.push("main.imageHosts 须为数组");
   else {
     if (imageHosts.length > NETWORK_HOSTS_MAX) errors.push(`main.imageHosts 至多 ${NETWORK_HOSTS_MAX} 项`);
@@ -280,30 +285,32 @@ function checkMain(errors: string[], manifest: Obj, files: Files, permissions: u
   }
 }
 
-/** A view's `desktop` entry is a GPUI Shell ESM: shipped in the package, never compiled by the engine. */
-function checkDesktop(
+/** A view's own UI: `nsh` (an NSH bundle) or `desktop` (a GPUI Shell ESM). The engine never compiles either. */
+function checkUiEntry(
   errors: string[],
   view: Obj,
-  desktop: unknown,
+  kind: "nsh" | "desktop",
+  entry: unknown,
   files: Files,
-  permissions: unknown,
+  extensions: string[],
 ) {
   const where = `view '${String(view.id)}'`;
-  if (!isObject(desktop)) return void errors.push(`${where} desktop 须为对象`);
-  unknownKeys(errors, `${where} desktop`, desktop, ["entry", "networkHosts", "width", "height"]);
-  if (!isSafeRelativePath(desktop.entry)) {
-    errors.push(`${where} desktop entry 路径 '${String(desktop.entry)}' 非法`);
+  if (!isObject(entry)) return void errors.push(`${where} ${kind} 须为对象`);
+  unknownKeys(errors, `${where} ${kind}`, entry, ["entry", "networkHosts", "width", "height"]);
+  if (!isSafeRelativePath(entry.entry)) {
+    errors.push(`${where} ${kind} entry 路径 '${String(entry.entry)}' 非法`);
   } else {
-    if (!hasExtension(desktop.entry, [".js", ".mjs"])) {
-      errors.push(`${where} desktop entry '${desktop.entry}' 扩展名须为 .js 或 .mjs`);
+    // The entry's directory ships to clients as the UI package; at the root it would include the manifest and scripts.
+    if (kind === "nsh" && !entry.entry.includes("/")) {
+      errors.push(`${where} nsh entry '${entry.entry}' 须放在子目录中`);
     }
-    if (!inPackage(files, desktop.entry)) errors.push(`包内缺少文件 '${desktop.entry}'`);
-  }
-  if (!hasPermission(permissions, "desktop")) {
-    errors.push(`${where} 声明 desktop 时 permissions 必须包含 desktop`);
+    if (!hasExtension(entry.entry, extensions)) {
+      errors.push(`${where} ${kind} entry '${entry.entry}' 扩展名须为 ${extensions.join(" 或 ")}`);
+    }
+    if (!inPackage(files, entry.entry)) errors.push(`包内缺少文件 '${entry.entry}'`);
   }
   for (const key of ["width", "height"] as const) {
-    const value = desktop[key];
+    const value = entry[key];
     if (value === undefined || value === null) continue;
     if (view.location !== "window") {
       errors.push(`${where} 的 ${key} 仅允许用于 location 为 window 的 view`);
@@ -316,7 +323,7 @@ function checkDesktop(
       errors.push(`${where} ${key} 须为 [${WINDOW_SIZE_MIN}, ${WINDOW_SIZE_MAX}] 内的有限数`);
     }
   }
-  const hosts = desktop.networkHosts ?? [];
+  const { networkHosts: hosts = [] } = entry;
   if (!Array.isArray(hosts)) return void errors.push(`${where} networkHosts 须为数组`);
   if (hosts.length > NETWORK_HOSTS_MAX) errors.push(`${where} networkHosts 至多 ${NETWORK_HOSTS_MAX} 项`);
   const seen = new Set<string>();
@@ -363,7 +370,7 @@ const isValidPageScriptId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(value);
 
 function checkPageScripts(errors: string[], value: unknown, files: Files, permissions: unknown) {
-  if (value === undefined || value === null) return;
+  if (value === undefined) return;
   if (!Array.isArray(value)) return void errors.push("contributes.pageScripts 须为数组");
   if (value.length === 0) return;
   if (value.length > PAGE_SCRIPTS_MAX) errors.push(`contributes.pageScripts 至多 ${PAGE_SCRIPTS_MAX} 项`);
@@ -391,7 +398,7 @@ function checkPageScripts(errors: string[], value: unknown, files: Files, permis
     if (!Array.isArray(matches) || matches.length < 1 || matches.length > PAGE_SCRIPT_MATCHES_MAX) {
       errors.push(`${where} matches 须为 1–${PAGE_SCRIPT_MATCHES_MAX} 项`);
     }
-    const excludes = script.excludeMatches ?? [];
+    const { excludeMatches: excludes = [] } = script;
     if (!Array.isArray(excludes) || excludes.length > PAGE_SCRIPT_MATCHES_MAX) {
       errors.push(`${where} excludeMatches 至多 ${PAGE_SCRIPT_MATCHES_MAX} 项`);
     }
@@ -441,7 +448,7 @@ function checkContributes(
   unknownKeys(errors, "contributes", contributes, ["views", "commands", "sniffRules", "pageScripts", "archive", "archiveRules"]);
   const hasMain = manifest.main !== undefined && manifest.main !== null;
 
-  const views = contributes.views ?? [];
+  const { views = [], commands = [] } = contributes;
   if (!Array.isArray(views)) errors.push("contributes.views 须为数组");
   else {
     if (views.length > VIEWS_MAX) errors.push(`contributes.views 至多 ${VIEWS_MAX} 项`);
@@ -453,7 +460,7 @@ function checkContributes(
         errors.push("view 须为对象");
         continue;
       }
-      unknownKeys(errors, "view", view, ["id", "title", "location", "desktop", "portable", "icon"]);
+      unknownKeys(errors, "view", view, ["id", "title", "location", "nsh", "desktop", "portable", "icon"]);
       if (!isValidContributionId(view.id)) {
         errors.push(`view id '${String(view.id)}' 非法：须匹配 ^[a-z][a-z0-9-]{0,31}$`);
       } else if (seen.has(view.id)) {
@@ -474,13 +481,21 @@ function checkContributes(
           errors.push("location 为 auth 的 view 要求声明 auth");
         }
       }
+      const hasNsh = view.nsh !== undefined && view.nsh !== null;
       const hasDesktop = view.desktop !== undefined && view.desktop !== null;
       if (view.portable !== undefined && typeof view.portable !== "boolean") {
         errors.push(`view '${String(view.id)}' portable 须为布尔值`);
       }
-      if (!hasDesktop) {
-        if (view.portable === true) errors.push(`view '${String(view.id)}' 的 portable 仅允许与 desktop 同时声明`);
-      } else checkDesktop(errors, view, view.desktop, files, permissions);
+      if (view.portable === true && !hasNsh && !hasDesktop) {
+        errors.push(`view '${String(view.id)}' 的 portable 仅允许与 nsh 或 desktop 同时声明`);
+      }
+      if (hasNsh) checkUiEntry(errors, view, "nsh", view.nsh, files, [".js"]);
+      if (hasDesktop) {
+        checkUiEntry(errors, view, "desktop", view.desktop, files, [".js", ".mjs"]);
+        if (!hasPermission(permissions, "desktop")) {
+          errors.push(`view '${String(view.id)}' 声明 desktop 时 permissions 必须包含 desktop`);
+        }
+      }
       if (view.icon !== undefined && view.icon !== null) {
         if (typeof view.icon !== "string") errors.push(`view '${String(view.id)}' icon 须为字符串`);
         else if (!isSafeRelativePath(view.icon)) errors.push(`view '${String(view.id)}' icon 路径 '${view.icon}' 非法`);
@@ -491,12 +506,11 @@ function checkContributes(
           if (!inPackage(files, view.icon)) errors.push(`包内缺少文件 '${view.icon}'`);
         }
       }
-      const portable = !hasDesktop || view.portable === true;
+      const portable = (!hasNsh && !hasDesktop) || view.portable === true;
       if (portable && !hasMain) errors.push(`view '${String(view.id)}' 有可移植实现，必须声明 main`);
     }
   }
 
-  const commands = contributes.commands ?? [];
   if (!Array.isArray(commands)) errors.push("contributes.commands 须为数组");
   else {
     if (commands.length > COMMANDS_MAX) errors.push(`contributes.commands 至多 ${COMMANDS_MAX} 项`);
@@ -603,7 +617,7 @@ function checkSetting(errors: string[], field: unknown, seen: Set<string>) {
   } else if (allowedType[widget] !== type) {
     errors.push(`${where}: widget '${widget}' 不允许 type '${type}'`);
   }
-  const optionsRaw = field.options ?? [];
+  const { options: optionsRaw = [] } = field;
   const optionsOk =
     Array.isArray(optionsRaw) &&
     optionsRaw.every((o) => isObject(o) && typeof o.value === "string" && typeof o.label === "string");
@@ -766,7 +780,7 @@ export function validateManifest(
     checkEntry(errors, "icon", manifest.icon, fileSet, strict);
   }
 
-  const resolvers = manifest.resolvers ?? [];
+  const { resolvers = [], subscriptions = [], permissions = [], settings = [] } = manifest;
   if (!Array.isArray(resolvers)) errors.push("resolvers 须为数组");
   else {
     if (resolvers.length > 1) errors.push("v1 每插件至多一个 resolver");
@@ -784,7 +798,6 @@ export function validateManifest(
     }
   }
 
-  const subscriptions = manifest.subscriptions ?? [];
   if (!Array.isArray(subscriptions)) errors.push("subscriptions 须为数组");
   else {
     if (subscriptions.length > 1) errors.push("v1 每插件至多一个 subscription provider");
@@ -805,7 +818,6 @@ export function validateManifest(
     }
   }
 
-  const permissions = manifest.permissions ?? [];
   if (!stringArray(permissions)) errors.push("permissions 须为字符串数组");
   else {
     for (const permission of permissions) {
@@ -866,7 +878,7 @@ export function validateManifest(
       }
       checkMatch(errors, "interceptors match", ic.match);
       checkTimeout(errors, "interceptors", ic.timeoutMs);
-      if (ic.onFailure !== undefined && ic.onFailure !== null && ic.onFailure !== "continue" && ic.onFailure !== "fail") {
+      if (ic.onFailure !== undefined && ic.onFailure !== "continue" && ic.onFailure !== "fail") {
         errors.push("interceptors.onFailure 须为 continue 或 fail");
       }
       if (!hasPermission(permissions, "intercept")) {
@@ -878,7 +890,6 @@ export function validateManifest(
   checkMain(errors, manifest, fileSet, permissions);
   checkContributes(errors, manifest, fileSet, permissions);
 
-  const settings = manifest.settings ?? [];
   if (!Array.isArray(settings)) errors.push("settings 须为数组");
   else {
     const seen = new Set<string>();
@@ -895,18 +906,25 @@ export function riskOf(manifest: { permissions?: readonly string[] | null }): Pl
   return permissions.some((p) => elevated.includes(p)) ? "elevated" : "standard";
 }
 
-/** Sorted, de-duplicated union of main image, desktop and archive rule update URL hosts. */
+/** Sorted, de-duplicated union of main image, view UI (`nsh` / `desktop`) and archive rule update URL hosts. */
 export function networkHostsOf(manifest: {
   main?: { imageHosts?: readonly string[] | null } | null;
   contributes?: {
-    views?: readonly { desktop?: { networkHosts?: readonly string[] | null } | null }[] | null;
+    views?:
+      | readonly {
+          nsh?: { networkHosts?: readonly string[] | null } | null;
+          desktop?: { networkHosts?: readonly string[] | null } | null;
+        }[]
+      | null;
     archiveRules?: { updateUrl?: string | null } | null;
   } | null;
 }): string[] {
   const hosts = new Set<string>();
   for (const host of manifest.main?.imageHosts ?? []) hosts.add(host);
   for (const view of manifest.contributes?.views ?? []) {
-    for (const host of view.desktop?.networkHosts ?? []) hosts.add(host);
+    for (const entry of [view.nsh, view.desktop]) {
+      for (const host of entry?.networkHosts ?? []) hosts.add(host);
+    }
   }
   const updateUrl = manifest.contributes?.archiveRules?.updateUrl;
   if (updateUrl) {
@@ -929,8 +947,9 @@ export function packageFilesOf(manifest: Obj): string[] {
   if (isObject(contributes)) {
     if (Array.isArray(contributes.views)) {
       for (const view of contributes.views) {
-        if (isObject(view) && isObject(view.desktop) && typeof view.desktop.entry === "string") {
-          files.push(view.desktop.entry);
+        if (!isObject(view)) continue;
+        for (const entry of [view.nsh, view.desktop]) {
+          if (isObject(entry) && typeof entry.entry === "string") files.push(entry.entry);
         }
       }
       for (const view of contributes.views) {
@@ -1119,21 +1138,79 @@ export function validatePageScriptFiles(
 /** File contents keyed by package-relative path (`/` separators). */
 export type PackageFiles = ReadonlyMap<string, Uint8Array | string>;
 
+/** First FluxDown version that runs `contributes.views[].nsh`. Older ones reject the whole manifest. */
+export const NSH_MIN_APP_VERSION = "0.6.15";
+
+/**
+ * A package with an NSH interface must declare the version that can run it, so that clients which
+ * compare `minAppVersion` do not offer it below that. Releases up to 0.6.14 and 0.6.15-rc.1 do not
+ * compare it in the market: they still offer the package and then fail to install it.
+ */
+function checkNshVersion(manifest: unknown): string[] {
+  if (!isObject(manifest) || !isObject(manifest.contributes) || !Array.isArray(manifest.contributes.views)) return [];
+  if (!manifest.contributes.views.some((view) => isObject(view) && isObject(view.nsh))) return [];
+  const declared = typeof manifest.minAppVersion === "string" ? manifest.minAppVersion.split(".").map(Number) : [];
+  const required = NSH_MIN_APP_VERSION.split(".").map(Number);
+  const differing = required.findIndex((part, i) => part !== declared[i]);
+  const enough = differing === -1 || (declared[differing] ?? 0) > (required[differing] as number);
+  return enough ? [] : [`声明 nsh 视图时 minAppVersion 至少为 ${NSH_MIN_APP_VERSION}`];
+}
+
+const byteSize = (content: string | Uint8Array) =>
+  typeof content === "string" ? utf8Length(content) : content.byteLength;
+
+/**
+ * The directory of each `nsh.entry` travels as one UI package to the Web UI and to desktop clients
+ * of a remote host, which refuse it beyond these limits. The engine enforces the same numbers when
+ * it serves the package (FluxDown `native/engine/src/plugin/ui_package.rs`): change both together.
+ */
+function checkUiPackages(contributes: Obj, files: PackageFiles): string[] {
+  const dirs = new Set<string>();
+  for (const view of Array.isArray(contributes.views) ? contributes.views : []) {
+    const entry = isObject(view) && isObject(view.nsh) ? view.nsh.entry : undefined;
+    // An entry outside a subdirectory or not in the package is already reported by validateManifest.
+    if (typeof entry === "string" && entry.includes("/") && files.has(entry)) {
+      dirs.add(entry.slice(0, entry.lastIndexOf("/") + 1));
+    }
+  }
+  const errors: string[] = [];
+  for (const dir of dirs) {
+    let count = 0;
+    let bytes = 0;
+    let depth = 0;
+    for (const [path, content] of files) {
+      if (!path.startsWith(dir)) continue;
+      const segments = path.slice(dir.length).split("/");
+      // The engine skips dot files and dot directories.
+      if (segments.some((segment) => segment.startsWith("."))) continue;
+      count += 1;
+      bytes += byteSize(content);
+      depth = Math.max(depth, segments.length);
+    }
+    if (bytes > UI_PACKAGE_MAX_BYTES) errors.push(`界面目录 ${dir} 共 ${bytes} 字节，超过上限 ${UI_PACKAGE_MAX_BYTES}`);
+    if (count > UI_PACKAGE_MAX_FILES) errors.push(`界面目录 ${dir} 有 ${count} 个文件，超过上限 ${UI_PACKAGE_MAX_FILES}`);
+    if (depth > UI_PACKAGE_MAX_DEPTH) errors.push(`界面目录 ${dir} 层级过深，最多 ${UI_PACKAGE_MAX_DEPTH} 级（含文件名）`);
+  }
+  return errors;
+}
+
 /**
  * Every check a client applies when installing a package, in listing-strict mode: the manifest
- * rules plus file count / unpacked size and the contents of the sniff rule pack, view icons and
- * page scripts. `fluxdown-plugin validate` and the plugin index both admit packages through this
- * one function, so a new install rule only has to be added here.
+ * rules plus file count / unpacked size, the size of each NSH interface directory and the contents
+ * of the sniff rule pack, view icons and page scripts. `fluxdown-plugin validate` and the plugin
+ * index both admit packages through this one function, so a new install rule only has to be added here.
  */
 export function validatePackage(manifest: unknown, files: PackageFiles): ValidationResult {
   const errors = [...validateManifest(manifest, new Set(files.keys()), { strict: true }).errors];
+  errors.push(...checkNshVersion(manifest));
   if (files.size > PACKAGE_MAX_ENTRIES) errors.push(`包内文件数 ${files.size} 超过上限 ${PACKAGE_MAX_ENTRIES}`);
   let total = 0;
-  for (const content of files.values()) total += typeof content === "string" ? utf8Length(content) : content.byteLength;
+  for (const content of files.values()) total += byteSize(content);
   if (total > PACKAGE_MAX_UNCOMPRESSED_BYTES) errors.push(`包解压总量 ${total} 字节超过上限 ${PACKAGE_MAX_UNCOMPRESSED_BYTES}`);
-  const read = (path: string) => files.get(path.replaceAll("\\", "/"));
+  const read = (path: string) => files.get(path);
   const contributes = isObject(manifest) && isObject(manifest.contributes) ? manifest.contributes : null;
   if (contributes === null) return { ok: errors.length === 0, errors };
+  errors.push(...checkUiPackages(contributes, files));
   // A missing or illegal path is already reported by validateManifest; only present files are read.
   const rules = typeof contributes.sniffRules === "string" ? read(contributes.sniffRules) : undefined;
   if (rules !== undefined) errors.push(...validateSniffPack(rules).errors);
@@ -1159,7 +1236,7 @@ export interface PackageReview {
   risk: PluginRisk;
   /** Archive handler entry point needing reviewer awareness. */
   archiveEntry: string | null;
-  /** Hosts desktop scripts may reach (`networkHostsOf`). */
+  /** Hosts the plugin's views may reach (`networkHostsOf`). */
   networkHosts: string[];
   /** URL globs whose downloads the plugin handles: resolver, hooks and interceptors `match.urls`. */
   downloadUrls: string[];

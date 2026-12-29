@@ -371,6 +371,10 @@
 
 `fetch_release_metadata` 只在当前操作的元数据选择成功时停止回退，即使来源返回 HTTP 200。FFmpeg 安装按当前平台及精确指定版本选择归档，且同一 Release 必须提供校验文件；两个组件的列表拒绝错误结构或无可用版本的响应。yt-dlp 官网回退只匹配精确指定的稳定 tag；未指定时按缓存顺序选首个同时提供平台二进制和校验文件的稳定版。
 
+**Android**（用户 2026-12-28 要求手机支持组件，`components/android/`）：官方都没有 Android 构建，取 Maven Central 上 `youtubedl-android` 的 AAR，只下载本机架构连续的那一段字节（`segmented.rs::ByteWindow`），偏移、长度、SHA-256 写死在 `install.rs`，所以镜像可以随意换；升级版本时用新 AAR 重算全部常量。FFmpeg 按内存页大小选：4 KB 用 7.0.1（自成一套、小一半），16 KB 用 7.1.1（前者的库没有按 16 KB 对齐）。7.1.1 的 WebP 库同样没对齐（上游 yausername/youtubedl-android#365 未修），安装时由 `elf.rs` 去掉 libavcodec 对它的依赖，16 KB 设备因此不能输出 WebP；上游修好后换新包并删掉 `elf.rs`。yt-dlp 是官方 zipapp 加一份 Python 与 QuickJS 运行时，yt-dlp 本体仍可单独更新。Android 10 起不能直接执行数据目录里的文件，一律经系统链接器启动；所有启动点都走 `components::tool_command`，新增启动点不得直接 `Command::new`，yt-dlp 自己拉起的 ffmpeg / qjs 由 `bootstrap.py` 改写。iOS 不允许启动别的程序，`managedSupported` 为 false，界面说明改用远端主机。
+
+**插件在 `main` 里用 ffmpeg / ffprobe**：`run({ taskId, … })` 与 `recordArtifact(name, { taskId })`，要同时有 `ffmpeg` 与 `tasks` 权限，目录只来自已完成任务的 `save_dir`（`host_manager.rs::FinishedTaskFiles`）。`main` 单次调用上限 30 秒，长转换不等待；工具运行期间计入 `inflight`，宿主不会被空闲回收。示例 `packages/plugin-sdk/examples/media-tools`。
+
 ---
 
 ## 插件系统（`native/engine/src/plugin`，`plugins` feature）

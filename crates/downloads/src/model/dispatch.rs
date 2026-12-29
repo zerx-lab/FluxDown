@@ -71,14 +71,16 @@ impl DispatchSummary {
 }
 
 /// 远程任务行是否可以执行该动作。云端状态未知（旧客户端不认识的新状态）的任务不控制；
-/// 暂停只适用于未结束且未暂停的任务，继续只适用于已暂停的任务，删除对任何已知状态有效
+/// 暂停只适用于已接单、未结束且未暂停的任务（待接单时目标设备上还没有可暂停的任务，指令会丢失），
+/// 继续只适用于已暂停的任务，删除对任何已知状态有效
 /// （云端直接删除记录，目标设备据此删除其本地任务，不要求目标在线）。
 #[must_use]
 pub(crate) fn remote_action_applies(status: RemoteTaskStatus, action: RemoteCommandAction) -> bool {
     match (status, action) {
         (RemoteTaskStatus::Unknown, _) => false,
+        (RemoteTaskStatus::Pending, RemoteCommandAction::Cancel) => true,
         (
-            RemoteTaskStatus::Pending | RemoteTaskStatus::Accepted | RemoteTaskStatus::Downloading,
+            RemoteTaskStatus::Accepted | RemoteTaskStatus::Downloading,
             RemoteCommandAction::Pause | RemoteCommandAction::Cancel,
         ) => true,
         (RemoteTaskStatus::Paused, RemoteCommandAction::Resume | RemoteCommandAction::Cancel) => {
@@ -153,9 +155,11 @@ mod tests {
     #[test]
     fn remote_actions_only_apply_to_matching_known_states() {
         use RemoteCommandAction::{Delete, Pause, Resume};
-        use RemoteTaskStatus::{Completed, Downloading, Paused, Pending, Unknown};
+        use RemoteTaskStatus::{Accepted, Completed, Downloading, Paused, Pending, Unknown};
         assert!(remote_action_applies(Downloading, Pause));
-        assert!(remote_action_applies(Pending, Pause));
+        assert!(remote_action_applies(Accepted, Pause));
+        assert!(!remote_action_applies(Pending, Pause));
+        assert!(remote_action_applies(Pending, Delete));
         assert!(!remote_action_applies(Paused, Pause));
         assert!(remote_action_applies(Paused, Resume));
         assert!(!remote_action_applies(Completed, Resume));

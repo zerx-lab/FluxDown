@@ -83,6 +83,9 @@ fn platform_asset() -> Option<&'static str> {
         Some("yt-dlp_musllinux_aarch64")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some("yt-dlp_linux_aarch64")
+    } else if cfg!(all(target_os = "android", not(target_arch = "x86"))) {
+        // 与平台无关的 zipapp，由随组件安装的 Python 运行（见 `super::android`）。
+        Some("yt-dlp")
     } else {
         None
     }
@@ -184,6 +187,8 @@ pub async fn uninstall_ytdlp(db: &Db, data_dir: &Path) -> Result<(), ComponentEr
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(ComponentError::Io(e.to_string())),
     }
+    #[cfg(all(target_os = "android", feature = "components"))]
+    super::android::install::remove_python_and_staging(data_dir).await?;
     db.delete_config(CONFIG_YTDLP_MANAGED_VERSION)
         .await
         .map_err(|e| ComponentError::Db(e.to_string()))?;
@@ -212,6 +217,10 @@ mod install {
     const UPSTREAM_DOWNLOAD_PREFIX: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
     /// yt-dlp 每个 release 附带的 sha256sum 格式校验文件。
     const CHECKSUM_ASSET: &str = "SHA2-256SUMS";
+    /// 与平台无关的 zipapp，只在 Android 上使用。
+    const ZIPAPP_ASSET: &str = "yt-dlp";
+    /// 首个有 `--js-runtimes` 的版本；Android 每次运行都带这个参数，更旧的版本不认识它。
+    const ZIPAPP_MIN_VERSION: &str = "2025.11.12";
 
     /// 可安装版本列表（近期 Release 的日期 tag，降序）。
     #[derive(Debug, Clone)]
@@ -313,6 +322,20 @@ mod install {
         } else {
             "yt-dlp.download"
         });
+        // Android 还要下载 Python 运行时，两次下载合成一条进度。
+        #[cfg(target_os = "android")]
+        let runtime_len = super::super::android::install::python_download_len(data_dir).await;
+        #[cfg(target_os = "android")]
+        let asset_len = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(target_os = "android")]
+        let report = progress;
+        #[cfg(target_os = "android")]
+        let asset_progress = |downloaded: u64, total: u64| {
+            asset_len.store(downloaded, std::sync::atomic::Ordering::Relaxed);
+            report(downloaded, if total == 0 { 0 } else { total + runtime_len });
+        };
+        #[cfg(target_os = "android")]
+        let progress: &(dyn Fn(u64, u64) + Send + Sync) = &asset_progress;
         let route = egress.route_verified(&dl_url).await;
         super::super::download_to_file(
             &clients,
@@ -338,12 +361,39 @@ mod install {
             }
         }
 
+        #[cfg(target_os = "android")]
+        {
+            let done = asset_len.into_inner();
+            let runtime_progress = |downloaded, total| report(done + downloaded, done + total);
+            if let Err(error) = super::super::android::install::ensure_python(
+                data_dir,
+                &clients,
+                egress,
+                &runtime_progress,
+            )
+            .await
+            {
+                if let Err(cleanup) = tokio::fs::remove_file(&tmp).await {
+                    crate::logger::report_warning("components", "remove_ytdlp_download", &cleanup);
+                }
+                return Err(error);
+            }
+        }
+
         // 安装前验证：临时文件能跑 `--version` 才算成功。
         if super::probe_ytdlp_version(&tmp).await.is_none() {
             if let Err(error) = tokio::fs::remove_file(&tmp).await
                 && error.kind() != std::io::ErrorKind::NotFound
             {
                 crate::logger::report_warning("components", "remove_unverified_ytdlp", &error);
+            }
+            // 没有装好的 yt-dlp 在用它：一并删掉，重装时才会重新下载。
+            #[cfg(target_os = "android")]
+            if !target.exists()
+                && let Err(error) =
+                    super::super::android::install::remove_python_and_staging(data_dir).await
+            {
+                crate::logger::report_warning("components", "remove_unverified_python", &error);
             }
             return Err(ComponentError::Verify(
                 "downloaded yt-dlp failed to run; the binary may be incompatible with \
@@ -458,6 +508,12 @@ mod install {
         tag: &str,
         asset: &str,
     ) -> Result<(&'a str, &'a str), ComponentError> {
+        // 版本号是补零的日期，按文字比较即可。
+        if asset == ZIPAPP_ASSET && tag < ZIPAPP_MIN_VERSION {
+            return Err(ComponentError::NotFound(format!(
+                "yt-dlp {tag} for this device (needs {ZIPAPP_MIN_VERSION} or later)"
+            )));
+        }
         let assets = release["assets"]
             .as_array()
             .ok_or_else(|| ComponentError::NotFound(format!("yt-dlp release assets ({tag})")))?;
@@ -536,6 +592,19 @@ mod install {
                 assert_eq!(versions.versions, [TAG]);
                 assert_eq!(versions.latest_stable, TAG);
             }
+        }
+
+        #[test]
+        fn android_lists_only_versions_that_accept_its_arguments() {
+            let releases = |asset: &str| {
+                json!([
+                    release("2025.11.12", &[asset, CHECKSUM_ASSET]),
+                    release("2025.10.22", &[asset, CHECKSUM_ASSET])
+                ])
+            };
+            let listed = |asset: &str| select_versions(&releases(asset), asset).unwrap().versions;
+            assert_eq!(listed("yt-dlp"), ["2025.11.12"]);
+            assert_eq!(listed(ASSET), ["2025.11.12", "2025.10.22"]);
         }
 
         #[tokio::test]

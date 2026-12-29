@@ -15,7 +15,27 @@
 #   docker run -d --stop-timeout 100 -p 17800:17800 -v fluxdown-data:/data fluxdown-server
 
 # ── Stage 1: Web 前端（Vite SPA，bun 锁文件；产物架构无关，跑在构建机架构）──
-FROM --platform=$BUILDPLATFORM oven/bun:1 AS web
+# 插件界面运行时由 NSH 命令行构建，版本与哈希同 .github/actions/setup-nsh（版本源 app/scripts/fetch-sdk.ts）。
+FROM scratch AS nsh-amd64
+ADD --checksum=sha256:518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287 \
+    https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-x86_64.tar.gz /nsh.tar.gz
+FROM scratch AS nsh-arm64
+ADD --checksum=sha256:c2b75bdb91ee7eb65af74b26f2a74f7e446e73c6675ef7db9666caea1b7040de \
+    https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-arm64.tar.gz /nsh.tar.gz
+ARG BUILDARCH
+FROM nsh-${BUILDARCH} AS nsh
+
+# 具名阶段固定取构建机架构：`COPY --from=<镜像>` 会按目标平台拉取，放进 web 阶段跑不起来。
+FROM --platform=$BUILDPLATFORM oven/bun:1 AS bun
+
+# trixie：nsh 要求 glibc 2.39，bookworm 只有 2.36。ca-certificates：nsh 首次构建 Web 时联网取 Web 运行时。
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS web
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY --from=nsh /nsh.tar.gz /tmp/nsh.tar.gz
+RUN tar -xzf /tmp/nsh.tar.gz -C /opt && rm /tmp/nsh.tar.gz
+ENV PATH=/opt/nsh/bin:$PATH
 WORKDIR /src/web
 COPY web/package.json web/bun.lock ./
 RUN bun install --frozen-lockfile
@@ -25,6 +45,7 @@ COPY assets/i18n/ /src/assets/i18n/
 COPY assets/icon-packs/ /src/assets/icon-packs/
 COPY assets/flags/ /src/assets/flags/
 COPY website-v2/src/lib/gpui-theme/ /src/website-v2/src/lib/gpui-theme/
+COPY packages/plugin-ui/ /src/packages/plugin-ui/
 RUN bun run build
 
 # ── Stage 2a: Rust 源码与工具链（server 构建与 server-check 共用，COPY 清单只此一份）──

@@ -4,14 +4,14 @@ import { computed, signal, untracked, View } from "nsh";
 import { t, translate } from "../../i18n";
 import type { RssValidateRequest, RssValidateResponse } from "../../shared/protocol";
 import type { SourceForm } from "../../shared/rss";
-import { buildSourceInput, filterRuleOf, initialSourceForm, previewRule, sameValidateRequest, validateRequestIssue, validateRequestOf } from "../../shared/rss";
+import { BUILTIN_PROVIDER_ID, buildSourceInput, filterRuleOf, initialSourceForm, previewRule, sameValidateRequest, validateRequestIssue, validateRequestOf } from "../../shared/rss";
 import { PasteButton, reasonOf, router, type SheetControl, type Sheets, toast, usePageHost, usePageLeave, useUnsaved } from "../../shell";
 import { session } from "../../store";
 import { Banner, Button, Card, Disclosure, Field, Row, Section, Sheet, Text } from "../../ui";
 import { reportFailure } from "./actions";
 import type { SourcePatch } from "./editor";
 import { rssSources } from "./feed";
-import { DestinationRows, RuleFields, RuleToggles, sizeRangeError } from "./FormRows";
+import { DestinationRows, ProviderPart, RuleFields, RuleToggles, sizeRangeError } from "./FormRows";
 import { matchText, PreviewRow } from "./PreviewRow";
 import { hostFailure } from "./text";
 
@@ -35,6 +35,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
   const checked = signal<Checked | null>(null);
   const failure = signal<string | null>(null);
   const urlError = signal<string | null>(null);
+  const configError = signal<string | null>(null);
   const working = signal<"check" | "subscribe" | null>(null);
   const busy = () => working() !== null;
   const advanced = signal(false);
@@ -51,6 +52,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
   const change = (patch: SourcePatch) => {
     form.update((all) => ({ ...all, ...patch }));
     if ("url" in patch) urlError.set(null);
+    if ("providerId" in patch || "providerConfig" in patch) configError.set(null);
     failure.set(null);
   };
 
@@ -58,7 +60,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
     const request = validateRequestOf(untracked(form));
     const issue = validateRequestIssue(request);
     if (issue !== null) {
-      urlError.set(translate(issue));
+      (issue === "rssProviderConfigInvalid" ? configError : urlError).set(translate(issue));
       return;
     }
     working.set("check");
@@ -123,11 +125,18 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
         </If>
       }
     >
+      <ProviderPart
+        saved={false}
+        form={form()}
+        error={(key) => (key === "providerConfig" ? configError() : null)}
+        readOnly={busy()}
+        onChange={change}
+      />
       <Field
-        label={t("appRssUrl")}
+        label={t(form().providerId === BUILTIN_PROVIDER_ID ? "appRssUrl" : "rssProviderUrlLabel")}
         kind="url"
         placeholder={t("rssUrlHint")}
-        hint={duplicate() ? t("appRssDuplicateSource") : t("appRssUrlHint")}
+        hint={duplicate() ? t("appRssDuplicateSource") : form().providerId === BUILTIN_PROVIDER_ID ? t("appRssUrlHint") : undefined}
         error={urlError()}
         value={form().url}
         onChange={(url) => change({ url })}

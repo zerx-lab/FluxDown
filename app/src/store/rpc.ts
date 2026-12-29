@@ -8,6 +8,8 @@ export class SessionRpc {
   readonly agent;
   readonly daemon;
   readonly system;
+  /** 会话关闭前要发完的东西，各域自己登记；不得拒绝。 */
+  readonly beforeClose = new Set<() => Promise<void>>();
 
   constructor(call: RpcCall) {
     this.call = call;

@@ -50,7 +50,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v36 增加高负载自动限速游戏模式：`daemon.throttle.set`、`agent.gameMode.setManual`、
 /// `AgentSnapshot.gameMode` 与 `AgentEvent::GameModeChanged`。
 /// v37 增加按客户端能力过滤的批量捕获通知 `AgentEvent::CaptureBatchTasksStarted`。
-pub const PROTOCOL_VERSION: u32 = 37;
+/// v38 增加 `daemon.plugin.view.image`（纯增量）。
+pub const PROTOCOL_VERSION: u32 = 38;
 /// 旧客户端不能解析 v19 起的协议语义，必须在握手时拒绝混用。
 ///
 /// 手机的更新专用连接例外（`native/mobile/src/host_update.rs`）：它以 v8 为下限握手，好让新应用
@@ -73,7 +74,7 @@ pub const MAX_INBOUND_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// 各 crate 自己的 `Cargo.toml` 版本不代表产品版本。
 pub const APP_VERSION: &str = match option_env!("FLUXDOWN_APP_VERSION") {
     Some(version) if !version.is_empty() => version,
-    _ => env!("CARGO_PKG_VERSION"),
+    _ => crate::version::UNRELEASED_APP_VERSION,
 };
 
 /// 握手对端自报的产品版本 `running` 是否**确定**旧于本进程的 `own`（`主.次.修[-预发布]`，

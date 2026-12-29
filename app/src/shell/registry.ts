@@ -3,8 +3,8 @@
 // BT / eD2K 只从 `features/p2p` 登记；没有登记的内容，公共页面不出现对应入口。
 import type { JSX } from "nsh";
 import type { CaptureRequest } from "../bridge";
-import type { SelectionKind, SelectionRequestDto, TaskDto } from "../shared/protocol";
-import type { TransferTotals } from "../store";
+import type { CreateGroupRequest, CreateTaskRequest, SelectionKind, SelectionRequestDto, TaskDto } from "../shared/protocol";
+import type { SessionRpc, TransferTotals } from "../store";
 import type { ActionEntry, IconName, SheetCloseReason } from "../ui";
 import type { RouteName, Routes, SheetName, Sheets, TabKey } from "./routes";
 
@@ -210,11 +210,18 @@ export function registerTaskAction(entry: TaskActionEntry): void {
   actions.set(entry.id, entry);
 }
 
+const actionSources: (() => readonly TaskActionEntry[])[] = [];
+
+/** 随当前主机变化的动作，如插件贡献的命令；在绑定里读取，编号自己保证唯一。 */
+export function registerTaskActionSource(source: () => readonly TaskActionEntry[]): void {
+  actionSources.push(source);
+}
+
 export const taskAction = (id: string): TaskActionEntry | undefined => actions.get(id);
 
 function pickActions(tasks: readonly TaskDto[], wanted: (entry: TaskActionEntry) => boolean): TaskActionEntry[] {
   const section = (entry: TaskActionEntry) => TASK_ACTION_SECTIONS.indexOf(entry.section);
-  return [...actions.values()]
+  return [...actions.values(), ...actionSources.flatMap((source) => source())]
     .filter((entry) => wanted(entry) && entry.state(tasks) !== "hidden")
     .sort((a, b) => section(a) - section(b) || byOrder(a, b));
 }
@@ -296,6 +303,13 @@ export function registerTaskSection(entry: TaskSectionEntry): void {
   sections.set(entry.id, entry);
 }
 
+const sectionSources: (() => readonly TaskSectionEntry[])[] = [];
+
+/** 随当前主机变化的分段，如插件的任务详情视图；在绑定里读取。 */
+export function registerTaskSectionSource(source: () => readonly TaskSectionEntry[]): void {
+  sectionSources.push(source);
+}
+
 export function registerTaskFilter(entry: TaskFilterEntry): void {
   filters.set(entry.id, entry);
 }
@@ -316,7 +330,8 @@ export function registerResumeAllNote(note: ResumeAllNote): void {
   resumeNotes.push(note);
 }
 
-export const taskSections = (): TaskSectionEntry[] => [...sections.values()].sort(byOrder);
+export const taskSections = (): TaskSectionEntry[] =>
+  [...sections.values(), ...sectionSources.flatMap((source) => source())].sort(byOrder);
 export const taskFilters = (): TaskFilterEntry[] => [...filters.values()].sort(byOrder);
 export const taskNotes = (task: TaskDto): string[] =>
   notes.map((note) => note(task)).filter((text): text is string => text !== null);
@@ -425,6 +440,74 @@ export function linkScheme(url: string): LinkScheme | undefined {
   return end < 0 ? undefined : schemes.get(url.slice(0, end + 1).toLowerCase());
 }
 
+// —— 新建下载：链接其实是一批文件 ——
+
+/** 组里由挑选决定的部分，至少是选中的条目；请求头、目录、队列等按新建下载里填的。 */
+export type PickedFiles = Partial<CreateGroupRequest> & Pick<CreateGroupRequest, "items">;
+
+/** 挑文件的面板，叠在新建下载上面。建组由新建下载做。 */
+export interface FilePickerProps {
+  open: boolean;
+  /** 退场动画结束。 */
+  onExited: () => void;
+  /** 放弃挑选，回到表单。 */
+  onClose: () => void;
+  /** 建组请求发出去了还没有答复：不能关，不能再点。 */
+  busy: boolean;
+  /** 现在不能提交的原因，如主机断开。 */
+  blocked: string | null;
+  /** 上一次提交没有成功的原因。 */
+  error: string | null;
+  /** 填了计划时间：建好后到点开始，没有「稍后」。 */
+  scheduled: boolean;
+  /** 填过、按一批文件下载时不生效的项；没有时为空串。 */
+  ignored: string;
+  onConfirm: (picked: PickedFiles, later: boolean) => void;
+}
+
+export interface LinkFiles {
+  picker: (props: FilePickerProps) => JSX.Element;
+}
+
+export interface LinkFilesEntry {
+  /** 查询期间写在主按钮上方的话。 */
+  checking: () => string;
+  /** 用建任务的请求查一个 http(s) 链接。null：按单个文件直接建任务，超时与失败也答 null。不拒绝。 */
+  find: (rpc: SessionRpc, request: CreateTaskRequest) => Promise<LinkFiles | null>;
+}
+
+let linkFilesEntry: LinkFilesEntry | undefined;
+
+/** 没有登记时，新建下载直接建任务。 */
+export function registerLinkFiles(entry: LinkFilesEntry): void {
+  linkFilesEntry = entry;
+}
+
+export const linkFiles = (): LinkFilesEntry | undefined => linkFilesEntry;
+
+// —— 订阅源：内置抓取之外的提供方 ——
+
+export interface FeedProviderProps {
+  providerId: string;
+  /** 交给提供方的配置，原样保存。 */
+  providerConfig: string;
+  error: (key: "providerId" | "providerConfig") => string | null;
+  readOnly: boolean;
+  /** 已有的订阅源：放在分组里，改动立即保存，文字在离开输入框时才交出。新建时每次输入都交出。 */
+  saved: boolean;
+  /** 立即保存时返回是否保存成功。 */
+  onChange: (patch: { providerId?: string; providerConfig?: string }) => void | Promise<boolean>;
+}
+
+let feedProviderPart: ((props: FeedProviderProps) => JSX.Element) | undefined;
+
+export function registerFeedProvider(part: (props: FeedProviderProps) => JSX.Element): void {
+  feedProviderPart = part;
+}
+
+/** 没有登记时，订阅源只有内置抓取。 */
+export const feedProvider = (): ((props: FeedProviderProps) => JSX.Element) | undefined => feedProviderPart;
+
 // —— 全局搜索里的动作 ——
 
 export interface CommandEntry {
@@ -444,7 +527,14 @@ export function registerCommand(entry: CommandEntry): void {
   commands.set(entry.id, entry);
 }
 
-export const commandEntries = (): CommandEntry[] => [...commands.values()];
+const commandSources: (() => readonly CommandEntry[])[] = [];
+
+/** 随当前主机变化的动作，如插件的页面与命令；在绑定里读取。 */
+export function registerCommandSource(source: () => readonly CommandEntry[]): void {
+  commandSources.push(source);
+}
+
+export const commandEntries = (): CommandEntry[] => [...commands.values(), ...commandSources.flatMap((source) => source())];
 
 function byOrder(a: { order?: number }, b: { order?: number }): number {
   return (a.order ?? 0) - (b.order ?? 0);

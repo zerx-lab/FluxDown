@@ -39,6 +39,7 @@ const DESCRIPTION_LINES: usize = 3;
 /// 市场安装按钮（未绑定点击）：按状态取文案与外观。
 pub(crate) fn market_action_button(
     id: impl Into<ElementId>,
+    entry: &MarketEntryDto,
     action: MarketAction,
     pending: bool,
     frame: Frame<'_>,
@@ -51,23 +52,21 @@ pub(crate) fn market_action_button(
         (MarketAction::Update, true) => "marketUpdatingButton",
         (MarketAction::Installed, _) => "marketInstalledButton",
         (MarketAction::Unavailable, _) => "marketUnavailableButton",
+        (MarketAction::NeedsAppUpdate, _) => "marketNeedsAppUpdate",
     };
+    let label = frame
+        .translator
+        .text_with(key, &[("version", &entry.min_app_version)]);
     let actionable = matches!(action, MarketAction::Install | MarketAction::Update);
     let variant = if action == MarketAction::Install {
         ButtonVariant::Primary
     } else {
         ButtonVariant::Secondary
     };
-    loading_button(
-        id,
-        frame.translator.text(key).to_owned(),
-        variant,
-        pending,
-        cx,
-    )
-    .flex_none()
-    .min_w(active_theme(cx).text_extent(ACTION_MIN_WIDTH))
-    .disabled(!actionable || pending || frame.stale)
+    loading_button(id, label, variant, pending, cx)
+        .flex_none()
+        .min_w(active_theme(cx).text_extent(ACTION_MIN_WIDTH))
+        .disabled(!actionable || pending || frame.stale)
 }
 
 /// 条目展示名：索引缺名时回退插件 id。
@@ -212,7 +211,7 @@ impl ExtensionsView {
         } = frame;
         let theme = active_theme(cx);
         let installed = installed_by_id.get(entry.plugin_id.as_str()).copied();
-        let action = market_action(entry, installed);
+        let action = market_action(entry, installed, self.controller.host_version());
         let pending = self.plugins.market.pending.contains(&entry.plugin_id);
         let display = entry.localized(translator.locale());
         let name = entry_name(&display);
@@ -293,11 +292,10 @@ impl ExtensionsView {
                     .child(div().flex_1())
                     .child(self.render_favorite_button(&entry.plugin_id, frame, cx))
                     .child(
-                        market_action_button("install", action, pending, frame, cx).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        market_action_button("install", entry, action, pending, frame, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_market_install(target.clone(), window, cx);
-                            }),
-                        ),
+                            })),
                     ),
             )
             .into_any_element()
@@ -447,11 +445,10 @@ impl ExtensionsView {
                     .gap(tokens.spacing.xs)
                     .child(self.detail_icon(entry, frame, cx))
                     .child(
-                        market_action_button("install", action, pending, frame, cx).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        market_action_button("install", entry, action, pending, frame, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_market_install(target.clone(), window, cx);
-                            }),
-                        ),
+                            })),
                     ),
             )
             .into_any_element()

@@ -1,14 +1,10 @@
 // 计划开始时间：给出几个常用时刻，选中立即生效。到点之前任务不会自己开始。
 import type { JSX } from "nsh";
-import { computed, signal, untracked } from "nsh";
+import { computed, untracked } from "nsh";
 import { LOCAL_HOST_ID } from "../../bridge";
 import { fmt, t } from "../../i18n";
-import { usePageHost } from "../../shell";
 import { type SelectOption, SelectSheet } from "../../ui";
-import { useSaving } from "./editing";
-import { FieldRow } from "./fields";
-import { nextAt, startsAt, upcoming } from "./rules";
-import { type TaskFacts, useTaskScope } from "./scope";
+import { nextAt, upcoming } from "./rules";
 
 const MORNING = 7;
 const NIGHT = 23;
@@ -35,9 +31,6 @@ function choices(planned: number): readonly SelectOption[] {
   ];
 }
 
-/** 手机的引擎随应用停下，系统也不会为计划唤起它；其他主机一直在运行，不用说明。 */
-const punctuality = (hostId: string): string | undefined => (hostId === LOCAL_HOST_ID ? t("appTaskStartPhoneHint") : undefined);
-
 export interface ScheduleSheetProps {
   open: boolean;
   /** 任务所在的主机。 */
@@ -60,7 +53,8 @@ export function ScheduleSheet(props: ScheduleSheetProps): JSX.Element {
       open={props.open}
       onClose={() => props.onClose()}
       title={t("taskEditScheduledAt")}
-      description={punctuality(props.hostId)}
+      // 手机的引擎随应用停下，系统也不会为计划唤起它；其他主机一直在运行，不用说明。
+      description={props.hostId === LOCAL_HOST_ID ? t("appTaskStartPhoneHint") : undefined}
       options={options()}
       selected={String(upcoming(props.value))}
       onSelect={(key) => {
@@ -68,34 +62,5 @@ export function ScheduleSheet(props: ScheduleSheetProps): JSX.Element {
       }}
       testID="task-schedule-sheet"
     />
-  );
-}
-
-export function ScheduleRow(props: { facts: TaskFacts }): JSX.Element {
-  const { hostId } = usePageHost();
-  const { editable } = useTaskScope();
-  const choosing = signal(false);
-  const saving = useSaving({ taskId: () => props.facts.taskId, what: "taskEditScheduledAt" });
-  const planned = () => startsAt(props.facts.properties);
-  const editableNow = () => editable.snapshot()?.capabilities.schedule === true;
-  return (
-    <If when={editableNow() || planned() > 0}>
-      <FieldRow
-        title={t("taskEditScheduledAt")}
-        value={planned() > 0 ? fmt.dateTime(planned()) : t("queueScheduleTimeUnset")}
-        description={planned() > 0 ? punctuality(hostId) : undefined}
-        onEdit={editableNow() ? () => choosing.set(true) : undefined}
-        busy={saving.busy()}
-        error={saving.failure()?.reason ?? null}
-        testID="task-schedule"
-      />
-      <ScheduleSheet
-        open={choosing()}
-        hostId={hostId}
-        value={planned()}
-        onSelect={(at) => void saving.run(() => editable.save({ scheduledAt: at }, null))}
-        onClose={() => choosing.set(false)}
-      />
-    </If>
   );
 }

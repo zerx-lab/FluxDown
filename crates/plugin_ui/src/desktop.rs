@@ -16,7 +16,7 @@ use gpui::{
     AnyView, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
     Styled as _, Window, div,
 };
-use gpui_component::{WindowExt as _, alert::Alert};
+use gpui_component::alert::Alert;
 use gpui_shell::{
     HostError, HostModule, HostValue, ScriptView, ShellRuntime, policy::Policy, with_current_app,
 };
@@ -373,18 +373,7 @@ pub(crate) fn fluxdown_module(
                     )));
                 }
             };
-            let queued = with_current_app(|cx| {
-                cx.defer(move |cx| {
-                    let Some(handle) = cx.active_window() else {
-                        return;
-                    };
-                    if let Err(error) = handle.update(cx, |_, window, cx| {
-                        window.push_notification(note, cx);
-                    }) {
-                        log::warn!("plugin toast dropped: {error}");
-                    }
-                });
-            });
+            let queued = with_current_app(|cx| crate::container::push_notice(note, cx));
             if queued.is_none() {
                 return Err(HostError::new("fluxdown.toast: no active application scope"));
             }

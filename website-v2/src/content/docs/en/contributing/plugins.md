@@ -10,7 +10,7 @@ Plugins live in **your own public GitHub repository**. The plugin market is the 
 ## 1. Build the plugin
 
 - New to plugins? Start with the [Plugin overview](/docs/en/plugins/overview/) and [Your first plugin](/docs/en/plugins/your-first-plugin/).
-- For TypeScript, several source files or views written in JSX, use the official SDK [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk):
+- For TypeScript, several source files or a plugin interface, use the official SDK [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk):
 
   ```bash
   npx fluxdown-plugin-sdk create my-plugin --identity me@my-plugin --name "My Plugin"

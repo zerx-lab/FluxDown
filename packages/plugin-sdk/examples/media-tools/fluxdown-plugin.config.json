@@ -1,0 +1,5 @@
+{
+  "entries": { "main.js": "src/main.ts" },
+  "nsh": { "ui/media/bundle.js": "src/ui/media.tsx" },
+  "assets": []
+}

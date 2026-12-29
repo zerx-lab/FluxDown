@@ -42,10 +42,10 @@ index 1e2c1e3df752b3b777bdb5183813a3c4e0924e54..1fae241e6f33efe6497af3e7d60f0e41
      let Some(base) = depth.checked_sub(pop) else {
          #[cfg(feature = "test-support")]
 diff --git a/src/lib.rs b/src/lib.rs
-index 55d163ad02e18c820c20e3ea2333743db479a4aa..cac368959dd69fc3955df44e8b16b760090bb39f 100644
+index e43b8798a4cbacc0c04f5a5584222055b051dc61..6c3090a40ed28083d96c56102500032f9eea2a5f 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -1383,7 +1383,11 @@ const fn is_generated_osr_retry(pc: u32, exit_kind: u32, validation_retry: bool)
+@@ -1437,7 +1437,11 @@ const fn is_generated_osr_retry(pc: u32, exit_kind: u32, validation_retry: bool)
          && !validation_retry
  }
  

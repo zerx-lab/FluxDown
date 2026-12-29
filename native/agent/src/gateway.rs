@@ -2929,7 +2929,10 @@ async fn authorize_desktop_rpc(
     } else if crate::server_mode::key_matches(&service.api_token, presented) {
         Some(RpcCredential::AccessKey(presented.to_owned()))
     } else {
-        authorize_device(service, presented).await
+        match &service.link {
+            Some(link) => crate::server_mode::device_credential(link, presented).await?,
+            None => None,
+        }
     };
     match credential {
         Some(credential) => {
@@ -2941,19 +2944,6 @@ async fn authorize_desktop_rpc(
             Err(StatusCode::UNAUTHORIZED)
         }
     }
-}
-
-/// 设备控制凭据：互联服务存在且按名册校验通过才接受。
-async fn authorize_device(service: &GatewayService, token: &str) -> Option<RpcCredential> {
-    let fingerprint = service
-        .link
-        .as_ref()?
-        .verify_control_credential(token)
-        .await?;
-    Some(RpcCredential::Device {
-        token: token.to_owned(),
-        fingerprint,
-    })
 }
 
 /// 连接循环只读套接字、受理请求，并把应答 / 控制帧放进有序出站通道；套接字写端由
@@ -3514,10 +3504,10 @@ impl GatewayService {
             RpcCredential::Agent => true,
             RpcCredential::AccessKey(key) => crate::server_mode::key_matches(&self.api_token, &key),
             RpcCredential::Device { token, fingerprint } => match &self.link {
-                Some(link) => {
-                    link.verify_control_credential(&token).await.as_deref()
-                        == Some(fingerprint.as_str())
-                }
+                Some(link) => link
+                    .verify_control_credential(&token)
+                    .await
+                    .is_ok_and(|current| current.as_deref() == Some(fingerprint.as_str())),
                 None => false,
             },
         }

@@ -4,6 +4,7 @@ import type { RemoteCommandManyParams, RemoteCommandParams, RpcErrorData } from 
 import {
   chunkIds,
   planTaskCommand,
+  remoteFilesKept,
   remoteTaskIds,
   REMOTE_FALLBACK_CONCURRENCY,
   runRemoteCommands,
@@ -18,6 +19,17 @@ function local(taskId: string): DownloadTaskView {
 function remote(taskId: string, remoteStatus: string | null): DownloadTaskView {
   return { source: 'remote', taskId, remoteStatus } as unknown as DownloadTaskView
 }
+
+test('远程文件删不到：任务已结束或设备离线；在线状态未知时不断言离线', () => {
+  const to = (toDevice: string, status: string) => ({ ...remote('r', status), toDevice }) as DownloadTaskView
+  const devices = [
+    { deviceId: 'on', isOnline: true },
+    { deviceId: 'off', isOnline: false },
+  ]
+  const views = [local('a'), to('on', 'completed'), to('on', 'downloading'), to('off', 'downloading')]
+  expect(remoteFilesKept(views, devices, true)).toBe(2)
+  expect(remoteFilesKept(views, devices, false)).toBe(1)
+})
 
 describe('planTaskCommand', () => {
   test('多个本地任务合并为一次批量调用，并按选择顺序去重', () => {
@@ -41,6 +53,13 @@ describe('planTaskCommand', () => {
     expect(plan.localIds).toEqual(['a'])
     expect(plan.batch).toBe(false)
     expect(plan.remote).toEqual([paused])
+  })
+
+  test('待接单的远程任务不能暂停，仍可删除', () => {
+    const pending = remote('r1', 'pending')
+    const accepted = remote('r2', 'accepted')
+    expect(planTaskCommand([pending, accepted], 'pause').remote).toEqual([accepted])
+    expect(planTaskCommand([pending, accepted], 'delete').remote).toEqual([pending, accepted])
   })
 
   test('继续跳过已完成的本地任务，删除仍包含（#935）', () => {
