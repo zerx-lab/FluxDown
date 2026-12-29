@@ -118,7 +118,7 @@ flowchart TD
 
 |改动路径|命令（cwd = worktree）|
 |---|---|
-|任何 Rust|`cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`|
+|任何 Rust|`cargo fmt --check && task lint:rust`|
 |`native/engine`|`cargo nextest run -p fluxdown_engine <filter>`；插件相关加 `--features plugins,components`|
 |`native/{api,protocol,daemon,engine_protocol,link,logfile,cli}`|`cargo nextest run -p <crate>`；API 改动跑 `gen_openapi` 后确认无漂移|
 |`native/agent` / `native/mobile` / `crates/*`|`cargo nextest run -p <crate>`|

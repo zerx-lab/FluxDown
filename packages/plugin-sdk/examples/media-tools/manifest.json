@@ -1,0 +1,24 @@
+{
+  "identity": "fluxdown@media-tools",
+  "name": "媒体工具 Media Tools",
+  "version": "1.0.0",
+  "description": "把下载好的视频转成 MP3 或 MP4，并用 yt-dlp 解析网页里的音视频。Convert finished downloads to MP3 or MP4, and find the media behind a page with yt-dlp.",
+  "homepage": "https://fluxdown.com/docs/en/plugins/sdk/",
+  "minAppVersion": "0.6.15",
+  "main": { "entry": "main.js" },
+  "contributes": {
+    "views": [
+      {
+        "id": "media",
+        "title": "媒体工具 Media Tools",
+        "location": "activity",
+        "nsh": { "entry": "ui/media/bundle.js" }
+      }
+    ],
+    "commands": [
+      { "id": "to-mp3", "title": "提取音频 Extract MP3", "taskMenu": true },
+      { "id": "to-mp4", "title": "转为 MP4 Convert to MP4", "taskMenu": true }
+    ]
+  },
+  "permissions": ["ffmpeg", "ytdlp", "tasks"]
+}

@@ -212,8 +212,8 @@
     },
     {
       "opcode": "swap",
-      "definition": "function f(o,k,v){ o[k]=v; return v }",
-      "expression": "f({},'x',42)",
+      "definition": "function f(o,v){ var b = {y:v}; ({y:o.x} = b); return o.x }",
+      "expression": "f({},42)",
       "helper": null,
       "dimensions": [
         "normal",
@@ -246,8 +246,8 @@
     },
     {
       "opcode": "to_propkey",
-      "definition": "function f(o,k,v){ o[k]=v; return v }",
-      "expression": "(()=>{const events=[];const key={toString(){events.push('key');return 'x'}};const o={};return [f(o,key,42),o.x,events]})()",
+      "definition": "function f(k){ return `<${k}>` }",
+      "expression": "(()=>{const events=[];const key={toString(){events.push('key');return 'x'}};return [f(key),f(7),events]})()",
       "helper": "ToPropertyKey",
       "dimensions": [
         "normal",

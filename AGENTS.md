@@ -62,7 +62,7 @@
 ```bash
 # ── 构建 / 静态检查 ──
 cargo check -p <crate> --lib          # 验证编译按 crate（不要整 workspace）
-cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings   # 提交前必过；含测试目标
+cargo fmt --check && task lint:rust   # 提交前必过；含测试目标
 git config core.hooksPath .githooks   # 每个 clone 一次：pre-commit 拒收未 rustfmt 的暂存 .rs，失败就 cargo fmt 后重新 add，禁止 --no-verify
 python3 scripts/lint-changed.py       # 改动行严格 lint 棘轮（字符边界切片 / panic! / dbg! 阻断）
 python3 .github/scripts/check_ci_paths.py   # ci.yml 路径过滤覆盖自检
@@ -122,7 +122,7 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 - `fluxdown_daemon`：独占 engine / 下载 DB，拥有任务、队列、组、下载设置、RSS、插件、Webhook 与选择。`fluxdown_agent`：UI Gateway 与 FluxCloud owner（Token、设备身份、同步、远程任务、捕获、兼容 API），只经 protocol RPC 调 daemon。
 - `fluxdown_mobile`：移动端唯一 Rust 入口（UniFFI `FluxCore` / `HostSession`）；握手、游标、缓冲、重同步、重连退避都在这里，Kotlin / Swift 只应用已接受的信号；手写零 unsafe。`fluxdown_link`：局域网直连 L1 协议，零引擎 / DB / UI 依赖。`fluxdown_logfile`：desktop 与 agent 共用诊断日志，零第三方依赖。
 - `crates/*`（GPUI）：`app` 是唯一 composition root，capability 只依赖本地端口与 protocol DTO（`rule://gpui-crate-architecture`）。
-- **feature 门控**：`plugins` / `components` 默认关（desktop / server 开，mobile / CLI 关），关闭时下载主链路零行为变化（no-op `PluginManager`）。`bt` / `ed2k` 默认开；iOS 商店 flavor 以 `--no-default-features` 剔除 librqbit 与 eD2K，建此类任务返回明确拒绝。**商店包对本机与远端主机一律不含 P2P 与插件 / 组件功能**（入口、页面、选择处理、scheme / 文档类型编译期剔除；曾因「远端主机才出现的功能」被以 App Review 5.6 拒审），新增相关 iOS 界面同样门控（Swift `FULL_FLAVOR`）。
+- **feature 门控**：`plugins` / `components` 默认关（desktop / server 开，CLI 关；`fluxdown_mobile` 的 `plugins` 只由 `app/` 的 Android 与 iOS 完整版构建开启，商店版与旧工程不带），关闭时下载主链路零行为变化（no-op `PluginManager`）。`bt` / `ed2k` 默认开；iOS 商店 flavor 以 `--no-default-features` 剔除 librqbit、eD2K 与组件管理，建此类任务返回明确拒绝。**商店包对本机与远端主机一律不含 P2P 与插件 / 组件功能**（入口、页面、选择处理、scheme / 文档类型编译期剔除；曾因「远端主机才出现的功能」被以 App Review 5.6 拒审），新增相关 iOS 界面同样门控（Swift `FULL_FLAVOR`）。
 
 **编译期陷阱**
 - GPUI = crates.io gpui-fast + gpui-kit 同一发布版（各包开 `gpui-fast` feature）、engine 的 `quickjs-jit` 与 gpui-shell 同版本、根 `[patch.crates-io]` 的 librqbit 系补丁 / `third_party/librqbit-dualstack-sockets` 与 `profile.release` 不设 `panic="abort"`：改 `Cargo.toml` / `Cargo.lock` / `third_party/` 前读 `rule://workspace-patches`。
@@ -163,7 +163,7 @@ cd mobile/FluxDown && xcodebuild build -project FluxDown.xcodeproj -scheme FluxD
 |`rule://mirror-downloads`|下载页纯模型（新建解析 / aria2c / 菜单事实 / 远程命令 / 做种 / 排序 / 任务组 / 剧集名称 / 来源构成 / 设备 / 重扫节流 / 历史与限速记忆 / 任务信息导出）↔ Web / 移动端；扩展 → Android App 外部唤起载荷（Intent extra / 协议参数）|
 |`rule://mirror-category-route`|分类目录路由、新建下载分类选择器、一键分类目录名推导（四端）|
 |`rule://mirror-engine-logic`|RSS 过滤、Content-Disposition / 字符集、Webhook 事件与端点、线程数风险档、代理直连名单归一化（engine ↔ agent）、站点代理规则与路由标签、站点 User-Agent 规则（engine ↔ 四端）、防吸血名字规则宽松解析（engine ↔ GPUI / Web / FluxCloud）|
-|`rule://mirror-theme-shell`|主题 token 注册表、文件图标包、chrome 布局|
+|`rule://mirror-theme-shell`|主题 token 注册表、组件配色投影（桌面端 ↔ 插件兼容层）、文件图标包、chrome 布局|
 |`rule://mirror-settings-account`|访问密钥策略（含 LuCI）、开机自启、应用更新 / 更新说明、云端推送、套餐购买|
 |`rule://mirror-plugins`|插件 manifest、视图协议、贡献点授权、市场排序、嗅探规则层、页面脚本、扩展规则（含 FluxCloud 云端检查器）|
 |`rule://api-openapi-sync` · `rule://i18n-baseline-zh-en` · `rule://dual-client-parity`|`native/api` ↔ OpenAPI；UI 文案 en + zh 基线；Web 设置归属以 GPUI 为准|

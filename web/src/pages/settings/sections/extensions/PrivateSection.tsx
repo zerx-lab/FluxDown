@@ -23,6 +23,7 @@ import {
   shortDate,
   yankedLabelKey,
 } from './logic'
+import { useHostVersion } from './useHostVersion'
 import type { MarketInstall } from './useMarketInstall'
 import type { PrivateCatalog } from './usePrivateCatalog'
 import type { MarketEntryDto } from '../../../../lib/rpc'
@@ -42,6 +43,7 @@ export function PrivateSection({
 }) {
   const { t, locale } = useI18n()
   const [loginOpen, setLoginOpen] = useState(false)
+  const hostVersion = useHostVersion()
   const installedById = useMemo(() => new Map(plugins.map((plugin) => [plugin.identity, plugin])), [plugins])
   const entries = useMemo(() => latestPerPlugin(catalog.state.entries), [catalog.state.entries])
   const view = privateSectionView(catalog.state)
@@ -117,7 +119,8 @@ export function PrivateSection({
                   <div className="ml-auto flex shrink-0 items-center gap-1">
                     <IconButton icon={Info} label={t('pluginViewDetail')} onClick={() => onShowDetail(entry)} />
                     <MarketActionButton
-                      action={marketAction(entry, installed)}
+                      entry={entry}
+                      action={marketAction(entry, installed, hostVersion)}
                       pending={installs.pending.has(entry.pluginId)}
                       disabled={stale}
                       onClick={() => void installs.install(entry, installed)}

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { rpc } from '../../../lib/rpc'
 import type { EventFrame, PluginViewOpenedDto, PluginViewOpenParams, PluginViewSetLocaleParams, ViewNode } from '../../../lib/rpc'
+import { PortableSession, ViewHub } from './viewSession'
 import { ViewSession, onPluginViewEventForTest, reopenOnRevisionChange, setPluginNavigator } from './viewStore'
 
 const root = (text: string): ViewNode => ({ id: 'root', k: 'text', p: { text }, c: [] })
@@ -251,6 +252,38 @@ describe('plugin package revision reopen', () => {
     expect(other.sessionId).toBe('r2')
     mine.dispose()
     other.dispose()
+  })
+
+  test('a view that failed to open is retried once the host is back', async () => {
+    const log = countingDaemon()
+    const { viewOpen } = plugin
+    plugin.viewOpen = () => Promise.reject(new Error('host is not connected'))
+    const hub = new ViewHub(
+      {
+        methods: plugin,
+        toast: () => undefined,
+        describe: () => 'offline',
+        navigate: () => undefined,
+        watch: () => () => undefined,
+        revisionOf: () => undefined,
+      },
+      false,
+    )
+    const session = new PortableSession(hub, { identity: 'retry@x', view: 'v', locale: 'en' })
+    await session.open()
+    expect(session.getState()).toMatchObject({ phase: 'failed', error: 'offline' })
+    plugin.viewOpen = viewOpen
+    const ready = new Promise<void>((resolve) => {
+      session.subscribe(() => {
+        if (session.getState().phase === 'ready') resolve()
+      })
+    })
+    hub.connection(true)
+    hub.connection(true)
+    await ready
+    expect(log.opened).toBe(1)
+    expect(session.getState().phase).toBe('ready')
+    session.dispose()
   })
 
   test('sessions ended by pluginUnloaded reopen on the next revision', async () => {

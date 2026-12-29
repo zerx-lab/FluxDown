@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "覆盖插件平台能力的演示插件：可移植视图、桌面脚本、命令、事件、任务 API、嗅探与分类规则、resolver 与 hook。",
   "homepage": "https://fluxdown.com/docs/plugins/sdk",
+  "minAppVersion": "0.6.15",
   "resolvers": [
     {
       "match": { "urls": ["*://fluxdown-demo.invalid/*"] },
@@ -21,6 +22,7 @@
   },
   "contributes": {
     "views": [
+      { "id": "nsh-panel", "title": "阅读清单", "location": "activity", "nsh": { "entry": "ui/nsh/bundle.js" } },
       { "id": "dashboard", "title": "演示面板", "location": "activity" },
       { "id": "settings", "title": "演示设置", "location": "settings" },
       { "id": "task-info", "title": "演示详情", "location": "taskDetail" },

@@ -91,6 +91,7 @@ impl FluxCore {
         let runtime = Builder::new_multi_thread()
             .worker_threads(workers)
             .thread_name("fluxdown-core")
+            .thread_stack_size(fluxdown_daemon::WORKER_STACK_SIZE)
             .enable_all()
             .build()
             .map_err(|error| FluxError::transport(format!("tokio runtime failed: {error}")))?;

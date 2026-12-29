@@ -80,3 +80,12 @@ mkdirSync(join(dist, "types"), { recursive: true });
 for (const file of readdirSync(join(root, "src/types"))) {
   cpSync(join(root, "src/types", file), join(dist, "types", file));
 }
+
+// NSH interfaces are compiled from source by the plugin author's `nsh`, so these ship as TypeScript.
+// Their single source is packages/plugin-ui, which the built-in renderers use too.
+const ui = join(root, "../plugin-ui/src");
+mkdirSync(join(dist, "nsh"));
+const copied = Bun.spawnSync(["cp", "-R", join(ui, "app"), join(ui, "ui"), join(ui, "protocol.ts"), join(dist, "nsh")], {
+  stderr: "inherit",
+});
+if (copied.exitCode !== 0) process.exit(1);

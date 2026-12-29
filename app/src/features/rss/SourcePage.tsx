@@ -10,7 +10,7 @@ import { Banner, Button, Card, CommitNumber, CommitText, EmptyState, Page, Row, 
 import { deleteSource, ignoreAllNew, isRefreshing, refreshSources, settleBacklog } from "./actions";
 import { clock } from "./clock";
 import { type SourceEditor, useSourceEditor } from "./editor";
-import { DestinationRows } from "./FormRows";
+import { DestinationRows, ProviderPart } from "./FormRows";
 
 const MAX_PER_FETCH = 100;
 
@@ -161,6 +161,7 @@ function DownloadPart(props: PartProps): JSX.Element {
 function ConnectionPart(props: PartProps): JSX.Element {
   return (
     <Section title={t("appRssConnection")}>
+      <ProviderPart saved form={props.editor.form()} error={props.editor.error} readOnly={session.readonly()} onChange={(patch) => props.editor.save(patch)} />
       <CommitText
         name="name"
         label={t("rssNameLabel")}

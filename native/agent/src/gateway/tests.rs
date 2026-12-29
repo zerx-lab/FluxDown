@@ -5353,6 +5353,44 @@ async fn plain_pairing_yields_no_usable_rpc_credential() {
     host.finish().await;
 }
 
+/// 网关先于互联服务开始监听（要等 daemon 就绪）。这段时间里设备凭据无从判断，答 503 让手机继续重连；
+/// 答 401 会被当成控制权限已撤销，要求重新配对。
+#[tokio::test]
+async fn device_credentials_are_not_refused_before_the_link_service_starts() {
+    for server_mode in [false, true] {
+        let host = TestGateway::new_mode("device_early", server_mode).await;
+        let address = host.address().await;
+        let credential = format!("fdl1.{}.{}", "a".repeat(64), "A".repeat(43));
+        let status =
+            |attempt: Result<TestSocket, tokio_tungstenite::tungstenite::Error>| match attempt {
+                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    Some(response.status().as_u16())
+                }
+                _ => None,
+            };
+
+        assert_eq!(
+            status(connect_rpc(address, &credential).await),
+            Some(503),
+            "server_mode={server_mode}"
+        );
+        // 不是设备凭据的照常拒绝并计入节流，不给猜访问密钥留空子。
+        assert_eq!(
+            status(connect_rpc(address, "wrong-key").await),
+            Some(401),
+            "server_mode={server_mode}"
+        );
+
+        start_host_link(&host).await;
+        assert_eq!(
+            status(connect_rpc(address, &credential).await),
+            Some(401),
+            "server_mode={server_mode}"
+        );
+        host.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn desktop_host_accepts_device_credentials_but_denies_platform_methods() {
     let host = TestGateway::new("pair_control_desktop").await;

@@ -34,6 +34,9 @@ pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 pub const DAEMON_TASK_SAVE_HTML: &str = "daemon.task.saveHtml";
 /// Create an interactive BT task from a completed `.torrent` task (`{taskId}` → `{taskId}`).
 pub const DAEMON_TASK_CREATE_FROM_TORRENT: &str = "daemon.task.createFromTorrent";
+/// Fetch a `.torrent` over HTTP(S) and create a BT task from its content
+/// (`DaemonCreateFromTorrentUrlParams` → `{taskId}`).
+pub const DAEMON_TASK_CREATE_FROM_TORRENT_URL: &str = "daemon.task.createFromTorrentUrl";
 /// 浏览器代管下载（POST / `blob:` / `data:`）生命周期：建任务 / 镜像进度 / 落盘归档 / 中断失败。
 pub const DAEMON_TASK_BROWSER_START: &str = "daemon.task.browserStart";
 pub const DAEMON_TASK_BROWSER_PROGRESS: &str = "daemon.task.browserProgress";
@@ -195,6 +198,8 @@ pub const DAEMON_PLUGIN_SNIFF_RULES: &str = "daemon.plugin.sniffRules";
 pub const DAEMON_PLUGIN_PAGE_SCRIPTS: &str = "daemon.plugin.pageScripts";
 /// 读取单个页面脚本源码（`PluginPageScriptSourceParams` → `PluginPageScriptSourceDto`）。
 pub const DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE: &str = "daemon.plugin.pageScriptSource";
+/// 读取视图的界面文件（`PluginUiPackageParams` → `PluginUiPackageDto`）。
+pub const DAEMON_PLUGIN_UI_PACKAGE: &str = "daemon.plugin.ui.package";
 pub const DAEMON_PLUGIN_AUTH: &str = "daemon.plugin.auth";
 pub const DAEMON_PLUGIN_SET_ENABLED: &str = "daemon.plugin.setEnabled";
 pub const DAEMON_PLUGIN_UPDATE_SETTINGS: &str = "daemon.plugin.updateSettings";
@@ -235,6 +240,8 @@ pub const DAEMON_PLUGIN_VIEW_EVENT: &str = "daemon.plugin.view.event";
 pub const DAEMON_PLUGIN_VIEW_CLOSE: &str = "daemon.plugin.view.close";
 /// 取会话当前 `{seq, tree}`（序号断档 / 重连后重新同步）。
 pub const DAEMON_PLUGIN_VIEW_SNAPSHOT: &str = "daemon.plugin.view.snapshot";
+/// 取会话内 `flux-image:` 引用的图片（`{session, id}` → `{pngBase64}`）；没有 HTTP 通道的客户端用。
+pub const DAEMON_PLUGIN_VIEW_IMAGE: &str = "daemon.plugin.view.image";
 /// Update one view session's client locale and re-render without resetting its state.
 pub const DAEMON_PLUGIN_VIEW_SET_LOCALE: &str = "daemon.plugin.view.setLocale";
 /// 会话续期（`{sessions: [...]}`）；90 s 无续期的会话会被关闭。
@@ -648,6 +655,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_TASK_CREATE_MANY,
     DAEMON_TASK_SAVE_HTML,
@@ -744,6 +752,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_ARCHIVE_RULES,
     DAEMON_PLUGIN_PAGE_SCRIPTS,
     DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE,
+    DAEMON_PLUGIN_UI_PACKAGE,
     DAEMON_PLUGIN_AUTH,
     DAEMON_PLUGIN_SET_ENABLED,
     DAEMON_PLUGIN_UPDATE_SETTINGS,
@@ -767,6 +776,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_EVENT,
     DAEMON_PLUGIN_VIEW_CLOSE,
     DAEMON_PLUGIN_VIEW_SNAPSHOT,
+    DAEMON_PLUGIN_VIEW_IMAGE,
     DAEMON_PLUGIN_VIEW_SET_LOCALE,
     DAEMON_PLUGIN_VIEW_KEEPALIVE,
     DAEMON_PLUGIN_COMMAND,
@@ -985,6 +995,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_MARKET_LIST,
     DAEMON_PLUGIN_MARKET_INSTALL,
     DAEMON_PLUGIN_INSTALL_PRIVATE,
+    DAEMON_PLUGIN_UI_PACKAGE,
     DAEMON_PLUGIN_VIEW_OPEN,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
@@ -1018,6 +1029,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_EDIT,
     DAEMON_TASK_BROWSER_COMPLETE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
+    DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,
     DAEMON_NET_INTERFACES,

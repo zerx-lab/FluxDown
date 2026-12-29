@@ -74,4 +74,6 @@ internal val CONTRACT_CALLS: Set<String> = setOf(
     // 3.11 内置浏览器
     "browser.available", "browser.features", "browser.download", "browser.closeTab", "browser.clearData",
     "browser.saveFile", "browser.discardFile", "browser.entry", "browser.requestDefault", "browser.setIcon",
+    // 3.13 插件界面
+    "plugins.stage", "plugins.staged", "plugins.forget",
 )

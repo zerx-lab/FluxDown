@@ -72,7 +72,8 @@ export function ManifestSelectDialog({
   const t = useT()
   const items = preview.items
   const [cwd, setCwd] = useState('')
-  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  // 插件给出的文件默认都要（插件文档如此约定，与 PC、移动端相同）。
+  const [selected, setSelected] = useState<Set<string>>(() => new Set(items.map((item) => item.id)))
   const [extFilter, setExtFilter] = useState<Set<string>>(() => new Set())
   const [search, setSearch] = useState('')
   const [sortKey, setSortKey] = useState<ManifestSortKey>('name')

@@ -109,11 +109,11 @@ export class HostSession implements WireReceiver {
     }
   }
 
-  /** 先发出还在等待的设置改动，再关闭。 */
+  /** 先发出还在等待的设置改动与各域登记的内容，再关闭。 */
   async close(): Promise<void> {
     this.closed = true;
     this.arrived(false);
-    await this.settings.flush();
+    await Promise.all([this.settings.flush(), ...[...this.rpc.beforeClose].map((finish) => finish())]);
     await this.release();
   }
 

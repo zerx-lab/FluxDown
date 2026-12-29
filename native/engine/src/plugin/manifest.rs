@@ -15,7 +15,6 @@
 //! 安装：改字段、权限、事件、设置矩阵或安装限制时同步 SDK 并发版，索引仓自动同步。
 
 use crate::model::ContributesDecl;
-use crate::model::DesktopEntryDecl;
 use crate::model::PageScriptDecl;
 use crate::model::PageScriptRunAt;
 use crate::model::PageScriptWorld;
@@ -39,6 +38,7 @@ use crate::model::PluginRisk;
 use crate::model::SettingField;
 use crate::model::SettingType;
 use crate::model::SettingWidget;
+use crate::model::UiEntryDecl;
 use crate::model::ViewDecl;
 use crate::model::ViewLocation;
 use std::collections::HashSet;
@@ -302,9 +302,9 @@ impl ViewLocation {
 }
 
 impl ViewDecl {
-    /// 是否有可移植实现（daemon 经 `main` 渲染）：无 `desktop`，或显式 `portable: true`。
+    /// 是否有可移植实现（daemon 经 `main` 渲染）：没有自带界面，或显式 `portable: true`。
     pub fn is_portable(&self) -> bool {
-        self.desktop.is_none() || self.portable
+        (self.nsh.is_none() && self.desktop.is_none()) || self.portable
     }
 }
 
@@ -711,7 +711,7 @@ impl PluginManifest {
         }
     }
 
-    /// `main.imageHosts`、view `desktop.networkHosts` 与 archive update 主机的排序去重并集。
+    /// `main.imageHosts`、view `nsh` / `desktop` 的 `networkHosts` 与 archive update 主机的排序去重并集。
     pub fn network_hosts(&self) -> Vec<String> {
         let mut hosts: Vec<String> = self
             .main
@@ -721,7 +721,7 @@ impl PluginManifest {
                 self.contributes
                     .iter()
                     .flat_map(|c| c.views.iter())
-                    .filter_map(|v| v.desktop.as_ref())
+                    .flat_map(|v| v.nsh.iter().chain(&v.desktop))
                     .flat_map(|d| d.network_hosts.iter().cloned()),
             )
             .chain(
@@ -738,7 +738,7 @@ impl PluginManifest {
         hosts
     }
 
-    /// 包内必须存在的文件：`main.entry`、各 `desktop.entry`、各视图 `icon`、`sniffRules`、
+    /// 包内必须存在的文件：`main.entry`、各 `nsh.entry` / `desktop.entry`、各视图 `icon`、`sniffRules`、
     /// 页面脚本 `js`。
     pub fn package_files(&self) -> Vec<String> {
         let mut files = Vec::new();
@@ -749,7 +749,7 @@ impl PluginManifest {
             files.extend(
                 c.views
                     .iter()
-                    .filter_map(|v| v.desktop.as_ref())
+                    .flat_map(|v| v.nsh.iter().chain(&v.desktop))
                     .map(|d| d.entry.clone()),
             );
             files.extend(c.views.iter().filter_map(|v| v.icon.clone()));
@@ -889,16 +889,30 @@ fn validate_contributes(m: &PluginManifest) -> Result<(), PluginError> {
                 return manifest_err("location 为 auth 的 view 要求声明 auth".into());
             }
         }
-        match &v.desktop {
-            None => {
-                if v.portable {
-                    return manifest_err(format!(
-                        "view '{}' 的 portable 仅允许与 desktop 同时声明",
-                        v.id
-                    ));
-                }
+        if v.portable && v.nsh.is_none() && v.desktop.is_none() {
+            return manifest_err(format!(
+                "view '{}' 的 portable 仅允许与 nsh 或 desktop 同时声明",
+                v.id
+            ));
+        }
+        if let Some(entry) = &v.nsh {
+            // 入口所在目录整体作为界面包下发给客户端，放在包根会带上 manifest 与后台脚本。
+            if !entry.entry.contains('/') {
+                return manifest_err(format!(
+                    "view '{}' nsh entry '{}' 须放在子目录中",
+                    v.id, entry.entry
+                ));
             }
-            Some(d) => validate_desktop_entry(m, v, d)?,
+            validate_ui_entry(v, "nsh", entry, &[".js"])?;
+        }
+        if let Some(entry) = &v.desktop {
+            validate_ui_entry(v, "desktop", entry, &[".js", ".mjs"])?;
+            if !m.has_permission(PERMISSION_DESKTOP) {
+                return manifest_err(format!(
+                    "view '{}' 声明 desktop 时 permissions 必须包含 desktop",
+                    v.id
+                ));
+            }
         }
         if v.is_portable() && m.main.is_none() {
             return manifest_err(format!("view '{}' 有可移植实现，必须声明 main", v.id));
@@ -985,29 +999,26 @@ fn validate_contributes(m: &PluginManifest) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// 校验 view 的 `desktop` 条目：它是由 GPUI Shell 在桌面进程内执行的 ESM 脚本，
-/// 引擎只校验路径与存在性，从不编译或执行它。
-fn validate_desktop_entry(
-    m: &PluginManifest,
+/// 校验 view 的 `nsh` / `desktop` 条目（`kind` 为字段名）：引擎只校验路径与存在性，
+/// 从不编译或执行它。
+fn validate_ui_entry(
     v: &ViewDecl,
-    d: &DesktopEntryDecl,
+    kind: &str,
+    d: &UiEntryDecl,
+    extensions: &[&str],
 ) -> Result<(), PluginError> {
     if !is_safe_relative_path(&d.entry) {
         return manifest_err(format!(
-            "view '{}' desktop entry 路径 '{}' 非法",
+            "view '{}' {kind} entry 路径 '{}' 非法",
             v.id, d.entry
         ));
     }
-    if !has_extension(&d.entry, &[".js", ".mjs"]) {
+    if !has_extension(&d.entry, extensions) {
         return manifest_err(format!(
-            "view '{}' desktop entry '{}' 扩展名须为 .js 或 .mjs",
-            v.id, d.entry
-        ));
-    }
-    if !m.has_permission(PERMISSION_DESKTOP) {
-        return manifest_err(format!(
-            "view '{}' 声明 desktop 时 permissions 必须包含 desktop",
-            v.id
+            "view '{}' {kind} entry '{}' 扩展名须为 {}",
+            v.id,
+            d.entry,
+            extensions.join(" 或 ")
         ));
     }
     for (name, size) in [("width", d.width), ("height", d.height)] {

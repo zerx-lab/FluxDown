@@ -147,9 +147,11 @@ describe("做完动作后的多选", () => {
     });
 
   test("部分失败时只留下仍在下载的", async () => {
-    const screen = await openDownloads({ before: pauseOnlyIso });
+    // 时间由测试推进：点按会等流线动画停下，期间主机的推送送不进来。
+    const screen = await openDownloads({ ...MANUAL, before: pauseOnlyIso });
     await pick(screen, "id:transfer-t-iso", "l:t-stream", "l:t-photo");
     await screen.app.press("id:picked-pause");
+    await screen.app.clock?.runFor(1000);
     await screen.until("已选 1 项");
     await screen.app.press("id:picked-pause");
     await screen.app.waitUntil(() => screen.fake.argsOf("daemon.task.pause").length === 1);

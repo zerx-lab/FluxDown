@@ -16,9 +16,10 @@ use fluxdown_protocol::{
     ApplicationErrorCode, BtGuardEntriesAddParams, BtGuardEntriesListDto, BtGuardEntriesListParams,
     BtGuardEntriesRemoveDto, BtGuardEntriesRemoveParams, BtGuardEntryDto, BtGuardEventsListDto,
     BtGuardEventsListParams, BtGuardStateDto, ChangeTaskUrlParams, CreateGroupRequest,
-    CreateGroupResponse, CreateTaskRequest, DaemonConfigPatch, DaemonCreateTaskParams,
-    DaemonTaskHashParams, DownloadRequest, GroupDto, InstallPluginDevRequest, InstalledPlugin,
-    LinkAuth, LinkCodeResponse, LinkDeviceInfo, LinkDiscoveredPeer, LinkPairBeginResponse,
+    CreateGroupResponse, CreateTaskRequest, CreatedTask, DaemonConfigPatch,
+    DaemonCreateFromTorrentUrlParams, DaemonCreateTaskParams, DaemonTaskHashParams,
+    DownloadRequest, GroupDto, InstallPluginDevRequest, InstalledPlugin, LinkAuth,
+    LinkCodeResponse, LinkDeviceInfo, LinkDiscoveredPeer, LinkPairBeginResponse,
     LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairHelloRequest, LinkPairHelloResponse,
     LinkPairRevealRequest, LinkPairRevealResponse, LinkPingInfo, MarketEntryDto,
     MarketInstallRequest, PluginAuthRequest, PluginAuthResponse, PluginDto, QueueDto,
@@ -174,6 +175,23 @@ impl ApiHost for AgentApiHost {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| ApiError::Internal("daemon returned no taskId".to_owned()))
+    }
+
+    async fn create_task_from_torrent_url(
+        &self,
+        request: CreateTaskRequest,
+        unattended: bool,
+    ) -> Result<String, ApiError> {
+        let created: CreatedTask = self
+            .rpc(
+                method::DAEMON_TASK_CREATE_FROM_TORRENT_URL,
+                DaemonCreateFromTorrentUrlParams {
+                    request,
+                    unattended,
+                },
+            )
+            .await?;
+        Ok(created.task_id)
     }
 
     fn pending_selections(&self) -> Vec<SelectionRequestDto> {

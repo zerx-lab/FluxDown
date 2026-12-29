@@ -4,6 +4,7 @@ import { registerRoute, registerTab, router } from "../../../../shell";
 import { boot } from "../../../../shell/boot";
 import { Button, Page } from "../../../../ui";
 import { register } from "../..";
+import { register as registerFeeds } from "../../../plugins/feeds";
 
 function Entry(): JSX.Element {
   return (
@@ -19,4 +20,5 @@ function Entry(): JSX.Element {
 registerTab("downloads", { page: Entry });
 registerRoute("task", (props) => <Page title={`任务 ${props.params.taskId}`} variant="pushed" />);
 register();
+registerFeeds();
 void boot();

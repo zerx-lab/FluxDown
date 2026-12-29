@@ -14,5 +14,12 @@ enum Domains {
         FilesDomain.self,
         NotifyDomain.self,
         TransferDomain.self,
-    ]
+    ] + fullOnly
+
+    /// 商店版编译期没有的领域。
+    #if FULL_FLAVOR
+        private static let fullOnly: [any ShellDomain.Type] = [PluginDomain.self]
+    #else
+        private static let fullOnly: [any ShellDomain.Type] = []
+    #endif
 }

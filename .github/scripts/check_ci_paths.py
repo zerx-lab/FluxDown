@@ -37,11 +37,11 @@ RUST_GATES: dict[str, list[str] | None] = {
 }
 # 过滤器名 → 项目目录。
 TS_GATES = {
-    "web": "web",
-    "app": "app",
-    "extension": "fluxDown",
-    "sdk": "packages/plugin-sdk",
-    "website": "website-v2",
+    "web": ["web"],
+    "app": ["app"],
+    "extension": ["fluxDown"],
+    "sdk": ["packages/plugin-sdk", "packages/plugin-ui"],
+    "website": ["website-v2"],
 }
 TS_SUFFIXES = {".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", ".json"}
 SKIP_DIRS = {
@@ -160,16 +160,16 @@ def rust_inputs() -> dict[str, dict[str, bool]]:
 
 def ts_inputs() -> dict[str, dict[str, bool]]:
     result: dict[str, dict[str, bool]] = {}
-    for gate, project in TS_GATES.items():
-        base = (ROOT / project).resolve()
+    for gate, projects in TS_GATES.items():
         inputs: dict[str, bool] = {}
-        for src in walk(base, TS_SUFFIXES):
-            for m in TS_REF.finditer(src.read_text("utf-8", errors="replace")):
-                target = (src.parent / m.group(2)).resolve()
-                if target.is_relative_to(base) or not target.exists():
-                    continue
-                if (path := rel(target)) is not None:
-                    inputs[path] = target.is_dir()
+        for base in ((ROOT / project).resolve() for project in projects):
+            for src in walk(base, TS_SUFFIXES):
+                for m in TS_REF.finditer(src.read_text("utf-8", errors="replace")):
+                    target = (src.parent / m.group(2)).resolve()
+                    if target.is_relative_to(base) or not target.exists():
+                        continue
+                    if (path := rel(target)) is not None:
+                        inputs[path] = target.is_dir()
         result[gate] = inputs
     return result
 

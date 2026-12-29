@@ -421,6 +421,11 @@ export interface HostCalls {
   /** 标签页已关闭：释放网页，不留状态。 */
   "browser.closeTab": Call<{ tabId: string }, null>;
   "browser.clearData": Call<{ cookies: boolean; storage: boolean; cache: boolean }, null>;
+  /** 把插件包写进应用缓存目录，同一 `key` 整个替换。`base: "gpui"`：旧桌面脚本，兼容层运行时由外壳接在入口之后。 */
+  "plugins.stage": Call<{ key: string; entry: string; base?: "gpui"; files: StagedFile[] }, null>;
+  "plugins.staged": Call<{ key: string }, { staged: boolean }>;
+  /** 删除这些数据归属（`<hostId>/<identity>`）的界面存储与已落盘的包。 */
+  "plugins.forget": Call<{ scopes: string[] }, null>;
   "diagnostics.collect": Call<void, { device: Record<string, string>; report: string }>;
   /** `null` = 本机：引擎打不开时没有会话，外壳直接读磁盘上的日志。 */
   "diagnostics.exportLogs": Call<{ sessionId: string | null }, { completed: boolean }>;
@@ -429,6 +434,13 @@ export interface HostCalls {
   /** 用系统目录选择器授权 `folder`；选了别的目录以 `invalidArgument` 拒绝。 */
   "diagnostics.pickSharedLogs": Call<void, SharedLogs>;
   "log.write": Call<{ level: "warn" | "error"; message: string }, null>;
+}
+
+/** 插件包里的一个文件；`path` 相对包根，用 `/` 分隔。 */
+export interface StagedFile {
+  path: string;
+  encoding: "utf8" | "base64";
+  data: string;
 }
 
 export type HostCallName = keyof HostCalls;

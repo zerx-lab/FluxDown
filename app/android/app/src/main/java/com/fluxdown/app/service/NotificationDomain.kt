@@ -17,6 +17,7 @@ import com.fluxdown.core.format.Format
 import com.fluxdown.core.format.SpeedUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -48,8 +49,16 @@ class NotificationDomain(private val host: HostContext) : HostDomain {
             host.prefs.values.map { it["mobile.locale"] }.distinctUntilChanged().drop(1).collect { notices.ensureChannels() }
         }
 
-        val busy = host.localActivity.map { it.busy }.distinctUntilChanged()
+        val busy = host.localActivity.map { it.transfersFiles }.distinctUntilChanged()
         scope.launch { busy.collect { if (it) DownloadService.start(host.app, "local activity") } }
+        scope.launch {
+            // 读取媒体信息之类不到一秒，不为它闪一条通知；离开应用后的几秒内系统仍允许启动。
+            host.localActivity.map { it.localWork > 0 }.distinctUntilChanged().collectLatest { working ->
+                if (!working) return@collectLatest
+                delay(SHORT_WORK_MS)
+                DownloadService.start(host.app, "local work")
+            }
+        }
         scope.launch {
             // Android 12+ 会拒绝后台启动，Android 15+ 会在时长用完后停止服务：回到前台时补上。
             host.ui.foreground.collect { visible ->
@@ -105,5 +114,6 @@ class NotificationDomain(private val host: HostContext) : HostDomain {
 
     private companion object {
         const val KEY_ASKED = "notif_permission_asked"
+        const val SHORT_WORK_MS = 1_000L
     }
 }

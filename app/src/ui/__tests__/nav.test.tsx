@@ -113,6 +113,15 @@ describe("Android 的底部栏", () => {
     expect(inset(app)).toBe(before);
   });
 
+  test("到底边的距离随本机导航条的高度变，始终隔开", async () => {
+    const height = 844;
+    for (const [bottom, gap] of [[0, 16], [16, 24], [24, 32], [34, 42], [48, 56]] as const) {
+      const app = await phone("android", { width: 390, height, safeArea: { top: 24, right: 0, bottom, left: 0 } });
+      const button = app.layout("role:button[新建下载]")!;
+      expect(height - button.y - button.height).toBe(gap);
+    }
+  });
+
   test("Android 10 及以下键盘算在底部安全区里，同样离场", async () => {
     const app = await phone("android", { safeArea: { top: 24, right: 0, bottom: 300, left: 0 } });
     expect(reachesTabs(app)).toBe(false);

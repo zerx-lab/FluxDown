@@ -830,7 +830,7 @@ mod tests {
             ]),
         )
         .await;
-        assert_eq!(resp["result"], "550e8400e29b41d4");
+        assert_eq!(resp["result"], "a716446655440000");
         let created = host.created.lock().unwrap();
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].url, "https://a.com/v.mp4");
@@ -916,18 +916,18 @@ mod tests {
         let host =
             TestHost::default().with_tasks(vec![task("550e8400-e29b-41d4-a716-446655440000", 1)]);
         let resp = call(&host, "aria2.pause", json!(["550e84"])).await;
-        assert_eq!(resp["result"], "550e8400e29b41d4");
+        assert_eq!(resp["result"], "a716446655440000");
         assert_eq!(
             host.paused.lock().unwrap().as_slice(),
             ["550e8400-e29b-41d4-a716-446655440000"]
         );
 
         let resp = call(&host, "aria2.unpause", json!(["550e84"])).await;
-        assert_eq!(resp["result"], "550e8400e29b41d4");
+        assert_eq!(resp["result"], "a716446655440000");
         assert_eq!(host.continued.lock().unwrap().len(), 1);
 
         let resp = call(&host, "aria2.forceRemove", json!(["550e84"])).await;
-        assert_eq!(resp["result"], "550e8400e29b41d4");
+        assert_eq!(resp["result"], "a716446655440000");
         assert_eq!(
             host.deleted.lock().unwrap()[0],
             ("550e8400-e29b-41d4-a716-446655440000".to_string(), false)

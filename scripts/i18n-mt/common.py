@@ -40,6 +40,31 @@ class RateLimitError(ItemError):
     """限流冷却已耗尽仍 429：同一时段继续拆条重试只会放大请求量，调用方应直接记失败。"""
 
 
+# run_units 的失败原因：这一条没有送出请求，留给下一轮（不算失败）。
+DEFERRED = "本轮提前结束，顺延到下一轮"
+
+
+class RunBudget:
+    """一轮翻译何时停止送新请求：时间预算用尽，或遇到整轮不可恢复的接口错误（`fatal`）。
+
+    停止后已译出的条目照常落盘并提交，下一轮只补剩余部分；绝不能靠外部超时杀进程收尾，那会丢掉已付费的译文。"""
+
+    def __init__(self) -> None:
+        self.deadline: Optional[float] = None
+        self.fatal: Optional[FatalApiError] = None
+
+    def start(self, minutes: float) -> None:
+        """minutes ≤ 0 表示不限时。"""
+        self.deadline = time.monotonic() + minutes * 60 if minutes > 0 else None
+        self.fatal = None
+
+    def exhausted(self) -> bool:
+        return self.fatal is not None or (self.deadline is not None and time.monotonic() >= self.deadline)
+
+
+BUDGET = RunBudget()
+
+
 def short_hash(text: str) -> str:
     """来源锁使用的哈希：UTF-8 sha256 十六进制前 12 位。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
@@ -285,6 +310,8 @@ Translate = Callable[[str, str, str, List[Dict[str, str]], List[Dict[str, str]],
 # 批量请求：qwen-mt 每次只收一段文本，按每分钟请求数（RPM）限流；把多条单行短文本用换行拼成一次请求，
 # 按行拆回后逐条还原、校验，行数对不上或单条校验不过的退回逐条请求。默认关（1），由 main 的 --batch 打开。
 _BATCH = {"items": 1, "chars": 1200}
+# 一批共用的翻译记忆条数：记忆按输入 token 计费，条数多了会超过正文本身。
+BATCH_MEMORY = 4
 
 
 def configure_batching(items: int, chars: int) -> None:
@@ -324,8 +351,16 @@ def _plan_batches(units: List[Unit]) -> List[List[int]]:
     return batches
 
 
-def run_units(translate: Translate, units: List[Unit], workers: int) -> Tuple[List[Optional[str]], Dict[str, str]]:
-    """并发翻译；每条按 attempts 顺序尝试，校验不过换下一种，全失败记入 failures 并返回 None。"""
+def run_units(
+    translate: Translate, units: List[Unit], workers: int, finish: bool = False
+) -> Tuple[List[Optional[str]], Dict[str, str]]:
+    """并发翻译；每条按 attempts 顺序尝试，校验不过换下一种，全失败记入 failures 并返回 None。
+
+    BUDGET 用尽后不再送新批次，未译条目以 DEFERRED 记入 failures；finish=True（必须整体译完才能落盘的文档）
+    不受时间预算影响，只在致命错误时停止。"""
+
+    def stopped() -> bool:
+        return BUDGET.fatal is not None if finish else BUDGET.exhausted()
 
     def one(unit: Unit) -> Tuple[Optional[str], Optional[str]]:
         reason = "no attempt"
@@ -345,6 +380,15 @@ def run_units(translate: Translate, units: List[Unit], workers: int) -> Tuple[Li
         return None, reason
 
     def batch(indices: List[int]) -> List[Tuple[int, Optional[str], Optional[str]]]:
+        if stopped():
+            return [(index, None, DEFERRED) for index in indices]
+        try:
+            return send(indices)
+        except FatalApiError as exc:
+            BUDGET.fatal = exc
+            return [(index, None, DEFERRED) for index in indices]
+
+    def send(indices: List[int]) -> List[Tuple[int, Optional[str], Optional[str]]]:
         group = [units[index] for index in indices]
         if len(group) == 1:
             return [(indices[0], *one(group[0]))]
@@ -356,7 +400,7 @@ def run_units(translate: Translate, units: List[Unit], workers: int) -> Tuple[Li
                 group[0].source_lang,
                 group[0].target_lang,
                 _merge_unique([attempt.terms for attempt in firsts], 60),
-                _merge_unique([attempt.tm for attempt in firsts], 8),
+                _merge_unique([attempt.tm for attempt in firsts], BATCH_MEMORY),
                 group[0].domains,
             )
             lines = raw.strip("\n").split("\n")
@@ -397,14 +441,15 @@ def run_units(translate: Translate, units: List[Unit], workers: int) -> Tuple[Li
                     results[index] = value
                     if value is None:
                         failures[units[index].label] = reason or "unknown"
-                        progress(f"[{title}] 失败 {units[index].label}：{reason or 'unknown'}")
+                        if reason != DEFERRED:
+                            progress(f"[{title}] 失败 {units[index].label}：{reason or 'unknown'}")
                 if done >= next_report or done == total:
                     next_report = done + step
                     elapsed = time.monotonic() - started
                     eta = elapsed / done * (total - done)
                     progress(f"[{title}] {done}/{total}（{done * 100 // total}%），失败 {len(failures)}，用时 {elapsed:.0f}s，预计剩余 {eta:.0f}s")
         except BaseException:
-            # FatalApiError 等整轮中止：取消尚未开始的批次，别让它们继续打接口。
+            # 意外异常或 Ctrl-C：取消尚未开始的批次，别让它们继续打接口。
             for future in futures:
                 future.cancel()
             raise

@@ -2188,11 +2188,18 @@ impl DownloadView {
         } else {
             self.strings.delete_task.clone()
         };
-        let description = self.strings.delete_selection_description(
+        let mut description = self.strings.delete_selection_description(
             &selected,
             self.controller.store(),
             delete_files,
         );
+        if delete_files
+            && let Some(note) = self
+                .strings
+                .remote_files_kept_note(self.controller.remote_files_kept(&selected))
+        {
+            description = SharedString::from(format!("{description}\n{note}"));
+        }
         let ok_label = self.strings.delete.clone();
         let cancel_label = self.strings.cancel.clone();
         let this = cx.weak_entity();

@@ -276,8 +276,8 @@ function PageBody(props: {
             <Footer
               page={props.page}
               empty={instead.filled()}
-              // 矮窗口里给输入框让位。
-              hidden={typing() && isCramped()}
+              // 矮窗口里给输入框让位；有原位编辑的页，键盘弹出就让。
+              hidden={typing() && (isCramped() || (props.page.footerYields === true && keyboardHeight() > 0))}
               scroll={scroller.view()}
               height={footerHeight}
               bottom={insets().bottom}
