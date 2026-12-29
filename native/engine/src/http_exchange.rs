@@ -214,7 +214,17 @@ pub(crate) fn spec_without_browser_ua(spec: &RequestSpec) -> RequestSpec {
 
 // 创建和恢复任务时，捕获 UA 也可能是 client 默认值，仅删除请求头会重新发出它。
 fn probe_ua_fallback(spec: &RequestSpec) -> RequestSpec {
-    if spec.explicit_user_agent {
+    if spec.initial_captured_user_agent
+        && let Some(configured) = spec.initial_capture_fallback_ua.as_deref()
+        && !configured.trim().is_empty()
+        && !spec.pins.user_agent
+    {
+        let mut fallback = spec_without_browser_ua(spec);
+        fallback
+            .extra_headers
+            .insert("User-Agent".into(), configured.to_owned());
+        fallback
+    } else if spec.explicit_user_agent {
         spec_with_neutral_ua(spec)
     } else {
         spec_without_browser_ua(spec)
@@ -231,6 +241,8 @@ pub(crate) fn spec_with_neutral_ua(spec: &RequestSpec) -> RequestSpec {
     let mut s = spec_without_browser_ua(spec);
     s.extra_headers
         .insert("User-Agent".to_string(), DEFAULT_UA.to_string());
+    // A bot challenge's neutral retry must not restore a configured browser UA.
+    s.initial_capture_fallback_ua = None;
     s
 }
 
@@ -958,7 +970,12 @@ pub(crate) async fn persist_adapted_spec(db: &Db, task_id: &str, adapted: &Reque
 
     if !adapted.pins.user_agent && !adapted.temporary_adapted_user_agent {
         headers.retain(|k, _| !k.eq_ignore_ascii_case("user-agent"));
-        if let Some(ua) = crate::http_request::selected_user_agent(&adapted.extra_headers) {
+        if let Some(ua) = crate::http_request::selected_user_agent(&adapted.extra_headers)
+            // Exposing the configured fallback removes the capture, as on main.
+            // Do not turn a queue/global preference into a persisted task override.
+            && !(adapted.initial_captured_user_agent
+                && adapted.initial_capture_fallback_ua.as_deref() == Some(ua))
+        {
             headers.insert("User-Agent".to_string(), ua.to_owned());
         }
     }

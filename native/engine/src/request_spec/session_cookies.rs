@@ -20,6 +20,9 @@ struct Jars {
 struct Storage {
     generation: u64,
     https: Option<Box<Jars>>,
+    // Only ordinary HTTPS-set cookies can be offered to cleartext requests.
+    // Keep this separate even for loopback hosts, which cookie stores may treat as secure.
+    https_non_secure: Option<Box<Jars>>,
     http: Option<Box<Jars>>,
 }
 
@@ -99,9 +102,7 @@ impl SessionCookies {
         if self.generation != storage.generation {
             return;
         }
-        let jars = self
-            .scoped_jars(url)
-            .unwrap_or_else(|| storage.partition(url).get_or_insert_default());
+        let scoped = self.scoped_jars(url);
         for header in headers.get_all(SET_COOKIE) {
             let Ok(raw) = header.to_str() else { continue };
             let mut parts = raw.split(';');
@@ -110,6 +111,7 @@ impl SessionCookies {
             };
             let mut marker = format!("{}=1", name.trim());
             let mut valid_scope = true;
+            let mut secure = false;
             for attribute in parts.map(str::trim) {
                 let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
                 if key.trim().eq_ignore_ascii_case("domain") {
@@ -124,16 +126,32 @@ impl SessionCookies {
                         break;
                     }
                 }
-                if !key.trim().eq_ignore_ascii_case("max-age")
+                if key.trim().eq_ignore_ascii_case("secure") {
+                    secure = true;
+                } else if !key.trim().eq_ignore_ascii_case("max-age")
                     && !key.trim().eq_ignore_ascii_case("expires")
                 {
                     marker.push_str("; ");
                     marker.push_str(attribute);
                 }
             }
-            if !valid_scope {
+            if !valid_scope || (secure && url.scheme() != "https") {
                 continue;
             }
+            if url.scheme() == "https" && scoped.is_none() {
+                let ordinary = storage.https_non_secure.get_or_insert_default();
+                if secure {
+                    // A Secure rotation of the same name/domain/path must also remove
+                    // any previously ordinary value from the cleartext projection.
+                    ordinary
+                        .live
+                        .add_cookie_str(&format!("{marker}; Max-Age=0"), url);
+                } else {
+                    ordinary.live.add_cookie_str(raw, url);
+                }
+                ordinary.replaced.add_cookie_str(&marker, url);
+            }
+            let jars = scoped.unwrap_or_else(|| storage.partition(url).get_or_insert_default());
             if url.scheme() == "https" {
                 jars.live.add_cookie_str(&format!("{raw}; Secure"), url);
                 marker.push_str("; Secure");
@@ -155,18 +173,29 @@ impl SessionCookies {
             // 精确来源凭据不参与跨源的 HTTP → HTTPS 合并。
             return jars.merge(url, captured, false);
         }
+        if url.scheme() != "https" {
+            // HTTP may use ordinary HTTPS-issued cookies, then apply its own
+            // rotations and tombstones. It still cannot mutate the HTTPS jar.
+            let fallback = storage
+                .https_non_secure
+                .as_deref()
+                .map_or(Cow::Borrowed(captured), |jars| {
+                    jars.merge(url, captured, false)
+                });
+            return if let Some(insecure) = storage.http.as_deref() {
+                Cow::Owned(insecure.merge(url, fallback.as_ref(), false).into_owned())
+            } else {
+                fallback
+            };
+        }
         let Some(insecure) = storage.http.as_deref() else {
             return storage
                 .https
                 .as_deref()
-                .filter(|_| url.scheme() == "https")
                 .map_or(Cow::Borrowed(captured), |jars| {
                     jars.merge(url, captured, false)
                 });
         };
-        if url.scheme() != "https" {
-            return insecure.merge(url, captured, false);
-        }
 
         // HTTP 学得的 Cookie 可以升级发送，但不能替换 HTTPS 捕获值；
         // HTTPS 已轮换或删除的名称（含墓碑）始终优先于 HTTP jar。
@@ -318,6 +347,76 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_https_cookie_downgrades_but_secure_rotation_and_deletion_do_not_leak() {
+        // Cookie stores may treat localhost as secure even over HTTP. Test
+        // both that special case and the ordinary remote-host case.
+        for host in ["media.example.test", "localhost"] {
+            let session = SessionCookies::default();
+            let root = Url::parse(&format!("https://{host}/list.m3u8")).unwrap();
+            let segment = Url::parse(&format!("http://{host}/part")).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.append(SET_COOKIE, "sid=ordinary; Path=/".parse().unwrap());
+            headers.append(SET_COOKIE, "secret=yes; Secure; Path=/".parse().unwrap());
+            session.store(&root, &headers);
+            assert_eq!(session.header(&segment, "", false), "sid=ordinary");
+
+            headers.clear();
+            headers.append(SET_COOKIE, "sid=secret; Secure; Path=/".parse().unwrap());
+            session.store(&root, &headers);
+            assert_eq!(session.header(&segment, "", false), "");
+
+            headers.insert(SET_COOKIE, "sid=ordinary; Path=/".parse().unwrap());
+            session.store(&root, &headers);
+            assert_eq!(session.header(&segment, "", false), "sid=ordinary");
+            headers.insert(SET_COOKIE, "sid=; Max-Age=0; Path=/".parse().unwrap());
+            session.store(&root, &headers);
+            assert_eq!(session.header(&segment, "", false), "");
+
+            headers.insert(SET_COOKIE, "fake=yes; Secure; Path=/".parse().unwrap());
+            session.store(&segment, &headers);
+            assert_eq!(session.header(&segment, "", false), "");
+        }
+    }
+
+    #[test]
+    fn ordinary_https_cookie_downgrade_respects_domain_and_path() {
+        let session = SessionCookies::default();
+        let root = Url::parse("https://media.example.test/list.m3u8").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, "host=only; Path=/media".parse().unwrap());
+        headers.append(
+            SET_COOKIE,
+            "site=allowed; Domain=example.test; Path=/media"
+                .parse()
+                .unwrap(),
+        );
+        headers.append(
+            SET_COOKIE,
+            "foreign=no; Domain=evil.test; Path=/".parse().unwrap(),
+        );
+        session.store(&root, &headers);
+        for (url, expected) in [
+            (
+                "http://media.example.test/media/part",
+                &["host=only", "site=allowed"][..],
+            ),
+            ("http://cdn.example.test/media/part", &["site=allowed"][..]),
+            ("http://media.example.test/media-alt/part", &[][..]),
+            ("http://evil.test/media/part", &[][..]),
+        ] {
+            let url = Url::parse(url).unwrap();
+            let value = session.header(&url, "", false);
+            let mut pairs: Vec<_> = value
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| !pair.is_empty())
+                .collect();
+            pairs.sort_unstable();
+            assert_eq!(pairs, expected, "{url}");
+        }
+    }
+
+    #[test]
     fn insecure_segments_cannot_replace_or_expire_https_playlist_credentials() {
         let session = SessionCookies::default();
         let root = Url::parse("https://media.example.test/list.m3u8").unwrap();
@@ -331,6 +430,8 @@ mod tests {
             } else {
                 "sid=captured"
             };
+            // The prior HTTP deletion stays effective for HTTP, even when HTTPS
+            // learns an ordinary cookie with the same name.
             assert_eq!(session.header(&segment, "", false), "");
             headers.insert(SET_COOKIE, "sid=untrusted; Path=/".parse().unwrap());
             session.store(&segment, &headers);

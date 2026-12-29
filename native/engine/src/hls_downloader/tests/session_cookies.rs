@@ -103,6 +103,15 @@ impl Origin {
 // A real TLS hop keeps the scheme upgrade in the production redirect/request path.
 // These fixed self-signed fixture credentials are used only by the loopback test.
 async fn serve_tls_cookie(listener: &TcpListener, expected: &'static str) -> TestResult {
+    serve_tls_cookie_response(listener, expected, "", String::new()).await
+}
+
+async fn serve_tls_cookie_response(
+    listener: &TcpListener,
+    expected: &'static str,
+    response_headers: &'static str,
+    body: String,
+) -> TestResult {
     use base64::Engine as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::{BufRead, Write};
@@ -129,7 +138,7 @@ async fn serve_tls_cookie(listener: &TcpListener, expected: &'static str) -> Tes
         let conn = rustls::ServerConnection::new(Arc::new(config)).map_err(|e| e.to_string())?;
         let mut stream = rustls::StreamOwned::new(conn, socket);
         let mut reader = std::io::BufReader::new(&mut stream);
-        let mut saw_cookie = false;
+        let mut saw_cookie = expected.is_empty();
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -151,7 +160,8 @@ async fn serve_tls_cookie(listener: &TcpListener, expected: &'static str) -> Tes
         };
         write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 {status}\r\n{response_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
         )
         .map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
@@ -225,6 +235,65 @@ async fn http_redirect_and_manifest_cookies_reach_https_hls_resources() -> TestR
         })
         .await??;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn https_playlist_ordinary_cookie_reaches_http_segment_but_secure_cookie_does_not()
+-> TestResult {
+    let http = Origin::bind("hls-upgrade.test").await?;
+    let tls = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let tls_addr = tls.local_addr()?;
+    let client = configure_download_client(
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve(
+                "hls-upgrade.test",
+                (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            )
+            .danger_accept_invalid_certs(true),
+        true,
+    )
+    .build()?;
+    let manifest = format!("https://hls-upgrade.test:{}/playlist.m3u8", tls_addr.port());
+    let segment = http.manifest.join("/segment.ts")?;
+    let body = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{segment}\n#EXT-X-ENDLIST\n");
+    let spec = DownloadSpec::for_hls(RequestSpec {
+        cookies: "capture=private".into(),
+        ..RequestSpec::empty_get()
+    });
+    let ctx = HlsRequestCtx {
+        spec: &spec,
+        header_origin_url: &manifest,
+    };
+    let identity = spec.current();
+    let request = async {
+        let response = ctx.get(&client, &manifest, &identity).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await?, body);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            request,
+            serve_tls_cookie_response(
+                &tls,
+                "capture=private",
+                "Set-Cookie: ordinary=yes; Path=/\r\nSet-Cookie: secret=private; Secure; Path=/\r\n",
+                body.clone(),
+            )
+        )
+    })
+    .await??;
+    http.exchange(
+        ctx.get(&client, segment.as_str(), &identity),
+        &[Hop {
+            path: "/segment.ts",
+            cookies: &["ordinary=yes"],
+            response_headers: "",
+        }],
+    )
+    .await?;
     Ok(())
 }
 

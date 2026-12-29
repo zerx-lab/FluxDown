@@ -135,6 +135,8 @@ pub struct RequestSpec {
     /// the client default. Unlike a task override or restored identity it can
     /// be replaced after transport-only probe failures. Never persisted.
     pub initial_captured_user_agent: bool,
+    /// Queue/global UA behind the initial captured client identity. Runtime only.
+    pub initial_capture_fallback_ua: Option<String>,
     /// 站点代理规则的逐请求路由器。任务「跟随全局」且存在启用规则时由 manager / RSS
     /// 设置；`DownloadSpec` 的刷新是克隆后修补，会保留该字段。`None` = 规则不参与。
     pub egress: Option<std::sync::Arc<crate::egress_router::EgressRouter>>,

@@ -1361,6 +1361,10 @@ impl DownloadManager {
                 probe_spec.site_request_headers = self.site_request_headers.clone();
                 probe_spec.explicit_user_agent = !user_agent.trim().is_empty();
                 probe_spec.initial_captured_user_agent = initial_captured_user_agent;
+                if probe_spec.initial_captured_user_agent {
+                    probe_spec.initial_capture_fallback_ua =
+                        Some(self.resolved_task_ua("", &queue_id).to_owned());
+                }
                 if !probe_spec.explicit_user_agent {
                     probe_spec.site_user_agent_rules = self.site_user_agent_rules.clone();
                 }
