@@ -240,7 +240,7 @@ impl DownloadManager {
                 plan.ignore_tls_errors,
                 forced_route,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| crate::error::download_error_chain_text(&error))?;
         self.publish_task_route(task_id, route, &proxy.log_endpoint())
             .await;
 

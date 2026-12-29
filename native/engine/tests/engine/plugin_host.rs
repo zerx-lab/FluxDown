@@ -1093,3 +1093,77 @@ async fn plugin_main_stops_a_busy_loop_after_an_await() {
         .expect_err("the call timed out");
     }
 }
+
+/// 处理函数已经返回，没等的计算用尽 CPU 预算（2 秒）：调用照常成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_call_succeeds_while_unawaited_work_uses_up_the_budget() {
+    for background in [
+        // 分段计算，总时长超过预算。
+        "(async () => { for (let i = 0; i < 15; i++) { await null; busy(300); } })();",
+        // 不断重新排队的微任务。
+        "const spin = () => { Promise.resolve().then(spin); }; spin();",
+        // 排在调用结果之前的死循环。
+        "Promise.resolve().then(() => { for (;;) {} });",
+    ] {
+        let main_js = format!(
+            r#"
+const busy = (ms) => {{ const end = Date.now() + ms; while (Date.now() < end) {{}} }};
+flux.commands.register("convert", () => {{ {background} }});
+"#
+        );
+        let fx = fixture_with(CONVERT_MANIFEST, &main_js, &["ffmpeg", "tasks"], &[]).await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+        )
+        .await
+        .expect("the call ends")
+        .unwrap_or_else(|error| panic!("{background}: {error:?}"));
+    }
+}
+
+/// 等过宿主调用之后内存耗尽：立即结束，不等到 30 秒墙钟超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_ends_a_call_that_runs_out_of_memory_after_a_host_call() {
+    let main_js = r#"
+flux.commands.register("convert", async () => {
+  await flux.storage.get("x");
+  const a = [];
+  for (;;) a.push(new Array(65536).fill(1));
+});
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.pm.run_command(IDENTITY, "convert", Vec::new()),
+    )
+    .await
+    .expect("the call ends")
+    .expect_err("the call ran out of memory");
+}
+
+/// 后台计算超过一次连续执行的时长、但没用尽预算：跑完之后宿主照常接新调用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_main_answers_calls_after_background_work_that_yields() {
+    let main_js = r#"
+const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };
+let rounds = 0;
+flux.commands.register("convert", () => {
+  (async () => { while (rounds < 5) { await null; busy(60); rounds++; } })();
+});
+flux.rpc.handle("rounds", () => rounds);
+"#;
+    let fx = fixture_with(CONVERT_MANIFEST, main_js, &["ffmpeg", "tasks"], &[]).await;
+    fx.pm
+        .run_command(IDENTITY, "convert", Vec::new())
+        .await
+        .expect("command");
+    let rounds = tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.pm.invoke(IDENTITY, "rounds", Value::Null),
+    )
+    .await
+    .expect("the host still answers")
+    .expect("rounds");
+    assert_eq!(rounds, json!(5));
+}
