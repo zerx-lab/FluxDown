@@ -187,7 +187,7 @@ where
                 let Some((run_runtime, actions_rx)) = pending.take() else {
                     return;
                 };
-                let availability = match TrayUi::create(&actions_tx, &proxy) {
+                let availability = match TrayUi::create_at_start(&actions_tx, &proxy) {
                     Ok(created) => {
                         ui = Some(created);
                         TrayAvailability::Available
@@ -291,14 +291,13 @@ where
                 if finished || host_watch.is_none() {
                     return;
                 }
+                // 总线刚确认过宿主，不再探测：总线仍慢时会误判没有宿主，而之后不再有通知。
                 let availability = match TrayUi::create(&actions_tx, &proxy) {
                     Ok(created) => {
                         tracing::info!("StatusNotifier host appeared; tray enabled");
                         ui = Some(created);
                         TrayAvailability::Available
                     }
-                    // 宿主又消失了：继续等下一次出现。
-                    Err(TrayUnavailableReason::NoHost) => return,
                     Err(reason) => TrayAvailability::Unavailable(reason),
                 };
                 host_watch = None;
@@ -461,7 +460,8 @@ struct TrayUi {
 }
 
 impl TrayUi {
-    fn create(
+    /// 启动时建托盘；Linux 先探测会话总线上有没有宿主。
+    fn create_at_start(
         actions: &mpsc::UnboundedSender<TrayAction>,
         proxy: &EventLoopProxy<HostEvent>,
     ) -> Result<Self, TrayUnavailableReason> {
@@ -470,6 +470,13 @@ impl TrayUi {
             tracing::info!("no StatusNotifier host on the session bus; tray disabled");
             return Err(TrayUnavailableReason::NoHost);
         }
+        Self::create(actions, proxy)
+    }
+
+    fn create(
+        actions: &mpsc::UnboundedSender<TrayAction>,
+        proxy: &EventLoopProxy<HostEvent>,
+    ) -> Result<Self, TrayUnavailableReason> {
         // Linux 缺少 (ayatana-)appindicator 运行库时 tray-icon 直接 panic。
         let created = std::panic::catch_unwind(AssertUnwindSafe(Self::build));
         let ui = match created {
