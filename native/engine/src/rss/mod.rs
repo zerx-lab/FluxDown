@@ -2114,6 +2114,12 @@ pub(crate) fn torrent_fetch_future(
     }
 }
 
+/// 请求失败的原因，带完整 source 链：代理连不上等根因只在链里。
+fn request_error_text(error: &dyn std::error::Error) -> String {
+    let source = error.source();
+    format!("{error}{}", crate::error::format_error_chain(source))
+}
+
 /// 抓取一个 `.torrent` 文件的原始字节。**只在 off-actor 任务里调用。**
 ///
 /// `spec` 带上 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
@@ -2130,7 +2136,7 @@ async fn fetch_torrent(
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| request_error_text(&e))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
@@ -2141,7 +2147,7 @@ async fn fetch_torrent(
     {
         return Err("torrent file too large".to_string());
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().await.map_err(|e| request_error_text(&e))?;
     if bytes.len() > MAX_TORRENT_BYTES {
         return Err(format!("torrent file too large ({} bytes)", bytes.len()));
     }
