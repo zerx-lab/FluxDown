@@ -343,9 +343,7 @@ async fn assert_flv_conflict_result(
         assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"foreign");
         assert!(!fx.dir.join("live (1).flv").try_exists()?);
         assert!(fx.db.recording_journal(&id).await?.is_none());
-        fx.mgr.shutdown().await;
-        std::fs::remove_dir_all(&fx.dir)?;
-        return Ok(());
+        return cleanup_flv_fixture(fx).await;
     }
 
     let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
@@ -385,9 +383,34 @@ async fn assert_flv_conflict_result(
     assert_eq!(std::fs::read(fx.dir.join(name))?, media);
     assert_eq!(std::fs::read(fx.dir.join("live.flv"))?, b"foreign");
     assert!(fx.mgr.try_restart_missing_task_file(&id).await.is_err());
+    cleanup_flv_fixture(fx).await
+}
+
+// The worker's terminal receipt precedes fixture teardown. On Windows a
+// removed partial can remain delete-pending briefly while filesystem handles
+// finish closing; do not confuse that with a failed recording assertion.
+async fn cleanup_flv_fixture(mut fx: Fixture) -> Result<(), Box<dyn std::error::Error>> {
     fx.mgr.shutdown().await;
-    std::fs::remove_dir_all(&fx.dir)?;
-    Ok(())
+    fx.db.close().await;
+    let dir = fx.dir.clone();
+    drop(fx);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => {
+                return Err(format!("FLV fixture cleanup {}: {error}", dir.display()).into());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -405,9 +428,7 @@ async fn recording_flv_failure_cannot_auto_seal_or_retry() -> Result<(), Box<dyn
     fx.mgr.resume_task_auto(&id).await;
     assert!(!fx.mgr.runs.is_active(&id));
     assert_eq!(fx.status(&id).await, 4);
-    fx.mgr.shutdown().await;
-    std::fs::remove_dir_all(&fx.dir)?;
-    Ok(())
+    cleanup_flv_fixture(fx).await
 }
 
 #[tokio::test]
