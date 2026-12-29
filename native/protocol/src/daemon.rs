@@ -334,6 +334,16 @@ pub struct DaemonCreateFromTorrentParams {
     pub task_id: String,
 }
 
+/// Create a BT task from the `.torrent` that `request.url` points to. The request's cookies,
+/// referrer, user agent and proxy are used to fetch that file.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCreateFromTorrentUrlParams {
+    pub request: CreateTaskRequest,
+    #[serde(default)]
+    pub unattended: bool,
+}
+
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
 ///
 /// Callers also send the full create parameters as `recreate`. The host then validates them,
