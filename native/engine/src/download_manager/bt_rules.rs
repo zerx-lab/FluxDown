@@ -96,6 +96,8 @@ pub(super) fn new_state(
     }
 }
 
+#[cfg(all(test, feature = "bt"))]
+pub(super) use runtime::test_decision;
 #[cfg(feature = "bt")]
 pub(super) use runtime::{Admission, Decision, admission, run};
 
@@ -240,6 +242,14 @@ mod runtime {
     pub struct Decision {
         before: String,
         submission: Mutex<Option<Submission>>,
+    }
+
+    #[cfg(test)]
+    pub(in crate::download_manager) fn test_decision() -> Box<Decision> {
+        Box::new(Decision {
+            before: String::new(),
+            submission: Mutex::new(None),
+        })
     }
 
     #[derive(Debug)]
