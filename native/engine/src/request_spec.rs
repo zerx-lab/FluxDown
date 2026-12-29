@@ -131,6 +131,10 @@ pub struct RequestSpec {
         Option<std::sync::Arc<crate::site_request_headers::SiteRequestHeaders>>,
     /// A per-task UA stored separately from the captured headers takes precedence over site defaults.
     pub explicit_user_agent: bool,
+    /// On the first download of an extension capture, its header may also be
+    /// the client default. Unlike a task override or restored identity it can
+    /// be replaced after transport-only probe failures. Never persisted.
+    pub initial_captured_user_agent: bool,
     /// 站点代理规则的逐请求路由器。任务「跟随全局」且存在启用规则时由 manager / RSS
     /// 设置；`DownloadSpec` 的刷新是克隆后修补，会保留该字段。`None` = 规则不参与。
     pub egress: Option<std::sync::Arc<crate::egress_router::EgressRouter>>,

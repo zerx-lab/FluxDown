@@ -140,6 +140,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,
@@ -272,6 +273,7 @@ impl DownloadManager {
                 referrer,
                 extra_headers,
                 user_agent,
+                initial_captured_user_agent,
                 proxy_url,
                 ignore_tls_errors,
                 claim: ClaimPlan {

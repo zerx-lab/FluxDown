@@ -577,6 +577,7 @@ struct QueuedTask {
     proxy_url: String,
     /// Per-task user-agent override. Empty = use global UA setting.
     user_agent: String,
+    initial_captured_user_agent: bool,
     /// Named queue ID this task belongs to. Empty = default queue.
     queue_id: String,
     /// Checksum spec for post-download integrity verification.

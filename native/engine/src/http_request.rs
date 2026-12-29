@@ -577,19 +577,22 @@ fn valid_user_agent(value: &str) -> bool {
 }
 
 /// Keep the winning captured key and value intact across storage and resume.
+/// Returns whether this first download has only an extension-captured UA.
 pub(crate) fn snapshot_task_user_agent(
     headers: &mut std::collections::HashMap<String, String>,
     explicit: &str,
-) {
+) -> bool {
     let captured = headers
         .extract_if(|name, _| !is_not_user_agent(name))
         .filter(|(_, value)| valid_user_agent(value))
         .min_by(|(a, _), (b, _)| ua_priority(a).cmp(&ua_priority(b)));
+    let initial_capture = captured.is_some() && !valid_user_agent(explicit);
     if let Some((name, value)) = captured {
         headers.insert(name, value);
     } else if valid_user_agent(explicit) {
         headers.insert("User-Agent".to_owned(), explicit.to_owned());
     }
+    initial_capture
 }
 
 /// Prefer the canonical spelling, then lexical order, independent of HashMap iteration.
@@ -729,7 +732,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{MAX_REDIRECTS, Url};
+    use super::{MAX_REDIRECTS, Url, snapshot_task_user_agent};
     use crate::http_client::configure_download_client;
     use crate::http_exchange::build_request;
     use crate::{
@@ -756,15 +759,17 @@ mod tests {
     type Log = Arc<Mutex<Vec<Seen>>>;
 
     /// 每个连接只处理一个请求（`Connection: close`）。`route` 返回完整的响应报文。
-    async fn serve(route: fn(&Seen, u16) -> String) -> (u16, Log) {
+    async fn serve(route: impl Fn(&Seen, u16) -> String + Send + Sync + 'static) -> (u16, Log) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let log: Log = Arc::default();
         let seen_log = Arc::clone(&log);
+        let route = Arc::new(route);
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let log = Arc::clone(&seen_log);
+                let route = Arc::clone(&route);
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -1675,6 +1680,204 @@ mod tests {
                 [Some(DEFAULT_BROWSER_UA), Some(DEFAULT_BROWSER_UA)]
             );
         }
+        Ok(())
+    }
+
+    // Exercise the actual creation snapshot, which promotes the capture to
+    // the client default while retaining provenance only for this first start.
+    fn retry_probe_spec(first_capture: bool) -> RequestSpec {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        let mut extra_headers = HashMap::new();
+        let task_ua = if first_capture {
+            extra_headers.insert("User-Agent".into(), DEFAULT_BROWSER_UA.into());
+            ""
+        } else {
+            DEFAULT_BROWSER_UA
+        };
+        let initial_captured_user_agent = snapshot_task_user_agent(&mut extra_headers, task_ua);
+        assert_eq!(initial_captured_user_agent, first_capture);
+        RequestSpec {
+            explicit_user_agent: true,
+            initial_captured_user_agent,
+            extra_headers,
+            ..RequestSpec::empty_get()
+        }
+    }
+
+    fn retry_probe_client(port: u16) -> anyhow::Result<reqwest::Client> {
+        Ok(configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .user_agent(crate::http_client::DEFAULT_BROWSER_UA)
+                .resolve("retry.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+            false,
+        )
+        .build()?)
+    }
+
+    fn probe_data() -> String {
+        response(
+            "200 OK",
+            "Content-Type: application/octet-stream\r\n",
+            "data",
+        )
+    }
+
+    #[tokio::test]
+    async fn task_ua_survives_two_transport_disconnects() -> anyhow::Result<()> {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = AtomicUsize::new(0);
+        let (port, log) = serve(move |seen, _| {
+            if counter.fetch_add(1, Ordering::Relaxed) < 2 {
+                return String::new(); // EOF before the HTTP response
+            }
+            if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA) {
+                probe_data()
+            } else {
+                response("403 Forbidden", "", "")
+            }
+        })
+        .await;
+        let client = retry_probe_client(port)?;
+        let url = format!("http://retry.ua.test:{port}/file.bin");
+        let (info, _, _) =
+            crate::downloader::resolve_file_info_held(&client, &url, &retry_probe_spec(false))
+                .await?;
+        assert_eq!(info.total_bytes, 4);
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|h| h.header("user-agent") == Some(DEFAULT_BROWSER_UA))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_ua_gets_inferred_referrer_even_after_transport_disconnect() -> anyhow::Result<()>
+    {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = AtomicUsize::new(0);
+        let (port, log) = serve(move |seen, port| {
+            if counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                return String::new();
+            }
+            if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA)
+                && seen.header("referer") == Some(format!("http://retry.ua.test:{port}/").as_str())
+            {
+                probe_data()
+            } else {
+                response("403 Forbidden", "", "")
+            }
+        })
+        .await;
+        let client = retry_probe_client(port)?;
+        let url = format!("http://retry.ua.test:{port}/file.bin");
+        let (info, adapted, _) =
+            crate::downloader::resolve_file_info_held(&client, &url, &retry_probe_spec(false))
+                .await?;
+        assert_eq!(info.total_bytes, 4);
+        assert_eq!(
+            adapted.unwrap().referrer,
+            format!("http://retry.ua.test:{port}/")
+        );
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 3);
+        assert!(
+            seen.iter()
+                .all(|h| h.header("user-agent") == Some(DEFAULT_BROWSER_UA))
+        );
+        assert_eq!(seen[1].header("referer"), None);
+        assert_eq!(
+            seen[2].header("referer"),
+            Some(format!("http://retry.ua.test:{port}/").as_str())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_ua_survives_head_and_range_disconnect_until_plain_get() -> anyhow::Result<()> {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        use crate::http_exchange::adapt_probe_request;
+        use crate::job::ProbeKind;
+        let (port, log) = serve(|seen, _| {
+            if seen.method == "HEAD" || seen.header("range").is_some() {
+                return String::new();
+            }
+            if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA) {
+                probe_data()
+            } else {
+                response("403 Forbidden", "", "")
+            }
+        })
+        .await;
+        let client = retry_probe_client(port)?;
+        let url = format!("http://retry.ua.test:{port}/file.bin");
+        let (info, _, _) = adapt_probe_request(
+            &client,
+            &url,
+            &retry_probe_spec(false),
+            ProbeKind::HeadAndRange,
+            None,
+        )
+        .await?;
+        assert_eq!(info.total_bytes, 4);
+        let seen = hops(&log);
+        assert_eq!(seen.iter().filter(|h| h.method == "HEAD").count(), 3);
+        assert_eq!(
+            seen.iter().filter(|h| h.header("range").is_some()).count(),
+            3
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|h| h.method == "GET" && h.header("range").is_none())
+                .count(),
+            1
+        );
+        assert!(
+            seen.iter()
+                .all(|h| h.header("user-agent") == Some(DEFAULT_BROWSER_UA))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_captured_ua_still_falls_back_after_two_transport_disconnects()
+    -> anyhow::Result<()> {
+        use crate::http_client::{DEFAULT_BROWSER_UA, DEFAULT_UA};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = AtomicUsize::new(0);
+        let (port, log) = serve(move |seen, _| {
+            if counter.fetch_add(1, Ordering::Relaxed) < 2 {
+                return String::new();
+            }
+            if seen.header("user-agent") == Some(DEFAULT_UA) {
+                probe_data()
+            } else {
+                response("403 Forbidden", "", "")
+            }
+        })
+        .await;
+        let client = retry_probe_client(port)?;
+        let url = format!("http://retry.ua.test:{port}/file.bin");
+        let (info, adapted, _) =
+            crate::downloader::resolve_file_info_held(&client, &url, &retry_probe_spec(true))
+                .await?;
+        assert_eq!(info.total_bytes, 4);
+        assert!(crate::http_exchange::has_neutral_ua(&adapted.unwrap()));
+        assert_eq!(
+            hops(&log)
+                .iter()
+                .map(|h| h.header("user-agent"))
+                .collect::<Vec<_>>(),
+            [
+                Some(DEFAULT_BROWSER_UA),
+                Some(DEFAULT_BROWSER_UA),
+                Some(DEFAULT_UA)
+            ]
+        );
         Ok(())
     }
 

@@ -63,6 +63,7 @@ struct HttpPlan {
     extra_headers: std::collections::HashMap<String, String>,
     /// 任务级显式 UA；空 = 用队列 / 全局默认值。
     user_agent: String,
+    initial_captured_user_agent: bool,
     proxy_url: String,
     ignore_tls_errors: bool,
     checksum: String,
@@ -256,6 +257,7 @@ impl DownloadManager {
         spec.egress = router;
         spec.site_request_headers = self.site_request_headers.clone();
         spec.explicit_user_agent = !plan.user_agent.trim().is_empty();
+        spec.initial_captured_user_agent = plan.initial_captured_user_agent;
         if !spec.explicit_user_agent {
             spec.site_user_agent_rules = site_user_agent_rules;
         }

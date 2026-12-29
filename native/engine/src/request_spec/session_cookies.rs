@@ -205,7 +205,7 @@ impl Jars {
             return Cow::Owned(fresh.to_owned());
         }
         if protect_capture {
-            let mut merged = captured.to_owned();
+            let mut merged = captured.trim_end_matches([';', ' ', '\t']).to_owned();
             for pair in fresh
                 .split(';')
                 .map(str::trim)
@@ -213,7 +213,9 @@ impl Jars {
             {
                 let name = pair.split('=').next().unwrap_or_default().trim();
                 if !has_cookie_name(captured, name) {
-                    merged.push_str("; ");
+                    if !merged.is_empty() {
+                        merged.push_str("; ");
+                    }
                     merged.push_str(pair);
                 }
             }
@@ -294,6 +296,24 @@ mod tests {
         assert_eq!(
             names(&session.header(&http, "", false)),
             ["extra=yes", "sid=http"]
+        );
+    }
+
+    #[test]
+    fn http_anchor_deletion_does_not_replay_captured_cookie_on_https() {
+        let session = SessionCookies::default();
+        let http = Url::parse("http://media.example.test/list").unwrap();
+        let https = Url::parse("https://media.example.test/segment").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, "sid=; Max-Age=0; Path=/".parse().unwrap());
+        headers.append(SET_COOKIE, "extra=yes; Path=/".parse().unwrap());
+        session.store(&http, &headers);
+        assert_eq!(session.header(&https, "sid=old", true), "extra=yes");
+        // HTTP fallback cannot expire an HTTPS anchor's captured cookie;
+        // avoid an extra empty cookie pair when joining fresh values.
+        assert_eq!(
+            session.header(&https, "sid=old; ", false),
+            "sid=old; extra=yes"
         );
     }
 

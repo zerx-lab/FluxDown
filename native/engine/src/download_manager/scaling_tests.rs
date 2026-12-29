@@ -40,6 +40,7 @@ fn queued(task_id: &str, url: &str, queue_id: &str, torrent: bool) -> QueuedTask
         torrent_file_bytes: if torrent { vec![1, 2, 3] } else { Vec::new() },
         proxy_url: String::new(),
         user_agent: String::new(),
+        initial_captured_user_agent: false,
         queue_id: queue_id.to_string(),
         checksum: String::new(),
         ignore_tls_errors: false,

@@ -404,6 +404,7 @@ async fn bt_disabled_parks_queued_and_resumed_bt_tasks_and_reports_rejections() 
         torrent_file_bytes: Vec::new(),
         proxy_url: String::new(),
         user_agent: String::new(),
+        initial_captured_user_agent: false,
         queue_id: String::new(),
         checksum: String::new(),
         ignore_tls_errors: false,

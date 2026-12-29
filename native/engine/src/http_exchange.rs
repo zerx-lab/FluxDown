@@ -1344,13 +1344,14 @@ where
 /// a browser-like task/queue/global UA.  Otherwise, 3 attempts total:
 ///   1. Original headers (incl. browser UA from extension, or task/queue/global UA)
 ///   2. First adaptive retry:
-///      - If server rejected (403/429) and request carried a browser UA: strip browser UA
-///        (handles Cloudflare bot detection rejecting rustls TLS fingerprint with Chrome UA).
+///      - If server rejected (403/429) and a task UA was specified/restored: first
+///        try that UA with an inferred origin Referer if missing. A newly captured
+///        UA can be stripped immediately. Transport errors alone keep task UA.
 ///      - If server rejected (403/429) and request lacked browser UA: inject standard browser UA
 ///        and inferred origin Referer (handles NVIDIA / Akamai / CDNs that block non-browser UAs
 ///        or enforce same-origin anti-hotlinking).
 ///   3. Second adaptive retry:
-///      - Browser UA was rejected → stripped UA with inferred origin Referer
+///      - Original UA + Referer was rejected → stripped UA with inferred origin Referer
 ///        (Cloudflare with hotlink check; only when the request had no Referer)
 ///      - Default UA was rejected → default UA with inferred origin Referer
 ///        (rustls fingerprint vs Chrome UA conflict, but Referer is required)
@@ -1589,6 +1590,8 @@ pub(crate) async fn adapt_probe_request(
     let has_task_ua = spec.explicit_user_agent
         || crate::http_request::selected_user_agent(&spec.extra_headers).is_some();
 
+    let preserve_task_ua = spec.explicit_user_agent && !spec.initial_captured_user_agent;
+
     let mut last_err = None;
     let mut current_adapted: Option<RequestSpec> = None;
     let mut temporary_ua = spec.temporary_adapted_user_agent;
@@ -1674,32 +1677,29 @@ pub(crate) async fn adapt_probe_request(
                     } else if rejection.is_some() {
                         // 403 / 429 等服务端拒绝：根据当前请求头生成自适应候选。
                         if has_task_ua {
-                            // 场景 A（Cloudflare 反爬）：浏览器 UA 与 rustls 指纹冲突，剥离 UA
-                            if attempt == 0 {
-                                let inferred = spec_with_inferred_referrer(spec, url);
-                                current_adapted = Some(
-                                    if spec.explicit_user_agent
-                                        && inferred.referrer != spec.referrer
-                                    {
-                                        // 先保留显式 UA，验证只缺 Referer 的防盗链；若仍被拒，再换中性 UA。
-                                        log_info!(
-                                            "[resolve] server rejection (403/429): keeping explicit UA with inferred origin Referer"
-                                        );
-                                        inferred
-                                    } else {
-                                        log_info!(
-                                            "[resolve] server rejection (403/429): stripping browser UA to avoid bot detection"
-                                        );
-                                        probe_ua_fallback(spec)
-                                    },
-                                );
-                            } else if spec.referrer.is_empty() {
-                                // 若剥离 UA 依然被拒绝且无 Referer，尝试补全推导 Referer
+                            let inferred = spec_with_inferred_referrer(attempt_spec, url);
+                            let original_ua_still_sent = crate::http_request::selected_user_agent(
+                                &attempt_spec.extra_headers,
+                            )
+                                == crate::http_request::selected_user_agent(&spec.extra_headers);
+                            if preserve_task_ua
+                                && original_ua_still_sent
+                                && inferred.referrer != attempt_spec.referrer
+                            {
+                                // A transport failure does not consume the original
+                                // UA + inferred Referer candidate. Try it on the
+                                // first rejection, regardless of the attempt number.
                                 log_info!(
-                                    "[resolve] server rejection persists: trying stripped UA with inferred origin Referer"
+                                    "[resolve] server rejection (403/429): keeping explicit UA with inferred origin Referer"
                                 );
-                                let mut fallback = probe_ua_fallback(spec);
-                                fill_inferred_referrer(&mut fallback, url);
+                                current_adapted = Some(inferred);
+                            } else {
+                                // A rejected original identity may fall back, but
+                                // never replace a task UA for transport errors alone.
+                                let mut fallback = probe_ua_fallback(attempt_spec);
+                                if attempt > 0 || preserve_task_ua {
+                                    fill_inferred_referrer(&mut fallback, url);
+                                }
                                 current_adapted = Some(fallback);
                             }
                         } else {
@@ -1727,8 +1727,8 @@ pub(crate) async fn adapt_probe_request(
                                 current_adapted = Some(fallback);
                             }
                         }
-                    } else if has_task_ua && attempt + 2 == max_attempts {
-                        // 最后一轮重试前的兜底降级（即便不是明确 403）：尝试剥离浏览器 UA（保留可能已设置的 Referer）
+                    } else if has_task_ua && !preserve_task_ua && attempt + 2 == max_attempts {
+                        // 首次捕获的浏览器 UA 可以在最后一轮传输错误兜底时降级。
                         let base = current_adapted.as_ref().unwrap_or(spec);
                         current_adapted = Some(probe_ua_fallback(base));
                     }

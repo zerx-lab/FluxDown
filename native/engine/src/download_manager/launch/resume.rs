@@ -775,6 +775,7 @@ impl DownloadManager {
             referrer,
             extra_headers,
             user_agent,
+            initial_captured_user_agent: false,
             proxy_url: task.proxy_url,
             ignore_tls_errors: task.ignore_tls_errors,
             claim: ClaimPlan {
