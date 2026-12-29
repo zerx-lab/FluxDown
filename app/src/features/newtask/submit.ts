@@ -4,7 +4,7 @@ import { BridgeError } from "../../bridge";
 import { t } from "../../i18n";
 import { buildBatch } from "../../shared/links";
 import type { CreateTaskRequest } from "../../shared/protocol";
-import { hostErrorText, type NewTaskSource, newTaskSources, reasonOf } from "../../shell";
+import { hostErrorText, type NewTaskSource, newTaskSources, type PickedFiles, reasonOf } from "../../shell";
 import { hosts, type TargetSession } from "../../store";
 import { editTask, engineFailure } from "../task/edit";
 import { limitToKib } from "../task/rules";
@@ -141,6 +141,63 @@ function groupsOf(form: NewTaskForm, defaults: HostDefaults, startPaused: boolea
   }
   return [...groups.values()].map(({ items }) => items);
 }
+
+/** 按组建好的结果。 */
+export interface Grouped {
+  taskIds: readonly string[];
+  notice: string | null;
+  startAt: number;
+}
+
+/**
+ * 挑好的一批文件建成一组：请求、目录与队列同那一个链接要建的任务，名称、校验值与 HTTP 认证只属于单个文件，不带。
+ * 限速与计划时间逐个写。失败时抛出，原因用 `groupReason`。
+ */
+export async function submitPicked({ destination, groups, place, timing }: Submission, picked: PickedFiles): Promise<Grouped> {
+  const item = groups[0]?.[0];
+  if (destination.kind !== "host" || item === undefined) throw new Error("no link to group");
+  const { url, saveDir, queueId, segments, cookies, referrer, userAgent, proxyUrl, headers, ignoreTlsErrors } = item.request;
+  const release = beginSubmit([`host:${destination.hostId}`], [url]);
+  let target: TargetSession | null = null;
+  try {
+    target = await openInTime(destination.hostId);
+    const response = await answered(
+      target.rpc.daemon.group.create({
+        sourceUrl: url,
+        saveDir: saveDir || undefined,
+        queueId: queueId || undefined,
+        segments,
+        cookies: cookies || undefined,
+        referrer: referrer || undefined,
+        userAgent: userAgent || undefined,
+        proxyUrl: proxyUrl || undefined,
+        extraHeaders: headers ?? undefined,
+        ignoreTlsErrors,
+        startPaused: item.request.startPaused,
+        ...(place.route === null ? {} : { categoryRoute: place.route }),
+        ...picked,
+      }),
+    );
+    rememberPlace(target, place);
+    // 只挑了一个时主机不建组，只答 `taskId`。
+    const taskIds = (response.taskIds?.length ? response.taskIds : [response.taskId ?? ""]).filter((id) => id !== "");
+    const notices = new Set<string>();
+    let startAt = 0;
+    for (const taskId of taskIds) {
+      const timed = await applyTiming(target, { taskId, timing, changes: "applied" });
+      if (timed.notice !== null) notices.add(timed.notice);
+      startAt = Math.max(startAt, timed.startAt);
+    }
+    return { taskIds, notice: notices.size === 0 ? null : [...notices].join("\n"), startAt };
+  } finally {
+    release();
+    void target?.close();
+  }
+}
+
+/** 建组没有成功的原因。请求没有编号，没有答复时只能请用户先看下载列表。 */
+export const groupReason = (error: unknown, hostId: string): string =>
+  isUnconfirmed(error) ? t("manifestSubmissionUnconfirmed") : submitReason(error, hostId);
 
 export async function submit(form: NewTaskForm, submission: Submission, hooks: SubmitHooks): Promise<Outcome> {
   const { destination } = submission;

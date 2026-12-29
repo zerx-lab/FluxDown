@@ -810,6 +810,9 @@ fn apply_preferences(values: &BTreeMap<String, serde_json::Value>, cx: &mut App)
             .get(fluxdown_ui_components::size_units::PREF_KEY)
             .and_then(serde_json::Value::as_str),
     );
+    if refresh_windows {
+        fluxdown_ui_plugin_ui::portable::refresh_size_units(cx);
+    }
     if let Some(locale) = values
         .get("general.locale")
         .and_then(serde_json::Value::as_str)

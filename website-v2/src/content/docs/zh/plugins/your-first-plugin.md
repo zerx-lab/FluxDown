@@ -3,7 +3,7 @@ title: 写第一个插件
 description: 用纯 JavaScript 一步一步写出、装上并调试一个能用的 URL 解析插件。
 section: plugins
 order: 2
-sourceHash: "bd6dc9e72156"
+sourceHash: "2c70433ba953"
 ---
 
 这篇教程只用一个文本编辑器，从零写一个 resolver 插件：拦截一个虚构网盘的分享链接，调用它的 API 拿到真实下载直链，再交给 FluxDown 下载。走完一遍，你就掌握了完整的「改代码 → 测试」循环。
@@ -99,7 +99,7 @@ async function resolve(ctx) {
 |---|---|
 | `resolver.js`（以及 hooks、auth、订阅脚本） | 保存，然后新建或恢复一个匹配的下载即可。这些文件**每次调用都会重新读取**——不用重装，也不用重新加载。 |
 | `manifest.json`（匹配规则、版本、设置项、权限、入口路径） | 点插件行上的**重新加载**。它会重读 manifest 和全部脚本，重新执行安装时的检查，出错时显示错误信息——开发模式登记会保留，你修好后可以再次重新加载。 |
-| 常驻的 `main` 脚本（视图、命令，见[可移植界面指南](/docs/zh/plugins/ui-guide/)） | 点**重新加载**。与 resolver 不同，`main` 在调用之间持续运行，不会每次调用都重新读取。 |
+| 常驻的 `main` 脚本（界面调用的函数、命令，见[插件界面](/docs/zh/plugins/interface/)） | 点**重新加载**。与 resolver 不同，`main` 在调用之间持续运行，不会每次调用都重新读取。 |
 
 ## 5. 测试与调试
 
@@ -173,7 +173,7 @@ const res = await flux.fetch({
 
 ## 下一步
 
-- [TypeScript 项目](/docs/zh/plugins/typescript-project/)——同样的插件，用 SDK 写成带类型的版本，并加上 hook、视图和设置。
+- [TypeScript 项目](/docs/zh/plugins/typescript-project/)——同样的插件，用 SDK 写成带类型的版本，并加上 hook、界面和设置。
 - [事件钩子指南](/docs/zh/plugins/hooks-guide/)——响应任务事件，对完成的文件做后处理。
-- [可移植界面指南](/docs/zh/plugins/ui-guide/)——用常驻 `main` 脚本实现页面、命令与设置页签。
+- [插件界面](/docs/zh/plugins/interface/)——用一份 TSX 给插件加页面、设置页签和任务详情页签。
 - [调试与排错](/docs/zh/plugins/debugging/)——日志、重新加载规则与报错信息对照表。

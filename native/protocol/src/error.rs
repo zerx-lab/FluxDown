@@ -287,6 +287,10 @@ pub enum PluginFailureDetail {
     },
     LoadFailed,
     NotDevPlugin,
+    /// 插件脚本抛出的原文，或对它交出的内容的说明。只显示在该插件自己的界面里。
+    ScriptError {
+        message: String,
+    },
     #[serde(other)]
     Unknown,
 }

@@ -1,5 +1,6 @@
 package com.fluxdown.app.host
 
+import android.annotation.SuppressLint
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
@@ -7,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import com.fluxdown.app.plugins.PluginDomain
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -58,6 +60,19 @@ abstract class NshActivity(private val kind: HostSurface.Kind) : ComponentActivi
         super.onStop()
     }
 
+    /**
+     * 界面里的插件引擎不处理返回时会直接调用这里（NSH 的 `BackHandler.exitApp`），先让主界面退一步。
+     * 主界面自己要退出时 `handleBack` 返回 false，不会循环。系统的返回手势不走这里；改用分发器回调会把手势也抢过来。
+     * Android 8 的返回键也走这里，交给 [forwardBack]：插件界面要排在主界面之前。
+     */
+    @SuppressLint("GestureBackNavigation")
+    @Deprecated("NSH 仍经它退出界面")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && nsh?.view?.handleBack() == true) return
+        super.onBackPressed()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyAppearance()
@@ -76,6 +91,8 @@ abstract class NshActivity(private val kind: HostSurface.Kind) : ComponentActivi
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    // 插件界面自己的对话框与页面先退，它不处理才轮到应用。
+                    if (domain<PluginDomain>().back(surface)) return
                     if (surface.view.handleBack()) return
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()

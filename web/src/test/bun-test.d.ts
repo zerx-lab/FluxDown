@@ -15,6 +15,8 @@ declare module 'bun:test' {
     toBeGreaterThanOrEqual(expected: number): void
     toMatchObject(expected: unknown): void
     toThrow(expected?: unknown): void
+    toContain(expected: unknown): void
+    rejects: { toThrow(expected?: unknown): Promise<void> }
     not: Matchers
   }
   export function describe(name: string, body: () => void): void

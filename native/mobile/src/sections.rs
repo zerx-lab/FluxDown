@@ -214,7 +214,7 @@ pub(crate) fn affected(event: &AgentEvent) -> &'static [Section] {
             | DaemonEvent::TaskActivityAdded(_)
             // 云端推送事件只由 agent 消费，不应到达投影；到达也不改变任何分区。
             | DaemonEvent::TaskNotice(_)
-            // 插件可移植视图事件：移动端 v1 不渲染，不改变任何分区。
+            // 插件可移植视图事件：不改变任何分区，由 `WireStream` 原样交给 TSX 界面。
             | DaemonEvent::PluginViewFrame(_)
             | DaemonEvent::PluginViewClosed { .. }
             | DaemonEvent::PluginToast { .. }

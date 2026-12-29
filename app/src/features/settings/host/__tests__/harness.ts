@@ -3,7 +3,7 @@ import { BridgeError, type DirectoryCheck } from "../../../../bridge";
 import { createFakeHost, type FakeHost } from "../../../../bridge/fake/host";
 import type { JsonValue, PreferencesPatchParams } from "../../../../shared/protocol";
 import { DAEMON_SYNC_KEYS, type ProxyRule } from "../../../../shared/settings";
-import { openFixture, type ScreenOptions, type Shell } from "../../../../shell/__tests__/harness";
+import { openFixture, pressScrolling, type ScreenOptions, type Shell } from "../../../../shell/__tests__/harness";
 
 export interface HostOptions {
   page: string;
@@ -55,7 +55,7 @@ export async function openHost({ page, hostId = "local", config, preferences, di
   if (directory instanceof BridgeError) fake.fail("files.checkDirectory", directory, Number.POSITIVE_INFINITY);
   else if (directory) fake.handlers["files.checkDirectory"] = () => Promise.resolve(directory);
   const shell = await openFixture(fake, "./fixtures/host.tsx", { height: 4000, ...screen });
-  await shell.app.press(`打开 ${page}`);
+  await pressScrolling(shell.app, `打开 ${page}`);
   return {
     ...shell,
     config: () => core.snapshot.daemon.config.values,

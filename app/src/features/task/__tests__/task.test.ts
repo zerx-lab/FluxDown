@@ -38,6 +38,46 @@ describe("顶部", () => {
     }
   });
 
+  const SAMPLES = Array.from({ length: 60 }, (_, index) => (index + 1) * 1024 * 1024);
+  const LONG_RECORD = { bucketSecs: 1, samples: SAMPLES, activeSecs: 60, transferredBytes: 60 * 1024 * 1024, peakBps: 60 * 1024 * 1024 };
+
+  test("拖动曲线读出那一刻的速度，松手恢复", async () => {
+    const { app, until } = await openTask("t-paused", (core) =>
+      core.respond(METHOD.DAEMON_TASK_SPEED_HISTORY, () => ({ ...LONG_RECORD, taskId: "t-paused" })),
+    );
+    await until("最高 60.0 MB/s");
+    await app.drag("id:task-curve", { x: 40 });
+    await until("最高 60.0 MB/s");
+    await app.dragAndHold("id:task-curve", { x: 40 });
+    await until("开始后");
+    expect(app.texts("id:task-curve-caption").join("")).toMatch(/^开始后 \d+ 秒 · \d+\.0 MB\/s$/);
+  });
+
+  test("失败时先说原因：头部不画曲线，移到「速度」一节", async () => {
+    const { app } = await openTask("t-failed", (core) =>
+      core.respond(METHOD.DAEMON_TASK_SPEED_HISTORY, () => ({ ...LONG_RECORD, taskId: "t-failed" })),
+    );
+    await app.waitFor("id:task-speed-record");
+    await app.waitFor("id:task-curve");
+    const curve = app.layout("id:task-curve")?.y ?? 0;
+    expect(curve).toBeGreaterThan(app.layout("id:task-failure")?.y ?? Number.POSITIVE_INFINITY);
+  });
+
+  test("不在概况时仍看得到进度，点按回到概况；已完成的没有", async () => {
+    const { app, says } = await openTask("t-iso");
+    expect(app.shows("id:task-mini")).toBe(false);
+    await app.press("id:task-tab-log");
+    await app.waitFor("id:task-mini");
+    expect(says("45% · ")).toBe(true);
+    await app.press("id:task-mini");
+    await app.waitFor("id:task-mini", { state: "gone" });
+    await app.waitFor("id:task-state");
+
+    const done = await openTask("t-photo");
+    await done.app.press("id:task-tab-log");
+    expect(done.app.shows("id:task-mini")).toBe(false);
+  });
+
   test("头部滚走后标题栏写出文件名，换分段从头开始", async () => {
     const { app, says } = await openTask("t-paused", undefined, { width: 390, height: 480 });
     expect(says("任务详情")).toBe(true);

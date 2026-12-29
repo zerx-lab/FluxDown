@@ -140,13 +140,13 @@ function returnTo(entry: StackEntry): void {
   });
 }
 
-/** 切到下载列表，去掉盖住它的页；双栏时右栏照旧。 */
-export function showDownloads(): void {
+/** 切到标签的列表，去掉盖住它的页；双栏时右栏照旧。 */
+export function showList(tab: TabKey): void {
   untracked(() =>
     batch(() => {
-      activeTab.set("downloads");
-      const root = rootOf("downloads");
-      returnTo(isSplit("downloads") ? (paneEntries("downloads").at(-1) ?? root) : root);
+      activeTab.set(tab);
+      const root = rootOf(tab);
+      returnTo(isSplit(tab) ? (paneEntries(tab).at(-1) ?? root) : root);
     }),
   );
 }

@@ -1,6 +1,6 @@
 {
   "name": "fluxdown-plugin-sdk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Types, JSX runtime, manifest validator and CLI for building FluxDown plugins.",
   "license": "AGPL-3.0-or-later",
   "repository": {
@@ -33,6 +33,8 @@
       "types": "./dist/runtime.d.ts",
       "default": "./dist/runtime.js"
     },
+    "./nsh": "./dist/nsh/app/index.tsx",
+    "./nsh/ui": "./dist/nsh/ui/index.ts",
     "./types/desktop": {
       "types": "./types/desktop.d.ts"
     },

@@ -134,6 +134,8 @@ impl BoundedIds {
 struct Runtime {
     local_missing_rounds: HashMap<String, u8>,
     reported_statuses: HashMap<String, RemoteTaskStatus>,
+    /// 已随状态上报过的文件名，以及上报时是否已知总大小。
+    reported_details: HashMap<String, (String, bool)>,
     confirmed_commands: BoundedIds,
     /// daemon 任务的实时速度（快照不携带，取自 `TaskProgress` 事件）。
     local_speeds: HashMap<String, i64>,
@@ -1056,8 +1058,7 @@ impl RemoteTaskService {
                 // 记录被删除（任意状态）：从投影移除；本设备正在执行它时删除本机任务。
                 if let Some(id) = event.get("taskId").and_then(Value::as_str) {
                     self.forget_tasks(&[id.to_owned()], epoch).await?;
-                    self.discard_local_task_epoch(id, epoch, Discard::Explicit)
-                        .await;
+                    self.discard_removed_task_epoch(id, epoch).await;
                 }
             }
             "presence.kicked" => {
@@ -1314,6 +1315,7 @@ impl RemoteTaskService {
             let mut runtime = self.runtime.lock().await;
             runtime.bound_at.remove(remote_id);
             runtime.unsaved_bindings.remove(remote_id);
+            runtime.reported_details.remove(remote_id);
             removed
         };
         if removed && let Err(error) = self.store.persist(&self.state).await {
@@ -1323,7 +1325,7 @@ impl RemoteTaskService {
 
     /// 云端已取消 / 删除本设备执行的任务：删除绑定的本机 daemon 任务并解除绑定。
     ///
-    /// 保留已下载文件——目标离线期间发起端的 `deleteFiles` 选择送不到这里；本机已完成的任务不动。
+    /// 除 [`Discard::WithFiles`] 外保留已下载文件，本机已完成的任务不动。
     /// [`Discard::SnapshotMissing`]（只凭「快照里没有」推断，可能是终态记录超出快照条数上限）
     /// 另外保留本机已失败的任务，只解除绑定。
     /// daemon 暂时不可用时保留绑定，由下一次状态上报（404 / 409）或快照对照重试。
@@ -1350,27 +1352,104 @@ impl RemoteTaskService {
                 .find(|task| task.task_id == local_id)
                 .map(|task| task.status)
         });
-        let keep = local_status == Some(3)
-            || (reason == Discard::SnapshotMissing && local_status == Some(4));
+        let with_files = reason == Discard::WithFiles;
+        let keep = !with_files
+            && (local_status == Some(3)
+                || (reason == Discard::SnapshotMissing && local_status == Some(4)));
         if !keep {
             tracing::info!(task = %remote_id, local = %local_id, "remote task was canceled or deleted in FluxCloud; removing the local task");
             if let Err(error) = self
                 .daemon_task_call(
                     fluxdown_protocol::method::DAEMON_TASK_DELETE,
                     &local_id,
-                    false,
+                    with_files,
                     epoch,
                 )
                 .await
             {
                 if error.code == fluxdown_protocol::ApplicationErrorCode::Unavailable {
                     tracing::warn!(task = %remote_id, "daemon is unavailable; will retry removing the local task");
+                    self.report_again(remote_id).await;
                     return;
                 }
                 tracing::warn!(task = %remote_id, error = ?error, "removing the local task of a canceled remote task failed");
             }
         }
         self.remove_binding_epoch(remote_id, epoch).await;
+    }
+
+    /// 下一轮进度上报重新向云端报告状态：状态没变时平常不再上报，也就得不到 404 / 409 来触发重试。
+    async fn report_again(&self, remote_id: &str) {
+        self.runtime
+            .lock()
+            .await
+            .reported_statuses
+            .remove(remote_id);
+    }
+
+    /// 云端已没有这条记录：删除绑定的本机任务。先向云端查明用户是否选了连文件一起删；
+    /// 查不到时保留绑定，下一轮上报再试，不擅自按保留文件处理。
+    async fn discard_removed_task_epoch(&self, remote_id: &str, epoch: crate::cloud::RequestEpoch) {
+        match self.binding(remote_id, epoch).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(error) => {
+                tracing::debug!(%error, "discarding stale local-task removal");
+                return;
+            }
+        }
+        let value = match self.cloud.at_epoch(epoch).remote_tasks().await {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(task = %remote_id, error = %error, "could not check whether files should be deleted; will retry");
+                self.report_again(remote_id).await;
+                return;
+            }
+        };
+        let deletes = parse_pending_file_deletes(&value);
+        let reason = if deletes.contains(remote_id) {
+            Discard::WithFiles
+        } else {
+            Discard::Explicit
+        };
+        self.discard_local_task_epoch(remote_id, epoch, reason)
+            .await;
+        self.confirm_file_deletes(&deletes, epoch).await;
+    }
+
+    /// 已处理完的「连文件一起删」向云端确认，之后不再出现在快照里。仍有绑定的（本机任务还没删掉）
+    /// 与正在接单的留待下次。
+    async fn confirm_file_deletes(
+        &self,
+        deletes: &HashSet<String>,
+        epoch: crate::cloud::RequestEpoch,
+    ) {
+        for remote_id in deletes {
+            {
+                let Ok(state) = self.cloud.lock_epoch(epoch).await else {
+                    return;
+                };
+                if state.remote_bindings.contains_key(remote_id)
+                    || state.remote_pending_creates.contains(remote_id)
+                {
+                    continue;
+                }
+            }
+            match self
+                .cloud
+                .at_epoch(epoch)
+                .report_remote_status(remote_id, &json!({"status": "canceled"}))
+                .await
+            {
+                Ok(_) => {}
+                // 记录已删除，云端以 404 答复，确认同样生效。
+                Err(error) if error.status == Some(404) => {}
+                Err(error) => {
+                    tracing::warn!(task = %remote_id, error = %error, "confirming a remote delete failed; will retry after the next snapshot");
+                    return;
+                }
+            }
+        }
     }
 
     /// 接单：逐条容错，任何一条失败都不影响后面的任务，也不中断 SSE。
@@ -1577,8 +1656,7 @@ impl RemoteTaskService {
                     // 接单期间记录已被删除：删除刚建的本机任务。
                     Err(error) if error.status == Some(404) => {
                         tracing::info!(task = %task.id, "accepted task no longer exists in FluxCloud");
-                        self.discard_local_task_epoch(&task.id, epoch, Discard::Explicit)
-                            .await;
+                        self.discard_removed_task_epoch(&task.id, epoch).await;
                     }
                     // 接单期间已被取消。
                     Err(error) if error.status == Some(409) => {
@@ -1626,7 +1704,8 @@ impl RemoteTaskService {
             task.file_name_hint
                 .as_deref()
                 .map(str::trim)
-                .filter(|name| !name.is_empty())
+                // 建议名只供起名参考：不能用作文件名时按没有建议处理。
+                .filter(|name| valid_file_name(name))
                 .map_or(("", false), |name| (name, true))
         } else {
             (explicit_name, false)
@@ -1926,8 +2005,15 @@ impl RemoteTaskService {
         task: Option<&fluxdown_protocol::TaskDto>,
         epoch: crate::cloud::RequestEpoch,
     ) -> Result<(), RemoteError> {
-        if self.runtime.lock().await.reported_statuses.get(remote_id) == Some(&status) {
-            return Ok(());
+        {
+            let runtime = self.runtime.lock().await;
+            if runtime.reported_statuses.get(remote_id) == Some(&status)
+                && !task.is_some_and(|task| {
+                    details_changed(runtime.reported_details.get(remote_id), task)
+                })
+            {
+                return Ok(());
+            }
         }
         // `downloadedBytes`：云端在终态转换时冻结它（进度快照随终态回收），失败 / 取消的任务
         // 在发起端仍显示停在哪里；旧版云端忽略该字段。
@@ -1946,11 +2032,17 @@ impl RemoteTaskService {
         {
             Ok(_) => {
                 let _state = self.cloud.lock_epoch(epoch).await?;
-                self.runtime
-                    .lock()
-                    .await
+                let mut runtime = self.runtime.lock().await;
+                runtime
                     .reported_statuses
                     .insert(remote_id.to_owned(), status);
+                if let Some(task) = task {
+                    runtime.reported_details.insert(
+                        remote_id.to_owned(),
+                        (task.file_name.clone(), task.total_bytes > 0),
+                    );
+                }
+                drop(runtime);
                 drop(_state);
                 if status.is_terminal() {
                     self.remove_binding_epoch(remote_id, epoch).await;
@@ -1964,8 +2056,7 @@ impl RemoteTaskService {
             Err(error) if error.status == Some(404) => {
                 // 云端已删除该任务（离线期间被删除等）：删除本机任务并解除绑定。
                 tracing::info!(task = %remote_id, "remote task no longer exists in FluxCloud");
-                self.discard_local_task_epoch(remote_id, epoch, Discard::Explicit)
-                    .await;
+                self.discard_removed_task_epoch(remote_id, epoch).await;
                 Ok(())
             }
             Err(error) if error.status == Some(403) => {
@@ -1995,11 +2086,13 @@ impl RemoteTaskService {
             .into_iter()
             .find(|task| task.id == remote_id)
             .map(|task| task.status);
-        if matches!(cloud_status, Some(RemoteTaskStatus::Canceled) | None) {
-            self.discard_local_task_epoch(remote_id, epoch, Discard::Explicit)
-                .await;
-        } else {
-            self.remove_binding_epoch(remote_id, epoch).await;
+        match cloud_status {
+            Some(RemoteTaskStatus::Canceled) => {
+                self.discard_local_task_epoch(remote_id, epoch, Discard::Explicit)
+                    .await;
+            }
+            None => self.discard_removed_task_epoch(remote_id, epoch).await,
+            Some(_) => self.remove_binding_epoch(remote_id, epoch).await,
         }
         // 之后不再重复上报同一状态。
         let _state = match self.cloud.lock_epoch(epoch).await {
@@ -2019,7 +2112,7 @@ impl RemoteTaskService {
     ///
     /// 执行端同时据快照收敛本机任务：云端已 `canceled`，或快照请求发出前就已绑定、快照里却没有
     /// （记录已被删除；云端快照从不截断未终态任务）的，删除本机任务——目标离线期间被取消 / 删除的
-    /// 任务在重连时收敛，不会继续在后台下载。
+    /// 任务在重连时收敛，不会继续在后台下载。快照另列出还没确认的「连文件一起删」，按它删除文件。
     pub async fn refresh_snapshot(&self) -> Result<Vec<RemoteTaskDto>, RemoteError> {
         let epoch = self.cloud.request_epoch();
         self.refresh_snapshot_epoch(epoch).await
@@ -2035,7 +2128,10 @@ impl RemoteTaskService {
         let local_device = self.local_device_id().await;
         let mut tasks = parse_task_list(&value);
         tasks.retain(|task| involves_device(task, &local_device));
-        let stale = self.stale_bindings(&tasks, requested_at, epoch).await?;
+        let deletes = parse_pending_file_deletes(&value);
+        let stale = self
+            .stale_bindings(&tasks, &deletes, requested_at, epoch)
+            .await?;
         for (remote_id, reason) in &stale {
             self.discard_local_task_epoch(remote_id, epoch, *reason)
                 .await;
@@ -2078,15 +2174,18 @@ impl RemoteTaskService {
             merged
         };
         self.store.persist(&self.state).await?;
+        self.confirm_file_deletes(&deletes, epoch).await;
         Ok(merged)
     }
 
     /// 快照对照本机绑定：返回需要处理本机任务的绑定及原因。云端已 `canceled` → 明确取消；
+    /// 列在 `deletes` 里 → 连文件一起删；
     /// 快照请求发出前就已绑定、快照里却没有 → 凭缺失推断（未终态记录不会被快照截断，但离线期间
     /// 已终态的记录可能超出终态条数上限或已过期清理）。快照请求发出之后才建立的绑定不凭缺失判定。
     async fn stale_bindings(
         &self,
         snapshot: &[RemoteTaskDto],
+        deletes: &HashSet<String>,
         requested_at: Instant,
         epoch: crate::cloud::RequestEpoch,
     ) -> Result<Vec<(String, Discard)>, RemoteError> {
@@ -2103,6 +2202,9 @@ impl RemoteTaskService {
                     stale.push((remote_id.clone(), Discard::Explicit));
                 }
                 Some(_) => {}
+                None if deletes.contains(remote_id) => {
+                    stale.push((remote_id.clone(), Discard::WithFiles));
+                }
                 None if runtime
                     .bound_at
                     .get(remote_id)
@@ -2333,12 +2435,13 @@ impl RemoteTaskService {
                     "deleteFiles": params.delete_files,
                 }),
             )
-            .await;
+            .await
+            .map_err(command_failure);
         let gone = match sent {
             Ok(_) => false,
             // 记录已被别的设备删除或过期清理。
-            Err(error) if error.status == Some(404) => true,
-            Err(error) => return Err(RemoteError::Cloud(error)),
+            Err(RemoteError::Cloud(error)) if error.status == Some(404) => true,
+            Err(error) => return Err(error),
         };
         if gone || params.action == RemoteCommandAction::Delete {
             self.forget_tasks(std::slice::from_ref(&task_id), epoch)
@@ -2476,6 +2579,8 @@ enum Discard {
     Explicit,
     /// 只凭「快照里没有」推断：可能是离线期间已终态的记录超出快照条数上限或已过期清理。
     SnapshotMissing,
+    /// 记录已删除，用户还选了连文件一起删：本机已完成的任务同样删除。
+    WithFiles,
 }
 
 /// 云端下发的命令（SSE `task.command` 或本机直接控制）。
@@ -2625,6 +2730,13 @@ fn clamp_progress(value: f64) -> f64 {
 }
 
 /// 进度上报条目；`progress` 夹到 [0,1]（云端校验 `0..=1`，越界会拒绝整批）。
+/// 状态没变也要补报的情况：文件名变了，或刚知道总大小（两者常在开始下载之后才确定）。
+/// 总大小之后的变化不单独上报：部分协议会不断修正估计值，每次上报云端都要写库。
+fn details_changed(reported: Option<&(String, bool)>, task: &fluxdown_protocol::TaskDto) -> bool {
+    let (name, sized) = reported.map_or(("", false), |(name, sized)| (name.as_str(), *sized));
+    (!task.file_name.is_empty() && task.file_name != name) || (task.total_bytes > 0 && !sized)
+}
+
 fn progress_item(remote_id: &str, downloaded: i64, total: i64, speed: i64) -> Value {
     let progress = if total > 0 {
         clamp_progress(downloaded as f64 / total as f64)
@@ -2694,6 +2806,27 @@ impl RemoteStatusExt for RemoteTaskStatus {
 /// 逐条解析：单条畸形任务只被跳过并记录，不让整份快照（以及设备名册 / 接单 / SSE）停摆。
 fn parse_task_list(value: &Value) -> Vec<RemoteTaskDto> {
     parse_list(value, &["tasks", "value"], "remote task")
+}
+
+/// 快照附带的「连文件一起删」：记录已删除、本设备还没确认的任务 id。旧版云端没有这个字段。
+fn parse_pending_file_deletes(value: &Value) -> HashSet<String> {
+    parse_list(value, &["pendingFileDeletes"], "pending file delete")
+        .into_iter()
+        .collect()
+}
+
+/// 指令请求失败：云端明确拒绝（4xx）或请求没有送出时原样返回；其余情况云端可能已经执行，标为结果不明。
+fn command_failure(failure: CloudRequestFailure) -> RemoteError {
+    match failure {
+        CloudRequestFailure::Uncertain(error)
+            if !error
+                .status
+                .is_some_and(|status| (400..500).contains(&status)) =>
+        {
+            RemoteError::Cloud(error).with_uncertain_delivery()
+        }
+        failure => RemoteError::Cloud(failure.into_error()),
+    }
 }
 
 /// 任务属于本设备：本设备是它的发起端或执行端。同账号其它设备之间的任务不进本机投影——FluxCloud 已按
@@ -2767,6 +2900,15 @@ impl RemoteError {
             Self::Kicked => true,
             Self::Cloud(error) => error.reason() == Some(ErrorReason::OnlineDeviceLimit),
             _ => false,
+        }
+    }
+
+    /// 因前一个请求以本错误失败而不再发送的请求：结果不明的只限已经发出的那一个。
+    fn unsent_rpc_error(&self) -> RpcErrorData {
+        match self {
+            Self::DispatchDeliveryUncertain(error) => error.unsent_rpc_error(),
+            Self::Cloud(error) => error.to_rpc_error(),
+            _ => RpcErrorData::new(fluxdown_protocol::ApplicationErrorCode::Unavailable, true),
         }
     }
 

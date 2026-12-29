@@ -5,7 +5,7 @@ import { t, translate } from "../../i18n";
 import { byteUnit } from "../../shared/files";
 import type { SourceForm } from "../../shared/rss";
 import { compileEngineRegex, filterRuleOf, intervalChoices, intervalLabel, queueLabel } from "../../shared/rss";
-import { FolderRow } from "../../shell";
+import { type FeedProviderProps, FolderRow, feedProvider } from "../../shell";
 import { daemonField, session } from "../../store";
 import { Field, NumberField, type NumberUnit, Row, SelectSheet } from "../../ui";
 import type { SourcePatch } from "./editor";
@@ -14,6 +14,24 @@ export interface FormRowsProps {
   form: SourceForm;
   onChange: (patch: SourcePatch) => void;
   error?: (key: keyof SourceForm) => string | null;
+}
+
+/** 由谁抓取；只有内置抓取时不出现。`saved` 时放在 `Section` 里，否则直接放进面板。 */
+export function ProviderPart(
+  props: Omit<FormRowsProps, "onChange"> & Pick<FeedProviderProps, "onChange" | "saved" | "readOnly">,
+): JSX.Element {
+  const Part = feedProvider();
+  if (Part === undefined) return <></>;
+  return (
+    <Part
+      providerId={props.form.providerId}
+      providerConfig={props.form.providerConfig}
+      error={(key) => props.error?.(key) ?? null}
+      readOnly={props.readOnly}
+      saved={props.saved}
+      onChange={props.onChange}
+    />
+  );
 }
 
 /** 放在 `Section` 或 `Card` 里。 */

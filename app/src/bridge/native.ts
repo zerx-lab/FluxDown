@@ -97,6 +97,12 @@ export interface Native {
     closeTab: Invoke<"browser.closeTab">;
     clearData: Invoke<"browser.clearData">;
   };
+  /** 只有完整版外壳有。 */
+  plugins: {
+    stage: Invoke<"plugins.stage">;
+    staged: Invoke<"plugins.staged">;
+    forget: Invoke<"plugins.forget">;
+  };
   diagnostics: {
     collect: Invoke<"diagnostics.collect">;
     exportLogs: Invoke<"diagnostics.exportLogs">;
@@ -204,6 +210,11 @@ export function createNative(port: HostPort): Native {
       setIcon: quick("browser.setIcon"),
       closeTab: quick("browser.closeTab"),
       clearData: quick("browser.clearData"),
+    },
+    plugins: {
+      stage: waiting("plugins.stage"),
+      staged: quick("plugins.staged"),
+      forget: quick("plugins.forget"),
     },
     diagnostics: {
       collect: waiting("diagnostics.collect"),

@@ -92,7 +92,7 @@ impl PluginDiagnosticDto {
             Detail::MissingFile { path } => ("missingFile", Some(path), None),
             Detail::LoadFailed => ("loadFailed", None, None),
             Detail::NotDevPlugin => ("notDevPlugin", None, None),
-            Detail::Unknown => return None,
+            Detail::ScriptError { .. } | Detail::Unknown => return None,
         };
         Some(Self {
             kind: kind.to_owned(),

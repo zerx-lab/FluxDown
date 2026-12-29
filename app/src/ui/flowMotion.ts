@@ -18,8 +18,8 @@ export interface FlowTrackProps {
   /** 协议里的分段，原样传入；每次采样传新数组。 */
   segments?: readonly FlowSegment[];
   state: FlowState;
-  /** `line` 行内细线（默认）；`bar` 高 12，只用在详情页头部。 */
-  variant?: "line" | "bar";
+  /** `line` 行内细线（默认）；`bar` 高 14 的玻璃管，只用在详情页头部；`slim` 是它的矮版，用在分段下面的那条进度。 */
+  variant?: "line" | "slim" | "bar";
   /** 读屏名称，如「<文件名> 的进度」；百分比自动读出。 */
   accessibilityLabel: string;
   testID?: string;
@@ -28,7 +28,7 @@ export interface FlowTrackProps {
 export const FLOW_COLORS: Record<FlowState, string> = {
   running: "text-primary",
   waiting: "text-primary/60",
-  paused: "text-muted-foreground",
+  paused: "text-muted-foreground/70",
   failed: "text-destructive",
   done: "text-success",
 };
@@ -54,6 +54,8 @@ export function flowValue(track: FlowTrackProps): { min: number; max: number; no
 
 export interface FlowMotion {
   moves: () => readonly FlowMove[];
+  /** 没有分段信息，画的是一整条。 */
+  whole: () => boolean;
   /** 已完成部分的右缘；`toCanvas` 把 0-1 位置换算成画布坐标。移动中返回动画节点。 */
   headAt: (move: FlowMove, toCanvas: (at: number) => number) => number | AnimatedNode;
 }
@@ -96,6 +98,7 @@ export function createFlowMotion(track: FlowTrackProps, frame: Accessor<FlowFram
 
   return {
     moves: () => step().moves,
+    whole: () => step().kind === "whole",
     headAt: ({ part, from }, toCanvas) =>
       from === part.head ? toCanvas(part.head) : relay.between(toCanvas(from), toCanvas(part.head)),
   };

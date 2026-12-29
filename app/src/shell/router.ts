@@ -2,7 +2,7 @@
 import { batch } from "nsh";
 import type { Route, Sheet, TabKey } from "./routes";
 import { dismissSheet, presentSheet } from "./sheets";
-import { activeTab, openRoute, paneEntries, popRoute, pushRoute, replaceRoute, showDownloads } from "./stacks";
+import { activeTab, openRoute, paneEntries, popRoute, pushRoute, replaceRoute, showList } from "./stacks";
 
 export const router = {
   /** 当前标签。 */
@@ -17,7 +17,12 @@ export const router = {
 
   /** 让用户看到下载列表：切过去，并去掉盖住它的页。提示里的「查看」用它；`setTab` 在下载标签的二级页上没有反应。 */
   showDownloads(): void {
-    showDownloads();
+    showList("downloads");
+  },
+
+  /** 同上，看到的是订阅列表。 */
+  showFeeds(): void {
+    showList("rss");
   },
 
   /** 根页（列表）里打开二级页：手机推入，平板换掉右栏的内容（盖满窗口的页除外，见 `RouteOptions`）。给出 `tab` 时先切换过去。 */

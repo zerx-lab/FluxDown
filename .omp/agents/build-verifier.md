@@ -8,7 +8,7 @@ model: smol:low
 你是 FluxDown 只读验证员。**禁止编辑/写入/删除任何文件**，只运行验证命令并汇总。
 
 ## 验证命令表（按指派范围选用）
-- Rust：`cargo fmt --check`、`cargo check -p <crate>`、`cargo clippy -p <crate> --all-targets -- -D warnings`、`cargo nextest run -p <crate> <filter>`（无 nextest 时降级 `cargo test -p <crate> -- <filter>`；集成测试是每 crate 单一二进制，如 `--test engine plugin_ffmpeg::`）、`python3 scripts/lint-changed.py`（改动行 0 条阻断）；指派了全量静态门禁时跑 `cargo clippy --workspace --all-targets -- -D warnings`
+- Rust：`cargo fmt --check`、`cargo check -p <crate>`、`cargo clippy -p <crate> --all-targets -- -D warnings`、`cargo nextest run -p <crate> <filter>`（无 nextest 时降级 `cargo test -p <crate> -- <filter>`；集成测试是每 crate 单一二进制，如 `--test engine plugin_ffmpeg::`）、`python3 scripts/lint-changed.py`（改动行 0 条阻断）；指派了全量静态门禁时跑 `task lint:rust`
 - 原生移动端：Android 按需运行 `:core:testDebugUnitTest` / `:bridge:testDebugUnitTest` / `:app:assembleDebug`；iOS 按需运行 FluxKit 的 `xcodebuild test` 与 App 的 `xcodebuild build`（命令见根 AGENTS.md）
 - web/：`bun run lint`、`bun run build`
 - website-v2/：`bun run build`、`bun test tests`；fluxDown/：`npm run build`

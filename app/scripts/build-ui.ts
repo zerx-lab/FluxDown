@@ -3,7 +3,8 @@
 //
 //   bun app/scripts/build-ui.ts --flavor full|store --out <目录>
 //
-// 输出 bundle.nshc、app.json、capabilities.json、assets/。
+// 输出 bundle.nshc、app.json、capabilities.json、assets/。完整版另有 plugins/{portable,gpui}/：
+// 插件界面的两个随包运行时（bundle.js、app.json、capabilities.json、assets/），外壳只认 JS 源码。
 //
 // full 与 store 用不同入口：BT / eD2K、插件与组件、套餐购买与内置浏览器的界面只由 App.tsx 引入，
 // App.store.tsx 的模块图里没有它们。
@@ -16,10 +17,20 @@ import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { buildRuntime, RUNTIMES } from "../../packages/plugin-ui/scripts/build-runtime";
 import { NSH_VERSION } from "./fetch-sdk";
 import { syncI18n } from "./sync-i18n";
 
 const APP = resolve(import.meta.dir, "..");
+const REPO = resolve(APP, "..");
+const RUNTIME_CACHE = join(APP, ".nsh", "plugin-runtime");
+/** 插件运行时的构建输入（相对仓库根）。 */
+const RUNTIME_INPUTS = [
+  "packages/plugin-ui/{gpui.tsx,portable.tsx,nsh.json,src/**,scripts/build-runtime.ts}",
+  "app/src/features/plugins/legacy/{parse,cursor,expressions}.ts",
+  "app/src/shared/pluginScript.ts",
+  "web/src/pages/plugins/nsh/scan.ts",
+];
 const ENTRIES: Record<string, string> = { full: "App.tsx", store: "App.store.tsx" };
 /** 商店版不能有的源文件，按路径片段。 */
 const FULL_ONLY_SOURCES = [
@@ -36,6 +47,7 @@ const FULL_ONLY_TEXT = [
   "rpc.daemon.component.",
   "purchase-buy",
   "fluxdown.browser",
+  "fluxdown.plugin",
 ];
 /** 只有完整版的界面使用的词条，按键名认：它们的文字单看往往很普通，如「节点来源」。 */
 const FULL_ONLY_KEYS =
@@ -49,7 +61,7 @@ const ALLOWED_MESSAGES: Readonly<Record<string, string>> = {
   appHostSetMkvLocal: "说明这台手机为什么存不了 MKV，不是组件的入口",
   pluginViewClosed: "共用归约器里的协议事件名，与词条同名，界面不显示",
 };
-const PACKAGED = ["bundle.nshc", "app.json", "capabilities.json", "assets"];
+const PACKAGED = ["bundle.nshc", "app.json", "capabilities.json", "assets", "plugins"];
 
 /** Xcode 与 Gradle 的构建环境里 PATH 往往不含用户目录。 */
 function findNsh(): string {
@@ -76,11 +88,32 @@ async function checkStore(staging: string): Promise<void> {
   const map = (await Bun.file(join(staging, "bundle.js.map")).json()) as { sources: string[] };
   const code = await Bun.file(join(staging, "bundle.js")).text();
   const leaked = [
+    ...["plugins", "assets/plugins"].filter((dir) => existsSync(join(staging, dir))).map((dir) => `${dir}/`),
     ...map.sources.filter((source) => FULL_ONLY_SOURCES.some((part) => source.includes(part))),
     ...FULL_ONLY_TEXT.filter((text) => code.includes(text)),
     ...(await fullOnlyMessages(code)),
   ];
   if (leaked.length > 0) throw new Error(`商店版混入了只属于完整版的代码：\n  ${leaked.join("\n  ")}`);
+}
+
+/** 两个插件运行时的目录；输入没变时沿用上次的构建结果。 */
+async function pluginRuntimes(nsh: string): Promise<string> {
+  const inputs = RUNTIME_INPUTS.flatMap((pattern) => [...new Bun.Glob(pattern).scanSync({ cwd: REPO })]).sort();
+  const hash = new Bun.CryptoHasher("sha256").update(NSH_VERSION);
+  for (const path of inputs) hash.update(path).update(await Bun.file(join(REPO, path)).bytes());
+  const stamp = hash.digest("hex");
+  const stampFile = Bun.file(join(RUNTIME_CACHE, "stamp"));
+  if (!(await stampFile.exists()) || (await stampFile.text()) !== stamp) {
+    await rm(RUNTIME_CACHE, { recursive: true, force: true });
+    for (const name of RUNTIMES) await buildRuntime(nsh, name, join(RUNTIME_CACHE, name));
+    // 最后写：中途失败的结果不会被沿用。
+    await Bun.write(stampFile, stamp);
+  }
+  for (const name of RUNTIMES) {
+    const size = Bun.file(join(RUNTIME_CACHE, name, "bundle.js")).size;
+    console.log(`插件运行时 ${name}：${(size / 1024).toFixed(1)} KB`);
+  }
+  return RUNTIME_CACHE;
 }
 
 async function build(flavor: string, entry: string, out: string): Promise<void> {
@@ -95,6 +128,10 @@ async function build(flavor: string, entry: string, out: string): Promise<void> 
   try {
     await Bun.$`${nsh} build --release --out ${staging} ${entry}`.cwd(APP);
     if (flavor === "store") await checkStore(staging);
+    else {
+      const runtimes = await pluginRuntimes(nsh);
+      for (const name of RUNTIMES) await cp(join(runtimes, name), join(staging, "plugins", name), { recursive: true });
+    }
     await mkdir(out, { recursive: true });
     for (const name of PACKAGED) {
       await rm(join(out, name), { recursive: true, force: true });

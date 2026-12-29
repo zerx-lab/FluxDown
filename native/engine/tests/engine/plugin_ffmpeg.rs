@@ -39,6 +39,7 @@ fn spec(args: &[&str]) -> FfmpegSpec {
         args: args.iter().map(|s| s.to_string()).collect(),
         subdir: None,
         timeout_ms: Some(30_000),
+        ..Default::default()
     }
 }
 

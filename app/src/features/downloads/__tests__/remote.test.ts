@@ -118,6 +118,14 @@ describe("删除", () => {
   });
 });
 
+test("收不到新进度的下载写成最后回报的状态，不写断开前的速度", async () => {
+  const moving = (id: string, toDevice: string) => remoteTask(id, { toDevice, status: "downloading", speed: 2 * 1024 * 1024 });
+  const screen = await openRemote({ remoteTasks: [moving("near", "pc"), moving("away", "study")] });
+  await screen.until("办公室电脑 · 下载中 · 400 / 1000 B · 2.0 MB/s");
+  expect(screen.says("书房电脑 · 最后回报：下载中 · 400 / 1000 B")).toBe(true);
+  expect(screen.app.texts().filter((text) => text.includes("MB/s")).length).toBe(1);
+});
+
 describe("暂停与继续", () => {
   test("设备离线：按钮停用，菜单与滑动写明原因，不发命令", async () => {
     const screen = await openRemote({ remoteTasks: [paused("a", { toDevice: "study" })] });

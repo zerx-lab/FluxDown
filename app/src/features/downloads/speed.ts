@@ -43,10 +43,11 @@ async function lastMinute(taskIds: readonly string[]): Promise<readonly number[]
   return total.slice(WINDOW - longest);
 }
 
-/** 每秒一个采样。切换标签不中断；应用不可见或没有传输时停止，再开始时重新取前一分钟。 */
+/** 每秒一个采样。切换标签不中断；应用不可见、没有传输或与主机断开时停止，再开始时重新取前一分钟。 */
 export function useTotalSpeed(): Accessor<readonly number[]> {
   const samples = signal<readonly number[]>([]);
-  const running = computed(() => appVisible() && transfers().count > 0);
+  // 断开后速度停在最后的数值，照着画会多出一段没有发生过的下载。
+  const running = computed(() => appVisible() && transfers().count > 0 && !session.readonly());
   effect(() => {
     session.sessionId();
     if (!running()) return;

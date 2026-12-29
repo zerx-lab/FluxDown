@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+# `bun run plugin-ui` 打包的插件界面运行时
+public/plugin-ui
 *.local
 
 # Editor directories and files

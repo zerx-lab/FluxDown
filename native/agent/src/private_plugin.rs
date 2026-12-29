@@ -11,10 +11,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use fluxdown_protocol::version::{preferred_market_entry, retain_installable_market_entries};
 use fluxdown_protocol::{
-    ApplicationErrorCode, ErrorReason, InstalledPlugin, MarketEntryDto, PluginInstallPrivateParams,
-    PluginRevokePrivateParams, PrivatePluginInstallRequest, PrivatePluginListDto,
-    PrivateRevocationDto, RpcErrorData, method,
+    APP_VERSION, ApplicationErrorCode, ErrorReason, InstalledPlugin, MarketEntryDto,
+    PluginInstallPrivateParams, PluginRevokePrivateParams, PrivatePluginInstallRequest,
+    PrivatePluginListDto, PrivateRevocationDto, RpcErrorData, method,
 };
 use sha2::{Digest, Sha256};
 
@@ -115,6 +116,8 @@ pub struct PrivatePluginService {
     host: Arc<dyn PrivatePluginHost>,
     egress: Egress,
     http: EgressClient,
+    /// 本机产品版本(测试可换发布版号,本地构建的版本对插件门槛从宽放行)。
+    pub(crate) app_version: &'static str,
 }
 
 impl PrivatePluginService {
@@ -137,6 +140,7 @@ impl PrivatePluginService {
             cloud,
             host,
             egress,
+            app_version: APP_VERSION,
             http: EgressClient::new(|| {
                 crate::tls::client_builder(crate::tls::HttpVersion::Any)
                     .connect_timeout(Duration::from_secs(10))
@@ -232,9 +236,12 @@ impl PrivatePluginService {
             }
             Err(error) => return Err(error),
         };
+        let mut entries: Vec<MarketEntryDto> =
+            catalog.entries.into_iter().map(private_entry).collect();
+        retain_installable_market_entries(&mut entries, self.app_version);
         Ok(PrivatePluginListDto {
             signed_in: true,
-            entries: catalog.entries.into_iter().map(private_entry).collect(),
+            entries,
         })
     }
 
@@ -249,7 +256,7 @@ impl PrivatePluginService {
         // 以云端当前目录为准重取条目：授权界面展示的权限 / 主机必须与即将安装的版本一致。
         let catalog = self.cloud.private_plugins().await.map_err(cloud_error)?;
         let entries: Vec<MarketEntryDto> = catalog.entries.into_iter().map(private_entry).collect();
-        let entry = installable(&entries, &request.plugin_id)
+        let entry = preferred_market_entry(&entries, &request.plugin_id, self.app_version)
             .ok_or_else(not_in_store)?
             .clone();
         if entry.version != request.version {
@@ -359,14 +366,6 @@ fn private_entry(mut entry: MarketEntryDto) -> MarketEntryDto {
     entry.channel = Some(CHANNEL_PRIVATE.to_owned());
     entry.mirrors.clear();
     entry
-}
-
-/// 某插件当前可装版本：`yanked == "none"` 中 `sequence` 最大者（与客户端目录选版规则一致）。
-fn installable<'a>(entries: &'a [MarketEntryDto], plugin_id: &str) -> Option<&'a MarketEntryDto> {
-    entries
-        .iter()
-        .filter(|entry| entry.plugin_id == plugin_id && entry.yanked == "none")
-        .max_by_key(|entry| entry.sequence)
 }
 
 fn same_hash(left: &str, right: &str) -> bool {

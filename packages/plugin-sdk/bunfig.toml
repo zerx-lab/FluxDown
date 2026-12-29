@@ -1,0 +1,3 @@
+[test]
+# 示例插件的界面测试由 `nsh test` 运行（导入 `nsh/test`），`bun test` 跑不了。
+pathIgnorePatterns = ["examples/*/src/ui/**"]

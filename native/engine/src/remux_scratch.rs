@@ -74,8 +74,24 @@ pub(crate) fn create_scratch(path: &Path) -> io::Result<std::fs::File> {
         .write(true)
         .create_new(true)
         .open(path.join(SCRATCH_OWNER))?;
-    fs2::FileExt::try_lock_exclusive(&marker)?;
+    lock_marker(&marker)?;
     Ok(marker)
+}
+
+/// 只有别的进程占着才算失败：Android 的共享存储与部分网络盘不支持文件锁，那里靠
+/// `engine.lock` 保证只有一个引擎，靠 [`workspace_lock`] 保证同一任务不并行。
+fn lock_marker(marker: &std::fs::File) -> io::Result<()> {
+    unless_contended(fs2::FileExt::try_lock_exclusive(marker))
+}
+
+fn unless_contended(locked: io::Result<()>) -> io::Result<()> {
+    locked.or_else(|error| {
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            return Err(error);
+        }
+        tracing::debug!(%error, "remux scratch is on storage without file locks");
+        Ok(())
+    })
 }
 
 pub(crate) fn open_scratch_marker(path: &Path) -> io::Result<std::fs::File> {
@@ -122,6 +138,18 @@ pub(crate) fn reclaim_scratch(path: &Path, expected: &PersistentFileVersion) -> 
         return Ok(());
     }
     // A second process may still be using the same workspace.
-    fs2::FileExt::try_lock_exclusive(&marker)?;
+    lock_marker(&marker)?;
     remove_owned_scratch(path, &marker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_without_locks_is_usable_but_a_held_lock_is_not() {
+        // Android 共享存储的 flock 返回 `ErrorKind::Unsupported`（ENOSYS）。
+        assert!(unless_contended(Err(io::ErrorKind::Unsupported.into())).is_ok());
+        assert!(unless_contended(Err(fs2::lock_contended_error())).is_err());
+    }
 }

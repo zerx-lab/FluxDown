@@ -16,8 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{RemoteError, RemoteTaskService, action_wire};
-use crate::cloud::CloudError;
+use super::{RemoteError, RemoteTaskService, action_wire, command_failure};
 
 /// 云端批量端点单次请求的条数上限（FluxCloud `MAX_BATCH_COMMAND_IDS`）。
 const CLOUD_BATCH_MAX: usize = 200;
@@ -120,10 +119,14 @@ impl RemoteTaskService {
             {
                 Ok(results) => outcomes.extend(results),
                 Err(error) => {
-                    // 整块失败（网络 / 鉴权等）：其余块不再尝试，同一错误一并回报。
-                    let data = error.to_rpc_error();
-                    for id in chunk.iter().chain(chunks.by_ref().flatten()) {
+                    // 整块失败（网络 / 鉴权等）：其余块不再尝试，也就确定没有送出。
+                    let unsent = error.unsent_rpc_error();
+                    let data = error.into_rpc_error();
+                    for id in chunk {
                         outcomes.insert(id.clone(), Outcome::Failed(data.clone()));
+                    }
+                    for id in chunks.by_ref().flatten() {
+                        outcomes.insert(id.clone(), Outcome::Failed(unsent.clone()));
                     }
                 }
             }
@@ -174,7 +177,7 @@ impl RemoteTaskService {
         chunk: &[String],
         delete_files: bool,
         epoch: crate::cloud::RequestEpoch,
-    ) -> Result<Vec<(String, Outcome)>, CloudError> {
+    ) -> Result<Vec<(String, Outcome)>, RemoteError> {
         let delete_files = action == RemoteCommandAction::Delete && delete_files;
         if !self.batch_unsupported.load(Ordering::Relaxed) {
             let sent = self
@@ -185,10 +188,11 @@ impl RemoteTaskService {
                     "taskIds": chunk,
                     "deleteFiles": delete_files,
                 }))
-                .await;
+                .await
+                .map_err(command_failure);
             match sent {
                 Ok(value) => return Ok(parse_batch_results(chunk, &value)),
-                Err(error) if matches!(error.status, Some(404 | 405)) => {
+                Err(RemoteError::Cloud(error)) if matches!(error.status, Some(404 | 405)) => {
                     tracing::info!(
                         "FluxCloud has no batch command endpoint; sending remote commands one by one"
                     );
@@ -211,11 +215,14 @@ impl RemoteTaskService {
                                 "deleteFiles": delete_files,
                             }),
                         )
-                        .await;
+                        .await
+                        .map_err(command_failure);
                     let outcome = match sent {
                         Ok(_) => Outcome::Done,
-                        Err(error) if error.status == Some(404) => Outcome::Gone,
-                        Err(error) => Outcome::Failed(error.to_rpc_error()),
+                        Err(RemoteError::Cloud(error)) if error.status == Some(404) => {
+                            Outcome::Gone
+                        }
+                        Err(error) => Outcome::Failed(error.into_rpc_error()),
                     };
                     (id, outcome)
                 }

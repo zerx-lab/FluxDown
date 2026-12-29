@@ -3,7 +3,7 @@ title: 权限、授权与审计
 description: 各插件权限授予什么、风险等级与授权如何运作（界面与无界面两种方式）、市场如何校验插件包、哪些操作会被审计，以及「完全信任」的含义。
 section: plugins
 order: 14
-sourceHash: "f5b78585cbbc"
+sourceHash: "30b879886a8f"
 ---
 
 插件并非被沙箱限制到毫无用处：它可以申请很强的能力。FluxDown 的规则是：每项能力都必须在 manifest 里**声明**，在生效之前**展示给你并由你批准**，并**记入**审计日志。
@@ -15,18 +15,18 @@ sourceHash: "f5b78585cbbc"
 | 权限 | 授予 |
 |---|---|
 | *（无）* | 基础沙箱：`flux.fetch`、`flux.storage`、临时文件、日志、视图 / 命令贡献。 |
-| `ffmpeg` | 对下载完成的文件使用 `flux.ffmpeg` / `flux.ffprobe`。 |
+| `ffmpeg` | 对下载完成的文件使用 `flux.ffmpeg` / `flux.ffprobe`。在 `main` 里使用还需要 `tasks`。 |
 | `ytdlp` | `flux.ytdlp`。 |
 | `auth` | 平台登录流程，以及 `flux.fetch` / `flux.auth` 使用的已存凭据。 |
 | `tasks` | `flux.tasks.*`：列出、创建、暂停、继续、删除下载任务。 |
 | `browserRules` | 向浏览器扩展贡献规则（`contributes.sniffRules`）。 |
 | `background` | 让 `main` 脚本随 daemon 常驻。 |
 | `intercept` | 拦截器：读取并修改匹配任务的链接、请求头、Cookie 与请求体，控制连接数，跳过探测，在下载中途换发凭据，改写或过滤流媒体分片，选择画质或 DASH Period，在完成前处理下载文件，并在任务失败后请求重试。见[拦截器指南](/docs/zh/plugins/interceptors-guide/)。 |
-| `desktop` | 以**完全信任**运行桌面原生脚本（见下文）。 |
+| `desktop` | **完全信任**：NSH 界面可调用 FluxDown 接口、读剪贴板、在桌面端读写文件；运行旧的桌面原生脚本（见下文）。 |
 | `pageScripts` | 通过 FluxDown 浏览器扩展，在 `contributes.pageScripts` 列出的网站中运行插件脚本，风险**完全**（见[浏览器中的页面脚本](#浏览器中的页面脚本)）。 |
 | `archive` | 允许 `contributes.archive` 依据文件名、来源元数据、固定任务创建日期，以及完成时可选的宿主观察内容事实选择安全目录。新阶段/内容上下文要求宿主 0.6.5 或匹配的开发宿主（不代表版本已发布）。`categoryRouting: true` 表示支持稳定内置分类结果；旧宿主会省略它，插件必须在缺失时明确拒绝分类路由。宿主根据提交时的分类配置快照，将 `video`、`audio`、`document`、`image`、`program`、`archive` 或 `other` 解析为可见分类配置的保存目录；分类改名后 `builtinType` 保持不变，分类缺失、隐藏或没有保存目录时则拒绝移动。不会猜测自定义分类名称。分类结果不能与 `directories` 或 `folderName` 同时使用；原有这两种结果继续支持。显式目录会绕过自动分类解析。回调不会收到文件字节、路径、URL、请求头或凭据；完成时会重新评估，即使开始时已有选择，`null` 或错误仍保留原选择。任务组只在开始时路由且不读内容。BT 仅在授权默认目录下首次完成且恰有一个实际选中的非 padding 文件时适用。多选、显式目录、eD2K、识别或移动失败不移动任务。不授予文件、网络、任务或进程接口。 |
 
-订阅 provider、hooks、resolver 与可移植视图本身不需要额外权限。
+订阅 provider、hooks、resolver、可移植视图和 NSH 界面本身不需要额外权限。
 
 分类结果仅接受于已完成的非组文件。宿主会拒绝开始阶段和任务组的 `{ category }`；组路由仍支持 `{ directories }` 和旧格式 `{ folderName }`。
 
@@ -67,7 +67,7 @@ sourceHash: "f5b78585cbbc"
 }
 ```
 
-- `permissions` 是插件完整的 `permissions` 数组；`networkHosts` 是 `main.imageHosts`、所有视图 `desktop.networkHosts` 以及已声明的 `archiveRules.updateUrl` 主机名的并集。顺序和重复项无关；主机按字面精确比较（区分大小写）。
+- `permissions` 是插件完整的 `permissions` 数组；`networkHosts` 是 `main.imageHosts`、所有视图 `nsh.networkHosts` 与 `desktop.networkHosts` 以及已声明的 `archiveRules.updateUrl` 主机名的并集。顺序和重复项无关；主机按字面精确比较（区分大小写）。
 - 任一列表与 manifest 当前请求不一致，调用都会失败，错误为 `consent does not match requested capabilities`。可以先从 `daemon.plugin.list` 读出插件当前的待授权内容（`consentPending`、`consentPendingHosts`）。
 - 授权没有完成之前，启用该插件（`daemon.plugin.setEnabled` 传 `true`，或 `PUT /api/v1/plugins/{identity}/enabled`）会失败，错误为 `consent required`。
 
@@ -82,6 +82,12 @@ sourceHash: "f5b78585cbbc"
 
 索引本身在每次发布时都会自动检查。**插件的首次登记由维护者人工审核；已登记插件的后续版本不再人工审核**——它们只需通过或未通过自动准入检查。安装前，你始终能看到插件的权限。见[打包与插件市场](/docs/zh/plugins/packaging/#发布到插件索引)。
 
+## 插件界面能做什么
+
+[NSH 界面](/docs/zh/plugins/interface/)（`views[].nsh`）默认运行在受限环境里：只能访问自己 `nsh.networkHosts` 里的主机、调用自己 `main` 里用 `flux.rpc.handle` 注册的函数，以及请求 FluxDown 弹通知、关闭、跳转、写剪贴板和打开链接。新增主机同样需要授权。
+
+声明 `desktop` 权限后，它还能调用 `daemon.*` / `agent.*`、读剪贴板，并在桌面端读写本机任意文件。NSH 界面不能启动进程。读写文件与读剪贴板只对运行在本机的插件放开：连着远端主机的桌面端和移动应用不给 NSH 插件这两项能力。
+
 ## 完全信任：桌面脚本
 
 视图的 `desktop` 脚本运行在桌面应用进程内，是 GPUI Shell 下的 ES module。就你的机器而言它**不受沙箱约束**：它以你的用户权限读写文件、启动进程、使用剪贴板。
@@ -92,7 +98,7 @@ sourceHash: "f5b78585cbbc"
 
 **桌面脚本所做的原生文件、进程、网络操作不会被逐条记录。** 审计日志只记录桌面脚本被加载、卸载，以及它发起的每一次 `fluxdown.call` / `fluxdown.invoke`——也就是它接触 FluxDown 的那条粗粒度边界——至于它自己对操作系统做了什么，则不留记录。
 
-桌面脚本不会在 daemon、Web 或移动端运行。
+桌面脚本不会在 daemon 中运行。Web 端和移动应用经兼容层运行它，文件与进程等本机接口不可用。
 
 ## 浏览器中的页面脚本
 
@@ -129,12 +135,12 @@ sourceHash: "f5b78585cbbc"
 | `intercept.<阶段>` | 该阶段的一次拦截器调用（`prepare`、`segments`、`finalize` 等）；目标为任务 id，详情为空或错误文本。 |
 | `tasks.create`、`tasks.control` | `main` 里的 `flux.tasks` 调用。创建任务有频率限制；被拒绝的调用会以结果 `denied` 记录。 |
 | `settings.update` | `flux.settings.update`。 |
-| `desktop.load`、`desktop.unload` | 桌面脚本启动 / 停止；详情列出它运行时的授权。 |
-| `desktop.call`、`desktop.invoke` | 桌面脚本发起的 RPC。 |
+| `desktop.load`、`desktop.unload` | 插件界面（NSH 或桌面脚本）启动；桌面脚本停止。详情列出运行时的授权。 |
+| `desktop.call`、`desktop.invoke` | 插件界面发起的 RPC。 |
 | `audit.clear` | 日志被清空。 |
 
 细节：
 
 - 每行的目标最多保留 512 字节，详情最多 2048 字节，超出部分被截断。
-- `desktop.*` 记录由桌面客户端通过 `daemon.plugin.audit.record` 上报，来源一律被强制为 `desktop`，每次调用至多 100 条。
+- `desktop.*` 记录由客户端通过 `daemon.plugin.audit.record` 上报，来源一律被强制为 `desktop`，每次调用至多 100 条。
 - 读取、`flux.storage` 与日志不会被记录。超过 90 天的记录会被清除，日志最多保留最新的 20,000 行。插件空闲时不会写入任何内容。

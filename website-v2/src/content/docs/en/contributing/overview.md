@@ -17,7 +17,7 @@ FluxDown is developed in the open across a few public GitHub repositories. Each 
 
 ## Tools for contributors
 
-- **Plugin SDK** — [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk) on npm: typed `flux.*` APIs, a JSX runtime for views, the manifest validator used by the engine and the plugin index, and a CLI that packs `.fxplug` files. Its source is [`packages/plugin-sdk`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk) in the main repository; usage is covered in [Plugin SDK & CLI](/docs/en/plugins/sdk/).
+- **Plugin SDK** — [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk) on npm: typed `flux.*` APIs, the bridge and controls for NSH interfaces, the manifest validator used by the engine and the plugin index, and a CLI that packs `.fxplug` files. Its source is [`packages/plugin-sdk`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk) in the main repository; usage is covered in [Plugin SDK & CLI](/docs/en/plugins/sdk/).
 - **Theme Builder** — the [Theme Builder](/theme-builder/) edits every theme token against a live preview of the desktop client and exports theme JSON.
 - **Rule Tester** — the Rule Tester on the extension's **Sniffing Rules** page verifies a local rule before you share it.
 

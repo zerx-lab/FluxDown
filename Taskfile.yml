@@ -64,6 +64,13 @@ tasks:
     cmds:
       - bun test ./.github/scripts/signpath.test.ts
 
+  lint:rust:
+    desc: "全部 Rust 代码的 clippy，含测试目标"
+    cmds:
+      # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+      - cargo clippy --workspace --exclude fluxdown_ui_app --exclude fluxdown_ui_plugin_ui --all-targets -- -D warnings
+      - cargo clippy -p fluxdown_ui_app -p fluxdown_ui_plugin_ui --all-targets -- -D warnings
+
   check:changed:
     desc: "运行变更行 lint"
     cmds:

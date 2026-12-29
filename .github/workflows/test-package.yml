@@ -110,8 +110,10 @@ jobs:
           FLUXCLOUD_BASE_URL_SECRET: ${{ secrets.FLUXCLOUD_BASE_URL }}
         run: |
           if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
+          # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+          cargo build --locked --release --target ${{ matrix.target }} -p fluxdown_ui_app --bins
           cargo build --locked --release --target ${{ matrix.target }} \
-            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
+            -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
             --features fluxdown_agent/desktop --bins
 
       - name: Stage binaries with MSVC CRT
@@ -187,8 +189,10 @@ jobs:
           cache-on-failure: true
       - name: Build desktop, agent, daemon and browser relay
         run: |
+          # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
+          cargo build --locked --release -p fluxdown_ui_app --bins
           cargo build --locked --release \
-            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
+            -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
             --features fluxdown_agent/desktop --bins
       - name: Package Linux artifacts
         env:

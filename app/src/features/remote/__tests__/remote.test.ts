@@ -57,6 +57,28 @@ describe("远程任务", () => {
     expect(opened.says("还没有确认")).toBe(true);
   });
 
+  test("账号服务没有答复：同样不说失败；确定没送出的照实说", async () => {
+    const opened = await openCloud({ remoteTasks: [remoteTask("a")] });
+    const failWith = (reason: string) =>
+      opened.fake.fail("agent.remote.command", new BridgeError("unavailable", "cloud", { reason, retryable: true }));
+    failWith("cloudUnreachable");
+    await opened.app.press("role:button[暂停 a.iso]");
+    await opened.until("网络请求失败");
+    expect(opened.says("还没有确认")).toBe(false);
+    failWith("dispatchDeliveryUncertain");
+    await opened.app.press("role:button[暂停 a.iso]");
+    await opened.until("不确定命令有没有送达");
+    expect(opened.says("还没有确认")).toBe(true);
+  });
+
+  test("设备还没接收的任务不能暂停，仍可以删除", async () => {
+    const opened = await openCloud({ remoteTasks: [remoteTask("a", { status: "pending" })] });
+    expect(opened.app.shows("role:button[暂停 a.iso]")).toBe(false);
+    await opened.app.press("id:remote-a");
+    await opened.app.waitFor("id:remote-task-delete");
+    expect(opened.app.shows("id:remote-task-pause")).toBe(false);
+  });
+
   test("账号设备离线：不能暂停，仍可以下发", async () => {
     const opened = await openCloud({ cloudDevices: [cloudDevice({ isOnline: false })], remoteTasks: [remoteTask("a")] });
     expect(opened.says("上线后才会开始下载")).toBe(true);

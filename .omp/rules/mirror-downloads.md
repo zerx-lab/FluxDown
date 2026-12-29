@@ -17,10 +17,12 @@ globs:
   - '**/web/src/lib/{saveDirHistory,speedLimitRecent,rescanThrottle,fileHash}.ts'
   - '**/mobile/Android/core/src/main/java/com/fluxdown/core/model/Models.kt'
   - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/Devices.kt'
+  - '**/mobile/Android/core/src/main/java/com/fluxdown/core/protocol/RemoteTasks.kt'
   - '**/mobile/Android/app/src/main/java/com/fluxdown/app/feature/downloads/DownloadsModel.kt'
   - '**/mobile/Android/app/src/main/java/com/fluxdown/app/actions/TaskActions.kt'
   - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Model/Models.swift'
   - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/Devices.swift'
+  - '**/mobile/FluxDown/FluxKit/Sources/FluxDomain/Protocol/RemoteTasks.swift'
   - '**/mobile/FluxDown/FluxDown/Features/Downloads/DownloadsModel.swift'
   - '**/mobile/FluxDown/FluxDown/Actions/TaskMenu.swift'
   - '**/fluxDown/utils/android-intent{,.test}.ts'
@@ -69,7 +71,9 @@ interruptMode: never
 
 ## `crates/downloads/src/model/dispatch.rs::remote_action_applies`（远程命令适用状态）
 
-→ `web/src/pages/downloads/model/batchPlan.ts::remoteCan`；未知状态一律不可控制
+→ `web/src/pages/downloads/model/batchPlan.ts::remoteCan`、Android `core/.../protocol/RemoteTasks.kt::allows`、iOS `FluxDomain/Protocol/RemoteTasks.swift::allows`；未知状态一律不可控制；待接单（`pending`）不能暂停，可取消 / 删除
+
+「连文件一起删」送不到设备的判断（任务已结束，或设备没连上账号）：`crates/downloads/src/controller.rs::remote_files_kept` ↔ `web/src/pages/downloads/model/batchPlan.ts::remoteFilesKept` ↔ `app/src/features/remote/removal.ts::removalOf`；在线与否未知时不断言离线
 
 ## `crates/downloads/src/model/mod.rs::DownloadTaskView::{is_seeding, can_resume_seeding, is_resume_all_seed}` + `DownloadStatusFilter::Seeding`（做种交互对齐 qBittorrent：做种中 = 完成且 `seeding_status` ∈ {1, 8}，侧栏「做种中」紧随「已完成」且同时计入后者；可恢复做种 = 完成且 2..=7 且文件在；仅本机任务；做种行可暂停、可恢复行可继续，其余完成态继续仍禁止 #935；引擎侧见 `.omp/knowledge/engine.md`「做种交互」）
 

@@ -13,9 +13,14 @@ pub fn apply(preference: Option<&str>) -> bool {
     IEC.swap(iec, Ordering::Relaxed) != iec
 }
 
+/// Whether the IEC suffixes (`KiB`) are in use.
+pub fn is_iec() -> bool {
+    IEC.load(Ordering::Relaxed)
+}
+
 /// Size suffixes in increasing powers of 1024, starting with bytes.
 pub fn labels() -> &'static [&'static str; 6] {
-    labels_for(IEC.load(Ordering::Relaxed))
+    labels_for(is_iec())
 }
 
 fn labels_for(iec: bool) -> &'static [&'static str; 6] {
