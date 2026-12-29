@@ -12,7 +12,7 @@
 
 - **录制封卷不能把单独的 Unix ctime 变化直接当成内容替换，也不能忽略它**：iOS 停止保存时遇到过同一文件仅 ctime 后移。须锁定原对象、核对创建时间、长度、mtime、单链接和完整水位摘要，复查路径，水位版本与交付意图同事务更新；重挂载导致设备号变化时，仅同 inode、精确长度、出生时间及完整内容摘要可更新证明；无摘要的旧回执仍仅严格原身份匹配 → `native/engine/src/recording/store.rs::verify_source`、`native/engine/src/db/recording.rs::commit_recording_change`。
 
-- **直播录制的网络故障不能视作终态，交付不能反复读取大文件**：DASH 清单解析与网络请求同一有界重试；仅反复明确拒绝或已解析清单确认不兼容才封卷，混合错误、超时与 5xx 保留断点。交付意图复用水位增量摘要；原轨改名沿用摘要，新对象先按完整身份持久化回执（无摘要则重挂载保守隔离）。同身份退休不读全文，仅不同设备号的候选才验证内容；完成通知等后台核对，不阻塞其他任务 → `native/engine/src/dash_downloader/live.rs`、`recording/journal.rs`、`download_manager/settle.rs`。
+- **直播录制的网络故障不能视作终态，交付不能反复读取大文件**：DASH 清单解析与网络请求同一有界重试；仅反复明确拒绝或已解析清单确认不兼容才封卷，混合错误、超时与 5xx 保留断点。交付意图复用水位增量摘要；原轨改名沿用摘要，新对象先按完整身份持久化回执（无摘要则重挂载保守隔离）。同身份退休不读全文，仅不同设备号的候选才验证内容；完成时先核对身份，再发完成通知和钩子（来源标记、插件 onDone 会改变成品身份，不能与核对并行）；启动时的核对在后台 → `native/engine/src/dash_downloader/live.rs`、`recording/journal.rs`、`download_manager/settle.rs`。
 
 - **TS→MP4 重排视频不能从解码总长扣首帧偏移**：B 帧会让默认播放丢掉尾帧。断点对齐后按最终 `stts` 与 `ctts` 算呈现跨度，`mdhd` 仍取解码总长；校验默认解码的帧序列，不用忽略编辑列表的结果代替 → `native/engine/src/ts_remux/timing.rs::TrackTiming::finish_video`、`ts_remux::tests::b_frames_get_composition_offsets_and_edit_list`。
 
