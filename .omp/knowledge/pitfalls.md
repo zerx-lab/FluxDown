@@ -232,6 +232,7 @@
 - **BT 会话空闲释放也要走重建登记**：旧会话要几秒才放开监听端口，默认端口范围只有一个；期间新来的 BT 任务若直接建会话会报端口占用并失败。释放期间留在队列，由 `finish_bt_rebuild` 启动 -> `native/engine/src/download_manager/bt_rebuild.rs::release_idle_bt_session`。
 - **BT 搬移没做完时仍须允许仅删记录**：目标盘可能永远接不回来，任务既不能继续也不能删；放行时不碰两处的任何文件，并一并删掉搬移日志 → `native/engine/src/download_manager/deletion.rs`（`split_by_move`），回归 `an_unfinished_bt_move_allows_removing_only_the_record`。
 - **磁力任务重启续种不得向网络要元数据**：`spawn_reseed_from_disk` 原先把磁力原文交给 librqbit，`add_torrent` 先 `resolve_magnet` 等节点交换元数据且不设超时；启动时断网（路由器重启 / 断电）或 DHT 引导失败，任务就停在「排队做种 · verifying local data」，界面只有「停止做种」可点。改为优先用会话目录缓存的 `{info_hash}.torrent`（info hash 一致才用），磁力自带 `tr=` 与会话追加 tracker 经 `AddTorrentOptions::trackers` 带上，无缓存才回退磁力 → `native/engine/src/bt_downloader/session.rs::{cached_magnet_metadata, readd_for_seeding}`、回归 `download_manager::tests::magnet_reseed_uses_cached_metadata_without_network`。
+- **v2 分片层的完整性只对磁力快照把关**：用户自己的 `.torrent` 可以缺 `piece layers`（能建任务，下载时向 v2 对端补齐），导出要原样返回保存的字节；对它也要求齐全会让本来能导出的任务一律报错。磁力快照由元数据交换得来，缺层时补齐或拒绝导出 → `native/engine/src/download_manager/bt_share.rs::prepare`，回归 `missing_layers_only_block_exporting_a_magnet_snapshot`。
 
 ## 插件运行时
 
