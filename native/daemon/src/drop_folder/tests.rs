@@ -275,7 +275,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     .await
     .unwrap();
     assert_eq!(resumed.created, 0);
-    sleep(super::worker::RECOVERY_DELAY * 3).await;
+    sleep(crate::watch_backoff::FIRST * 3).await;
     assert_eq!(
         controller.status(Default::default()).await.unwrap().scan_id,
         resumed.scan_id,
@@ -308,7 +308,7 @@ async fn native_events_rescan_concurrency_and_consent_recovery() {
     assert_eq!(unavailable.issue, "permission");
     fs::create_dir(&paths.input).unwrap();
     mode(&paths.input, 0o555);
-    sleep(super::worker::RECOVERY_DELAY * 3).await;
+    sleep(crate::watch_backoff::FIRST * 3).await;
     assert_eq!(
         controller.status(Default::default()).await.unwrap().issue,
         "identity"

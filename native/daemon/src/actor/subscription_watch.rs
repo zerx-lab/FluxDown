@@ -1,20 +1,17 @@
-//! Watch explicitly enabled roots only; retry unavailable watches at low frequency.
+//! Watch explicitly enabled roots only; retry unavailable watches ever less often.
+//! No periodic work while healthy (or when no watch was requested).
+use crate::watch_backoff::WatchBackoff;
 use fluxdown_engine::db::Db;
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-
-// No periodic work while healthy (or when no watch was requested).
-#[cfg(not(test))]
-const RECOVERY_DELAY: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const RECOVERY_DELAY: Duration = Duration::from_millis(600);
 
 pub(super) fn start(db: Db, cancel: CancellationToken) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(32);
     tokio::spawn(async move {
         let broken = Arc::new(Notify::new());
         let mut previous_unavailable = HashSet::new();
+        let mut backoff = WatchBackoff::default();
         loop {
             let changed = db.subscription_changes();
             tokio::pin!(changed);
@@ -60,13 +57,17 @@ pub(super) fn start(db: Db, cancel: CancellationToken) -> mpsc::Receiver<String>
                 }
             }
             let retry = lookup_failed || !unavailable.is_empty();
+            // Everything recovered, or another root was just lost.
+            if !retry || !unavailable.is_subset(&previous_unavailable) {
+                backoff.reset();
+            }
             previous_unavailable = unavailable;
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tx.closed() => break,
-                _ = changed => {},
+                _ = changed => backoff.reset(),
                 _ = broken.notified() => {},
-                _ = tokio::time::sleep(RECOVERY_DELAY), if retry => {},
+                _ = tokio::time::sleep(backoff.delay()), if retry => backoff.lengthen(),
             }
         }
     });
@@ -174,6 +175,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_root_recovers_automatically_and_replacement_is_denied()
     -> Result<(), Box<dyn std::error::Error>> {
+        use crate::watch_backoff::FIRST as RECOVERY_DELAY;
         use fluxdown_engine::{db::Db, model::RssSourceInfo, subscription_local::FOLDER};
         use std::{fs, path::PathBuf, time::Duration};
         use tokio::time::{sleep, timeout};
@@ -227,20 +229,12 @@ mod tests {
         assert!(roots.is_empty() && unavailable.contains("folder"));
         let cancel = CancellationToken::new();
         let mut events = super::start(db.clone(), cancel.clone());
-        assert!(
-            timeout(super::RECOVERY_DELAY * 3, events.recv())
-                .await
-                .is_err()
-        );
+        assert!(timeout(RECOVERY_DELAY * 3, events.recv()).await.is_err());
 
         // A different directory at the approved path is neither watched nor imported.
         fs::create_dir(&input)?;
         fs::write(input.join("replacement.txt"), "https://example.org/other")?;
-        assert!(
-            timeout(super::RECOVERY_DELAY * 3, events.recv())
-                .await
-                .is_err()
-        );
+        assert!(timeout(RECOVERY_DELAY * 3, events.recv()).await.is_err());
         let (roots, unavailable) = db.subscription_watch_roots().await?;
         assert!(roots.is_empty() && unavailable.contains("folder"));
         fs::remove_dir_all(&input)?;
@@ -249,11 +243,7 @@ mod tests {
             timeout(Duration::from_secs(5), events.recv()).await?,
             Some("folder".into())
         );
-        assert!(
-            timeout(super::RECOVERY_DELAY * 3, events.recv())
-                .await
-                .is_err()
-        );
+        assert!(timeout(RECOVERY_DELAY * 3, events.recv()).await.is_err());
         fs::write(input.join("new.txt"), "https://example.org/file")?;
         assert_eq!(
             timeout(Duration::from_secs(5), events.recv()).await?,
@@ -263,7 +253,7 @@ mod tests {
         // Lose an active watch and restore the same directory. Discard native
         // rename events while absent; the recovered watch sends a refresh.
         fs::rename(&input, &hidden)?;
-        sleep(super::RECOVERY_DELAY * 3).await;
+        sleep(RECOVERY_DELAY * 3).await;
         while events.try_recv().is_ok() {}
         fs::rename(&hidden, &input)?;
         assert_eq!(

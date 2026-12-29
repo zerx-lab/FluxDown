@@ -28,6 +28,7 @@ pub mod selection;
 pub mod service;
 #[cfg(feature = "bt")]
 mod torrent_import;
+mod watch_backoff;
 
 use fluxdown_protocol::{ServiceHello, ServiceRole};
 

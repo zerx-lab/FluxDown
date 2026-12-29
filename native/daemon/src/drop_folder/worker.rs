@@ -1,5 +1,6 @@
 use super::files::{Checked, Entry, Grant, Paths, Stamp};
 use super::{Command, DaemonActorHandle, DropPage, Reply, call};
+use crate::watch_backoff::WatchBackoff;
 use fluxdown_engine::drop_input::{DropItem, DropLine};
 use fluxdown_protocol::{DropFolderResult, DropFolderStatus};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
@@ -13,13 +14,6 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-
-// A healthy watcher is entirely event-driven. Only lost/unavailable watches
-// get a low-frequency recovery attempt, including a host started before mount.
-#[cfg(not(test))]
-const RECOVERY_DELAY: Duration = Duration::from_secs(30);
-#[cfg(test)]
-pub(super) const RECOVERY_DELAY: Duration = Duration::from_millis(600);
 
 #[derive(Default)]
 struct Wake {
@@ -228,6 +222,9 @@ impl Runner {
         let mut watched_mount = None;
         let mut retry = None;
         let mut round = 0;
+        // A healthy watcher is entirely event-driven. Only lost/unavailable watches
+        // get recovery attempts, including a host started before mount.
+        let mut backoff = WatchBackoff::default();
         loop {
             if self.cancel.is_cancelled() {
                 break;
@@ -245,6 +242,9 @@ impl Runner {
                 *current = status.clone();
             });
             let request = retry.take();
+            if full {
+                backoff.reset();
+            }
             if full || self.wake.broken.swap(false, Ordering::AcqRel) {
                 watcher_handle = None;
                 self.cache.clear();
@@ -271,6 +271,9 @@ impl Runner {
                 Err(issue) => Err(issue),
             };
             finish_round(result, &mut watcher_handle, &mut status);
+            if watcher_handle.is_some() {
+                backoff.reset();
+            }
             self.send.send_if_modified(|current| {
                 if current.scan_id > round {
                     return false;
@@ -286,7 +289,7 @@ impl Runner {
                 biased;
                 ()=self.cancel.cancelled()=>break,
                 request=rx.recv()=>{let Some(request)=request else {break};retry=Some(request);},
-                ()=tokio::time::sleep(RECOVERY_DELAY), if watcher_handle.is_none()=>{},
+                ()=tokio::time::sleep(backoff.delay()), if watcher_handle.is_none()=>backoff.lengthen(),
                 ()=self.wake.dirty.notified()=>{
                     let deadline=Instant::now()+Duration::from_secs(2);
                     loop {
