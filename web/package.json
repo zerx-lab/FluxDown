@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "bun scripts/plugin-runtime.ts && tsc -b && vite build",
+    "plugin-ui": "bun scripts/plugin-runtime.ts",
     "lint": "oxlint",
     "test": "bun test",
     "preview": "vite preview"

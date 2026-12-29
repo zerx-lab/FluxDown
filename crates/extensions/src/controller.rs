@@ -116,6 +116,8 @@ pub struct ExtensionsController {
     component_mirror: String,
     /// 云同步状态：同步来的插件等待授权的提示随它的变化重新拉取。
     sync: SyncStatusDto,
+    /// 插件宿主（可能是远端主机）的 App 版本，市场按它判断 `minAppVersion`；未知为空串。
+    host_version: String,
     stale: bool,
 }
 
@@ -129,8 +131,13 @@ impl ExtensionsController {
             manual_paths: [String::new(), String::new()],
             component_mirror: String::new(),
             sync: SyncStatusDto::default(),
+            host_version: String::new(),
             stale: true,
         }
+    }
+
+    pub fn host_version(&self) -> &str {
+        &self.host_version
     }
 
     pub fn replace_snapshot(&mut self, snapshot: &AgentSnapshot) {
@@ -138,6 +145,8 @@ impl ExtensionsController {
         self.components.clone_from(&snapshot.daemon.components);
         self.apply_config(&snapshot.daemon.config);
         self.sync.clone_from(&snapshot.sync);
+        self.host_version
+            .clone_from(&snapshot.update.current_version);
         self.stale = !snapshot.daemon_connected;
     }
 

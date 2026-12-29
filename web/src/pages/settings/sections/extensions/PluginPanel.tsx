@@ -22,6 +22,7 @@ import type { ConsentView } from './PluginConsent'
 import { PluginOverview } from './PluginOverview'
 import { PluginSettingsSection } from './PluginSettings'
 import type { SettingsSubTab } from './PluginSettings'
+import { useHostVersion } from './useHostVersion'
 import type { MarketConfirm } from './useMarketInstall'
 
 export type PanelTab = 'overview' | 'settings' | 'auth' | 'activity'
@@ -62,7 +63,7 @@ function PanelSheet({
           <span className="flex min-w-0 flex-1 flex-col gap-1">
             <span className="truncate text-sm font-medium">{detail.name}</span>
             <span className="flex flex-wrap items-center gap-2 text-xs font-normal text-muted-foreground">
-              <span className="tabular">v{detail.version}</span>
+              {detail.version ? <span className="tabular">v{detail.version}</span> : null}
               <RiskBadge risk={detail.risk} />
               {yankedKey ? <Badge tone="destructive">{t(yankedKey)}</Badge> : null}
             </span>
@@ -223,6 +224,7 @@ export function MarketPanel({
   onClose: () => void
 }) {
   const t = useT()
+  const hostVersion = useHostVersion()
   const detail = detailFromMarket(localizedMarketEntry(entry, locale))
   // 权限与网站已由授权区完整展示时，概览不重复。
   const hideAccess =
@@ -235,7 +237,7 @@ export function MarketPanel({
   ) : (
     <div className="flex flex-wrap items-center justify-end gap-2">
       {expires ? <span className="mr-auto min-w-0 break-words text-xs text-muted-foreground">{t('privatePluginExpires', { date: expires })}</span> : null}
-      <MarketActionButton action={marketAction(entry, installed)} pending={pending} disabled={stale} onClick={onInstall} />
+      <MarketActionButton entry={entry} action={marketAction(entry, installed, hostVersion)} pending={pending} disabled={stale} onClick={onInstall} />
     </div>
   )
   return (

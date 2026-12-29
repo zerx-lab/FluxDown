@@ -237,7 +237,7 @@ fn production_backend_receives_owned_snapshots_automatically() {
     let context = Context::full(&runtime).unwrap();
     context.with(|ctx| {
         let value: i32 = ctx
-            .eval("globalThis.add = function add(a, b) { return a + b; }; let v=0; for(let i=0;i<32;i++) v=add(20,22); v")
+            .eval("globalThis.add = function add(a, b) { const x = a; const y = b; const s = x + y; return s; }; let v=0; for(let i=0;i<32;i++) v=add(20,22); v")
             .unwrap();
         assert_eq!(value, 42);
     });

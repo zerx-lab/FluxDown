@@ -22,6 +22,14 @@ export interface CommitTextProps
     CommitProps<string> {
   /** 已保存的值。交给 `onSave` 的值已去掉首尾空白。 */
   value: string;
+  draftRef?: (draft: CommitTextDraft) => void;
+}
+
+export interface CommitTextDraft {
+  /** 取走没保存的输入，之后不再保存它；没有时为 `undefined`。 */
+  take(): string | undefined;
+  /** 放回输入框，仍算没保存。 */
+  put(text: string): void;
 }
 
 /** 不合法的输入在行内说明、不保存，留在框里等用户改；离开页面时仍不合法，用提示条说明。 */
@@ -47,6 +55,14 @@ export function CommitText(props: CommitTextProps): JSX.Element {
       if (value.trim() !== props.value) props.onSave(value.trim(), leaving);
     },
   );
+  untracked(() => props.draftRef)?.({
+    take: () => {
+      const typed = untracked(() => draft.value());
+      draft.discard();
+      return typed?.trim();
+    },
+    put: (text) => draft.set(text),
+  });
   return (
     <View class="px-4 py-3">
       <Field

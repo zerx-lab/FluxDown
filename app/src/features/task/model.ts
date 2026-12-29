@@ -46,6 +46,14 @@ export function heroMetric(view: HeroView, runtime: Fragments): Metric | null {
 export const hasProgress = (view: HeroView, runtime: Fragments): boolean =>
   inProgress(view) && (view.preparing || heroMetric(view, runtime) !== null);
 
+/** 分段下面那条进度的一句话：下载中写走了多少、多快，停着时先写状态。 */
+export function miniText(view: HeroView & Pick<DownloadTaskView, "speed">, runtime: Fragments): string {
+  const metric = heroMetric(view, runtime);
+  const amount = metric === null ? [] : [metric.unit === "%" ? `${metric.value}%` : `${metric.value} ${metric.unit}`];
+  if (view.state === "downloading") return [...amount, fmt.speed(view.speed ?? 0)].join(" · ");
+  return [statusText(view), ...amount].join(" · ");
+}
+
 /** 出错后在等自动重试：准备中，但还留着上次的原因（`store/verdict.ts`）。 */
 export const awaitsRetry = (view: Pick<HeroView, "preparing" | "errorMessage">): boolean => view.preparing && view.errorMessage !== "";
 

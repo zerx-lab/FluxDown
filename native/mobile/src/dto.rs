@@ -248,6 +248,8 @@ pub struct RuntimeStatsDto {
     pub disk_free_bytes: Option<u64>,
     pub save_dir: String,
     pub retry_pending_tasks: u32,
+    /// 正在进行的本机校验、收尾、插件工具与组件安装；旧主机不提供时为 0。
+    pub local_work_count: u32,
     pub download_policy_epoch: u64,
 }
 
@@ -261,6 +263,7 @@ impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
             disk_free_bytes: stats.disk_free_bytes,
             save_dir: stats.save_dir.clone(),
             retry_pending_tasks: stats.retry_pending_tasks,
+            local_work_count: stats.local_work_count.unwrap_or(0),
             download_policy_epoch: stats.download_policy_epoch,
         }
     }

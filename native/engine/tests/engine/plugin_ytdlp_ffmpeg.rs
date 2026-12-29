@@ -80,6 +80,7 @@ async fn make_sample_webm(bridge: &EngineBridge, jail: &Path, name: &str) {
                 .collect(),
                 subdir: None,
                 timeout_ms: Some(60_000),
+                ..Default::default()
             },
         )
         .await
@@ -119,6 +120,7 @@ async fn make_sample(
                 args: args.into_iter().map(String::from).collect(),
                 subdir: None,
                 timeout_ms: Some(60_000),
+                ..Default::default()
             },
         )
         .await
@@ -151,6 +153,7 @@ async fn probe_stream_codecs(
                 .collect(),
                 subdir: None,
                 timeout_ms: Some(60_000),
+                ..Default::default()
             },
         )
         .await

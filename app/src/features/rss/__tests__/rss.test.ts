@@ -1,5 +1,6 @@
 import { describe, expect, test } from "nsh/test";
-import { METHOD, type RssItemActionParams, RSS_ITEM_STATUS, type RssSourceDto } from "../../../shared/protocol";
+import { BridgeError } from "../../../bridge";
+import { METHOD, type PluginDto, type RssItemActionParams, RSS_ITEM_STATUS, type RssSourceDto } from "../../../shared/protocol";
 import { buildFeed, itemTitle } from "../model";
 import { item, NOW, openRss, source } from "./harness";
 
@@ -27,6 +28,171 @@ describe("条目流的规则", () => {
     expect(itemTitle(untitled)).toBe("第1集.mkv");
     expect(itemTitle({ title: "", enclosureUrl: "https://a.example/?passkey=secret", link: "" })).toBe("");
     expect(itemTitle({ title: "", enclosureUrl: "", link: "https://a.example/100%.zip" })).toBe("100%.zip");
+  });
+});
+
+describe("插件提供的订阅源", () => {
+  const plugin = {
+    identity: "a@feeds",
+    name: "追更插件",
+    enabled: true,
+    loadStatus: "Loaded",
+    consentPending: [],
+    consentPendingHosts: [],
+    subscriptionProviderIds: ["follow"],
+  } as unknown as PluginDto;
+
+  test("没有这类插件时不出现提供方", async () => {
+    const { app } = await openRss({ sources: [source("a")], items: [] });
+    await app.press("添加源");
+    await app.waitFor("id:rss-new-url");
+    expect(app.shows("id:rss-provider")).toBe(false);
+  });
+
+  test("选插件并填配置后，验证与新建都交给它；配置不是 JSON 时不发请求", async () => {
+    const { app, fake, says } = await openRss({
+      sources: [],
+      items: [],
+      plugins: [plugin],
+      before: (host) => host.core().respond(METHOD.DAEMON_RSS_VALIDATE, () => ({ error: "", feedTitle: "我的追更", items: [] })),
+    });
+    await app.press("添加源");
+    await app.press("id:rss-provider");
+    await app.press("追更插件");
+    await app.waitFor("id:rss-provider-config");
+    await app.type("id:rss-new-url", "https://n.example/user/1");
+    await app.type("id:rss-provider-config", "{");
+    await app.press("id:rss-check");
+    await app.waitUntil(() => says("合法 JSON"));
+    expect(fake.argsOf(METHOD.DAEMON_RSS_VALIDATE)).toEqual([]);
+    // 输入接在已有文字后面。
+    await app.type("id:rss-provider-config", '"q":1}');
+    await app.press("id:rss-check");
+    await app.waitFor("id:rss-subscribe");
+    const wanted = { providerId: "follow", providerConfig: '{"q":1}', url: "https://n.example/user/1" };
+    expect(fake.argsOf(METHOD.DAEMON_RSS_VALIDATE)).toMatchObject([wanted]);
+    await app.press("id:rss-subscribe");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_CREATE_SOURCE).length === 1);
+    expect(fake.argsOf(METHOD.DAEMON_RSS_CREATE_SOURCE)).toMatchObject([wanted]);
+  });
+
+  test("误改成内置抓取后选回来，插件的配置还在", async () => {
+    const { app, fake } = await openRss({ sources: [source("a", { providerId: "gone", providerConfig: '{"q":1}' })], items: [] });
+    await app.press("打开源");
+    await app.waitFor("id:rss-provider");
+    await app.press("id:rss-provider");
+    await app.press("RSS / Atom / JSON Feed");
+    await app.waitUntil(() => !app.shows("id:rss-provider-config"));
+    expect(fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE)).toMatchObject([{ providerId: "rss" }]);
+    await app.press("id:rss-provider");
+    await app.press("gone");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE).length === 2);
+    expect(fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE)[1]).toMatchObject({ providerId: "gone", providerConfig: '{"q":1}' });
+  });
+
+  test("改选另一个插件时，原来那个的配置不交给它", async () => {
+    const saved = source("a", { providerId: "gone", providerConfig: '{"token":"secret"}' });
+    const { app, fake } = await openRss({ sources: [saved], items: [], plugins: [plugin] });
+    await app.press("打开源");
+    await app.waitFor("id:rss-provider");
+    await app.press("id:rss-provider");
+    await app.press("追更插件");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE).length === 1);
+    expect(fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE)).toMatchObject([{ providerId: "follow", providerConfig: "" }]);
+  });
+
+  test("没保存就改选插件，刚输入的配置也不交给新插件，选回来还在", async () => {
+    const other = { ...plugin, identity: "b@feeds", name: "另一个插件", subscriptionProviderIds: ["other"] } as PluginDto;
+    const saved = source("a", { providerId: "follow", providerConfig: "" });
+    const { app, fake } = await openRss({ sources: [saved], items: [], plugins: [plugin, other] });
+    await app.press("打开源");
+    await app.waitFor("id:rss-provider-config");
+    await app.type("id:rss-provider-config", '{"token":"s"}');
+    const updates = () => fake.argsOf<Record<string, unknown>>(METHOD.DAEMON_RSS_UPDATE_SOURCE);
+    await app.press("id:rss-provider");
+    await app.press("另一个插件");
+    await app.waitUntil(() => updates().some((update) => update.providerId === "other"));
+    await app.press("id:rss-provider");
+    await app.press("追更插件");
+    await app.waitUntil(() => updates().at(-1)?.providerId === "follow");
+    expect(updates().filter((update) => update.providerId === "other").map((update) => update.providerConfig)).toEqual([""]);
+    expect(updates().at(-1)).toMatchObject({ providerId: "follow", providerConfig: '{"token":"s"}' });
+  });
+
+  test("主机拒绝改选时，刚输入的配置回到输入框", async () => {
+    const other = { ...plugin, identity: "b@feeds", name: "另一个插件", subscriptionProviderIds: ["other"] } as PluginDto;
+    const saved = source("a", { providerId: "follow", providerConfig: "" });
+    const { app, fake } = await openRss({ sources: [saved], items: [], plugins: [plugin, other] });
+    fake.core().respond(METHOD.DAEMON_RSS_UPDATE_SOURCE, () => {
+      throw new BridgeError("invalidArgument", "no");
+    });
+    await app.press("打开源");
+    await app.waitFor("id:rss-provider-config");
+    await app.type("id:rss-provider-config", '{"t":1}');
+    await app.press("id:rss-provider");
+    await app.press("另一个插件");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE).length === 1);
+    await app.waitUntil(() => app.value("id:rss-provider-config") === '{"t":1}');
+  });
+
+  test("改选还没有结果时不能再选、也不能输入配置", async () => {
+    const other = { ...plugin, identity: "b@feeds", name: "另一个插件", subscriptionProviderIds: ["other"] } as PluginDto;
+    const saved = source("a", { providerId: "follow", providerConfig: '{"q":1}' });
+    const { app, fake } = await openRss({ sources: [saved], items: [], plugins: [plugin, other] });
+    await app.press("打开源");
+    await app.waitFor("id:rss-provider-config");
+    const release = fake.hold(METHOD.DAEMON_RSS_UPDATE_SOURCE);
+    await app.press("id:rss-provider");
+    await app.press("另一个插件");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE).length === 1);
+    expect(app.enabled("id:rss-provider")).toBe(false);
+    await expect(app.type("id:rss-provider-config", "x")).rejects.toThrow();
+    release();
+    await app.waitUntil(() => app.enabled("id:rss-provider"));
+    await app.type("id:rss-provider-config", "{}");
+    expect(app.value("id:rss-provider-config")).toBe("{}");
+  });
+
+  test("不合法的输入不妨碍选回原来的插件", async () => {
+    const other = { ...plugin, identity: "b@feeds", name: "另一个插件", subscriptionProviderIds: ["other"] } as PluginDto;
+    const saved = source("a", { providerId: "follow", providerConfig: '{"q":1}' });
+    const { app, fake } = await openRss({ sources: [saved], items: [], plugins: [plugin, other] });
+    await app.press("打开源");
+    await app.waitFor("id:rss-provider-config");
+    const updates = () => fake.argsOf<Record<string, unknown>>(METHOD.DAEMON_RSS_UPDATE_SOURCE);
+    await app.type("id:rss-provider-config", "x");
+    await app.press("id:rss-provider");
+    await app.press("另一个插件");
+    await app.waitUntil(() => updates().at(-1)?.providerId === "other");
+    await app.press("id:rss-provider");
+    await app.press("追更插件");
+    await app.waitUntil(() => updates().at(-1)?.providerId === "follow");
+    expect(updates().at(-1)?.providerConfig).toBe('{"q":1}');
+  });
+
+  test("新建时经过内置抓取再选插件，填过的配置还在", async () => {
+    const { app } = await openRss({ sources: [], items: [], plugins: [plugin] });
+    await app.press("添加源");
+    await app.press("id:rss-provider");
+    await app.press("追更插件");
+    await app.type("id:rss-provider-config", '{"q":1}');
+    await app.press("id:rss-provider");
+    await app.press("RSS / Atom / JSON Feed");
+    await app.waitUntil(() => !app.shows("id:rss-provider-config"));
+    await app.press("id:rss-provider");
+    await app.press("追更插件");
+    await app.waitFor("id:rss-provider-config");
+    expect(app.value("id:rss-provider-config")).toBe('{"q":1}');
+  });
+
+  test("插件已卸载的订阅源说明原因，可以改回内置抓取", async () => {
+    const { app, fake, says } = await openRss({ sources: [source("a", { providerId: "gone" })], items: [] });
+    await app.press("打开源");
+    await app.waitUntil(() => says("提供“gone”的插件"));
+    await app.press("id:rss-provider");
+    await app.press("RSS / Atom / JSON Feed");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE).length === 1);
+    expect(fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE)).toMatchObject([{ sourceId: "a", providerId: "rss" }]);
   });
 });
 

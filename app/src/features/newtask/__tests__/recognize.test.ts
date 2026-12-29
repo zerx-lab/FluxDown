@@ -8,6 +8,13 @@ import cases from "./text-links.json";
 const read = (text: string) => recognize({ text, literalUrls: new Set() });
 const urlsOf = (text: string) => read(text).entries.map((entry) => entry.url);
 
+/** 取几次里最快的，不受别的进程影响。 */
+const fastest = (run: () => void) => Math.min(...Array.from({ length: 5 }, () => {
+  const started = performance.now();
+  run();
+  return performance.now() - started;
+}));
+
 describe("一行文字里的链接（与两端外壳同一组用例）", () => {
   for (const { name, text, links, rest } of cases) {
     test(name, () => {
@@ -27,10 +34,8 @@ describe("一行里的几千条链接", () => {
     ["后面跟着中文标点", repeat((index) => `https://files.example/p/${index}`, "，"), LINK_COUNT],
   ] as const) {
     test(`${name}：1 秒内取完`, () => {
-      const started = Date.now();
-      const { links } = linksIn(text);
-      expect(Date.now() - started).toBeLessThan(1000);
-      if (count !== undefined) expect(links.length).toBe(count);
+      expect(fastest(() => linksIn(text))).toBeLessThan(1000);
+      if (count !== undefined) expect(linksIn(text).links.length).toBe(count);
     });
   }
 
@@ -88,10 +93,11 @@ describe("输入框里的文字", () => {
   });
 
   test("成片的空白不会拖慢识别", () => {
-    const started = Date.now();
-    read(`https://a.example/1.zip${" ".repeat(20000)}x\n${" ".repeat(20000)}y${" ".repeat(20000)}z`);
-    read(`https://a.example/${")".repeat(20000)}`);
-    expect(Date.now() - started).toBeLessThan(500);
+    const spent = fastest(() => {
+      read(`https://a.example/1.zip${" ".repeat(20000)}x\n${" ".repeat(20000)}y${" ".repeat(20000)}z`);
+      read(`https://a.example/${")".repeat(20000)}`);
+    });
+    expect(spent).toBeLessThan(500);
   });
 });
 

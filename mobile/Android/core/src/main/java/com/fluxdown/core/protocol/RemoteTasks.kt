@@ -64,12 +64,13 @@ sealed interface RemoteTaskStatus {
     val isTerminal: Boolean get() = this == Completed || this == Failed || this == Canceled
 
     /**
-     * 云端命令是否适用于该状态：未知一律不可控制（含删除）；暂停 / 取消只对进行中，继续只对已暂停（取消也适用），
-     * 删除对任何已知状态成立。
+     * 云端命令是否适用于该状态：未知一律不可控制（含删除）；暂停只对已接单且进行中（待接单时目标设备上还没有
+     * 可暂停的任务），继续只对已暂停，取消对未结束的都适用，删除对任何已知状态成立。
      */
     fun allows(action: RemoteCommandAction): Boolean = when (this) {
         is Unknown -> false
-        Pending, Accepted, Downloading ->
+        Pending -> action == RemoteCommandAction.Cancel || action == RemoteCommandAction.Delete
+        Accepted, Downloading ->
             action == RemoteCommandAction.Pause || action == RemoteCommandAction.Cancel || action == RemoteCommandAction.Delete
         Paused ->
             action == RemoteCommandAction.Resume || action == RemoteCommandAction.Cancel || action == RemoteCommandAction.Delete

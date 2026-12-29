@@ -59,6 +59,14 @@ Kotlin / Swift 不实现界面规则；界面用到的算法只放 TSX。
 |失败原因归类（主机原文、`[net:…]`、`[插件]` 标签都不给用户看）|`features/task/__tests__/failure-cases.json`|`features/task/failure.ts`|`core/.../host/TaskFailure.kt`|`ShellKit/TaskFailureText.swift`|
 |从一段文字里取链接（到哪个字符为止、一段几条；`confirm` 标出免打扰也要先确认的）|`features/newtask/__tests__/text-links.json`|`features/newtask/linksIn.ts`|`core/.../capture/ExternalDownload.kt`|`ShellKit/LinkScanner.swift`|
 
+## 订阅源的提供方（`web/src/pages/rss/{provider,sourceForm}.ts`，移动端经 `app/src/shared/rss.ts` 直接引用）
+
+→ 界面在 `app/src/features/plugins/feeds.tsx`，经 `registerFeedProvider` 接入订阅页；带「插件」字样的词条只能留在这里，写进 `features/rss` 会让商店版构建失败。规则改动仍须同步 PC `crates/rss/src/provider.rs`
+
+## 插件界面的外壳部分（`app/CONTRACT.md` §3.13）
+
+→ Android `core/.../plugins/{PluginRules,PluginStore}.kt` + `app/.../plugins/` ↔ iOS `FluxDown/{Core/PluginPackage,Domains/PluginDomain,Controls/PluginSurface}.swift`：路径校验、丢弃的文件名、4 MiB 上限、目录名哈希、能力过滤、「没画出内容的报错 1 秒后算致命」同规则；与 PC、Web 的契约见 `rule://mirror-plugins`
+
 ## 设置的分组、分类、次序与文案（`crates/settings/src/view.rs` 的 `build_pages` 与 `sections/*.rs`）
 -> `app/src/shell/registry.ts` 的 `SETTINGS_GROUPS`，以及各域的 `registerSettingsPage`（`features/settings/{app,host,services}/index`、`features/p2p/settings.tsx`、`features/browser/library/register.ts`）的 `group` / `parent` / `order`。词条共用 `set*`，改电脑端文案即改移动端；一项设置换了分类，移动端同步移动，表见 `app/DESIGN.md` §9。`features/settings/**/keywords.test.ts` 与 `p2p/settings/__tests__/hostSwitch.test.ts` 核对搜索词与页面条目一一对应。
 

@@ -377,7 +377,7 @@ unsafe extern "C" fn helper_entry(frame: *mut qjs::JSJitExecFrame) -> qjs::JSJit
                 let unchanged = before.tag == after.tag
                     && before.u.ptr == after.u.ptr
                     && primitive_before.tag == primitive_after.tag
-                    && primitive_before.u.int32 == primitive_after.u.int32;
+                    && primitive_before.u.uint64 as i32 == primitive_after.u.uint64 as i32;
                 verified.store(
                     exact == qjs::JS_JIT_HELPER_OK
                         && wrong_identity == qjs::JS_JIT_HELPER_GUARD_MISS

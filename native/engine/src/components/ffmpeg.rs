@@ -87,7 +87,7 @@ fn managed_install_supported() -> bool {
     )) || cfg!(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
-    ))
+    )) || cfg!(all(target_os = "android", not(target_arch = "x86")))
 }
 
 /// 扫描系统 PATH 寻找 ffmpeg 可执行文件。
@@ -210,23 +210,40 @@ pub async fn uninstall_ffmpeg(db: &Db, data_dir: &Path) -> Result<(), ComponentE
     {
         crate::logger::report_warning("components", "remove_managed_ffprobe", &error);
     }
+    #[cfg(all(target_os = "android", feature = "components"))]
+    super::android::install::remove_ffmpeg_libraries_and_staging(data_dir).await?;
     db.delete_config(CONFIG_FFMPEG_MANAGED_VERSION)
         .await
         .map_err(|e| ComponentError::Db(e.to_string()))?;
     Ok(())
 }
 
+/// 可安装版本列表（解析自 latest Release 的资产名；Android 为内置的那一个）。
 #[cfg(feature = "components")]
-pub use install::{FfmpegVersions, install_ffmpeg, list_versions};
+#[derive(Debug, Clone)]
+pub struct FfmpegVersions {
+    /// 降序排列的稳定版本号（如 `["8.0", "7.1", "6.1"]`）。
+    pub versions: Vec<String>,
+    /// 最新稳定版（= `versions` 首个）。
+    pub latest_stable: String,
+}
 
-/// 托管安装实现（`components` feature 门控：mobile/CLI 不背 zip 依赖）。
-#[cfg(feature = "components")]
+#[cfg(all(feature = "components", target_os = "android"))]
+pub use super::android::install::{install_ffmpeg, list_versions};
+#[cfg(all(feature = "components", not(target_os = "android")))]
+pub use install::{install_ffmpeg, list_versions};
+
+/// 托管安装实现（`components` feature 门控：mobile/CLI 不背 zip 依赖）。Android 见 `super::android`。
+#[cfg(all(feature = "components", not(target_os = "android")))]
 mod install {
     use std::path::Path;
 
     use serde_json::Value;
 
-    use super::{CONFIG_FFMPEG_MANAGED_VERSION, ComponentError, FfmpegStatus, managed_ffmpeg_path};
+    use super::{
+        CONFIG_FFMPEG_MANAGED_VERSION, ComponentError, FfmpegStatus, FfmpegVersions,
+        managed_ffmpeg_path,
+    };
     use crate::db::Db;
 
     /// FFmpeg-Builds/FFmpeg-Builds latest Release 的 GitHub API 端点。仓库原名
@@ -238,15 +255,6 @@ mod install {
         "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/";
     /// FFmpeg-Builds 每个 release 附带的 sha256sum 格式校验文件。
     const CHECKSUM_ASSET: &str = "checksums.sha256";
-
-    /// 可安装版本列表（解析自 latest Release 的资产名）。
-    #[derive(Debug, Clone)]
-    pub struct FfmpegVersions {
-        /// 降序排列的稳定版本号（如 `["8.0", "7.1", "6.1"]`）。
-        pub versions: Vec<String>,
-        /// 最新稳定版（= `versions` 首个）。
-        pub latest_stable: String,
-    }
 
     /// 当前平台在 FFmpeg-Builds 资产名中的标识。`None` = 平台无托管构建。
     fn platform_tag() -> Option<&'static str> {

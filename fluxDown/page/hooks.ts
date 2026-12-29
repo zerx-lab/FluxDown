@@ -56,6 +56,7 @@ import {
   type BodySniffMode,
 } from "./sniff-body";
 import { maskAsNative } from "./native-mask";
+import { createXhrTagger } from "./xhr-tag";
 import { RecentResponses, mediaMagicMime, propagate, tag, tagsOf } from "./provenance";
 
 /** 被包装的原函数（this 由调用点决定）。 */
@@ -678,8 +679,15 @@ export function start(): void {
   // ===== XMLHttpRequest =====
 
   const xhrUrls = new WeakMap<object, string>();
-  /** 本次请求的二进制响应已打标（open 时清除，同一对象可复用发起新请求）。 */
-  const xhrTagged = new WeakSet<object>();
+  /**
+   * XHR 二进制响应在页面首次读取 `response` 时打标：hls.js 等在 readystatechange 里就把 ArrayBuffer
+   * 转移给解封装 Worker，到 load 事件时缓冲区已 detached（byteLength 0），魔数与来源标记都会落空，
+   * 元素拿不到任何归因证据。load 里的同一调用兜底页面从不读取 response 的情况。
+   */
+  const xhrTagger = createXhrTagger(
+    (xhr) => xhrUrls.get(xhr),
+    (response, url, ct, byteLength) => tagResult(response, url, ct, byteLength, "xhr"),
+  );
 
   wrapMethod(XMLHttpRequest.prototype, "open", (orig) =>
     function (this: XMLHttpRequest, ...args: unknown[]) {
@@ -689,7 +697,7 @@ export function start(): void {
         if (typeof url === "string") abs = new URL(url, location.href).href;
         else if (url && typeof (url as URL).href === "string") abs = (url as URL).href;
         xhrUrls.set(this, abs);
-        xhrTagged.delete(this);
+        xhrTagger.reset(this);
         if (abs && isStreamingUrl(abs)) notify("xhr", abs, streamMime(abs));
       } catch {
         /* 嗅探异常绝不打断页面请求 */
@@ -707,26 +715,6 @@ export function start(): void {
       return orig.apply(this, args);
     });
 
-  /**
-   * XHR 二进制响应在页面首次读取 `response` 时打标：hls.js 等在 readystatechange 里就把 ArrayBuffer
-   * 转移给解封装 Worker，到 load 事件时缓冲区已 detached（byteLength 0），魔数与来源标记都会落空，
-   * 元素拿不到任何归因证据。load 里的同一调用兜底页面从不读取 response 的情况。
-   */
-  function tagXhrResponse(xhr: XMLHttpRequest, response: unknown): void {
-    if (xhr.readyState !== XMLHttpRequest.DONE || xhrTagged.has(xhr)) return;
-    const url = xhrUrls.get(xhr);
-    if (!url) return;
-    const ct = xhr.getResponseHeader("content-type") || "";
-    const responseUrl = xhr.responseURL || url;
-    if (response instanceof ArrayBuffer) {
-      xhrTagged.add(xhr);
-      tagResult(response, responseUrl, ct, response.byteLength, "xhr");
-    } else if (response instanceof Blob) {
-      xhrTagged.add(xhr);
-      tagResult(response, responseUrl, ct, response.size, "xhr");
-    }
-  }
-
   try {
     const d = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, "response");
     if (d?.get && d.configurable) {
@@ -735,7 +723,7 @@ export function start(): void {
         get(this: XMLHttpRequest) {
           const value: unknown = origGet.call(this);
           try {
-            if (mediaEventsOn()) tagXhrResponse(this, value);
+            if (mediaEventsOn()) xhrTagger.tag(this, value);
           } catch {
             /* 归因失败不影响页面读取 */
           }
@@ -758,7 +746,7 @@ export function start(): void {
       const rt = this.responseType;
 
       // 来源打标（通常页面读取 response 时已完成）
-      if (rt === "arraybuffer" || rt === "blob") tagXhrResponse(this, this.response);
+      if (rt === "arraybuffer" || rt === "blob") xhrTagger.tag(this, this.response);
 
       if (!sniffOn()) return;
       if (ct && isReportableCt(ct, responseUrl)) {

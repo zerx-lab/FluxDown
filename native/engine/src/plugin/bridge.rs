@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -454,6 +453,8 @@ pub struct EngineBridge {
     ffmpeg_sema: Arc<Semaphore>,
     /// 全局并发 yt-dlp 进程限流。
     ytdlp_sema: Arc<Semaphore>,
+    /// 外部工具运行期间上报「本机仍在工作」的去处。
+    activity_sink: Option<Arc<dyn crate::events::EventSink>>,
 }
 
 impl EngineBridge {
@@ -475,9 +476,23 @@ impl EngineBridge {
             data_dir,
             ffmpeg_sema: Arc::new(Semaphore::new(MAX_CONCURRENT_FFMPEG)),
             ytdlp_sema: Arc::new(Semaphore::new(MAX_CONCURRENT_YTDLP)),
+            activity_sink: None,
         };
         bridge.guarded_client(&proxy.resolve(), false, false)?;
         Ok(bridge)
+    }
+
+    /// 外部工具运行期间向 `sink` 上报本机仍在工作：完成后关机与低速关机会等它，手机据此保活。
+    #[must_use]
+    pub fn with_activity_sink(mut self, sink: Arc<dyn crate::events::EventSink>) -> Self {
+        self.activity_sink = Some(sink);
+        self
+    }
+
+    fn local_work(&self) -> Option<crate::transfer_activity::LocalWorkGuard> {
+        self.activity_sink
+            .clone()
+            .map(crate::transfer_activity::LocalWorkGuard::new)
     }
 
     /// 全局代理或站点规则变更：之后发起的请求按新配置选出口；在途请求 / 子进程沿用
@@ -926,7 +941,7 @@ impl PluginBridge for EngineBridge {
                     op.finish(failure.is_some());
                 }
                 return Err(PluginError::Runtime(crate::net_failure::append_tag(
-                    format!("fetch 失败: {}", reqwest_error_detail(&e)),
+                    format!("fetch 失败: {}", reqwest_error_detail(e)),
                     failure,
                 )));
             }
@@ -1062,7 +1077,7 @@ impl PluginBridge for EngineBridge {
                     op.finish(failure.is_some());
                 }
                 return Err(PluginError::Runtime(crate::net_failure::append_tag(
-                    format!("图片 fetch 失败: {}", reqwest_error_detail(&error)),
+                    format!("图片 fetch 失败: {}", reqwest_error_detail(error)),
                     failure,
                 )));
             }
@@ -1462,6 +1477,7 @@ impl PluginBridge for EngineBridge {
         jail_root: FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
+        let _work = self.local_work();
         // 生效 ffmpeg（manual→managed→system；不触网）。`-nostdin` 前置。
         let bin = crate::components::resolve_ffmpeg(&self.db, &self.data_dir)
             .await
@@ -1484,6 +1500,7 @@ impl PluginBridge for EngineBridge {
         jail_root: FileScope,
         spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
+        let _work = self.local_work();
         // 生效 ffprobe（手动 ffmpeg 同目录 / 托管 / 系统 PATH；随 ffmpeg 组件一并安装）。
         // ffprobe 不识别 `-nostdin`，故无前置（stdin 仍置 null）。与 ffmpeg 同权限门、
         // 同牢笼、同封网/封越牢校验（`crate::ffmpeg_args::validate`）。
@@ -1532,6 +1549,7 @@ impl PluginBridge for EngineBridge {
         plugin_id: &str,
         spec: YtdlpSpec,
     ) -> Result<YtdlpOutcome, PluginError> {
+        let _work = self.local_work();
         // 1) 参数校验（放行 URL；封越牢路径 + 封危险开关）。先于二进制解析 fail-fast。
         if spec.args.is_empty() {
             return Err(PluginError::InvalidOutput(
@@ -1613,15 +1631,19 @@ impl PluginBridge for EngineBridge {
         let stdout_cap = ytdlp_stdout_cap(&self.db, plugin_id).await;
 
         // 6) 启动。`--ignore-config` 前置注入（挡 ambient 配置里的 --exec 等）；
-        //    stdin=null；kill_on_drop 保超时/取消时清进程。
-        let mut cmd = Command::new(&bin);
+        //    stdin=null；超时/取消时由 `ProcessTree` 清进程。
+        let mut cmd = crate::components::tool_command(&bin);
         {
             // 首次调用要等登录 shell 给出 PATH：属宿主开销，同排队一样不计入脚本墙钟。
             let _pause = spec.wall_pause.as_ref().map(|p| p.wait());
             apply_full_path_env(&mut cmd).await;
         }
-        crate::proc::no_console_window(&mut cmd);
         cmd.current_dir(&work).arg("--ignore-config");
+        // Android 没有系统自带的 JS 运行时：指明随组件安装的那个，插件无需自己写。
+        #[cfg(target_os = "android")]
+        if let Some(js) = crate::components::android::js_runtime(&bin) {
+            cmd.arg("--js-runtimes").arg(js);
+        }
         if let Some(ff) = &ffmpeg {
             cmd.arg("--ffmpeg-location").arg(ff);
         }
@@ -1656,16 +1678,23 @@ impl PluginBridge for EngineBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::proc::ProcessTree::isolate(&mut cmd);
         let child = cmd
             .spawn()
             .map_err(|e| PluginError::Runtime(format!("启动 yt-dlp 失败: {e}")))?;
+        let pid = child.id();
+        let mut finished = std::pin::pin!(child.wait_with_output());
+        let tree = crate::proc::ProcessTree::new(pid);
         // 观测：yt-dlp 自身的网络失败只在 stderr；未完成（墙钟超时丢弃）同样记入。
         let op = spec
             .egress
             .as_ref()
             .map(|egress| NetObserver::begin(egress, via_fallback));
-        let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
+        let output = match tokio::time::timeout(timeout, finished.as_mut()).await {
+            Ok(Ok(o)) => {
+                tree.exited();
+                o
+            }
             Ok(Err(e)) => {
                 if let Some(op) = op {
                     op.finish(false);
@@ -1673,7 +1702,7 @@ impl PluginBridge for EngineBridge {
                 return Err(PluginError::Runtime(format!("yt-dlp 执行失败: {e}")));
             }
             Err(_) => {
-                // 超时：future 被 drop → kill_on_drop 杀子进程。
+                // 超时：`tree` 丢弃时结束 yt-dlp 与它启动的程序。
                 if let Some(op) = op {
                     op.finish(true);
                 }
@@ -1723,9 +1752,15 @@ impl PluginBridge for EngineBridge {
     }
 }
 
-fn reqwest_error_detail(error: &reqwest::Error) -> String {
+/// 错误原因链。地址只留主机：路径与查询可能带凭据，而插件抛出的原因会原样显示给用户。
+fn reqwest_error_detail(error: reqwest::Error) -> String {
+    let host = error.url().map(|url| url.origin().ascii_serialization());
+    let error = error.without_url();
     let mut detail = error.to_string();
-    let mut source = std::error::Error::source(error);
+    if let Some(host) = host {
+        detail.push_str(&format!(" ({host})"));
+    }
+    let mut source = std::error::Error::source(&error);
     while let Some(inner) = source {
         detail.push_str(": ");
         detail.push_str(&inner.to_string());
@@ -1856,9 +1891,8 @@ async fn run_jailed_tool(
 
     // The supervisor owns the lease until the child is reaped, even if the
     // hook times out or drops the bridge call before the child exits.
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::components::tool_command(bin);
     apply_full_path_env(&mut cmd).await;
-    crate::proc::no_console_window(&mut cmd);
     cmd.current_dir(work)
         .env_remove("FFREPORT")
         .args(prefix)

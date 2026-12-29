@@ -4,6 +4,12 @@
 //! 与 [`selection::HostSelection`] 两个 trait 与宿主（daemon / CLI / 原生移动端）
 //! 解耦,不绑定具体的 FFI/信号/传输协议。
 
+/// 驱动引擎的 tokio 运行时应设的线程栈大小（`thread_stack_size`）。
+///
+/// 建任务到起跑是一条很深的 async 调用链，未优化构建里要用掉约 2 MiB，正好是 tokio 的默认值；
+/// 溢出时整个进程被信号终止，没有 panic 也没有日志。栈按页提交，没用到的部分只占地址空间。
+pub const WORKER_STACK_SIZE: usize = 4 * 1024 * 1024;
+
 /// 插件通用认证凭据存储与请求注入。
 pub mod auth;
 /// `ProxyMode::Auto` 探测阶段的多路径竞速（Happy Eyeballs 式错峰并行探测）。
@@ -465,17 +471,14 @@ impl Engine {
                     retry_tx,
                     data_dir_p.clone(),
                 )
-                .map_err(|e| EngineError::Plugin(e.to_string()))?,
+                .map_err(|e| EngineError::Plugin(e.to_string()))?
+                .with_activity_sink(plugin_sink.clone()),
             );
             let bridge: Arc<dyn plugin::PluginBridge> = Arc::new(
                 plugin::audit::AuditingBridge::new(engine_bridge.clone(), audit.clone()),
             );
-            let app_version = db
-                .get_config("app_version")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            // 编译期产品版本：`minAppVersion` 门槛、市场选版与脚本的 `flux.info.appVersion` 都用它。
+            let app_version = env!("FLUXDOWN_APP_VERSION").to_owned();
             let plugins_root = data_dir_p.join("plugins");
             tokio::fs::create_dir_all(&plugins_root)
                 .await

@@ -1,10 +1,10 @@
 Subject: Keep the saturation of the blurred window background
 
 diff --git a/src/window.rs b/src/window.rs
-index 1b3254235e40e07300236e428708660d324d09d6..d76f0dc4e9c8769e4c5f413a627d3b2f415ab36a 100644
+index 48152926d7d866fdf6a9cce0e096681f95c361cc..b5f86371238a8ae8f1f5de7bd6535538949d63fd 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -4354,8 +4354,8 @@ extern "C" fn blurred_view_init_with_frame(
+@@ -4362,8 +4362,8 @@ extern "C" fn blurred_view_init_with_frame(
      unsafe {
          let view: *mut AnyObject =
              msg_send![super(this, class!(NSVisualEffectView)), initWithFrame: frame];
@@ -15,7 +15,7 @@ index 1b3254235e40e07300236e428708660d324d09d6..d76f0dc4e9c8769e4c5f413a627d3b2f
          // has no `CABackdropLayer` on macOS 27, so nothing behind the window was blurred. (Setting
          // a material also avoids the deprecated default, `AppearanceBased`.)
          let _: () = msg_send![view, setMaterial: NSVisualEffectMaterial::UnderWindowBackground];
-@@ -4387,35 +4387,8 @@ unsafe fn remove_layer_background(layer: *mut AnyObject) {
+@@ -4395,35 +4395,8 @@ unsafe fn remove_layer_background(layer: *mut AnyObject) {
              return;
          }
  

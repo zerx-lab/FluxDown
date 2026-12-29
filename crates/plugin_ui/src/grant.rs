@@ -34,7 +34,7 @@ pub(crate) fn summary(network_hosts: &[String]) -> String {
 }
 
 /// 本机全部文件系统根：Unix 为 `/`，Windows 为存在的盘符根。
-fn filesystem_roots() -> Vec<PathBuf> {
+pub(crate) fn filesystem_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         (b'A'..=b'Z')

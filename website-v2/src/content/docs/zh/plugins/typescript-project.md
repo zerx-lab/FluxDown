@@ -1,9 +1,9 @@
 ---
 title: TypeScript 项目
-description: 用 fluxdown-plugin-sdk 和 TypeScript 做一个完整插件——resolver、hook、设置、JSX 视图和命令——再校验并打成 .fxplug。
+description: 用 fluxdown-plugin-sdk 和 TypeScript 做一个完整插件——resolver、hook、设置、NSH 界面和命令——再校验并打成 .fxplug。
 section: plugins
 order: 3
-sourceHash: "3ca2f3ce7b33"
+sourceHash: "eda624ab0191"
 ---
 
 这篇教程带你用 [`fluxdown-plugin-sdk`](/docs/zh/plugins/sdk/)，从一个空文件夹走到打好包的 `.fxplug`。你将做出 **Mirror Demo**，一个做五件事的小插件：
@@ -13,10 +13,10 @@ sourceHash: "3ca2f3ce7b33"
 | 一个 **resolver**，把 `https://mirror-demo.invalid/files/<name>` 改写到可配置的镜像 | `src/resolve.ts` |
 | 一个 **hook**，统计下载完成的任务数 | `src/hooks.ts` |
 | 一个带镜像地址的**设置**表单 | `manifest.json` → `settings` |
-| 活动栏上的一个**视图**，以及一个添加示例下载的**命令** | `src/main.tsx` |
-| 视图创建下载所需的 `tasks` **权限** | `manifest.json` → `permissions` |
+| 活动栏上的一个**界面**，以及一个添加示例下载的**命令** | `src/ui/dashboard.tsx`、`src/main.ts` |
+| 创建下载所需的 `tasks` **权限** | `manifest.json` → `permissions` |
 
-你需要 Node.js 20 或更高版本，以及 FluxDown（桌面应用，或你自己控制的服务器的 Web 端）。本教程不要求先读别的文档，不过 [写第一个插件](/docs/zh/plugins/your-first-plugin/) 对 resolver 的概念讲得更细，[概览](/docs/zh/plugins/overview/)则解释了执行模型。
+你需要 Node.js 20 或更高版本、NSH 0.11 命令行 `nsh`（从 [NSH 发布页](https://github.com/longbridge/nsh/releases)下载并放进 `PATH`），以及 FluxDown 0.6.15 或更高版本（桌面应用，或你自己控制的服务器的 Web 端）。本教程不要求先读别的文档，不过 [写第一个插件](/docs/zh/plugins/your-first-plugin/) 对 resolver 的概念讲得更细，[概览](/docs/zh/plugins/overview/)则解释了执行模型。
 
 ## 1. 创建项目
 
@@ -36,38 +36,43 @@ npm install
 mirror-demo/
 ├── manifest.json                  插件是什么、贡献了什么
 ├── fluxdown-plugin.config.json    哪些源文件打包成哪个脚本
-├── package.json                   脚本：build、validate、pack、dev、typecheck
-├── tsconfig.json                  严格模式、ES2022、使用 SDK 的 JSX、不含 DOM
-├── .gitignore                     node_modules/、dist/、*.fxplug
+├── package.json                   脚本：build、validate、pack、dev、check
+├── tsconfig.json                  只检查后台脚本：严格模式、ES2022、不含 DOM
+├── .gitignore                     node_modules/、dist/、.nsh/、*.fxplug
 └── src/
     ├── env.d.ts                   让 TypeScript 认识全局的 `flux`
-    └── main.tsx                   一个计数器视图和一个「Say hello」命令
+    ├── main.ts                    界面调用的函数和一个「Say hello」命令
+    └── ui/
+        ├── dashboard.tsx          一个计数器界面
+        ├── nsh.json               NSH 项目配置（生成后一般不用改）
+        └── tsconfig.json          界面的类型检查配置
 ```
 
-- **`manifest.json`** 是唯一的事实来源。它声明了一个常驻的 `main` 脚本（`main.js`）、一个活动栏视图 `dashboard` 和一个命令面板命令 `hello`。每个字段见 [Manifest 参考](/docs/zh/plugins/manifest/)。
-- **`fluxdown-plugin.config.json`** 把 *`dist/` 里的输出脚本* 映射到 *源文件*：`"main.js": "src/main.tsx"`。manifest 里点名的每个脚本，要么在这里列出，要么是项目根目录下的一个现成文件。
-- **`src/main.tsx`** 运行在常驻的 `main` 上下文里。`defineMain((flux) => …)` 包住注册代码：`flux.ui.view("dashboard", …)` 注册 manifest 中声明了 `id` 的视图，`flux.commands.register("hello", …)` 注册命令。JSX 标签（`<stack>`、`<button>` 等）就是视图节点，规则见 [SDK 参考](/docs/zh/plugins/sdk/#jsx)。
+- **`manifest.json`** 是唯一的事实来源。它声明了一个常驻的 `main` 脚本（`main.js`）、一个带 `nsh` 界面的活动栏视图 `dashboard` 和一个命令面板命令 `hello`。每个字段见 [Manifest 参考](/docs/zh/plugins/manifest/)。
+- **`fluxdown-plugin.config.json`** 把 *`dist/` 里的输出文件* 映射到 *源文件*：`entries` 是后台脚本，`nsh` 是界面。manifest 里点名的每个脚本，要么在这里列出，要么是项目根目录下的一个现成文件。
+- **`src/main.ts`** 运行在常驻的 `main` 上下文里。`defineMain((flux) => …)` 包住注册代码：`flux.rpc.handle` 提供界面要调用的函数，`flux.commands.register` 注册命令。
+- **`src/ui/dashboard.tsx`** 是界面，一份 TSX 在桌面端、Web 端和移动应用里运行。它用 `invoke` 调用 `main` 里的函数。全部接口见[插件界面](/docs/zh/plugins/interface/)。
 - **`dist/`** 现在还不存在。它是构建产物——FluxDown 真正安装的就是这个文件夹。
 
 ## 3. 先构建一次，装进 FluxDown
 
 ```bash
-npm run typecheck     # tsc --noEmit：只报类型错误，不写文件
 npm run build         # 把 src/ 打包进 dist/，复制 manifest.json，并校验
+npm run check         # 类型检查后台脚本和界面，不写 dist/
 npm run validate      # 输出：valid (risk: standard)
 ```
 
-`dist/` 里现在有 `main.js` 和 `manifest.json`。把它作为**开发模式插件**安装：
+`dist/` 里现在有 `main.js`、`manifest.json` 和 `ui/dashboard/bundle.js`。把它作为**开发模式插件**安装：
 
 1. 打开**设置 → 扩展 → 插件**。
 2. 在**从目录安装（开发模式）**中选择 **`dist/`** 文件夹（不是项目根目录），点**安装**。在 Web 端，填的是 `dist/` 在**运行 FluxDown 的那台机器**上的绝对路径；服务器或 Docker 容器的话，就是容器内的路径（例如通过挂载进去）。
 
-开发模式插件记录的是文件夹路径而不是拷贝文件，行上有「开发模式」徽标和**重新加载**按钮（提示文字：「重新加载（重读 manifest 与脚本）」）。这个插件没有权限，所以立即启用。你会在活动栏看到带点击计数器的 **Mirror Demo**，命令面板里有 **Say hello**。
+开发模式插件记录的是文件夹路径而不是拷贝文件，行上有「开发模式」徽标和**重新加载**按钮（提示文字：「重新加载（重读 manifest 与脚本）」）。这个插件没有权限，所以立即启用。你会在活动栏看到带计数器的 **Mirror Demo**，命令面板里有 **Say hello**。
 
 开发循环有两条规则，当 `dist/` 就是已安装的文件夹时尤其重要：
 
 - **`npm run build`、`npm run pack` 和 `npm run dev` 在重建前都会删除 `dist/`。** 这一瞬间已安装的文件夹是空的；等构建跑完即可。如果重建之后插件行显示**加载失败**，请在构建结束后点一次**重新加载**。
-- **改了 manifest 或 `main` 要点重新加载。** 开发模式插件的 resolver、hooks、auth 和订阅脚本每次调用都会重新读取，对它们来说重建一下就够了。
+- **改了 manifest、`main` 或界面要点重新加载。** 开发模式插件的 resolver、hooks、auth 和订阅脚本每次调用都会重新读取，对它们来说重建一下就够了。
 
 从现在起，在第二个终端里让监听一直运行：
 
@@ -111,10 +116,10 @@ resolver 在任务开始前改写它的 URL。我们的 resolver 把 `https://mi
 ```json
 {
   "entries": {
-    "main.js": "src/main.tsx",
+    "main.js": "src/main.ts",
     "resolve.js": "src/resolve.ts"
   },
-  "desktop": {},
+  "nsh": { "ui/dashboard/bundle.js": "src/ui/dashboard.tsx" },
   "assets": []
 }
 ```
@@ -205,40 +210,34 @@ defineHooks({
 
 **试一试。** **重新加载**之后，让任意一个下载完成。日志里会出现 `[plugin:me@mirror-demo] finished <任务 id> <文件路径>`。
 
-## 6. 添加视图、命令和权限
+## 6. 添加界面、命令和权限
 
-视图与命令都放在常驻的 `main` 脚本里。我们的视图展示设置和统计数据，并带一个通过 `flux.tasks` 创建下载的按钮。这个接口受权限保护，所以我们要声明权限，并让 FluxDown 去征求用户同意。
+数据和命令放在常驻的 `main` 脚本里，界面负责显示。我们的界面展示设置和统计数据，并带一个创建下载的按钮。创建下载用的 `flux.tasks` 受权限保护，所以我们要声明权限，并让 FluxDown 去征求用户同意。
 
-最终的 `src/shared.ts`——加上示例 URL（resolver 会把它改写掉）：
+最终的 `src/shared.ts`——加上示例 URL（resolver 会把它改写掉）和界面拿到的数据类型：
 
 ```ts
-/** hook（写入方）与视图（读取方）共用的 storage 键。 */
+/** hook（写入方）与 main（读取方）共用的 storage 键。 */
 export const DONE_COUNT_KEY = "doneCount";
 export const LAST_FILE_KEY = "lastFile";
 
 /** 一个会被 resolver 改写的链接；这个主机名不需要真实存在。 */
 export const SAMPLE_URL = "https://mirror-demo.invalid/files/1Mb.dat";
-```
 
-替换 `src/main.tsx`：
-
-```tsx
-import { defineMain } from "fluxdown-plugin-sdk/runtime";
-import type { MainFlux, ViewEvent } from "fluxdown-plugin-sdk";
-import { DONE_COUNT_KEY, LAST_FILE_KEY, SAMPLE_URL } from "./shared";
-
-interface State {
+/** main 发给界面的数据。 */
+export interface Stats {
+  mirror: string;
   doneCount: number;
   lastFile: string;
-  note: string;
 }
+```
 
-async function loadStats(): Promise<Pick<State, "doneCount" | "lastFile">> {
-  return {
-    doneCount: Number((await flux.storage.get(DONE_COUNT_KEY)) ?? "0"),
-    lastFile: (await flux.storage.get(LAST_FILE_KEY)) ?? "",
-  };
-}
+替换 `src/main.ts`：
+
+```ts
+import { defineMain } from "fluxdown-plugin-sdk/runtime";
+import type { MainFlux } from "fluxdown-plugin-sdk";
+import { DONE_COUNT_KEY, LAST_FILE_KEY, SAMPLE_URL, type Stats } from "./shared";
 
 async function downloadSample(flux: MainFlux): Promise<void> {
   if (!flux.tasks) throw new Error('declare the "tasks" permission in manifest.json');
@@ -246,48 +245,13 @@ async function downloadSample(flux: MainFlux): Promise<void> {
 }
 
 defineMain((flux) => {
-  flux.ui.view<State>("dashboard", {
-    init: async () => ({ ...(await loadStats()), note: "" }),
-
-    render: (state) => (
-      <stack gap="md" padding="md">
-        <heading text="Mirror Demo" />
-        <callout
-          tone="info"
-          text="Links under mirror-demo.invalid/files/ are downloaded from the mirror set in this plugin's settings."
-        />
-        <kv
-          items={[
-            { key: "Mirror", value: String(flux.settings.mirror) },
-            { key: "Completed downloads", value: String(state.doneCount) },
-            { key: "Last file", value: state.lastFile || "-" },
-          ]}
-        />
-        <stack key="actions" direction="row" gap="sm">
-          <button key="sample" text="Download sample file" variant="primary" />
-          <button key="refresh" text="Refresh" />
-        </stack>
-        {state.note ? <text text={state.note} tone="muted" /> : null}
-      </stack>
-    ),
-
-    async event(state, ev: ViewEvent) {
-      if (ev.type !== "press") return;
-      switch (ev.node) {
-        case "root/actions/sample":
-          try {
-            await downloadSample(flux);
-            state.note = "Sample download added.";
-          } catch (error) {
-            state.note = `Could not add the download: ${String(error)}`;
-          }
-          break;
-        case "root/actions/refresh":
-          Object.assign(state, await loadStats(), { note: "" });
-          break;
-      }
-    },
-  });
+  // 界面用 invoke("stats") 和 invoke("sample") 调用它们。
+  flux.rpc.handle("stats", async (): Promise<Stats> => ({
+    mirror: String(flux.settings.mirror),
+    doneCount: Number((await flux.storage.get(DONE_COUNT_KEY)) ?? "0"),
+    lastFile: (await flux.storage.get(LAST_FILE_KEY)) ?? "",
+  }));
+  flux.rpc.handle("sample", () => downloadSample(flux));
 
   flux.commands.register("download-sample", async () => {
     await downloadSample(flux);
@@ -296,12 +260,51 @@ defineMain((flux) => {
 });
 ```
 
+替换 `src/ui/dashboard.tsx`：
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { invoke, mountView, toast } from "fluxdown-plugin-sdk/nsh";
+import { Alert, Button, theme } from "fluxdown-plugin-sdk/nsh/ui";
+import type { Stats } from "../shared";
+
+function Dashboard() {
+  const stats = signal<Stats | null>(null);
+  const run = async (action?: "sample") => {
+    try {
+      if (action) await invoke(action);
+      stats.set(await invoke<Stats>("stats"));
+    } catch (error) {
+      toast("error", String(error));
+    }
+  };
+  void run();
+
+  const line = () => ({ ...theme().text.sm, color: theme().color.foreground });
+  return (
+    <View style={{ padding: theme().space.lg, gap: theme().space.md, alignItems: "flex-start" }}>
+      <Alert tone="info" text="Links under mirror-demo.invalid/files/ are downloaded from the mirror in this plugin's settings." />
+      <Text style={line()}>Mirror: {stats()?.mirror ?? "-"}</Text>
+      <Text style={line()}>Completed downloads: {stats()?.doneCount ?? "-"}</Text>
+      <Text style={line()}>Last file: {stats()?.lastFile || "-"}</Text>
+      <View style={{ flexDirection: "row", gap: theme().space.sm }}>
+        <Button label="Download sample file" variant="primary" onPress={() => void run("sample")} />
+        <Button label="Refresh" onPress={() => void run()} />
+      </View>
+    </View>
+  );
+}
+
+mountView(() => <Dashboard />);
+```
+
 它是怎么工作的：
 
-- **`init`** 在视图打开时构造初始状态；**`render(state)`** 把状态变成节点树，必须没有副作用；**`event(state, ev)`** 原地修改 `state`，之后 FluxDown 会重新渲染。
-- **节点 id。** 根节点是 `root`；子节点的 id 是它的 `key`，没有 `key` 时用它的位置序号。`<stack key="actions">` 这一行里的按钮 key 分别是 `sample` 和 `refresh`，所以 id 为 `root/actions/sample` 和 `root/actions/refresh`——`ev.node` 带的就是它。同级节点的 key 必须唯一。事件、受控输入和定时器见[可移植界面指南](/docs/zh/plugins/ui-guide/)。
-- **JSX 的子节点只能是节点。** 没有 `<button>文字</button>` 这种写法：文字放进 `text` prop，独立文字需要一个 `<text>` 节点。`null` 和 `false` 子节点会被丢弃，所以 `{cond ? <text …/> : null}` 可以用。
-- **`defineMain` 递给你的是 `MainFlux`**：全局 `flux` 的类型由所有入口脚本共用，所以 `ui`、`commands`、`rpc`、`events`、`timers` 只在 `defineMain` 传入的 `flux` 上有类型。`flux.tasks` 在类型里是可选的，因为只有 manifest 声明了 `tasks` 权限它才存在。这个判断把「忘了声明」变成一条能读懂的信息，而不是 `TypeError`。
+- **`flux.rpc.handle(name, fn)`** 注册界面能调用的函数。这个插件没有 `desktop` 权限，所以它的界面只能调用自己注册的函数：数据和下载都在 `main` 里做。
+- **`invoke(name)`** 从界面调用同名函数，返回 Promise。函数抛错时 Promise 被拒绝，这里用 `toast` 显示出来。
+- **`signal`** 保存界面状态。读取它的地方在 `set` 之后自动更新。
+- **`theme()` 与 `Alert`、`Button`** 跟随 FluxDown 当前主题。`mountView` 把根组件挂到界面上。
+- **`defineMain` 递给你的是 `MainFlux`**：全局 `flux` 的类型由所有入口脚本共用，所以 `commands`、`rpc` 等只在 `defineMain` 传入的 `flux` 上有类型。`flux.tasks` 在类型里是可选的，因为只有 manifest 声明了 `tasks` 权限它才存在。这个判断把「忘了声明」变成一条能读懂的信息，而不是 `TypeError`。
 - **`flux.commands.register`** 把处理函数绑定到 manifest 里 `id` 相同的命令；`flux.ui.toast` 弹出通知。
 - `main` 里的 `flux.settings` 反映已保存的设置，`flux.storage` 与 hook 写入的是同一个存储。
 
@@ -313,6 +316,7 @@ defineMain((flux) => {
   "name": "Mirror Demo",
   "version": "0.1.0",
   "description": "Rewrites mirror-demo.invalid links to a configurable mirror and shows download stats.",
+  "minAppVersion": "0.6.15",
   "resolvers": [
     {
       "match": { "urls": ["*://mirror-demo.invalid/files/*"] },
@@ -326,7 +330,12 @@ defineMain((flux) => {
   "main": { "entry": "main.js" },
   "contributes": {
     "views": [
-      { "id": "dashboard", "title": "Mirror Demo", "location": "activity" }
+      {
+        "id": "dashboard",
+        "title": "Mirror Demo",
+        "location": "activity",
+        "nsh": { "entry": "ui/dashboard/bundle.js" }
+      }
     ],
     "commands": [
       { "id": "download-sample", "title": "Mirror Demo: download sample file", "palette": true }
@@ -360,12 +369,12 @@ defineMain((flux) => {
 ## 7. 类型检查、校验与打包
 
 ```bash
-npm run typecheck
-npm run validate      # valid (risk: elevated)
+npm run check
 npm run pack          # packed …/me@mirror-demo-0.1.0.fxplug
+npm run validate      # valid (risk: elevated)
 ```
 
-- `typecheck` 以严格设置运行 `tsc --noEmit`；打包前先改掉它报的问题。
+- `check` 运行 `tsc --noEmit` 和 `nsh check src/ui`；打包前先改掉它报的问题。`build` 和 `pack` 不做类型检查。
 - `validate` 以严格模式应用与应用本身、插件索引相同的规则。结果行里包含根据权限推导出的**风险等级**。错误信息与引擎一样是中文，常见的几条在[调试与排错](/docs/zh/plugins/debugging/#安装与校验报错)里有说明。
 - `pack` 会构建、校验，并把 `dist/` 压缩为项目根目录下的 `<identity>-<version>.fxplug`，manifest 位于压缩包根目录。压缩结果是确定性的，同样的源码重复打包得到同样的字节。
 
@@ -374,7 +383,7 @@ npm run pack          # packed …/me@mirror-demo-0.1.0.fxplug
 ## 8. 接下来
 
 - **发布：** 每次发版都在 `manifest.json` 里提升 `version`，然后按[打包与市场](/docs/zh/plugins/packaging/)把 `.fxplug` 发布到插件索引。
-- **更多能力：** [事件钩子指南](/docs/zh/plugins/hooks-guide/)（重试、ffmpeg、yt-dlp）、[账号登录与认证指南](/docs/zh/plugins/auth-guide/)（登录流程）、[订阅源指南](/docs/zh/plugins/subscription-guide/)、[可移植界面指南](/docs/zh/plugins/ui-guide/)（输入控件、表格、定时器、设置与任务详情页签）、[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
+- **更多能力：** [插件界面](/docs/zh/plugins/interface/)（控件、主题、语言、设置与任务详情页签、测试）、[事件钩子指南](/docs/zh/plugins/hooks-guide/)（重试、ffmpeg、yt-dlp）、[账号登录与认证指南](/docs/zh/plugins/auth-guide/)（登录流程）、[订阅源指南](/docs/zh/plugins/subscription-guide/)。
 - **出了问题：** [调试与排错](/docs/zh/plugins/debugging/)。
 - **参考：** [SDK 与 CLI](/docs/zh/plugins/sdk/)、[Manifest](/docs/zh/plugins/manifest/)、[API](/docs/zh/plugins/api-reference/)、[视图](/docs/zh/plugins/views/)。
-- **完整示例**在仓库里：[`feature-demo`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo)（覆盖全部能力，附验收清单）和 [`youtube-down`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down)（在插件内自研站点解析、打包第三方脚本、`memoryLimitMb`、多文件清单、DOM 嗅探规则）。
+- **完整示例**在仓库里：[`feature-demo`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/feature-demo)（覆盖全部能力，附验收清单）和 [`youtube-down`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/youtube-down)（在插件内自研站点解析、打包第三方脚本、`memoryLimitMb`、多文件清单、DOM 嗅探规则），以及 [`media-tools`](https://github.com/zerx-lab/FluxDown/tree/main/packages/plugin-sdk/examples/media-tools)（用 FFmpeg 转换已完成的任务、用 yt-dlp 解析网页，界面在电脑、网页与手机上共用）。

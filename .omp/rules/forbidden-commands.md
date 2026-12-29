@@ -14,7 +14,7 @@ repeatGap: 2
 
 该命令属于 FluxDown 项目禁令：
 
-- `cargo test --workspace`：禁止全量跑。用 `cargo nextest run -p <crate> <filter>` 或 `cargo test -p <crate> -- <filter>` 精准跑。静态门禁不同：使用 `cargo clippy --workspace --all-targets -- -D warnings`，含测试目标。
+- `cargo test --workspace`：禁止全量跑。用 `cargo nextest run -p <crate> <filter>` 或 `cargo test -p <crate> -- <filter>` 精准跑。静态门禁不同：使用 `task lint:rust`，含测试目标。
 - 推送 `v*` tag 会触发 GitHub Actions 全平台发布流水线：只在用户本会话要求发版时执行；按 `release` skill 第 4 节先让 tag 提交上的全量 CI 与同名演练都 success，再以字面 tag 名推送（`git push origin vX.Y.Z`），此时直接推、不再向用户确认。
 - `--no-verify` 绕过 `.githooks` 本地门禁：修复 hook 报告的问题（如 `cargo fmt` 后重新 add）再提交。
 - 用 `-A` / `--allow` 关闭 todo、unimplemented、忽错或 unsafe 边界 lint（unsafe_op_in_unsafe_fn / undocumented_unsafe_blocks），或用 `--cap-lints allow/warn` 降低门禁：修复实现及安全论证，不用命令行消音。

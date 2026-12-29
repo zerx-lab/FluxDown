@@ -1,5 +1,5 @@
-//! 插件桌面界面窗口：contributes.views 中 `location == window` 且带 `desktop` 的脚本，
-//! 每个视图一个窗口。
+//! 插件界面窗口：contributes.views 中 `location == window` 且自带界面（`nsh` 应用或旧
+//! `desktop` 脚本）的视图，每个视图一个窗口。
 //!
 //! 层级：`Root`（FluxDown 浮层）→ `ShellRoot`（脚本的对话框 / sheet / toast）→
 //! `AuxiliaryWindowView`（FluxDown 标题栏）→ [`PluginWindowContent`] → 脚本视图。尺寸取
@@ -54,10 +54,7 @@ impl Global for PluginWindows {}
 fn load_content(spec: &PluginWindowSpec, window: &mut Window, cx: &mut App) -> AnyView {
     // 脚本经 `fluxdown.close()` 关闭的是整个插件窗口。
     let container = ViewContainer::window(window);
-    match fluxdown_ui_plugin_ui::load_desktop_view(spec, container, window, cx) {
-        Ok(view) => view.into(),
-        Err(error) => fluxdown_ui_plugin_ui::load_failure_view(&error, cx),
-    }
+    fluxdown_ui_plugin_ui::window_view(spec, container, window, cx)
 }
 
 fn window_spec(plugin: &PluginDto, view_id: &str) -> Option<PluginWindowSpec> {
@@ -128,7 +125,8 @@ pub fn open(cx: &mut App, plugin: &PluginDto, view_id: &str) {
 
 /// 插件列表到达：包修订号变化的已开窗口原地重新挂载脚本视图；已关窗口的登记一并清理。
 ///
-/// 插件已不可加载（卸载 / 禁用 / 失败）时保留旧视图，不在这里关窗。
+/// 插件当前不能运行（卸载 / 禁用 / 失败 / 新版本待授权）时保留旧视图与旧修订号，不在这里关窗；
+/// 恢复可用后的下一次列表更新会重新挂载。
 pub(crate) fn remount_changed(plugins: &[PluginDto], cx: &mut App) {
     let Some(tracked) = cx.try_global::<PluginWindows>() else {
         return;

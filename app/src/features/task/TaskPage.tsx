@@ -6,12 +6,13 @@ import { isReplaceableUrl } from "../../shared/downloads";
 import type { TaskDto } from "../../shared/protocol";
 import { HostBanner, HostScoped, taskMenu, taskSections, usePageHost, usePageState } from "../../shell";
 import { duration } from "../../theme";
-import { Card, Page, Skeleton, Tabs } from "../../ui";
+import { Card, isShort, Page, Skeleton, Tabs } from "../../ui";
 import { ActionBar } from "./ActionBar";
 import { Connections } from "./Connections";
 import { useEditable } from "./edit";
 import { useEditSlot } from "./editing";
 import { LogSection } from "./Log";
+import { MiniStatus } from "./MiniStatus";
 import { Overview } from "./Overview";
 import { TaskScopeContext } from "./scope";
 import { useLeaveWhenGone } from "./useLeaveWhenGone";
@@ -79,7 +80,7 @@ function Detail(props: { taskId: string }): JSX.Element {
       contentKey={currentId()}
       pinned={
         exists() ? (
-          <View testID="task-tabs">
+          <View class="gap-2" testID="task-tabs">
             <Tabs
               options={tabs().map(({ id, title: label }) => ({ key: id, label }))}
               selected={currentId()}
@@ -87,10 +88,15 @@ function Detail(props: { taskId: string }): JSX.Element {
               accessibilityLabel={t("mobileTaskDetail")}
               testID="task-tab"
             />
+            {/* 矮窗口里把地方留给内容。 */}
+            <If when={currentId() !== OVERVIEW && !isShort()}>
+              <MiniStatus taskId={taskId()} onPress={() => chosen.set(OVERVIEW)} />
+            </If>
           </View>
         ) : undefined
       }
       footer={exists() ? <ActionBar taskId={taskId()} /> : undefined}
+      footerYields
       actions={
         exists() ? [{ id: "task-more", icon: "ellipsis", label: t("moreActions"), menu: taskMenu("detail", [data.task(taskId())!]) }] : undefined
       }

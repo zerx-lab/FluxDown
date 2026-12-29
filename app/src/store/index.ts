@@ -60,7 +60,7 @@ export type { GroupSummary } from "./downloads";
 export type { HistoryBucket, HistoryGroup, HistoryList, HistoryRow, HistoryTask } from "./historyList";
 export type { HostEntry } from "./hosts";
 export type { HostUpdateStage, HostUpdateState } from "./hostUpdate";
-export type { SessionPhase, SessionRevoked } from "./projection";
+export type { PluginEvent, SessionPhase, SessionRevoked } from "./projection";
 export type { QueueCount } from "./queueIndex";
 export type { SessionRpc } from "./rpc";
 export type { SwitchResult, TargetOptions, TargetSession } from "./session";

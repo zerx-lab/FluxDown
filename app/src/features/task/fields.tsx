@@ -1,13 +1,13 @@
 // 详情里的一行：能改的点按修改，多数就地换成编辑区；其余点按复制。
-import type { JSX } from "nsh";
-import { untracked, View } from "nsh";
+import type { JSX, ViewRef } from "nsh";
+import { effect, untracked, View } from "nsh";
 import { native } from "../../bridge";
 import { t } from "../../i18n";
 import { byteUnit } from "../../shared/files";
 import { TASK_STATUS, type TaskDto } from "../../shared/protocol";
 import { type PageHost, reasonOf, taskAction, toast, usePageHost } from "../../shell";
 import { session } from "../../store";
-import { Banner, Button, hairline, IconButton, type IconName, type NumberUnit, Row } from "../../ui";
+import { Banner, Button, hairline, IconButton, type IconName, keyboardHeight, type NumberUnit, Row } from "../../ui";
 import type { EditKey, Saver } from "./editing";
 import { useTaskScope } from "./scope";
 
@@ -109,8 +109,26 @@ export function SettingsFailure(): JSX.Element {
 
 /** 编辑区的外框：内容与右下角的按钮。 */
 export function EditorFrame(props: { actions: JSX.Element; testID?: string; children?: JSX.Element }): JSX.Element {
+  let frame: ViewRef | undefined;
+  let focused = false;
+  // 输入框自己会露出来，下面的按钮不会：键盘弹出时让整个编辑区都在键盘上方。放不下时输入框随后再露一次，以它为准。
+  effect(() => {
+    if (keyboardHeight() > 0 && focused) frame?.reveal({ vertical: "nearest", animated: false });
+  });
   return (
-    <View class="gap-3 px-4 py-3" testID={props.testID}>
+    <View
+      ref={(view) => {
+        frame = view;
+      }}
+      class="gap-3 px-4 py-3"
+      onFocusIn={() => {
+        focused = true;
+      }}
+      onFocusOut={() => {
+        focused = false;
+      }}
+      testID={props.testID}
+    >
       <View class="absolute left-4 -right-40 bg-border" style={{ top: -hairline(), height: hairline(), pointerEvents: "none" }} />
       {props.children}
       <View class="flex-row flex-wrap justify-end gap-2">{props.actions}</View>

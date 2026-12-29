@@ -3,7 +3,7 @@ title: Manifest 参考
 description: manifest.json 全部字段及校验规则、设置项 widget 矩阵、URL pattern 规则，以及安装与加载时的检查方式。
 section: plugins
 order: 10
-sourceHash: "1b96f0419708"
+sourceHash: "bf745196047e"
 ---
 
 `manifest.json` 位于插件包根部，声明插件是什么、带有哪些入口脚本、向界面贡献什么，以及需要哪些能力。所有键名使用 camelCase。**未知键会被拒绝**——写错字段名会让整份 manifest 校验失败，而不是被静默忽略。
@@ -61,7 +61,7 @@ sourceHash: "1b96f0419708"
 | `hooks` | 否 | object | 下载生命周期回调。见 [`hooks`](#hooks)。 |
 | `interceptors` | 否 | object | 任务拦截器（请求改写、分片过滤、后处理）。见 [`interceptors`](#interceptors)。 |
 | `auth` | 否 | object | 平台登录入口。见 [`auth`](#auth)。 |
-| `main` | 否 | object | 常驻脚本，承载可移植视图、命令与后台逻辑。见 [`main`](#main)。 |
+| `main` | 否 | object | 常驻脚本，承载命令、后台逻辑、界面调用的函数和旧可移植视图。见 [`main`](#main)。 |
 | `contributes` | 否 | object | 视图、命令、归档分类、浏览器嗅探规则与页面脚本。见 [`contributes`](#contributes)。 |
 | `permissions` | 否 | array | 能力授权，未知值一律拒绝。见 [`permissions`](#permissions)。 |
 | `settings` | 否 | array | 声明式设置项。见 [`settings[]`](#settings)。 |
@@ -81,7 +81,11 @@ sourceHash: "1b96f0419708"
 
 运行中的 FluxDown 比 `minAppVersion` 旧（或任一侧无法解析）时，插件**不会加载**。它会出现在插件列表里，加载状态为*失败*，原因是「需要 App ≥ X，当前 Y」，并不是被静默跳过。安装这样的包会被拒绝，提示「安装后未能加载插件（校验失败或版本门槛不满足）」，并回滚。
 
-当你开始使用旧版本不认识的字段、事件或权限时，请同步抬高 `minAppVersion`：旧客户端遇到未知键或未知权限会直接判 manifest 非法，版本门槛则能让用户看到清晰的提示。
+市场只提供当前 FluxDown 装得上的最新版本：最新版要求更高时回落到仍兼容的旧版本；已安装的旧版本不会被提示更新到装不上的版本；所有版本都装不上时，按钮显示需要升级到哪个 FluxDown 版本。
+
+这道门槛从 0.6.15 起生效。更早的客户端（0.6.14 及以下、0.6.15-rc.1）不检查 `minAppVersion`：它们仍会看到新版本，遇到不认识的键或权限时以「manifest 非法」安装失败。从源码构建的开发版（版本号 `0.1.0`）不受门槛限制。
+
+当你开始使用旧版本不认识的字段、事件或权限时，请同步抬高 `minAppVersion`。
 
 ## `resolvers[0]`
 
@@ -211,7 +215,7 @@ hooks 在下载生命周期事件发生时运行你的代码。
 
 远程图片由宿主代为请求，界面本身不会直接访问网络。请在 `main.imageHosts` 中声明所有图片来源主机；未声明主机的请求会被拒绝。旧 manifest 可省略此字段（等同于 `[]`）。详见[API 参考](/docs/zh/plugins/api-reference/)。
 
-`main` 是插件的常驻部分：可移植视图、命令与后台逻辑都在 daemon 内的这个脚本里运行。见[可移植界面指南](/docs/zh/plugins/ui-guide/)。
+`main` 是插件的常驻部分：命令、后台逻辑、界面调用的 `flux.rpc.handle` 函数和旧的可移植视图都在 daemon 内的这个脚本里运行。见[插件界面](/docs/zh/plugins/interface/)与[视图参考](/docs/zh/plugins/views/)。
 
 ## `contributes`
 
@@ -219,8 +223,8 @@ hooks 在下载生命周期事件发生时运行你的代码。
 {
   "contributes": {
     "views": [{ "id": "dashboard", "title": "看板", "location": "activity",
-                "desktop": { "entry": "ui/dashboard.js", "networkHosts": ["api.example.com"] },
-                "portable": true, "icon": "icons/dashboard.svg" }],
+                "nsh": { "entry": "ui/dashboard/bundle.js", "networkHosts": ["api.example.com"] },
+                "icon": "icons/dashboard.svg" }],
     "commands": [{ "id": "refresh", "title": "刷新", "palette": true, "taskMenu": false }],
     "sniffRules": "rules.json",
     "pageScripts": [{ "id": "hello", "title": "你好", "matches": ["https://*.example.com/*"], "js": ["page/hello.js"] }],
@@ -243,6 +247,8 @@ hooks 在下载生命周期事件发生时运行你的代码。
 
 返回 `null` / `undefined`、`{ category: "audio" }` 或 `{ directories: ["视频", "哔哩哔哩"] }`（在获准的默认目录下使用安全目录分量，最多 8 层，拼接路径最多 180 UTF-8 字节）。`category` 是稳定的内置标识符之一：`video`、`audio`、`document`、`image`、`program`、`archive`、`other`；它与 `directories`、`folderName` 互斥。宿主根据提交时的分类配置快照，将其解析为可见分类配置的保存目录。分类改名不改变其稳定标识符（`builtinType`）；分类缺失、隐藏或没有保存目录时宿主会拒绝移动，不会猜测自定义分类。旧格式 `{ folderName: "The Expanse" }` 仍保留原分类子目录语义。显式目录会绕过自动分类解析。用户明确指定保存目录时绕过回调。eD2K 不移动。BT 任务仅在首次完成且恰有一个实际选中的非 padding 文件时归档，包括多文件种子里的单文件选择；回调沿用原有契约，收到实际文件名和内容事实。宿主经 BT 存储迁移移动整个任务根目录并恢复做种；多选、错误、冲突及显式目录均不移动。不预测初始归档位置，之后改选或重启不会重试。异步搬移可能短暂保留原位置，后续位置变更事件更新；不新增侧栏分类。非法输出不会导致下载失败。完整行为见[API 参考](/docs/zh/plugins/api-reference/#archivectx)。
 
+RSS 订阅建立的任务同样遵循这条规则：订阅没有单独设置保存目录时跟随默认目录，会调用此回调；订阅设置了保存目录则视为用户明确指定，不调用。RSS 任务没有分类配置快照，返回 `{ category }` 不会被接受，请改用 `{ directories }`。
+
 ### `archiveRules`
 
 `contributes.archiveRules` 声明有界 JSON 分类规则包，并使用发布者固定的 Ed25519 公钥验证。`entry` 是安全的包内相对 `.json` 路径；安装时会校验签名种子文件。`publicKey` 为 64 位十六进制字符串。可选 `updateUrl` 必须是无凭据、无片段的公网 HTTPS URL，其主机名会加入授权网络主机列表。启用自动更新后每日检查，也可显式或手动触发更新。获取或验证失败时保留最后一份已验证规则。规则只用于分类未来符合条件的文件，不会重新分类历史文件。
@@ -259,20 +265,32 @@ hooks 在下载生命周期事件发生时运行你的代码。
 |---|---|---|
 | `id` | 是 | 匹配 `^[a-z][a-z0-9-]{0,31}$`，在视图间唯一。 |
 | `title` | 是 | 1–40 个字符。 |
-| `location` | 是 | `activity`、`settings`、`taskDetail`、`window` 或 `auth`；`settings` 至多一个视图使用，`auth` 也至多一个。`auth` 视图要求顶层声明 `auth`（`auth.entry`，后者又要求 `auth` 权限），否则 manifest 报错 `location 为 auth 的 view 要求声明 auth`。它会替换桌面端（GPUI）与 Web 端插件**登录**对话框的内容（Web 端只显示可移植实现）；移动端不渲染它，仍用默认登录流程。见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)。不认识该 location 的旧版本应用会拒绝加载此插件，请把 `minAppVersion` 设为下一个版本或更高。 |
-| `desktop` | 否 | 桌面原生实现，见下。**没有** `desktop` 的视图是可移植视图，要求声明 `main`。 |
-| `portable` | 否 | 布尔值，默认 `false`。仅允许与 `desktop` 同时声明。`true` 表示 `main` 也通过 `flux.ui.view` 实现了该视图，让不能运行桌面脚本的客户端也能显示；要求声明 `main`。 |
+| `location` | 是 | `activity`、`settings`、`taskDetail`、`window` 或 `auth`；`settings` 至多一个视图使用，`auth` 也至多一个。`auth` 视图要求顶层声明 `auth`（`auth.entry`，后者又要求 `auth` 权限），否则 manifest 报错 `location 为 auth 的 view 要求声明 auth`。它会替换桌面端（GPUI）与 Web 端插件**登录**对话框的内容，在移动应用里替换插件详情页上的内置登录流程。见[自定义登录界面](/docs/zh/plugins/auth-guide/#自定义登录界面)。不认识该 location 的旧版本应用会拒绝加载此插件，请把 `minAppVersion` 设为下一个版本或更高。 |
+| `nsh` | 否 | NSH 界面（推荐），见下。声明后各端都使用它。 |
+| `desktop` | 否 | 旧的桌面原生脚本，见下。`nsh` 和 `desktop` **都没有**的视图是可移植视图，要求声明 `main`。 |
+| `portable` | 否 | 布尔值，默认 `false`。仅允许与 `nsh` 或 `desktop` 同时声明。`true` 表示 `main` 也通过 `flux.ui.view` 实现了该视图；要求声明 `main`。 |
 | `icon` | 否 | `.svg` 文件的包内相对路径（任何 `location` 都允许，目前仅活动栏 `activity` 使用）。至多 16 KiB（16384 字节），合法 UTF-8，且是 SVG 文档（以 `<svg` 或 `<?xml` 开头并包含 `<svg`）。宿主把它当作**单色蒙版**按主题色着色，只使用 alpha 通道，因此建议 24×24 的 `viewBox`，并使用 `stroke="currentColor"` 或 `fill="currentColor"`（lucide 风格）；彩色会被压成单色。不声明则使用默认图标。 |
 
 视图在哪里显示，取决于它的声明方式：
 
-| 声明方式 | 桌面（GPUI） | Web | 移动端 |
+| 声明方式 | 桌面（GPUI） | Web | Android 与 iOS（完整版） |
 |---|---|---|---|
-| 无 `desktop`（可移植） | 由 `main` 渲染 | 由 `main` 渲染 | 不渲染任何内容 |
-| `desktop` + `portable: true` | 运行桌面原生脚本；若本机读不到该插件的脚本包，则回退到 `main` 的实现 | 由 `main` 渲染 | 不渲染任何内容 |
-| 仅 `desktop` | 运行桌面原生脚本；若本机读不到该插件的脚本包（例如 daemon 在远端主机上），GPUI 客户端显示「仅桌面端可用」提示 | 完全不显示——Web 只列出可移植视图，不会出现「仅桌面端可用」卡片 | 不渲染任何内容 |
+| 有 `nsh`（无论是否另有 `desktop` / `portable`） | NSH 界面 | NSH 界面 | NSH 界面 |
+| 只有 `main` 实现（可移植） | 由 `main` 渲染 | 由 `main` 渲染 | 由 `main` 渲染 |
+| `desktop` + `portable: true` | 运行桌面原生脚本；若本机读不到该插件的脚本包，则回退到 `main` 的实现 | 由 `main` 渲染 | 由 `main` 渲染 |
+| 仅 `desktop` | 运行桌面原生脚本；若本机读不到该插件的脚本包（例如 daemon 在远端主机上），GPUI 客户端显示「仅桌面端可用」提示 | 经兼容层运行桌面脚本，文件与进程等本机接口不可用 | 同样经兼容层运行，窄屏上横向滚动 |
 
-想让同一个视图在 Web 上也可用，就声明 `portable: true`，把桌面脚本当作增强。节点树与事件的细节见[视图参考](/docs/zh/plugins/views/)与[可移植界面指南](/docs/zh/plugins/ui-guide/)；原生脚本见[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
+新插件用 `nsh`，见[插件界面](/docs/zh/plugins/interface/)。旧写法的细节见[可移植界面指南](/docs/zh/plugins/ui-guide/)与[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
+
+### `views[].nsh`
+
+| 字段 | 必填 | 规则 |
+|---|---|---|
+| `entry` | 是 | `nsh build` 产出的 bundle，包内安全相对路径，扩展名 `.js`，必须位于子目录中。整个目录（含 `assets/`）发给客户端。 |
+| `width` / `height` | 否 | 同下面的 `views[].desktop`。 |
+| `networkHosts` | 否 | 界面可访问的主机，规则同 `views[].desktop.networkHosts`。 |
+
+`nsh` 不需要任何权限。插件另有 `desktop` 权限时，它的 NSH 界面还能调用 `daemon.*` / `agent.*`、读剪贴板，并在桌面端读写文件。声明 `nsh` 时 `minAppVersion` 至少为 `0.6.15`：旧客户端会拒绝整个 manifest。
 
 ### `views[].desktop`
 
@@ -282,9 +300,9 @@ hooks 在下载生命周期事件发生时运行你的代码。
 | `width` / `height` | 否 | 初始窗口尺寸（逻辑像素），仅当视图的 `location` 为 `window` 时允许。有限数，范围 `[240, 4096]`。 |
 | `networkHosts` | 否 | 界面脚本可连接的网络主机，每个视图至多 64 项；每项须是小写 DNS 主机名（RFC 1123 标签，总长不超过 253 个字符）或 IP 字面量，不带 scheme、端口、路径或通配符，且在视图内不得重复。 |
 
-任何带 `desktop` 的视图都要求声明 `desktop` 权限。`desktop.entry` 是由 GPUI 桌面客户端内置的 GPUI Shell 执行的 ES module（可 `import` 自 `"gpui-kit"`、`"gpui-base"`、`"gpui-component"`）。引擎和 daemon **从不**编译或执行它，只校验路径并确认文件存在。Web 与移动端不会运行它。
+任何带 `desktop` 的视图都要求声明 `desktop` 权限。`desktop.entry` 是由 GPUI 桌面客户端内置的 GPUI Shell 执行的 ES module（可 `import` 自 `"gpui-kit"`、`"gpui-base"`、`"gpui-component"`）。引擎和 daemon **从不**编译或执行它，只校验路径并确认文件存在。Web 端和移动应用经兼容层运行它（只有视图没有 `nsh` 和 `portable` 时）。
 
-`networkHosts` 是强制生效的白名单：脚本的网络访问被限制在这些主机名之内。文件系统、进程与剪贴板访问则**不受**限制——脚本在桌面进程内以完全信任运行，请只安装你信任的插件，见[权限](/docs/zh/plugins/permissions/#完全信任桌面脚本)。所有视图 `networkHosts` 的并集会显示在授权对话框里，是你批准内容的一部分。
+`networkHosts` 是强制生效的白名单：脚本的网络访问被限制在这些主机名之内。文件系统、进程与剪贴板访问则**不受**限制——脚本在桌面进程内以完全信任运行，请只安装你信任的插件，见[权限](/docs/zh/plugins/permissions/#完全信任桌面脚本)。所有视图 `networkHosts` 的并集会显示在授权对话框里，是你批准内容的一部分。`nsh` 与 `desktop` 一样：放行的是主机，不限端口；IPv6 字面量（如 `::1`）只在桌面端有效，浏览器的 CSP 不接受 IPv6 字面量，Web 端请改用主机名或 IPv4。
 
 ### `commands[]`
 
@@ -409,7 +427,7 @@ hooks 在下载生命周期事件发生时运行你的代码。
 
 ## `settings[]`
 
-每一项描述一个字段，应用据此在桌面与 Web 生成表单。key 必须唯一且非空。
+每一项描述一个字段，应用据此在桌面端、Web 端和移动应用里生成表单。key 必须唯一且非空。
 
 ```json
 {
@@ -494,11 +512,11 @@ manifest 在安装时和每次加载时都会校验。校验失败的插件不�
 
 ### 检查顺序
 
-identity 格式 → `name` 非空 → `version` 格式 → `minAppVersion` 格式 → `icon` 路径安全 → resolver 至多一个 → resolver 的 `entry` 路径、`match.urls` 非空、`timeoutMs ≠ 0`、`memoryLimitMb ≠ 0` → subscription 至多一个 → `providerId` 格式且不是 `rss`、`entry` 路径、`timeoutMs ≠ 0` → hooks 的 `entry` 路径、`events` 非空且合法、`match.urls`（如有）非空 → auth 的 `entry` 路径、含 `auth` 权限、`timeoutMs ≠ 0` → `main`（路径、`.js`、`events` 合法、`background` 权限）→ `contributes`（视图与命令的数量上限和 id、`settings` 位置至多一个、`portable` 只能与 `desktop` 同时声明、可移植视图与命令要求 `main`、desktop 的入口 / 尺寸 / 主机规则、`desktop` 权限、视图 `icon` 的路径 / `.svg` 扩展名、`sniffRules` 的路径 / 扩展名 / `browserRules` 权限、`archive` 的包内相对路径 / `.js` 扩展名 / `archive` 权限，然后是 `pageScripts`：至多 16 条 → `pageScripts` 权限 → 逐条脚本：`id` 格式与唯一性、`title` 长度、`matches` 数量与模式、`excludeMatches` 数量与模式、`js` 数量、安全的 `.js` 路径、不重复）→ `settings`（key 唯一、逐字段规则与 widget × type 矩阵）→ `permissions` 全为已知值。
+identity 格式 → `name` 非空 → `version` 格式 → `minAppVersion` 格式 → `icon` 路径安全 → resolver 至多一个 → resolver 的 `entry` 路径、`match.urls` 非空、`timeoutMs ≠ 0`、`memoryLimitMb ≠ 0` → subscription 至多一个 → `providerId` 格式且不是 `rss`、`entry` 路径、`timeoutMs ≠ 0` → hooks 的 `entry` 路径、`events` 非空且合法、`match.urls`（如有）非空 → auth 的 `entry` 路径、含 `auth` 权限、`timeoutMs ≠ 0` → `main`（路径、`.js`、`events` 合法、`background` 权限）→ `contributes`（视图与命令的数量上限和 id、`settings` 位置至多一个、`portable` 只能与 `nsh` 或 `desktop` 同时声明、可移植视图与命令要求 `main`、nsh / desktop 的入口 / 尺寸 / 主机规则、`desktop` 权限、视图 `icon` 的路径 / `.svg` 扩展名、`sniffRules` 的路径 / 扩展名 / `browserRules` 权限、`archive` 的包内相对路径 / `.js` 扩展名 / `archive` 权限，然后是 `pageScripts`：至多 16 条 → `pageScripts` 权限 → 逐条脚本：`id` 格式与唯一性、`title` 长度、`matches` 数量与模式、`excludeMatches` 数量与模式、`js` 数量、安全的 `.js` 路径、不重复）→ `settings`（key 唯一、逐字段规则与 widget × type 矩阵）→ `permissions` 全为已知值。
 
 ### 必须存在的文件
 
-安装与加载时，包内必须有每个已声明的入口脚本（`resolvers[0].entry`、`hooks.entry`、`auth.entry`、`subscriptions[0].entry`、`main.entry`、`contributes.archive`）、每个 `desktop.entry`、每个视图 `icon`（还要通过上文的图标内容检查）、`sniffRules` 指向的文件（后者还要通过上文的内容检查），以及页面脚本 `js` 列出的每个文件（每个不超过 256 KiB 且为合法 UTF-8，同一条脚本拼接后不超过 384 KiB）。缺失时的错误是「包内缺少文件 '<路径>'」；入口脚本存在但无法按 UTF-8 文本读取时，错误是「读取入口文件 '<路径>' 失败: …」。开发模式插件同样适用：插件会被列为**加载失败**，而不是等到第一次调用时才出错。
+安装与加载时，包内必须有每个已声明的入口脚本（`resolvers[0].entry`、`hooks.entry`、`auth.entry`、`subscriptions[0].entry`、`main.entry`、`contributes.archive`）、每个 `nsh.entry` 和 `desktop.entry`、每个视图 `icon`（还要通过上文的图标内容检查）、`sniffRules` 指向的文件（后者还要通过上文的内容检查），以及页面脚本 `js` 列出的每个文件（每个不超过 256 KiB 且为合法 UTF-8，同一条脚本拼接后不超过 384 KiB）。缺失时的错误是「包内缺少文件 '<路径>'」；入口脚本存在但无法按 UTF-8 文本读取时，错误是「读取入口文件 '<路径>' 失败: …」。开发模式插件同样适用：插件会被列为**加载失败**，而不是等到第一次调用时才出错。
 
 ### 安装时的编译检查
 

@@ -31,6 +31,7 @@ export {
   StatusDot,
   type StatusDotProps,
 } from "./marks";
+export { OptionGrid, OptionTile, type OptionTileProps } from "./OptionTile";
 export { Segmented, type SegmentedOption, type SegmentedProps } from "./Segmented";
 export { type Stat, Stats } from "./Stats";
 export { Tabs } from "./Tabs";
@@ -38,7 +39,7 @@ export { StatusLine, type StatusLineProps, Text, type TextProps, type TextTone, 
 export { Checkbox, type CheckboxProps, Switch, type SwitchProps } from "./toggles";
 
 // 输入
-export { CommitNumber, type CommitNumberProps, type CommitNumberRef, CommitText, type CommitTextProps } from "./CommitField";
+export { CommitNumber, type CommitNumberProps, type CommitNumberRef, CommitText, type CommitTextDraft, type CommitTextProps } from "./CommitField";
 export type { FieldDraft, UseFieldDraft } from "./draft";
 export { Field, type FieldKind, type FieldProps, SearchField, type SearchFieldProps, TextArea, type TextAreaProps } from "./Field";
 export { type FieldNote, useFieldNote } from "./FieldFrame";
@@ -95,9 +96,11 @@ export { Toast, type ToastContent, type ToastProps } from "./Toast";
 export { Arrival, type ArrivalProps } from "./Arrival";
 export { type FlowSegment, type FlowState, FlowTrack, type FlowTrackProps } from "./FlowTrack";
 export { ProgressLine, type ProgressLineProps } from "./progress";
+export { SegmentMap, type SegmentMapProps } from "./SegmentMap";
 export {
   MetricNumber,
   type MetricNumberProps,
+  type ScrubPoint,
   SpeedSparkline,
   type SpeedSparklineProps,
   SpeedStrip,

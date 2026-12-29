@@ -110,7 +110,7 @@ public struct CoreSelection: Equatable, Sendable {
         /// BT 文件选择；商店版不出现。
         case torrent
         case fileExists(fileName: String)
-        /// 选插件或插件给出的变体；还没有界面能答复。
+        /// 选插件或插件给出的变体：只在界面里选，外壳不发通知也不代答。
         case plugin
         case other
     }

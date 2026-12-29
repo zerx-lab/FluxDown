@@ -26,6 +26,34 @@ object Rust {
     const val PACKAGE = "fluxdown_mobile"
     const val LIB = "lib$PACKAGE.so"
 
+    /** Android 版带插件运行时；三处编译用同一组 feature，免得来回重编。 */
+    const val FEATURES = "plugins"
+
+    private val TRIPLES = mapOf(
+        "arm64-v8a" to "aarch64-linux-android",
+        "armeabi-v7a" to "armv7-linux-androideabi",
+        "x86_64" to "x86_64-linux-android",
+        "x86" to "i686-linux-android",
+    )
+
+    /**
+     * QuickJS 的绑定由 bindgen 现场生成：libclang 用 NDK 自带的，不依赖构建机。
+     * cargo-ndk 只给 sysroot，而 NDK 30 起头文件要求目标带 API 级别，所以整份参数由这里给；
+     * bindgen 先认带连字符的变量名，它优先于 cargo-ndk 设的那份。
+     */
+    fun bindgenEnvironment(ndk: File, abis: List<String>, api: Int): Map<String, String> {
+        val toolchain = File(ndk, "toolchains/llvm/prebuilt").listFiles { f -> f.isDirectory }?.singleOrNull()
+            ?: throw GradleException("NDK 里没有唯一的 LLVM 工具链：$ndk")
+        val library = listOf("lib", "lib64", "bin").map { File(toolchain, it) }.firstOrNull { dir ->
+            dir.listFiles { f -> f.name.startsWith("libclang.") }?.isNotEmpty() == true
+        } ?: throw GradleException("NDK 里没有 libclang：$toolchain")
+        return abis.associate { abi ->
+            val triple = TRIPLES[abi] ?: throw GradleException("未知 ABI：$abi")
+            val clang = if (abi == "armeabi-v7a") "armv7a-linux-androideabi" else triple
+            "BINDGEN_EXTRA_CLANG_ARGS_$triple" to "--target=$clang$api --sysroot=${File(toolchain, "sysroot").absolutePath}"
+        } + ("LIBCLANG_PATH" to library.absolutePath)
+    }
+
     fun ndkHome(localProperties: String?, sdkDir: File): File {
         val fromLocal = localProperties
             ?.let { text -> Properties().apply { load(StringReader(text)) }.getProperty("ndk.dir") }
@@ -119,11 +147,13 @@ abstract class CargoNdkBuild @Inject constructor(private val exec: ExecOperation
             add("-o"); add(out.absolutePath)
             add("build")
             add("-p"); add(Rust.PACKAGE)
+            add("--features"); add(Rust.FEATURES)
             if (release.get()) add("--release")
         }
         exec.exec {
             workingDir = workspaceRoot.get().asFile
             environment("ANDROID_NDK_HOME", ndk.absolutePath)
+            Rust.bindgenEnvironment(ndk, abiList, platform.get()).forEach { (name, value) -> environment(name, value) }
             environment("PATH", Rust.cargoPath(cargoBin.orNull))
             // 空串必须移除：option_env! 会把空串当成「已设置」写进二进制。
             compileEnv.get().forEach { (name, value) ->
@@ -176,7 +206,7 @@ abstract class UniffiBindgen @Inject constructor(private val exec: ExecOperation
             workingDir = workspaceRoot.get().asFile
             environment("PATH", Rust.cargoPath(cargoBin.orNull))
             commandLine(
-                Rust.cargo(cargoBin.orNull), "run", "-p", Rust.PACKAGE, "--features", "bindgen", "--bin", "uniffi-bindgen", "--",
+                Rust.cargo(cargoBin.orNull), "run", "-p", Rust.PACKAGE, "--features", "bindgen,${Rust.FEATURES}", "--bin", "uniffi-bindgen", "--",
                 "generate", "--library", library.absolutePath,
                 "--language", "kotlin", "--no-format", "--out-dir", out.absolutePath,
             )
@@ -214,7 +244,7 @@ abstract class CargoHostBuild @Inject constructor(private val exec: ExecOperatio
         exec.exec {
             workingDir = workspaceRoot.get().asFile
             environment("PATH", path)
-            commandLine(cargo, "build", "-p", Rust.PACKAGE)
+            commandLine(cargo, "build", "-p", Rust.PACKAGE, "--features", Rust.FEATURES)
         }
         // 目标目录可被 CARGO_TARGET_DIR / .cargo/config.toml 改写：以 cargo 自己报告的为准。
         val metadata = ByteArrayOutputStream()

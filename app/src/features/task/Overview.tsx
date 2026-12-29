@@ -1,34 +1,25 @@
-// 概况：头部的卡片、失败原因、保存位置与归类、链接、校验、速度记录、时间与编号。
+// 概况：头部的卡片、失败原因、随手能调的几项、保存位置与标签、链接、校验、速度记录、时间与编号。
 // 随进度变化的数值都在头部，下面不重复。
 import type { JSX } from "nsh";
-import { computed, signal, View } from "nsh";
+import { computed, View } from "nsh";
 import { LOCAL_HOST_ID } from "../../bridge";
-import { fmt, t, translate } from "../../i18n";
-import {
-  categoriesFromPreference,
-  categoryLabel,
-  copyableShareUrl,
-  isReplaceableUrl,
-  parseTimestampSecs,
-  queueLabelById,
-  sourcePageUrl,
-} from "../../shared/downloads";
-import { CUSTOM_CATEGORIES_PREF_KEY, MAIN_QUEUE_ID, TASK_STATUS, type TaskSpeedHistoryDto } from "../../shared/protocol";
-import { confirm, folderName, FolderSheet, isAppFolder, openPage, pageIcon, router, usePageHost } from "../../shell";
-import { Row, Section, SelectSheet, Stats } from "../../ui";
+import { fmt, t } from "../../i18n";
+import { copyableShareUrl, isReplaceableUrl, parseTimestampSecs, sourcePageUrl } from "../../shared/downloads";
+import { TASK_STATUS, type TaskSpeedHistoryDto } from "../../shared/protocol";
+import { folderName, FolderSheet, isAppFolder, openPage, pageIcon, router, usePageHost } from "../../shell";
+import { Row, Section, Stats } from "../../ui";
 import { exportItems, exportStateText } from "../settings/app/exports";
-import type { TaskChange } from "./edit";
-import { useSaving } from "./editing";
-import { LimitEditor, LinkEditor, TagsEditor } from "./editors";
+import { LinkEditor, TagsEditor } from "./editors";
 import { FailureBanner } from "./FailureBanner";
 import { explainFailure } from "./failure";
 import { FieldRow, SettingsFailure } from "./fields";
 import { HashCheck } from "./HashCheck";
 import { Hero } from "./Hero";
 import { linkShown } from "./name";
-import { downloadLimitOf, shorten } from "./rules";
-import { ScheduleRow } from "./Schedule";
+import { Category, Options } from "./Options";
+import { shorten } from "./rules";
 import { type TaskFacts, useTaskFacts, useTaskScope } from "./scope";
+import { RecordCurve } from "./SpeedCurve";
 import { useFolderChange } from "./useFolderChange";
 import { recordStats, useSpeedHistory } from "./useSpeed";
 
@@ -50,13 +41,18 @@ export function Overview(props: { taskId: string }): JSX.Element {
           <If when={editableHost(current())}>
             <SettingsFailure />
           </If>
+          <If when={!finished(current())}>
+            <Options facts={current()} />
+          </If>
           <Place facts={current()} />
           <Links facts={current()} />
           <If when={finished(current()) && !current().isDirectory && !current().fileMissing} else={<PendingChecksum facts={current()} />}>
             <HashCheck facts={current()} />
           </If>
           {/* 已完成的任务写在头部。 */}
-          <If when={finished(current()) ? null : record()}>{(shown) => <SpeedRecord record={shown()} />}</If>
+          <If when={finished(current()) ? null : record()}>
+            {(shown) => <SpeedRecord record={shown()} curve={current().status === TASK_STATUS.error} />}
+          </If>
           <Records facts={current()} />
         </View>
       )}
@@ -68,41 +64,10 @@ function Place(props: { facts: TaskFacts }): JSX.Element {
   const host = usePageHost();
   const { editable, slot } = useTaskScope();
   const folder = useFolderChange(() => props.facts.taskId);
-  const choosing = signal(false);
-  const saving = useSaving({ taskId: () => props.facts.taskId, what: "taskEditCategory" });
-
   const loading = () => editable.snapshot() === null;
   const movable = () =>
     editableHost(props.facts) && !props.facts.fileMissing && editable.snapshot()?.capabilities.storage !== false;
-
-  const categories = computed(() =>
-    categoriesFromPreference(host.data.agentField("preferences")?.values[CUSTOM_CATEGORIES_PREF_KEY])
-      .filter(({ builtinType }) => builtinType !== "all" && builtinType !== "other")
-      .map((dto) => ({ key: dto.id, label: categoryLabel(translate, dto), saveDir: dto.saveDir ?? "" })),
-  );
-  const category = () => props.facts.properties?.category ?? "";
-  const categorize = async (key: string) => {
-    if (key === category()) return;
-    const before = editable.snapshot();
-    const save = (change: TaskChange) => void saving.run(() => editable.save(change, before));
-    const saveDir = categories().find((item) => item.key === key)?.saveDir ?? "";
-    // 分类有自己的目录时先问要不要移动文件，不悄悄搬走。
-    if (saveDir !== "" && saveDir !== props.facts.saveDir && movable()) {
-      const choice = await confirm({
-        title: t("appTaskMoveWithCategory"),
-        message: folderName(saveDir),
-        actions: [
-          { id: "move", label: t("appTaskMoveFile") },
-          { id: "keep", label: t("appTaskKeepFile") },
-        ],
-      });
-      if (choice === null) return;
-      if (choice === "move") return save({ category: key, saveDir });
-    }
-    return save({ category: key });
-  };
   const tags = () => props.facts.properties?.tags ?? [];
-  const limit = () => downloadLimitOf(props.facts);
   // 目录在哪台机器上：不是这部手机时写出它的名字。
   const where = () => (host.hostId === LOCAL_HOST_ID ? undefined : t("appTaskOn", { host: host.name() }));
 
@@ -122,49 +87,10 @@ function Place(props: { facts: TaskFacts }): JSX.Element {
       />
       <FolderSheet picker={folder.picker} />
       <CopyState taskId={props.facts.taskId} />
-      <If when={!finished(props.facts)}>
-        <FieldRow
-          title={t("taskQueueLabel")}
-          value={queueLabelById(translate, host.data.daemonField("queues") ?? [], props.facts.queueId || MAIN_QUEUE_ID)}
-          onEdit={() => router.present({ name: "moveToQueue", taskIds: [props.facts.taskId] })}
-          testID="task-queue"
-        />
-      </If>
       <If when={editableHost(props.facts)}>
-        <If when={!finished(props.facts)}>
-          <If
-            when={slot.shows("limit")}
-            else={
-              <FieldRow
-                title={t("speedLimitTitle")}
-                value={limit() > 0 ? `${fmt.bytes(limit())}/s` : t("appTaskNoLimit")}
-                onEdit={() => slot.open("limit")}
-                testID="task-limit"
-              />
-            }
-          >
-            <LimitEditor taskId={props.facts.taskId} />
-          </If>
-          <ScheduleRow facts={props.facts} />
+        <If when={finished(props.facts)}>
+          <Category facts={props.facts} />
         </If>
-        <FieldRow
-          title={t("taskEditCategory")}
-          value={categories().find(({ key }) => key === category())?.label ?? (category() || t("taskEditAutoCategory"))}
-          onEdit={() => choosing.set(true)}
-          loading={loading()}
-          busy={saving.busy()}
-          error={saving.failure()?.reason ?? null}
-          testID="task-category"
-        />
-        <SelectSheet
-          open={choosing()}
-          onClose={() => choosing.set(false)}
-          title={t("taskEditCategory")}
-          options={[{ key: "", label: t("taskEditAutoCategory") }, ...categories()]}
-          selected={category()}
-          onSelect={(key) => void categorize(key)}
-          testID="task-category-sheet"
-        />
         <If
           when={slot.shows("tags")}
           else={
@@ -268,12 +194,16 @@ function PendingChecksum(props: { facts: TaskFacts }): JSX.Element {
   );
 }
 
-function SpeedRecord(props: { record: TaskSpeedHistoryDto }): JSX.Element {
+/** `curve`：头部没有画曲线时画在这里。 */
+function SpeedRecord(props: { record: TaskSpeedHistoryDto; curve: boolean }): JSX.Element {
   return (
     <Section title={t("appTaskSpeedRecord")} testID="task-speed-record">
       <View class="p-4">
         <Stats items={recordStats(props.record)} />
       </View>
+      <If when={props.curve}>
+        <RecordCurve record={props.record} plain />
+      </If>
     </Section>
   );
 }

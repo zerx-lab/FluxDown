@@ -132,7 +132,7 @@ pub fn append_tag(msg: String, failure: Option<NetFailure>) -> String {
 
 /// 去掉分类标签，供活动记录等直接给用户看的文案使用。
 #[must_use]
-pub(crate) fn without_tag(msg: String) -> String {
+pub fn without_tag(msg: String) -> String {
     let Some(start) = msg.find(TAG_OPEN) else {
         return msg;
     };

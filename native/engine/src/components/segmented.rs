@@ -43,6 +43,31 @@ pub(super) const SEGMENT_POLICY: SegmentPolicy = SegmentPolicy {
     idle_timeout: Duration::from_secs(30),
 };
 
+/// 资源中的一段字节：只取大包里本机用得上的部分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ByteWindow {
+    /// 起始字节。
+    pub(crate) start: u64,
+    /// 字节数。
+    pub(crate) len: u64,
+    /// 整个资源的字节数；与服务器给出的不同即换来源。
+    pub(crate) resource_len: u64,
+}
+
+/// 只下载 `window` 到 `dest`，返回落盘内容的 SHA-256（小写 hex）。服务器必须支持 Range。
+#[cfg(any(target_os = "android", test))]
+pub(super) async fn fetch_window_to_file(
+    client: &reqwest::Client,
+    attempt: &EgressAttempt,
+    window: ByteWindow,
+    dest: &Path,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+    policy: &SegmentPolicy,
+) -> Result<String, ComponentError> {
+    download_segmented(client, attempt, dest, window, progress, policy).await?;
+    hash_file(dest).await
+}
+
 /// 下载 `attempt` 到 `dest`，返回落盘内容的 SHA-256（小写 hex）。
 /// `progress(downloaded, total)` 语义同 [`super::download_to_file`]（total=0 未知）。
 pub(super) async fn fetch_to_file(
@@ -61,7 +86,12 @@ pub(super) async fn fetch_to_file(
         reqwest::StatusCode::PARTIAL_CONTENT => {
             if let Some(total) = probed_total(probe.headers()) {
                 drop(probe);
-                match download_segmented(client, attempt, dest, total, progress, policy).await {
+                let whole = ByteWindow {
+                    start: 0,
+                    len: total,
+                    resource_len: total,
+                };
+                match download_segmented(client, attempt, dest, whole, progress, policy).await {
                     Ok(()) => return hash_file(dest).await,
                     Err(error) => crate::log_info!(
                         "[components] segmented download failed, falling back to single stream: {error}"
@@ -193,7 +223,7 @@ struct Job<'a> {
     client: &'a reqwest::Client,
     attempt: &'a EgressAttempt,
     dest: &'a Path,
-    total: u64,
+    window: ByteWindow,
     policy: &'a SegmentPolicy,
     progress: &'a (dyn Fn(u64, u64) + Send + Sync),
     downloaded: AtomicU64,
@@ -205,7 +235,7 @@ impl Job<'_> {
         let now = self.downloaded.fetch_add(n, Ordering::Relaxed) + n;
         if now - self.last_report.load(Ordering::Relaxed) >= REPORT_STEP {
             self.last_report.store(now, Ordering::Relaxed);
-            (self.progress)(now, self.total);
+            (self.progress)(now, self.window.len);
         }
     }
 }
@@ -214,10 +244,11 @@ async fn download_segmented(
     client: &reqwest::Client,
     attempt: &EgressAttempt,
     dest: &Path,
-    total: u64,
+    window: ByteWindow,
     progress: &(dyn Fn(u64, u64) + Send + Sync),
     policy: &SegmentPolicy,
 ) -> Result<(), ComponentError> {
+    let total = window.len;
     let file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| ComponentError::Io(e.to_string()))?;
@@ -229,7 +260,7 @@ async fn download_segmented(
         client,
         attempt,
         dest,
-        total,
+        window,
         policy,
         progress,
         downloaded: AtomicU64::new(0),
@@ -282,7 +313,13 @@ async fn fetch_segment_once(
     pos: &mut u64,
     end: u64,
 ) -> Result<(), SegmentError> {
-    let total = job.total;
+    // `pos` / `end` 是窗口内（也是落盘文件内）的位置，请求与响应用资源内的位置。
+    let ByteWindow {
+        start: base,
+        resource_len,
+        ..
+    } = job.window;
+    let (first, last) = (base + *pos, base + end);
     let io = |e: std::io::Error| SegmentError::Fatal(ComponentError::Io(e.to_string()));
     let transient = |msg: String| SegmentError::Retryable(ComponentError::Http(msg));
     let fatal = |msg: String| SegmentError::Fatal(ComponentError::Http(msg));
@@ -291,7 +328,7 @@ async fn fetch_segment_once(
         .await
         .map_err(io)?;
     let sent = request(job.client, job.attempt)
-        .header(reqwest::header::RANGE, format!("bytes={}-{end}", *pos))
+        .header(reqwest::header::RANGE, format!("bytes={first}-{last}"))
         .send();
     let resp = tokio::time::timeout(job.policy.idle_timeout, sent)
         .await
@@ -313,10 +350,9 @@ async fn fetch_segment_once(
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_range);
-    if range != Some((*pos, end, Some(total))) {
+    if range != Some((first, last, Some(resource_len))) {
         return Err(fatal(format!(
-            "unexpected segment Content-Range {range:?} for bytes {}-{end}/{total}",
-            *pos
+            "unexpected segment Content-Range {range:?} for bytes {first}-{last}/{resource_len}"
         )));
     }
     let mut stream = resp.bytes_stream();
@@ -586,6 +622,68 @@ mod tests {
         assert_eq!(segments, segment_ranges(100_003, 4));
         assert!(server.ranges.lock().unwrap().iter().all(Option::is_some));
         assert_monotonic_complete(&calls.lock().unwrap(), 100_003);
+    }
+
+    /// 只取窗口内的字节；断流后从窗口内的断点接着下。
+    #[tokio::test]
+    async fn window_is_fetched_alone_and_resumes_inside_it() {
+        let data = body(100_003);
+        let window = ByteWindow {
+            start: 30_001,
+            len: 40_000,
+            resource_len: 100_003,
+        };
+        for mode in [Mode::Ranges, Mode::FlakyOnce] {
+            let server = serve(mode, data.clone()).await;
+            let dest = temp_dest("window");
+            let (calls, progress) = recorder();
+            let hash = fetch_window_to_file(
+                &client(),
+                &attempt(&server.url),
+                window,
+                &dest,
+                &progress,
+                &policy(),
+            )
+            .await
+            .unwrap();
+            let written = std::fs::read(&dest).unwrap();
+            std::fs::remove_file(&dest).unwrap();
+            let wanted = &data[30_001..70_001];
+            assert_eq!(hash, sha(wanted));
+            assert_eq!(written, wanted);
+            assert!(server.ranges.lock().unwrap().iter().all(|range| {
+                range.is_some_and(|(first, last)| first >= 30_001 && last <= 70_000)
+            }));
+            assert_monotonic_complete(&calls.lock().unwrap(), 40_000);
+        }
+    }
+
+    /// 不支持 Range、或资源长度与记录的不同，都不能当成这一段。
+    #[tokio::test]
+    async fn window_refuses_a_different_resource() {
+        let data = body(50_000);
+        for (mode, resource_len) in [(Mode::IgnoreRange, 50_000), (Mode::Ranges, 50_001)] {
+            let server = serve(mode, data.clone()).await;
+            let dest = temp_dest("window-refused");
+            let window = ByteWindow {
+                start: 10,
+                len: 20_000,
+                resource_len,
+            };
+            let (_calls, progress) = recorder();
+            let result = fetch_window_to_file(
+                &client(),
+                &attempt(&server.url),
+                window,
+                &dest,
+                &progress,
+                &policy(),
+            )
+            .await;
+            std::fs::remove_file(&dest).unwrap();
+            assert!(matches!(result, Err(ComponentError::Http(_))), "{result:?}");
+        }
     }
 
     #[tokio::test]

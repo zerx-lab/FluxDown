@@ -1,23 +1,23 @@
 [package]
 name = "quickjs-jit-runtime"
-version = "0.14.1"
+version = "0.15.3"
 authors = ["Mees Delzenne <mees.delzenne@gmail.com>", "K. <kayo@illumium.org>"]
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
 description = "Tiered JIT runtime for the quickjs-jit distribution"
-repository = "https://github.com/longbridge/rquickjs.git"
+repository = "https://github.com/longbridge/quickjs-jit"
 build = "build.rs"
 
 [lib]
 name = "rquickjs_jit"
 
 [build-dependencies]
-rquickjs-sys = { package = "quickjs-jit-sys", version = "=0.14.1", path = "../sys", features = ["jit-abi"] }
+rquickjs-sys = { package = "quickjs-jit-sys", version = "=0.15.3", path = "../sys", features = ["jit-abi"] }
 
 [dependencies]
 rustc-hash = "2.1"
-rquickjs-core = { package = "quickjs-jit-core", version = "=0.14.1", path = "../core", features = ["jit-abi", "loader"] }
+rquickjs-core = { package = "quickjs-jit-core", version = "=0.15.3", path = "../core", features = ["jit-abi", "loader"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

@@ -128,6 +128,7 @@ impl ExtensionsView {
                         plugin,
                         catalog_by_id.get(id).copied(),
                         private_by_id.get(id).copied(),
+                        self.controller.host_version(),
                     ),
                     yanked: installed_version_yanked(yanked_source, plugin),
                 }
@@ -395,10 +396,12 @@ impl ExtensionsView {
                         this.show_plugin(name_target.clone(), PanelTab::Overview, window, cx);
                     })),
             )
-            .child(
-                ui::meta_text(format!("v{}", plugin.version), frame)
-                    .font_features(fluxdown_ui_components::tabular_numbers()),
-            )
+            .when(!plugin.version.is_empty(), |this| {
+                this.child(
+                    ui::meta_text(format!("v{}", plugin.version), frame)
+                        .font_features(fluxdown_ui_components::tabular_numbers()),
+                )
+            })
             .when(is_private_install(plugin), |this| {
                 this.child(ui::neutral_pill(
                     translator.text("privatePluginBadge").to_owned(),
@@ -610,7 +613,7 @@ impl ExtensionsView {
                             && plugin.enabled
                             && plugin.package_dir.is_some()
                             && view.location == "window"
-                            && view.desktop.is_some()
+                            && (view.nsh.is_some() || view.desktop.is_some())
                     })
                     .map(|view| {
                         let target = plugin.clone();

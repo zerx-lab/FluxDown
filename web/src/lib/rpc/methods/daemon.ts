@@ -72,6 +72,8 @@ import type {
   PluginViewSessionParams,
   PluginViewSetLocaleParams,
   PluginViewSnapshotDto,
+  PluginUiPackageDto,
+  PluginUiPackageParams,
   PluginIdentityParams,
   PluginInstallDevParams,
   PluginInstallParams,
@@ -426,9 +428,15 @@ const plugin = (call: RpcCall) => ({
   /** 取会话当前 `{seq, tree}`（序号断档 / 重连后重新同步）。 */
   viewSnapshot: (params: PluginViewSessionParams) =>
     call<PluginViewSnapshotDto>(METHOD.DAEMON_PLUGIN_VIEW_SNAPSHOT, params),
+  /** 取会话内 `flux-image:<id>` 的图片。Web 走 HTTP（可缓存、不占 RPC 通道），没有 HTTP 通道的移动端用它。 */
+  viewImage: (params: { session: string; id: string }) =>
+    call<{ pngBase64: string }>(METHOD.DAEMON_PLUGIN_VIEW_IMAGE, params),
   /** 会话续期；90 s 无续期的会话会被关闭。 */
   viewKeepalive: (params: PluginViewKeepaliveParams) =>
     call<OkResult>(METHOD.DAEMON_PLUGIN_VIEW_KEEPALIVE, params),
+  /** app / gpui 插件界面的包内容（上限 4 MiB）。 */
+  uiPackage: (params: PluginUiPackageParams) =>
+    call<PluginUiPackageDto>(METHOD.DAEMON_PLUGIN_UI_PACKAGE, params, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
   command: (params: PluginCommandParams) =>
     call<OkResult>(METHOD.DAEMON_PLUGIN_COMMAND, params, { timeoutMs: SLOW_MIRROR_TIMEOUT_MS }),
   invoke: (params: PluginInvokeParams) =>

@@ -19,7 +19,8 @@ pub(crate) use crate::db::subscriptions::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use crate::db::subscriptions::{DAV, FTPS};
 pub use crate::db::subscriptions::{FOLDER, FTP, is_local};
-pub(crate) use crate::url_kind::remote_url;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::url_kind::remote_url;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod remote;
 mod scan;

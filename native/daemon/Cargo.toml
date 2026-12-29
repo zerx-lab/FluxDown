@@ -44,7 +44,7 @@ tokio = { version = "1.52.3", features = ["test-util"] }
 zip = { version = "2", default-features = false }
 
 [target."cfg(unix)".dependencies]
-libc = "=0.2.189"
+libc = "=0.2.192"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }

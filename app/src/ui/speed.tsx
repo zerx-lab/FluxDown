@@ -2,6 +2,7 @@
 import type { CanvasRenderingContext2D, JSX } from "nsh";
 import { Canvas, effect, lifecycle, reduceMotion, signal, Text as BaseText, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { Haptics } from "nsh/mobile";
 import { createRelay } from "./relay";
 import { axisMax } from "./scale";
 import { Text } from "./Text";
@@ -69,7 +70,12 @@ interface Curve {
   step: () => CurveStep;
   /** 画折线与其下的淡色面；最新采样在右缘。 */
   draw: (cx: CanvasRenderingContext2D, width: number, top: number, bottom: number) => void;
+  /** 在第 `index` 个采样处画竖线与圆点；曲线要停着。 */
+  mark: (cx: CanvasRenderingContext2D, index: number, width: number, top: number, bottom: number) => void;
 }
+
+const sameSamples = (left: readonly number[], right: readonly number[]): boolean =>
+  left.length === right.length && left.every((value, index) => value === right[index]);
 
 /** 新采样从右侧滑入，纵轴比例同时过渡；减少动态效果时直接换成新画面。 */
 function createCurve(read: () => readonly number[], limit: () => number): Curve {
@@ -82,7 +88,8 @@ function createCurve(read: () => readonly number[], limit: () => number): Curve 
     const max = axisMax(Math.max(limit(), ...samples) * 1.05);
     untracked(() => {
       const previous = step();
-      const moving = previous.samples.length > 1 && !reduceMotion() && lifecycle() === "active";
+      const moving =
+        previous.samples.length > 1 && !sameSamples(previous.samples, samples) && !reduceMotion() && lifecycle() === "active";
       relay.next(moving ? SAMPLE_MS : 0);
       step.set({ samples, max, stretch: Math.min(4, Math.max(0.25, max / previous.max)), moving });
     });
@@ -124,6 +131,27 @@ function createCurve(read: () => readonly number[], limit: () => number): Curve 
       cx.stroke();
       cx.restore();
     },
+    mark: (cx, index, width, top, bottom) => {
+      const { samples, max } = step();
+      const last = samples.length - 1;
+      const value = samples[index];
+      if (value === undefined || last < 1) return;
+      const x = width - (last - index) * (width / (WINDOW - 1));
+      // 折角磨圆之后，曲线经过的是相邻三点的加权平均，圆点要落在线上。
+      const level =
+        index === 0 || index === last ? value : value * 0.75 + ((samples[index - 1] ?? value) + (samples[index + 1] ?? value)) * 0.125;
+      const y = bottom - (level / max) * (bottom - top);
+      cx.globalAlpha = 0.4;
+      cx.fillRect(x - 0.5, 0, 1, bottom);
+      cx.globalAlpha = 0.25;
+      cx.beginPath();
+      cx.arc(x, y, 9, 0, Math.PI * 2);
+      cx.fill();
+      cx.globalAlpha = 1;
+      cx.beginPath();
+      cx.arc(x, y, 4, 0, Math.PI * 2);
+      cx.fill();
+    },
   };
 }
 
@@ -156,6 +184,16 @@ export function SpeedSparkline(props: SpeedSparklineProps): JSX.Element {
   );
 }
 
+/** 手指停在曲线的哪一处。 */
+export interface ScrubPoint {
+  /** 从最新的采样往回数第几个。 */
+  back: number;
+  /** 曲线上共有几个采样。 */
+  count: number;
+  /** 字节 / 秒。 */
+  speed: number;
+}
+
 export interface SpeedStripProps extends SpeedSparklineProps {
   /** 限速（字节 / 秒），画成虚线。 */
   limit?: number | null;
@@ -163,6 +201,9 @@ export interface SpeedStripProps extends SpeedSparklineProps {
   tone?: "primary" | "muted";
   /** 读屏一句话：哪一段时间、最高多少。 */
   accessibilityLabel: string;
+  /** 给出后可以左右拖动读数；松手时为 null。拖动期间曲线停住。 */
+  onScrub?: (point: ScrubPoint | null) => void;
+  testID?: string;
 }
 
 /** 曲线上方留空占的比例。 */
@@ -170,12 +211,55 @@ const STRIP_HEADROOM = 0.3;
 
 /** 卡片底部的曲线：左右与下边都到卡片边缘，圆角由卡片裁。放在没有内边距的 `Card` 或 `Section` 末尾。 */
 export function SpeedStrip(props: SpeedStripProps): JSX.Element {
+  /** 拖动期间停住的画面。 */
+  const held = signal<readonly number[] | null>(null);
+  const picked = signal<number | null>(null);
+  let width = 0;
   const curve = createCurve(
-    () => props.samples,
+    () => held() ?? props.samples,
     () => props.limit ?? 0,
   );
+  const pick = (x: number) => {
+    const { samples } = curve.step();
+    const last = samples.length - 1;
+    if (last < 1 || width <= 0) return;
+    const back = Math.round(((width - x) / width) * (WINDOW - 1));
+    const index = Math.max(0, last - (WINDOW - 1), Math.min(last, last - back));
+    if (index === picked()) return;
+    picked.set(index);
+    Haptics.selection();
+    props.onScrub?.({ back: last - index, count: samples.length, speed: samples[index] ?? 0 });
+  };
+  const release = () => {
+    held.set(null);
+    picked.set(null);
+    props.onScrub?.(null);
+  };
+  const scrubs = () => props.onScrub !== undefined;
   return (
-    <View class="h-16 self-stretch" accessible role="image" accessibilityLabel={props.accessibilityLabel}>
+    <View
+      class="h-16 self-stretch"
+      accessible
+      role="image"
+      accessibilityLabel={props.accessibilityLabel}
+      testID={props.testID}
+      onLayout={({ bounds }) => {
+        width = bounds.size.width;
+      }}
+      // 竖着滑仍是滚动页面。
+      panActivation={scrubs() ? { activeOffsetX: 6, failOffsetY: 10 } : undefined}
+      onResponderGrant={
+        scrubs()
+          ? (event) => {
+              held.set(curve.step().samples);
+              pick(event.locationX);
+            }
+          : undefined
+      }
+      onResponderMove={scrubs() ? (event) => pick(event.locationX) : undefined}
+      onResponderRelease={scrubs() ? release : undefined}
+      onResponderTerminate={scrubs() ? release : undefined}
+    >
       <Canvas
         class={`absolute inset-0 ${props.tone === "muted" ? "text-muted-foreground" : "text-primary"}`}
         draw={(cx, size) => {
@@ -183,13 +267,15 @@ export function SpeedStrip(props: SpeedStripProps): JSX.Element {
           cx.strokeStyle = "currentColor";
           // 上面留空：速度平稳时线会一直贴着峰值，不留就成了一整块。
           curve.draw(cx, size.width, size.height * STRIP_HEADROOM, size.height);
+          const index = picked();
+          if (index !== null) curve.mark(cx, index, size.width, size.height * STRIP_HEADROOM, size.height);
         }}
       />
       <If when={props.limit}>
         {(limit) => (
           <View
             class="absolute left-0 right-0 border-t border-dashed border-warning"
-            style={{ bottom: `${(limit() / curve.step().max) * (1 - STRIP_HEADROOM) * 100}%` }}
+            style={{ bottom: `${(limit() / curve.step().max) * (1 - STRIP_HEADROOM) * 100}%`, pointerEvents: "none" }}
           />
         )}
       </If>

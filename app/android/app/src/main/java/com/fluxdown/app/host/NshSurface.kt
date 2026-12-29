@@ -10,6 +10,7 @@ import com.fluxdown.app.browser.BrowserDomain
 import com.fluxdown.app.diag.AppDiagnostics
 import com.fluxdown.app.i18n.AppLocale
 import com.fluxdown.app.i18n.str
+import com.fluxdown.app.plugins.PluginDomain
 import com.fluxdown.core.bridge.BridgeException
 import com.fluxdown.core.bridge.CallArgs
 import com.fluxdown.core.bridge.EngineFault
@@ -61,6 +62,7 @@ internal class NshSurface(
         for (name in CONTRACT_CALLS) view.handle(name) { data, reply -> dispatch(name, data, reply) }
         if (kind == HostSurface.Kind.Main) {
             view.registerComponent(BrowserDomain.COMPONENT) { activity.domain<BrowserDomain>().component(it, this) }
+            view.registerComponent(PluginDomain.COMPONENT) { activity.domain<PluginDomain>().component(it, this) }
         }
     }
 

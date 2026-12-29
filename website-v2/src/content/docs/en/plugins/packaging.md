@@ -56,7 +56,7 @@ Installers apply these whatever the source of the zip:
 | Total uncompressed size | ≤ 50 MB (measured on the bytes actually extracted, not the sizes declared in the zip) |
 | Entry paths | Must stay inside the target folder — `..` and absolute paths are rejected (zip-slip protection) |
 | Manifest | Parsed and fully validated (see [Manifest reference](/docs/en/plugins/manifest/#validation)) |
-| Files | `main.entry`, every `desktop.entry` and the `sniffRules` file must exist |
+| Files | `main.entry`, every `nsh.entry` and `desktop.entry`, view icons, `sniffRules`, the archive script and rules files and every page script `js` must exist |
 | Scripts | Resolver, hooks, auth and subscription entries are compile-checked; a syntax error aborts the install |
 | Settings | Every `pattern` must compile as a JavaScript RegExp |
 | Load | The plugin must actually load afterwards — this includes the `minAppVersion` gate |
@@ -67,7 +67,7 @@ The plugin is extracted to `<data dir>/plugins/<identity>/`. A directory install
 
 Run these in order; each catches problems the next one would only report after a release.
 
-1. **Validate the manifest and package.** With the SDK: `fluxdown-plugin validate` (also run by `pack`). It applies the engine rules plus the market's stricter ones: strict `MAJOR.MINOR.PATCH` version and `minAppVersion`, every resolver / hooks / auth / subscription entry and the icon present in the package, the 200-entry and 50 MB limits, and the sniff-rule pack content check.
+1. **Validate the manifest and package.** With the SDK: `fluxdown-plugin validate` (also run by `pack`). It applies the engine rules plus the market's stricter ones: strict `MAJOR.MINOR.PATCH` version and `minAppVersion`, every resolver / hooks / auth / subscription entry and the icon present in the package, the 200-entry and 50 MB limits, the 4 MiB / 512-file / 8-level limit of each NSH interface directory, and the sniff-rule pack content check.
 2. **Install it for real.** Load the folder as a dev plugin, then install the packed `.fxplug` through *Settings → Extensions → Plugins* (or `POST /api/v1/plugins/install`, see below) on a clean profile to prove the package, not only the folder, works. Walk through consent and run the plugin's features once. If something fails, see [Debugging](/docs/en/plugins/debugging/).
 3. **Dry-run the index admission** (optional but recommended). The index repository ships the same admission code the bot runs. Clone it and use Node 20 or later, no dependencies:
 

@@ -6,8 +6,8 @@
 
 1. Fork 本仓库并从 `main` 创建分支，PR 也提交到 `main`（`main` 是开发分支；`stable` 是稳定分支，只由维护者从 `main` 合并前进，请勿直接对其提 PR）。
    Fork the repository and branch off `main`, then target `main` with your PR (`main` is the development branch; `stable` is the stable branch that maintainers advance from `main` — do not open PRs against it).
-2. 遵循仓库根目录 `AGENTS.md` 中的代码风格与规范（Rust: `cargo fmt --check && cargo clippy -- -D warnings`；移动端见 `mobile/Android` 与 `mobile/FluxDown`）。clone 后执行一次 `git config core.hooksPath .githooks`，提交时自动拒收未格式化的 Rust 文件。
-   Follow the code style and conventions in `AGENTS.md` at the repository root (Rust: `cargo fmt --check && cargo clippy -- -D warnings`; native mobile projects: `mobile/Android` and `mobile/FluxDown`). After cloning, run `git config core.hooksPath .githooks` once so commits with unformatted Rust files are rejected locally.
+2. 遵循仓库根目录 `AGENTS.md` 中的代码风格与规范（Rust: `cargo fmt --check && task lint:rust`；移动端见 `mobile/Android` 与 `mobile/FluxDown`）。clone 后执行一次 `git config core.hooksPath .githooks`，提交时自动拒收未格式化的 Rust 文件。
+   Follow the code style and conventions in `AGENTS.md` at the repository root (Rust: `cargo fmt --check && task lint:rust`; native mobile projects: `mobile/Android` and `mobile/FluxDown`). After cloning, run `git config core.hooksPath .githooks` once so commits with unformatted Rust files are rejected locally.
 3. 提交信息遵循 [Conventional Commits](https://www.conventionalcommits.org/)（Release Notes 由 AI 依据提交标题与正文撰写，请在正文写清用户可感知的变化）。
    Write commit messages following [Conventional Commits](https://www.conventionalcommits.org/) — release notes are written by AI from commit subjects and bodies, so describe user-visible changes in the body.
 4. 提交 PR 前确保相关 crate 的测试通过（例如 `cargo nextest run -p fluxdown_engine`），并运行 `python3 scripts/lint-changed.py`：它只检查你改动的行（字符边界切片、`panic!`、`dbg!` 阻断，裸索引、`as` 截断提示），存量代码不受影响。集成测试每个 crate 只有一个二进制（如 `native/engine/tests/engine/main.rs`），新增测试请加模块，不要新建 `tests/*.rs`。默认 PR 模板要求列出跨端契约变化与实际跑过的验证命令。

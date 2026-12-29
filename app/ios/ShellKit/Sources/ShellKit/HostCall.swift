@@ -94,6 +94,11 @@ public enum HostCall: String, CaseIterable, Sendable {
     case browserEntry = "browser.entry"
     case browserRequestDefault = "browser.requestDefault"
     case browserSetIcon = "browser.setIcon"
+
+    // 3.13 插件界面（仅完整版）
+    case pluginsStage = "plugins.stage"
+    case pluginsStaged = "plugins.staged"
+    case pluginsForget = "plugins.forget"
 }
 
 /// CONTRACT §3 中 iOS 外壳会发出的事件名。`export.changed`、`update.changed` 是 Android 专有，这里不列。

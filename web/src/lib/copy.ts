@@ -3,7 +3,9 @@
 // 调用会抛 TypeError。无 API 时同步走 textarea + execCommand('copy')；
 // API 拒绝后仍尝试兼容写入，但浏览器可能已不允许（返回 false）。
 
-function execCommandCopy(value: string): boolean {
+/** 须在用户手势内调用；会短暂借用焦点并归还。 */
+export function execCommandCopy(value: string): boolean {
+  const focused = document.activeElement as HTMLElement | null
   try {
     const textarea = document.createElement('textarea')
     textarea.value = value
@@ -16,6 +18,7 @@ function execCommandCopy(value: string): boolean {
       return document.execCommand('copy')
     } finally {
       textarea.remove()
+      focused?.focus({ preventScroll: true })
     }
   } catch {
     return false

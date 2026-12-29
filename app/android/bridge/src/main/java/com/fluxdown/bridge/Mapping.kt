@@ -154,6 +154,7 @@ private fun RuntimeStatsDto.toCore() = RuntimeStats(
     activeTasks = activeTasks.toInt(),
     pendingTasks = pendingTasks.toInt(),
     retryPendingTasks = retryPendingTasks.toInt(),
+    localWork = localWorkCount.toInt(),
     totalDownloadBps = totalDownloadBps,
     totalUploadBps = totalUploadBps,
 )
