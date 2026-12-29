@@ -32,6 +32,13 @@ export function wholeCurve(samples: readonly number[]): number[] {
   });
 }
 
+/** 比这还短的下载只有一段爬升，画出来看不出什么。 */
+const CURVE_FROM_SECS = 10;
+
+/** 停下之后要画的全程曲线；太短时为空。 */
+export const recordCurve = ({ activeSecs, samples }: Pick<TaskSpeedHistoryDto, "activeSecs" | "samples">): number[] =>
+  activeSecs < CURVE_FROM_SECS ? [] : wholeCurve(samples);
+
 /** 点数不够时拉满横轴：相邻两点之间按直线补齐。 */
 function stretch(samples: readonly number[], count: number): number[] {
   if (samples.length < 2) return [...samples];

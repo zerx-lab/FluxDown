@@ -559,8 +559,7 @@ pub(crate) fn effective_ffmpeg(p: &DownloadParams) -> &Path {
 /// 用于在下载开始前决定是否值得下载独立音轨 / 走 ffmpeg 流复制——可用性在
 /// 收尾阶段才暴露会白白浪费整条音轨的流量。
 pub(crate) async fn ffmpeg_usable(ffmpeg: &Path) -> bool {
-    let mut cmd = tokio::process::Command::new(ffmpeg);
-    crate::proc::no_console_window(&mut cmd);
+    let mut cmd = crate::components::tool_command(ffmpeg);
     let run = cmd
         .arg("-version")
         .stdin(std::process::Stdio::null())
@@ -771,8 +770,7 @@ async fn run_ffmpeg(
     work_dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<std::process::Output, DownloadError> {
-    let mut cmd = tokio::process::Command::new(ffmpeg);
-    crate::proc::no_console_window(&mut cmd);
+    let mut cmd = crate::components::tool_command(ffmpeg);
     cmd.current_dir(work_dir)
         .env_remove("FFREPORT")
         .arg("-nostdin")

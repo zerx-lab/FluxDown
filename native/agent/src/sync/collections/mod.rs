@@ -138,6 +138,8 @@ pub(super) struct Ctx<'a> {
     pub policy: SyncCollectionPolicyDto,
     /// 用户标记「地址不含凭据」的成员键。
     pub url_safe: &'a BTreeSet<String>,
+    /// 本机产品版本:按它判断插件的 `minAppVersion`。
+    pub app_version: &'a str,
     /// FluxCloud 私有插件安装入口(宿主未装配时为 `None`)。
     pub private: Option<&'a dyn PrivateInstaller>,
 }
@@ -1441,14 +1443,18 @@ mod test_support {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
 
+    use fluxdown_protocol::version::preferred_market_entry;
     use fluxdown_protocol::{
-        ApplicationErrorCode, ErrorReason, RpcErrorData, SYNC_CATALOG_GENERATION,
+        ApplicationErrorCode, ErrorReason, MarketEntryDto, RpcErrorData, SYNC_CATALOG_GENERATION,
         SyncCollectionPolicyDto, method,
     };
     use serde_json::{Value, json};
 
     use super::{Ctx, DaemonRpc};
     use crate::state::{AgentState, PersistedSyncEntry};
+
+    /// 测试里的本机版本:固定成发布版号,本地构建的 `APP_VERSION` 对门槛从宽放行。
+    pub(super) const HOST_VERSION: &str = "1.0.0";
 
     /// 记录调用、按方法返回脚本化响应的 daemon。市场安装与真实 daemon 一致:只装最新可装版本,
     /// 请求里钉的 `version` 与之不同就以 `Conflict` 拒绝。
@@ -1485,19 +1491,17 @@ mod test_support {
 
         fn market_install(&self, params: &Value) -> Result<Value, RpcErrorData> {
             let identity = params["pluginId"].as_str().unwrap_or_default();
-            let latest = self
-                .market
-                .lock()
-                .expect("market lock")
-                .iter()
-                .filter(|entry| entry["pluginId"] == identity && entry["yanked"] == "none")
-                .max_by_key(|entry| entry["sequence"].as_u64().unwrap_or(0))
-                .cloned()
-                .ok_or_else(|| {
+            // 与引擎 `install_latest` 同规则:本版本可装的最新条目。
+            let entries: Vec<MarketEntryDto> = serde_json::from_value(Value::Array(
+                self.market.lock().expect("market lock").clone(),
+            ))
+            .expect("market entries");
+            let latest =
+                preferred_market_entry(&entries, identity, HOST_VERSION).ok_or_else(|| {
                     RpcErrorData::new(ApplicationErrorCode::NotFound, false)
                         .with_reason(ErrorReason::PluginNotInMarket)
                 })?;
-            let version = latest["version"].as_str().unwrap_or_default();
+            let version = latest.version.as_str();
             if params["version"]
                 .as_str()
                 .is_some_and(|pinned| pinned != version)
@@ -1554,6 +1558,7 @@ mod test_support {
             daemon,
             policy: SyncCollectionPolicyDto::default(),
             url_safe,
+            app_version: HOST_VERSION,
             private: None,
         }
     }

@@ -3,7 +3,7 @@ title: 订阅源指南
 description: 把任意网站或 API 变成订阅源：manifest 的 subscriptions[]、subscribe(ctx) 契约、全部校验规则，以及与 resolver 配合。
 section: plugins
 order: 6
-sourceHash: "65b8c70b1a39"
+sourceHash: "595da1ea98b9"
 ---
 
 FluxDown 的 RSS 功能会按计划检查一个*订阅源*，记住已经见过的条目，应用用户设置的过滤规则，并为新条目创建下载任务。默认情况下，订阅源是一个 RSS、Atom 或 JSON Feed 的 URL。**订阅源 provider** 是替换「抓取并解析」这一步的插件，于是订阅源可以是任何能用 `flux.fetch` 读到的东西：JSON API、HTML 列表页、发布页面。
@@ -29,7 +29,7 @@ FluxDown 的 RSS 功能会按计划检查一个*订阅源*，记住已经见过�
 
 订阅源需要的是 `providerId` + `providerConfig` 这一对字段。用户可以在三处创建，最终写入的是同一条记录：
 
-- **桌面端与 Web 界面。** 在 RSS 页面点击**新建订阅**，然后在**订阅提供方**里选择你的插件名称。选择器首项是内置的 **RSS / Atom / JSON Feed**，其后为每个当前可用的插件 provider 列出一项：插件必须已安装、已启用、已加载，且其权限与网络主机都已授权。没有任何可用的插件 provider 时，选择器会隐藏，表单与普通 RSS 表单完全一致。选择插件 provider 后，表单会要求填写**来源地址**（以 `ctx.url` 交给你）和可选的**提供方配置（JSON）**（以 `ctx.providerConfig` 交给你）；配置请留空或填写合法 JSON，其他内容在保存前就会被拒绝。与 RSS 一样，新建订阅须先通过**验证**：FluxDown 会调用一次你的 `subscribe`，并显示订阅标题和条目数，或你返回的错误文本。打开已有订阅时会显示它的 provider；如果对应插件缺失、已禁用或尚未授权，选择器会保留已存储的 `providerId` 并说明原因，而不是悄悄切回 RSS，该订阅也会一直报告抓取错误，直到插件重新可用。
+- **桌面端、Web 界面与手机 App。** 在 RSS 页面点击**新建订阅**（手机上是「订阅」页的**添加订阅**），然后在**订阅提供方**里选择你的插件名称。选择器首项是内置的 **RSS / Atom / JSON Feed**，其后为每个当前可用的插件 provider 列出一项：插件必须已安装、已启用、已加载，且其权限与网络主机都已授权。没有任何可用的插件 provider 时，选择器会隐藏，表单与普通 RSS 表单完全一致。选择插件 provider 后，表单会要求填写**来源地址**（以 `ctx.url` 交给你）和可选的**提供方配置（JSON）**（以 `ctx.providerConfig` 交给你）；配置请留空或填写合法 JSON，其他内容在保存前就会被拒绝。与 RSS 一样，新建订阅须先通过**验证**：FluxDown 会调用一次你的 `subscribe`，并显示订阅标题和条目数，或你返回的错误文本。打开已有订阅时会显示它的 provider；如果对应插件缺失、已禁用或尚未授权，选择器会保留已存储的 `providerId` 并说明原因，而不是悄悄切回 RSS，该订阅也会一直报告抓取错误，直到插件重新可用。
 - **命令行。** `fluxdown rss add <URL> --provider <providerId> --provider-config '<JSON>'`。`--provider-config` 可省略，必须是合法 JSON，且需要同时给出 `--provider`。不带 `--provider` 时使用内置 RSS provider。命令创建订阅源后会立即发起第一次抓取，可用 `fluxdown rss items <sourceId>` 查看条目，用 `fluxdown rss ls` 的 `STATE` 列查看状态。
 - **管理 API。** `POST /api/v1/rss`（或 `daemon.rss.createSource` RPC）直接接受这两个字段；`POST /api/v1/rss/validate` 也接受 `providerId` 与 `providerConfig`，做与界面**验证**相同的试运行：
 

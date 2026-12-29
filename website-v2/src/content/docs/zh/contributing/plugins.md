@@ -3,7 +3,7 @@ title: 发布插件
 description: 开发插件，从你自己的 GitHub 仓库发布到 FluxDown 插件市场，并持续更新。
 section: contributing
 order: 1
-sourceHash: "2929a0395619"
+sourceHash: "5ff5a844d59d"
 ---
 
 插件放在**你自己的公开 GitHub 仓库**里。插件市场就是开放索引 [zerx-lab/fluxdown-plugin-index](https://github.com/zerx-lab/fluxdown-plugin-index)：它记录哪个仓库发布哪个插件 identity，并自动收录每一个新的 GitHub Release。只需登记一次，之后发布更新就是发布一个 Release。已发布的插件都能在[插件市场](/zh/plugins/)里看到。
@@ -11,7 +11,7 @@ sourceHash: "2929a0395619"
 ## 1. 开发插件
 
 - 第一次写插件？先看[插件概览](/docs/zh/plugins/overview/)和[写第一个插件](/docs/zh/plugins/your-first-plugin/)。
-- 需要 TypeScript、多个源文件或用 JSX 写视图时，使用官方 SDK [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk)：
+- 需要 TypeScript、多个源文件或插件界面时，使用官方 SDK [`fluxdown-plugin-sdk`](https://www.npmjs.com/package/fluxdown-plugin-sdk)：
 
   ```bash
   npx fluxdown-plugin-sdk create my-plugin --identity me@my-plugin --name "My Plugin"

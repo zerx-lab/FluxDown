@@ -10,6 +10,7 @@ export interface ButtonLook {
 
 const INK: Record<ButtonVariant, string> = {
   primary: "text-primary-foreground",
+  tonal: "text-primary",
   secondary: "text-foreground",
   ghost: "text-foreground",
   destructive: "text-destructive-foreground",

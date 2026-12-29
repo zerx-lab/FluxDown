@@ -258,6 +258,10 @@ fn any_shown() -> bool {
 
 /// Makes `panel` a child window of `attach_to`, above it, at the level of
 /// window `parent`.
+///
+/// Adding the child window shows it right above `attach_to`; ordering it to
+/// the front as well would bring its whole window group, window `parent`
+/// included, in front of the application's other windows.
 unsafe fn attach(panel: &mut Panel, parent: *mut AnyObject, attach_to: *mut AnyObject) {
     unsafe {
         let level: NSInteger = msg_send![parent, level];
@@ -267,7 +271,6 @@ unsafe fn attach(panel: &mut Panel, parent: *mut AnyObject, attach_to: *mut AnyO
             addChildWindow: &*panel.panel,
             ordered: NSWindowOrderingMode::Above
         ];
-        let _: () = msg_send![&*panel.panel, orderFront: ptr::null_mut::<AnyObject>()];
     }
     panel.attached_to = attach_to;
 }

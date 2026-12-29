@@ -154,6 +154,8 @@ A client calls `tools/list` to discover these at runtime (each ships a full JSON
 
 Each request includes `taskId`, `requestId`, `kind`, `defaultChoice` and `deadlineUnixMs`. For `hls` or `variant`, copy the desired `index` from `kind.options` into `optionIndex`. For `bt`, use the indices from `kind.files`. Answer `fileExists` and `plugin` requests in the FluxDown window. If the request expires or another client answers first, refresh the list.
 
+When `url` is an HTTP/HTTPS link whose path ends in `.torrent`, `download_add` fetches that file with the given `cookies`, `referrer`, `userAgent` and `proxyUrl`, then creates a BitTorrent task for its contents. If the file cannot be fetched or is not a valid torrent, the tool returns an error and creates no task.
+
 Pending requests appear only when a desktop, web or tray client is listening for selections. Without one, the daemon applies defaults immediately. For unattended downloads, set `autoSelect: true` in `download_add` to skip prompts even with a client connected. FluxDown selects all BT files, the highest-bandwidth HLS stream and plugin defaults.
 
 ### Connecting a client

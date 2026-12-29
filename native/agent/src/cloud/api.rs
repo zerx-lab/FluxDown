@@ -124,22 +124,39 @@ impl CloudApi {
             .await
     }
 
-    pub async fn command_remote<P: Serialize>(
+    /// 失败时区分请求没有送出与送出后没有收到答复：后者云端可能已经执行。
+    pub(crate) async fn command_remote<P: Serialize>(
         &self,
         id: &str,
         body: &P,
-    ) -> Result<Value, CloudError> {
-        self.authed(
-            Method::POST,
-            &format!("/api/v1/tasks/{}/command", encode(id)),
-            Some(body),
-        )
-        .await
+    ) -> Result<Value, CloudRequestFailure> {
+        self.client
+            .authenticated_json_with_delivery(
+                Method::POST,
+                &format!("/api/v1/tasks/{}/command", encode(id)),
+                Some(body),
+                self.request_epoch(),
+                None,
+                None,
+            )
+            .await
     }
 
     /// `POST /tasks/commands`：同一动作批量作用于至多 200 条记录（旧版云端 404 / 405）。
-    pub async fn command_remote_many<P: Serialize>(&self, body: &P) -> Result<Value, CloudError> {
-        self.authed(Method::POST, "/api/v1/tasks/commands", Some(body))
+    /// 失败的区分同 [`Self::command_remote`]。
+    pub(crate) async fn command_remote_many<P: Serialize>(
+        &self,
+        body: &P,
+    ) -> Result<Value, CloudRequestFailure> {
+        self.client
+            .authenticated_json_with_delivery(
+                Method::POST,
+                "/api/v1/tasks/commands",
+                Some(body),
+                self.request_epoch(),
+                None,
+                None,
+            )
             .await
     }
 

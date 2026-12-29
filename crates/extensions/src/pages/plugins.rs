@@ -1104,7 +1104,7 @@ impl ExtensionsView {
     }
 
     /// 插件的 auth 位置视图：插件可用（已启用、已加载、无待授权）、视图工厂已注入，且视图在
-    /// 本机可渲染（可移植，或桌面脚本包在本机）时才接管登录弹窗；否则沿用固定登录流程。
+    /// 本机可渲染（可移植、NSH 应用，或桌面脚本包在本机）时才接管登录弹窗；否则沿用固定登录流程。
     fn auth_view<'a>(
         &self,
         plugin: &'a PluginDto,
@@ -1124,6 +1124,7 @@ impl ExtensionsView {
             .find(|view| view.location == "auth")
             .filter(|view| {
                 view.portable
+                    || view.nsh.is_some()
                     || view
                         .desktop
                         .as_ref()

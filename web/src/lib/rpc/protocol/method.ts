@@ -22,6 +22,8 @@ export const METHOD = {
   DAEMON_TASK_ED2K_STATUS: 'daemon.task.ed2kStatus',
   DAEMON_TASK_CREATE: 'daemon.task.create',
   DAEMON_TASK_CREATE_FROM_TORRENT: 'daemon.task.createFromTorrent',
+  /** 取回 `.torrent` 链接并以其内容建 BT 任务；目前只有本机 API（MCP）使用。 */
+  DAEMON_TASK_CREATE_FROM_TORRENT_URL: 'daemon.task.createFromTorrentUrl',
   DAEMON_TASK_PREFLIGHT_CREATE: 'daemon.task.preflightCreate',
   /** 批量建任务（`DaemonCreateTasksParams`）：整块一个事务、一次 `tasksChanged` 事件，按 `batchId` 幂等。 */
   DAEMON_TASK_CREATE_MANY: 'daemon.task.createMany',
@@ -158,8 +160,10 @@ export const METHOD = {
   DAEMON_PLUGIN_VIEW_EVENT: 'daemon.plugin.view.event',
   DAEMON_PLUGIN_VIEW_CLOSE: 'daemon.plugin.view.close',
   DAEMON_PLUGIN_VIEW_SNAPSHOT: 'daemon.plugin.view.snapshot',
+  DAEMON_PLUGIN_VIEW_IMAGE: 'daemon.plugin.view.image',
   DAEMON_PLUGIN_VIEW_KEEPALIVE: 'daemon.plugin.view.keepalive',
   DAEMON_PLUGIN_VIEW_SET_LOCALE: 'daemon.plugin.view.setLocale',
+  DAEMON_PLUGIN_UI_PACKAGE: 'daemon.plugin.ui.package',
   DAEMON_PLUGIN_COMMAND: 'daemon.plugin.command',
   DAEMON_PLUGIN_INVOKE: 'daemon.plugin.invoke',
   DAEMON_PLUGIN_RESOLVE_SOURCE: 'daemon.plugin.resolveSource',

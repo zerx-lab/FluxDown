@@ -1,22 +1,50 @@
 ---
-title: 原生桌面界面
-description: 用 gpui-shell ES 模块为插件构建原生桌面窗口与嵌入式面板：manifest、View 类、fluxdown 模块、主题、信任模型与排错。
+title: 原生桌面界面（旧）
+description: 旧写法：用 gpui-shell ES 模块为插件构建原生桌面窗口与嵌入式面板。含到 NSH 插件界面的迁移对照。
 section: plugins
 order: 8
-sourceHash: "2b27d0ee563e"
+sourceHash: "e085d79d7eb8"
 ---
+
+> **这是旧写法。** 新插件请用[插件界面](/docs/zh/plugins/interface/)（NSH）。已有的桌面脚本继续可用，本页供维护它们时查阅；要改用新写法，见[迁移到 NSH](#迁移到-nsh)。
 
 **桌面脚本**是 FluxDown 桌面端（GPUI）在自身进程内运行的 ES 模块，用来绘制完全原生的界面：布局、控件和样式都由你自己决定，而不是使用[可移植视图](/docs/zh/plugins/ui-guide/)那套固定的节点类型。本指南会从零构建两个插件——一个独立**窗口**和一个**嵌入式面板**——然后讲清桌面脚本能做什么、不能做什么。
 
-桌面脚本是进阶能力：它以**完全信任**运行，并且只存在于桌面端，不会在 daemon、Web 端或移动端运行。如果你的界面能用可移植节点表达，可移植视图更简单、更安全，而且各端通用。
+桌面脚本以**完全信任**运行。桌面端由 GPUI Shell 原生运行它；Web 端经兼容层运行，文件与进程等本机接口不可用；移动应用（完整版）也是如此；daemon 从不执行它。插件模块之间的循环 `import` 在 Web 端打不开，用 SDK 打包成单文件即可。
+
+## 迁移到 NSH
+
+先按[给现有工程加 NSH 界面](/docs/zh/plugins/interface/#给现有工程加-nsh-界面)配置工程（含 `src/ui/nsh.json`、`src/ui/tsconfig.json`、根 `tsconfig.json` 的 `exclude`，以及旧版本应用的提醒）。然后在 manifest 里把视图的 `desktop` 换成 `nsh`（见[插件界面](/docs/zh/plugins/interface/#2-manifest-与构建配置)），把 `minAppVersion` 设为 `0.6.15` 或更高，再把脚本改写成 TSX。只有还要用 `call`、读写文件或读剪贴板时才保留 `desktop` 权限。同一视图同时声明两者时用 `nsh`。`localStorage` 里的数据不会迁移，新界面把持久数据存在 `main` 的 `flux.storage` 里。
+
+| GPUI Shell 写法 | NSH 写法 |
+|---|---|
+| `export default class X extends View` | 函数组件，加 `mountView(() => <X />)` |
+| `init(props, cx)` | 组件函数体（只运行一次） |
+| `render(cx)`、`cx.notify()` | JSX 加 `signal()`，读到信号的地方自动更新 |
+| `v_flex()` / `h_flex().gap(n).child(…)` | `<View style={{ flexDirection, gap }}>` |
+| `Label.new(text)` | `<Text>` |
+| `Button.new(id).label(…).primary().on_click(…)` | `<Button label variant="primary" onPress />` |
+| `cx.theme().colors.muted_foreground` | `theme().color.mutedForeground` |
+| `fluxdown.theme().tokens` | `themeTokens().tokens` |
+| `identity`、`taskId`、`locale`、`call`、`invoke`、`toast`、`close`、`navigate` | 同名，从 `fluxdown-plugin-sdk/nsh` 导入 |
+| `cx.open_url(url)` | `openUrl(url)` |
+| `window.push_toast` | `toast(level, text)` |
+| `window.open_dialog` / `open_sheet` | `nsh/base` 的 `Dialog` / `Sheet` |
+| `cx.spawn(async …)` | 普通的 `async` 函数 |
+| `cx.timer.after` / `every`、`cx.sleep` | `setTimeout` / `setInterval` |
+| `localStorage` | 经 `invoke` 存进 `flux.storage` |
+| `fetch`、`fs/promises` | 同名；文件读写仅桌面端且需要 `desktop` |
+| `process` | 不可用；外部工具放到 `main` 里（`flux.ffmpeg`、`flux.ytdlp`） |
 
 ## 选桌面还是可移植？
+
+下表比较两种旧写法。
 
 | | 可移植视图 | 桌面视图 |
 |---|---|---|
 | 写法 | `main` 脚本返回数据节点 `{ k, p, c }` | 一个 ES 模块，用 `View` 子类绘制 gpui 元素 |
 | 运行位置 | daemon（QuickJS） | 桌面端进程（gpui-shell，QuickJS） |
-| 客户端 | 桌面端、Web 端 | 仅桌面端 |
+| 客户端 | 桌面端、Web 端 | 桌面端；Web 端经兼容层（功能有限） |
 | 外观 | 固定的节点集合，由客户端套用主题 | gpui 能画的一切，样式由你的代码决定 |
 | 位置 | `activity`、`settings`、`taskDetail`、`auth` | 五种全部，包括 `window` |
 | 权限 | 只需 `main` 所需的权限 | `desktop`（风险等级**完全信任**） |
@@ -34,7 +62,7 @@ sourceHash: "2b27d0ee563e"
 
 ## 教程一：独立窗口
 
-我们来做 **Release Checker**：一个带「检查」按钮的窗口，从 GitHub API 取最新的 FluxDown 发行版并显示出来，同时通过插件的 `main` 脚本记住上次看到的版本。它不需要可移植视图，Web 端也没有任何界面。
+我们来做 **Release Checker**：一个带「检查」按钮的窗口，从 GitHub API 取最新的 FluxDown 发行版并显示出来，同时通过插件的 `main` 脚本记住上次看到的版本。它不需要可移植视图；Web 端没有独立窗口的入口。
 
 ### 1. manifest
 
@@ -216,7 +244,7 @@ export default class ReleaseWindow extends View {
 }
 ```
 
-没有 `main`，也没有 `portable`：这个标签页只存在于桌面端。（这里不能写 `width` 和 `height`——它们只属于 `window` 视图。）
+没有 `main`，也没有 `portable`：Web 端经兼容层运行同一个脚本。（这里不能写 `width` 和 `height`——它们只属于 `window` 视图。）
 
 ### 2. 脚本
 
@@ -337,7 +365,7 @@ export default class Inspector extends View {
 | 情形 | 你会看到 |
 |---|---|
 | `call` 的方法不在 `daemon.*` / `agent.*` 内 | **在调用处同步抛出**：``fluxdown.call: `system.shutdown` is not allowed; only daemon.* and agent.* methods``。这次尝试会在审计日志里记为 `denied`。 |
-| `call` / `invoke` 的 RPC 失败 | Promise 以序列化成 JSON 文本的错误详情 **reject**，例如 `{"code":"invalidArgument","retryable":false,"field":"name"}`。字段有 `code`、`retryable`，以及可选的 `field`、`reason`、`revision`。用 `JSON.parse` 解析 `error.message`（或该值本身）。 |
+| `call` / `invoke` 的 RPC 失败 | Promise 以序列化成 JSON 文本的错误详情 **reject**，例如 `{"code":"invalidArgument","retryable":false,"field":"name"}`。字段有 `code`、`retryable`，以及可选的 `field`、`reason`、`revision`、`pluginDetail`；`invoke` 的函数抛错时，`pluginDetail` 是 `{"kind":"scriptError","message":"…"}`。用 `JSON.parse` 解析 `error.message`（或该值本身）。 |
 | `toast` 传入其他 level | 抛出 ``fluxdown.toast: unknown level `x`; expected info, success, warning or error``。 |
 | 没有可用主题时调用 `theme()` | 抛出 `fluxdown.theme: theme is not available`。 |
 | 在脚本调用之外（例如游离的回调里）调用 `toast` | 抛出 `fluxdown.toast: no active application scope`。 |
@@ -385,6 +413,7 @@ window.open_dialog(() => div().child("按 Esc 关闭"));
 脚本的网络访问被限制在 `desktop.networkHosts` 列出的主机内：
 
 - 条目是小写 DNS 主机名（RFC 1123 标签，最长 253 个字符）或 IP 字面量；不能带 scheme、端口、路径或通配符。每个视图至多 64 项，不能重复。
+- 放行的是主机，不限端口。IPv6 字面量（如 `::1`）只在桌面端有效：浏览器的 CSP 不接受 IPv6 字面量，要在 Web 端可用请改用主机名或 IPv4。
 - 全局 `fetch`、`net`、`websocket` 模块只能访问这些完全匹配的主机；每次重定向的目标也会检查。未列出的主机会被拒绝——调用会 reject。
 - `fetch` 超时为 30 秒，每个响应最多缓冲 8 MiB。
 - 主机列表会显示在授权对话框里。更新新增主机后，会就新的集合再次征求用户同意。
@@ -416,8 +445,8 @@ window.open_dialog(() => div().child("按 Esc 关闭"));
 |---|---|
 | 桌面端，脚本文件在本机可读 | 桌面脚本 |
 | 桌面端，daemon 在另一台机器上（包路径在本机不可读） | `portable: true` 时显示可移植视图；否则显示提示「该视图仅在桌面端可用」 |
-| Web 端 | `portable: true` 时显示可移植视图；否则什么都不显示（入口被隐藏） |
-| 移动端 | 什么都不显示（不渲染插件视图） |
+| Web 端 | `portable: true` 时显示可移植视图；否则经兼容层运行桌面脚本（`window` 视图在 Web 端没有入口） |
+| 移动应用（完整版） | `portable: true` 时显示可移植视图；否则经同一兼容层运行桌面脚本，窄屏上横向滚动 |
 
 反方向没有回退：如果选中了桌面脚本，但它加载失败或挂载时抛出异常，视图显示的是错误面板（「插件界面加载失败」及原因），而不是可移植视图。`window` 视图必须有 `desktop` 入口；只有可移植实现的 `window` 视图永远不会显示。
 
@@ -521,7 +550,7 @@ npm run pack      # 生成 acme@release-checker-1.0.0.fxplug
 | manifest 被拒：`view 'x' 声明 desktop 时 permissions 必须包含 desktop` | 在 `permissions` 里加上 `"desktop"`。 |
 | manifest 被拒：`view 'x' 的 width 仅允许用于 location 为 window 的 view` | 删掉 `width` / `height`，或把 `location` 改成 `window`。 |
 | manifest 被拒：`view 'x' 有可移植实现，必须声明 main` | 添加 `main` 入口，或去掉 `portable: true`。 |
-| manifest 被拒：`view 'x' 的 portable 仅允许与 desktop 同时声明` | 去掉 `portable`，或添加 `desktop` 入口。 |
+| manifest 被拒：`view 'x' 的 portable 仅允许与 nsh 或 desktop 同时声明` | 去掉 `portable`，或添加 `nsh` / `desktop` 入口。 |
 
 ## 下一步
 

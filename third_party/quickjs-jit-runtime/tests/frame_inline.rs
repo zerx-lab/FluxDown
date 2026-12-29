@@ -388,12 +388,14 @@ fn duplicated_frame_inline_result_preserves_owners_through_gc_and_deopt() {
         test.wait_for_linked_tier2("caller(effect,state,7)", 7.0);
         let warmed = test.jit.metrics();
         assert_eq!(warmed.compile_failures, 0, "stress={stress}: {warmed:?}");
-        let calls = test.count(qjs::JSJitHelperId_JS_JIT_HELPER_CALL);
-        test.assert_tier2("caller(effect,state,9)", 7.0);
+        // A slow host (sanitizer CI) can install a newer caller artifact
+        // between runs whose callee edge is not linked yet, so each input is
+        // waited until its Tier2 body makes no generic CALL.
+        test.wait_for_linked_tier2("caller(effect,state,9)", 7.0);
         test.context
             .with(|ctx| ctx.eval::<(), _>("state.result=0").unwrap());
-        test.assert_tier2("caller(effect,state,0)", 0.0);
-        assert_eq!(test.count(qjs::JSJitHelperId_JS_JIT_HELPER_CALL), calls);
+        test.wait_for_linked_tier2("caller(effect,state,0)", 0.0);
+        let calls = test.count(qjs::JSJitHelperId_JS_JIT_HELPER_CALL);
         let before = test.jit.metrics();
         let duplicates = test.count(qjs::JSJitHelperId_JS_JIT_HELPER_DUP);
         test.context.with(|ctx| {

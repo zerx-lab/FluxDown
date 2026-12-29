@@ -13,14 +13,19 @@ data class LocalActivity(
     val active: Int = 0,
     val pending: Int = 0,
     val retryPending: Int = 0,
+    /** 不属于下载任务的本机工作：校验、收尾、插件运行 FFmpeg / yt-dlp、安装组件。 */
+    val localWork: Int = 0,
     val downBps: Long = 0,
     val transfers: List<Transfer> = emptyList(),
     /** 会话断线：统计是断线前的值，前台服务只按有限宽限保留。 */
     val stale: Boolean = false,
     val export: ExportActivity? = null,
 ) {
-    /** 活跃、排队与待重试都算仍在工作，进程必须保活；导出同理。 */
-    val busy: Boolean get() = downloading || export != null
+    /** 活跃、排队与待重试都算仍在工作，进程必须保活；导出与本机工作同理，否则系统会在后台冻结它们。 */
+    val busy: Boolean get() = transfersFiles || localWork > 0
+
+    /** 在下载或导出；只有本机工作时为 false，它常常不到一秒就结束。 */
+    val transfersFiles: Boolean get() = downloading || export != null
 
     val downloading: Boolean get() = active + pending + retryPending > 0
 
@@ -29,8 +34,8 @@ data class LocalActivity(
     /** 有数据在传输：需要保持 Wi-Fi 全速。 */
     val transferring: Boolean get() = active > 0
 
-    /** 熄屏后 CPU 也要继续运行：传输、复制，以及等待到点重试。只有排队任务时不需要。 */
-    val needsCpu: Boolean get() = transferring || retryPending > 0 || export != null
+    /** 熄屏后 CPU 也要继续运行：传输、复制、本机工作，以及等待到点重试。只有排队任务时不需要。 */
+    val needsCpu: Boolean get() = transferring || retryPending > 0 || export != null || localWork > 0
 
     companion object {
         val Idle = LocalActivity()
@@ -45,6 +50,7 @@ data class LocalActivity(
                 active = state.stats.activeTasks,
                 pending = state.stats.pendingTasks,
                 retryPending = state.stats.retryPendingTasks,
+                localWork = state.stats.localWork,
                 downBps = state.stats.totalDownloadBps,
                 transfers = state.transfers,
                 stale = state.connection == Connection.Stale,
@@ -73,6 +79,9 @@ data class ProgressPlan(
         data class Counting(val active: Int, val waiting: Int, val downBps: Long) : Summary
 
         data class Exporting(val export: ExportActivity) : Summary
+
+        /** 只有本机工作：插件在处理文件，或在安装组件。 */
+        data object Working : Summary
     }
 }
 
@@ -134,9 +143,9 @@ class ProgressPlanner {
                 details = if (cards.isEmpty()) transfers else emptyList(),
                 waiting = activity.waiting,
             )
-            activity.downloading || activity.export == null ->
-                ProgressPlan.Summary.Counting(activity.active, activity.waiting, activity.downBps)
-            else -> ProgressPlan.Summary.Exporting(activity.export)
+            !activity.downloading && activity.export != null -> ProgressPlan.Summary.Exporting(activity.export)
+            !activity.downloading && activity.localWork > 0 -> ProgressPlan.Summary.Working
+            else -> ProgressPlan.Summary.Counting(activity.active, activity.waiting, activity.downBps)
         }
         return ProgressPlan(summary, cards, promote = transfers.isNotEmpty())
     }

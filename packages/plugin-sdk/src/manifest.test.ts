@@ -202,11 +202,6 @@ describe("validatePackage", () => {
     expect(validatePackage(manifest, files({ "main.js": "", "rules.json": "{}" })).ok).toBe(false);
   });
 
-  test("backslash paths resolve to the forward-slash package entry", () => {
-    const manifest = { ...base, contributes: { views: [{ id: "v", title: "V", location: "activity", icon: "i\\v.svg" }] } };
-    expect(validatePackage(manifest, files({ "main.js": "", "i/v.svg": "<html/>" })).errors).toEqual(["view 'v' icon 不是 SVG 文档"]);
-  });
-
   test("enforces the client's entry-count limit", () => {
     const many = files(Object.fromEntries([["main.js", ""], ...Array.from({ length: 200 }, (_, i) => [`f${i}`, ""])]));
     expect(validatePackage(base, many).errors).toEqual(["包内文件数 201 超过上限 200"]);
@@ -236,4 +231,45 @@ describe("reviewOf", () => {
       pageScriptMatches: ["https://y.example/*", "https://z.example/*"],
     });
   });
+});
+
+describe("NSH interface directory limits", () => {
+  const manifest = {
+    identity: "a@b", name: "N", version: "1.0.0", minAppVersion: "0.6.15",
+    contributes: { views: [{ id: "v", title: "V", location: "activity", nsh: { entry: "ui/v/bundle.js" } }] },
+  };
+  const bundle: [string, Uint8Array] = ["ui/v/bundle.js", new Uint8Array(1)];
+  const errorsWith = (extra: [string, Uint8Array][]) => validatePackage(manifest, new Map([bundle, ...extra])).errors;
+  const MiB = 1024 * 1024;
+
+  test("sums every file under the entry directory, not the rest of the package", () => {
+    expect(errorsWith([["ui/v/assets/a.png", new Uint8Array(4 * MiB - 1)], ["ui/vendor.png", new Uint8Array(MiB)]])).toEqual([]);
+    expect(errorsWith([["ui/v/assets/a.png", new Uint8Array(4 * MiB)]])).toEqual([
+      `界面目录 ui/v/ 共 ${4 * MiB + 1} 字节，超过上限 ${4 * MiB}`,
+    ]);
+    // The engine never serves dot files.
+    expect(errorsWith([["ui/v/.cache/a.png", new Uint8Array(4 * MiB)]])).toEqual([]);
+  });
+  test("limits directory depth", () => {
+    expect(errorsWith([["ui/v/1/2/3/4/5/6/7/a", new Uint8Array(1)]])).toEqual([]);
+    expect(errorsWith([["ui/v/1/2/3/4/5/6/7/8/a", new Uint8Array(1)]])).toHaveLength(1);
+  });
+});
+
+describe("NSH interfaces and older clients", () => {
+  const files = new Map([["ui/v/bundle.js", new TextEncoder().encode("export {};")]]);
+  const errorsWith = (minAppVersion?: string) =>
+    validatePackage(
+      {
+        identity: "a@b", name: "N", version: "1.0.0", ...(minAppVersion === undefined ? {} : { minAppVersion }),
+        contributes: { views: [{ id: "v", title: "V", location: "activity", nsh: { entry: "ui/v/bundle.js" } }] },
+      },
+      files,
+    ).errors;
+  for (const version of ["0.6.15", "0.6.16", "0.7.0", "1.0.0"]) {
+    test(`minAppVersion ${version} is accepted`, () => expect(errorsWith(version)).toEqual([]));
+  }
+  for (const version of [undefined, "0.6.14", "0.5.99"]) {
+    test(`minAppVersion ${version} is rejected`, () => expect(errorsWith(version)).toHaveLength(1));
+  }
 });

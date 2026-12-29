@@ -1033,9 +1033,21 @@ impl LinkService {
         self.roster_epoch.send_modify(|epoch| *epoch += 1);
     }
 
-    /// 校验 `/rpc` 设备控制凭据（被控主机侧）：通过返回设备指纹。互联服务未启动 → `None`。
-    pub async fn verify_control_credential(&self, token: &str) -> Option<String> {
-        self.manager.get()?.verify_control_credential(token).await
+    /// 校验 `/rpc` 设备控制凭据（被控主机侧）：通过返回设备指纹，不通过返回 `None`。
+    ///
+    /// # Errors
+    ///
+    /// 互联服务还没启动（网关先于 daemon 就绪与 legacy 迁移开始监听）时，形状正确的凭据返回
+    /// [`LinkError::Unavailable`]：此刻无从判断，调用方不能当作凭据失效——客户端收到 401 会认定
+    /// 控制权限已被撤销并停止重连。形状不对的照常不通过。
+    pub async fn verify_control_credential(&self, token: &str) -> LinkResult<Option<String>> {
+        match self.manager.get() {
+            Some(manager) => Ok(manager.verify_control_credential(token).await),
+            None if fluxdown_link::crypto::parse_control_credential(token).is_some() => {
+                Err(LinkError::Unavailable)
+            }
+            None => Ok(None),
+        }
     }
 
     /// `agent.link.controlCredential`：为「本机可控制」的已配对主机签发 `/rpc` 设备控制凭据。
@@ -1533,7 +1545,7 @@ impl LinkService {
                 return Err(LinkOpError::SaveDirUnavailable);
             }
         }
-        Ok(manager
+        let sent = manager
             .dispatch_with_delivery(
                 fingerprint,
                 url,
@@ -1542,7 +1554,20 @@ impl LinkService {
                 name_is_hint,
                 may_have_sent,
             )
-            .await?)
+            .await;
+        // 对端已不在原来的地址上：立刻标为离线，不等下一轮探测。界面据此改走账号下发，
+        // 否则用户每次重试都还是走连不上的直连。
+        if matches!(
+            sent,
+            Err(LinkError::Unreachable | LinkError::IdentityMismatch(_))
+        ) {
+            let was_online = lock(&self.online).insert(fingerprint.to_owned(), false);
+            if was_online == Some(true) {
+                self.publish_devices().await;
+            }
+            self.maybe_heal();
+        }
+        Ok(sent?)
     }
 
     /// `agent.link.*` RPC 分发：解析参数、调用对应操作、按稳定 `reason` 映射错误。
@@ -1774,8 +1799,12 @@ impl LinkService {
         }
         let explicit_name = task.file_name.trim();
         let (file_name, name_is_hint) = if explicit_name.is_empty() {
-            let hint = task.file_name_hint.as_deref().unwrap_or_default().trim();
-            (hint, !hint.is_empty())
+            // 建议名只供起名参考：不能用作文件名时按没有建议处理。
+            task.file_name_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| valid_file_name(name))
+                .map_or(("", false), |name| (name, true))
         } else {
             (explicit_name, false)
         };

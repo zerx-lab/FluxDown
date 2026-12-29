@@ -35,8 +35,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fluxdown_protocol::{
-    AgentEvent, CloudConnectionState, DaemonConfigPatch, ErrorReason, RpcErrorData, ServiceEvent,
-    SyncStatusDto, daemon_config_default, sync_scope_key,
+    APP_VERSION, AgentEvent, CloudConnectionState, DaemonConfigPatch, ErrorReason, RpcErrorData,
+    ServiceEvent, SyncStatusDto, daemon_config_default, sync_scope_key,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -156,6 +156,8 @@ pub struct SyncService {
     notifier: OnceLock<Arc<crate::notification::Notifier>>,
     /// 上一轮集合对账有成员应用失败 / 被推迟:到点重试。
     reconcile_retry: AtomicBool,
+    /// 本机产品版本(测试可换发布版号,本地构建的版本对插件门槛从宽放行)。
+    app_version: &'static str,
 }
 
 impl SyncService {
@@ -181,6 +183,7 @@ impl SyncService {
             private: OnceLock::new(),
             notifier: OnceLock::new(),
             reconcile_retry: AtomicBool::new(false),
+            app_version: APP_VERSION,
         }
     }
 

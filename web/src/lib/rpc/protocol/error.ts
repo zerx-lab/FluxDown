@@ -154,6 +154,8 @@ export type PluginFailureDetail =
   | { kind: 'missingFile'; path: string }
   | { kind: 'loadFailed' }
   | { kind: 'notDevPlugin' }
+  /** The plugin's own words, for its own interface only. */
+  | { kind: 'scriptError'; message: string }
   | { kind: 'unknown' }
 
 /** `error.data`：应用错误的机器可读详情。 */

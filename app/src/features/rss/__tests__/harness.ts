@@ -2,7 +2,7 @@
 import { createFakeHost, type FakeHost } from "../../../bridge/fake/host";
 import { sampleRssSource } from "../../../bridge/fake/rssSamples";
 import { sampleTask } from "../../../bridge/fake/samples";
-import type { RssItemActionParams, RssItemDto, RssSourceDto, RssSourceIdParams } from "../../../shared/protocol";
+import type { PluginDto, RssItemActionParams, RssItemDto, RssSourceDto, RssSourceIdParams } from "../../../shared/protocol";
 import { RSS_ITEM_STATUS } from "../../../shared/protocol";
 import { openFixture, type ScreenOptions, type Shell } from "../../../shell/__tests__/harness";
 
@@ -43,6 +43,7 @@ export interface Opened extends Shell {
 export interface OpenOptions {
   sources: readonly RssSourceDto[];
   items: readonly RssItemDto[];
+  plugins?: readonly PluginDto[];
   before?: (fake: FakeHost) => void;
   screen?: ScreenOptions;
 }
@@ -61,7 +62,7 @@ export async function openRss(options: OpenOptions): Promise<Opened> {
     announce(sourceId);
     publish(core.snapshot.daemon.rssSources);
   };
-  core.replace({ ...core.snapshot, daemon: { ...core.snapshot.daemon, rssSources: counted(options.sources), rssItemRevisions: {} } });
+  core.replace({ ...core.snapshot, daemon: { ...core.snapshot.daemon, rssSources: counted(options.sources), rssItemRevisions: {}, plugins: [...(options.plugins ?? [])] } });
 
   const ok = { ok: true };
   core.respond("daemon.rss.getItems", (params) => items.filter((row) => row.sourceId === (params as RssSourceIdParams).sourceId));

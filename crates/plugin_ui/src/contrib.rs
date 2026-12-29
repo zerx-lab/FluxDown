@@ -1,7 +1,7 @@
 //! 插件贡献点：把 `PluginDto` 列表归类成活动栏页、任务详情 tab、设置视图、独立窗口、命令面板
 //! 与任务右键命令，并按 view 声明生成视图。
 
-use std::{collections::HashMap, path::PathBuf};
+use std::collections::HashMap;
 
 use fluxdown_protocol::{PluginCommandDeclDto, PluginDto, PluginViewDeclDto};
 use gpui::{
@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::{
-    PluginUiError, PluginWindowSpec, ViewContainer, desktop_view, load_failure_view,
+    PluginUiError, PluginWindowSpec, UiKind, ViewContainer, desktop_view, load_failure_view, nsh,
     portable::{PluginViewHost, PortableEnv},
 };
 
@@ -20,8 +20,8 @@ pub struct ViewRef {
     pub identity: String,
     pub plugin_name: String,
     pub view: PluginViewDeclDto,
-    /// 插件包在 daemon 所在机器上的目录。
-    pub package_dir: Option<String>,
+    /// 视图自带的界面（NSH 应用或旧桌面脚本）；只有可移植实现时为 `None`。
+    pub ui: Option<PluginWindowSpec>,
     /// 插件包修订号；变化即包代码已被替换，宿主须重建该 view（不复用旧脚本视图）。
     pub package_revision: u64,
 }
@@ -52,16 +52,20 @@ pub struct Contributions {
     pub task_menu: Vec<CommandRef>,
 }
 
+/// 插件「已启用、已加载、授权已齐」：只有这时才能运行它的界面代码。
+pub(crate) fn is_active(plugin: &PluginDto) -> bool {
+    plugin.enabled
+        && plugin.load_status == "Loaded"
+        && plugin.consent_pending.is_empty()
+        && plugin.consent_pending_hosts.is_empty()
+}
+
 impl Contributions {
     /// 只纳入「已启用、已加载、授权已齐」的插件；其余插件的贡献点一律不出现。
     pub fn from_plugins(plugins: &[PluginDto]) -> Self {
         let mut out = Self::default();
         for plugin in plugins {
-            if !plugin.enabled
-                || plugin.load_status != "Loaded"
-                || !plugin.consent_pending.is_empty()
-                || !plugin.consent_pending_hosts.is_empty()
-            {
+            if !is_active(plugin) {
                 continue;
             }
             for view in &plugin.contributions.views {
@@ -69,7 +73,7 @@ impl Contributions {
                     identity: plugin.identity.clone(),
                     plugin_name: plugin.name.clone(),
                     view: view.clone(),
-                    package_dir: plugin.package_dir.clone(),
+                    ui: PluginWindowSpec::from_view(plugin, view),
                     package_revision: plugin.package_revision,
                 };
                 match view.location.as_str() {
@@ -109,23 +113,9 @@ impl Contributions {
     }
 }
 
-impl ViewRef {
-    /// 桌面实现的加载描述；没有 `desktop` 入口或包目录时为 `None`。
-    pub fn desktop_spec(&self) -> Option<PluginWindowSpec> {
-        Some(PluginWindowSpec {
-            identity: self.identity.clone(),
-            name: self.plugin_name.clone(),
-            view_id: self.view.id.clone(),
-            view_title: self.view.title.clone(),
-            package_dir: PathBuf::from(self.package_dir.as_ref()?),
-            entry: self.view.desktop.clone()?,
-        })
-    }
-}
-
 /// 为一个 view 创建内容视图。`container` 是承载它的容器（嵌入页传 `ViewContainer::default()`）。
 ///
-/// 优先桌面实现（脚本在本机包目录可读时）；否则回退到可移植视图；两者都不可用时给出
+/// 优先视图自带的界面（在本机可运行时）；否则回退到可移植视图；两者都不可用时给出
 /// 「仅桌面可用」提示。可移植视图创建后立即 `activate`。
 pub fn view_for(
     r: &ViewRef,
@@ -134,10 +124,11 @@ pub fn view_for(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
-    if let Some(spec) = r.desktop_spec()
-        && crate::package_available(&spec)
-    {
-        return desktop_view(spec, task_id, container, window, cx);
+    if let Some(spec) = r.ui.clone().filter(PluginWindowSpec::is_available) {
+        return match spec.kind {
+            UiKind::Nsh => nsh::app::app_view(spec, task_id, container, cx),
+            UiKind::GpuiShell => desktop_view(spec, task_id, container, window, cx),
+        };
     }
     if !r.view.portable {
         return notice_view("pluginViewDesktopOnly", cx);
@@ -258,8 +249,8 @@ mod tests {
             .map(|c| c.command.id.as_str())
             .collect();
         assert_eq!(menu, ["both"]);
-        assert!(contributions.windows[0].desktop_spec().is_some());
-        assert!(contributions.activity[0].desktop_spec().is_none());
+        assert!(contributions.windows[0].ui.is_some());
+        assert!(contributions.activity[0].ui.is_none());
     }
 
     #[test]

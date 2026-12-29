@@ -21,7 +21,8 @@ import { TransportError } from '../../../lib/rpc/error'
 import { confirmDialog, toast } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
-import { planTaskCommand, remoteTaskIds, runRemoteCommands, summarizeRemote } from './batchPlan'
+import { cloudPresenceKnown } from '../../../lib/cloud-presence'
+import { planTaskCommand, remoteFilesKept, remoteTaskIds, runRemoteCommands, summarizeRemote } from './batchPlan'
 import { folderAnchorMember } from './groupTree'
 import { torrentFileName } from './share'
 import { PLUGIN_ERROR_PREFIX, copyableShareUrl, isBrowserOnlyUrl } from './task'
@@ -133,9 +134,15 @@ export async function confirmDeleteWithFiles(views: readonly DownloadTaskView[])
     views.length === 1 && only
       ? t('deleteConfirmDescWithFile', { fileName: only.name })
       : t('batchDeleteConfirmDescWithFile', { count: views.length })
+  const { snapshot, connection } = rpcStore.peek()
+  const kept = remoteFilesKept(
+    views,
+    snapshot?.cloudDevices ?? [],
+    cloudPresenceKnown(snapshot?.cloudConnection, connection.phase === 'ready'),
+  )
   const ok = await confirmDialog({
     title: t('deleteTaskAndFile'),
-    description,
+    description: kept > 0 ? `${description}\n${t('remoteDeleteKeepsFiles', { n: kept })}` : description,
     okLabel: t('delete'),
     intent: 'destructive',
   })

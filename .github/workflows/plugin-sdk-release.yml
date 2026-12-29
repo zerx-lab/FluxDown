@@ -43,6 +43,8 @@ jobs:
       - run: bun run typecheck
       - run: bun test
       - run: bun run build
+      - uses: ./.github/actions/setup-nsh
+      - run: bun scripts/check-scaffold.ts
 
       - name: Publish
         run: npm publish --access public --provenance

@@ -2,7 +2,7 @@
 import type { JSX } from "nsh";
 import { context, platform, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { Icon } from "./Icon";
+import { Icon, SwapIcon } from "./Icon";
 import type { IconName } from "./icons.gen";
 import { type ButtonLook, glassLook } from "./ios/controlsButton";
 import { describeTrigger } from "./ios/menusTrigger";
@@ -10,7 +10,8 @@ import { Spinner } from "./marks";
 import { PRESS, PRESS_ICON, PRESS_WIDE } from "./press";
 import { Text } from "./Text";
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "destructive";
+/** `tonal`：仍是主按钮，但此刻不催用户按它，如正在下载时的「暂停」。 */
+export type ButtonVariant = "primary" | "tonal" | "secondary" | "ghost" | "destructive";
 
 export interface ButtonProps {
   /** 动词开头。 */
@@ -26,12 +27,18 @@ export interface ButtonProps {
   block?: boolean;
   /** `sm` 画得矮一些，触控区仍是 48。 */
   size?: "md" | "sm";
+  /**
+   * 详情页的主控按钮：强调色的面有高光与亮边，播放与暂停是实心图形，图形随状态变化时带过渡。
+   * 一页最多一个；不要用在会复用的列表行里。
+   */
+  hero?: boolean;
   accessibilityHint?: string;
   testID?: string;
 }
 
 const VARIANTS: Record<ButtonVariant, string> = {
   primary: "bg-primary text-primary-foreground active:bg-primary/85",
+  tonal: "bg-primary-soft text-primary active:bg-primary/20",
   secondary: "bg-muted text-foreground active:bg-border",
   ghost: "text-primary active:bg-primary-soft",
   destructive: "bg-destructive text-destructive-foreground active:bg-destructive/85",
@@ -40,6 +47,23 @@ const VARIANTS: Record<ButtonVariant, string> = {
 const SIZES = { md: "min-h-12 px-5 py-3", sm: "min-h-9 min-w-12 px-3 py-1.5" };
 
 const SHAPE = platform.os === "ios" ? "rounded-full" : "rounded-control";
+
+/** 闭合的图形才能填满。 */
+const heroWeight = (name: IconName) => (name === "play" || name === "pause" ? "solid" : undefined);
+
+/** 只照亮上半，文字所在的中间几乎不变淡，对比度不受影响。 */
+const HERO_LIGHT = "linear-gradient(to bottom, rgb(255 255 255 / 0.26), rgb(255 255 255 / 0.04) 48%, rgb(0 0 0 / 0) 60%, rgb(0 0 0 / 0.08))";
+const HERO_SHADOW = "0 4px 12px color-mix(in srgb, var(--primary) 28%, transparent)";
+
+/** 主控按钮表面的光，垫在图标与文字下面。 */
+function HeroLight(): JSX.Element {
+  return (
+    <View
+      class={`absolute inset-0 border ${SHAPE}`}
+      style={{ backgroundImage: HERO_LIGHT, borderColor: "rgb(255 255 255 / 0.24)", pointerEvents: "none" }}
+    />
+  );
+}
 
 /**
  * 按钮浮在滚动内容上。页面与面板的操作区容器给 `true`，里面的 `Button` 与 `RoundButton` 在 iOS 画成玻璃，调用方不用改；
@@ -50,10 +74,14 @@ export const FloatingActions = context(false);
 export function Button(props: ButtonProps): JSX.Element {
   describeTrigger(() => ({ label: props.label, hint: props.accessibilityHint, disabled: props.disabled === true || props.busy === true }));
   const glass = platform.os === "ios" && FloatingActions();
+  const lit = () => props.hero === true && (props.variant ?? "primary") === "primary" && props.disabled !== true;
   const look = (): ButtonLook => {
     const variant = props.variant ?? "primary";
     if (glass) return glassLook(variant, props.disabled === true);
-    return { classes: `${props.block ? PRESS_WIDE : PRESS} ${VARIANTS[variant]} ${props.disabled ? "opacity-40" : ""}` };
+    return {
+      classes: `${props.block ? PRESS_WIDE : PRESS} ${VARIANTS[variant]} ${props.disabled ? "opacity-40" : ""}`,
+      style: lit() ? { boxShadow: HERO_SHADOW } : undefined,
+    };
   };
   return (
     <BaseButton
@@ -67,7 +95,21 @@ export function Button(props: ButtonProps): JSX.Element {
       class={`max-w-full shrink-0 flex-row items-center justify-center gap-2 ${SHAPE} ${SIZES[props.size ?? "md"]} ${look().classes} ${props.block ? "self-stretch" : ""}`}
       style={look().style}
     >
-      <If when={props.busy} else={<If when={props.icon}>{(name) => <Icon name={name()} size={20} />}</If>}>
+      <If when={lit()}>
+        <HeroLight />
+      </If>
+      <If
+        when={props.busy}
+        else={
+          <If when={props.icon}>
+            {(name) => (
+              <If when={props.hero} else={<Icon name={name()} size={20} />}>
+                <SwapIcon name={name()} size={20} weight={heroWeight} />
+              </If>
+            )}
+          </If>
+        }
+      >
         <Spinner size={20} accessibilityLabel={null} />
       </If>
       <Text tone="inherit" variant={props.size === "sm" ? "meta" : "body"} weight="strong" align="center" class="min-w-0 shrink">

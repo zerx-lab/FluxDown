@@ -1,0 +1,11 @@
+{
+  "name": "Media Tools",
+  "id": "com.fluxdown.plugin.fluxdown-media-tools",
+  "entry": "media.tsx",
+  "nsh": ">=0.11, <0.12",
+  "capabilities": {
+    "host": [
+      "fluxdown.*"
+    ]
+  }
+}

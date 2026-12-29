@@ -3,6 +3,8 @@ import { fmt, t } from "../../i18n";
 import type { DownloadTaskView } from "../../shared/downloads";
 import { sourceSite } from "../../shared/downloads";
 import type { TaskRuntimeDto } from "../../shared/protocol";
+import { session } from "../../store";
+import { receivers } from "../remote/device";
 import { explainFailure } from "../task/failure";
 import { pendingText } from "../task/model";
 import { nameOrLink } from "../task/name";
@@ -75,6 +77,10 @@ export function historyLine(view: DownloadTaskView, notes: readonly string[], da
     case "pending":
       return join([place, pendingText(view), amount(view), site]);
     default:
+      // 收不到那台设备的新进度时，速度是断开前的数值，不显示。
+      if (view.source === "remote" && receivers(session.current().data)(view.toDevice).online !== true) {
+        return join([place, t("appRemoteLastKnown", { status: t("statusDownloading") }), amount(view)]);
+      }
       return join([place, t("statusDownloading"), amount(view), view.speed ? fmt.speed(view.speed) : null]);
   }
 }

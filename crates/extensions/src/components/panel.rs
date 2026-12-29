@@ -232,7 +232,9 @@ impl PluginPanel {
                             .flex_wrap()
                             .items_center()
                             .gap(tokens.spacing.sm)
-                            .child(ui::meta_text(format!("v{}", detail.version), frame))
+                            .when(!detail.version.is_empty(), |this| {
+                                this.child(ui::meta_text(format!("v{}", detail.version), frame))
+                            })
                             .child(ui::risk_chip("plugin-panel-risk", &detail.risk, frame))
                             .children(detail.yanked_label.clone().map(|label| {
                                 ui::tone_pill(label, tokens.colors.destructive, frame)
@@ -395,7 +397,11 @@ impl PluginPanel {
         let identity = self.parts.identity.clone();
         let shell = self.shell.clone();
         if let Some(entry) = &self.parts.market {
-            let action = market_action(entry, page.controller.plugin(&identity));
+            let action = market_action(
+                entry,
+                page.controller.plugin(&identity),
+                page.controller.host_version(),
+            );
             let pending = page.plugins.market.pending.contains(&entry.plugin_id);
             let expiry = expiry_date(entry.expires_at.as_deref()).map(|date| {
                 frame
@@ -407,7 +413,7 @@ impl PluginPanel {
             return footer
                 .children(expiry.map(|expiry| ui::meta_text(expiry, frame).mr_auto()))
                 .child(
-                    market_action_button("plugin-panel-install", action, pending, frame, cx)
+                    market_action_button("plugin-panel-install", entry, action, pending, frame, cx)
                         .on_click(move |_, window, cx| {
                             dismiss(&shell, window, cx);
                             let Ok(()) = view.update(cx, |view, cx| {

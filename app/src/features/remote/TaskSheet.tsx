@@ -12,7 +12,7 @@ import { copyText, flowState } from "../group/actions";
 import { linkShown } from "../task/name";
 import { actionsFor, blockedReason, commandSending, commandText, failureToast, type RemoteAction, runAction, taskName } from "./commands";
 import { type Device, findDevice, tasksOf } from "./device";
-import { ACTION_ICON, actionLabel, failureOf, sizeText, statusText } from "./TaskRow";
+import { ACTION_ICON, actionLabel, failureOf, reportedStatus, sizeText } from "./TaskRow";
 
 export function TaskSheet(props: { params: Sheets["remoteTask"]; sheet: SheetControl }): JSX.Element {
   const phone = usePhone(() => props.sheet.open);
@@ -92,6 +92,7 @@ function Missing(props: { loading: boolean }): JSX.Element {
 
 function Details(props: { device: Device; task: RemoteTaskDto; reason: string | null }): JSX.Element {
   const view = () => buildRemoteView(props.task);
+  const live = () => props.device.receiver.online === true;
   const link = () => (linkShown(props.task.url) ? copyableShareUrl(view()) : "");
   const created = () => parseTimestampSecs(props.task.createdAt);
   return (
@@ -103,14 +104,14 @@ function Details(props: { device: Device; task: RemoteTaskDto; reason: string | 
           id={`remote-sheet-${props.task.id}`}
           value={view().sizeBytes > 0 ? view().progress : null}
           totalBytes={view().sizeBytes}
-          state={props.device.receiver.online === true ? flowState(view()) : "waiting"}
+          state={live() ? flowState(view()) : "waiting"}
           accessibilityLabel={taskName(props.task)}
         />
       </If>
       <Section>
         <Row
           title={t("accountDeviceFieldOnline")}
-          value={[statusText(props.task), sizeText(view())].filter((part) => part !== "").join(" · ")}
+          value={[reportedStatus(props.task, live()), sizeText(view())].filter((part) => part !== "").join(" · ")}
           description={commandText(props.task, props.device.name) ?? undefined}
         />
         <Row title={t("deviceSection")} value={props.device.name} />

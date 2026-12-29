@@ -3024,7 +3024,10 @@ async fn a_cancel_for_a_task_not_yet_accepted_succeeds_without_touching_the_daem
 
 #[tokio::test]
 async fn a_task_this_device_runs_is_removed_locally_when_the_cloud_cancels_or_deletes_it() {
-    let harness = Harness::with_daemon("executor_events", command_mock).await;
+    let harness = Harness::with_daemon("executor_events", |router| {
+        command_mock(router).route("/api/v1/tasks/remote", get(mock_remote_snapshot))
+    })
+    .await;
     seed_daemon_tasks(
         &harness,
         vec![
@@ -3061,7 +3064,9 @@ async fn a_task_this_device_runs_is_removed_locally_when_the_cloud_cancels_or_de
 #[tokio::test]
 async fn a_status_report_rejected_with_404_removes_the_local_task() {
     let harness = Harness::with_daemon("report_gone", |router| {
-        router.route("/api/v1/tasks/{id}/status", post(not_found))
+        router
+            .route("/api/v1/tasks/{id}/status", post(not_found))
+            .route("/api/v1/tasks/remote", get(mock_remote_snapshot))
     })
     .await;
     seed_daemon_tasks(&harness, vec![local_task("l1", 1)]);
@@ -3074,6 +3079,196 @@ async fn a_status_report_rejected_with_404_removes_the_local_task() {
     assert_eq!(daemon_deletes(&harness).await, [("l1".to_owned(), false)]);
     assert!(bound_remote_ids(&harness).await.is_empty());
     harness.finish().await;
+}
+
+/// 文件名与总大小常在开始下载之后才确定：状态没变也要补报，否则发起端直到下完才看得到。
+#[tokio::test]
+async fn name_and_size_learned_after_the_start_are_reported_once() {
+    let harness = Harness::with_daemon("late_details", command_mock).await;
+    bind(&harness, "r1", "l1").await;
+    let mut task = local_task("l1", 1);
+    for (name, total) in [
+        ("", 0),
+        ("", 0),
+        ("a.bin", 0),
+        ("a.bin", 100),
+        // 估计值继续变化、名字没变：不再写云端。
+        ("a.bin", 120),
+    ] {
+        task.file_name = name.to_owned();
+        task.total_bytes = total;
+        harness
+            .service
+            .report_status_if_changed("r1", RemoteTaskStatus::Downloading, None, Some(&task))
+            .await
+            .expect("report");
+    }
+    let statuses = harness.mock.statuses.lock().await;
+    let sent = statuses
+        .iter()
+        .map(|(_, body)| (body["fileName"].clone(), body["totalBytes"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sent,
+        [
+            (json!(""), json!(0)),
+            (json!("a.bin"), json!(0)),
+            (json!("a.bin"), json!(100)),
+        ]
+    );
+    drop(statuses);
+    harness.finish().await;
+}
+
+async fn snapshot_with_file_deletes() -> impl IntoResponse {
+    axum::Json(json!({"tasks": [], "pendingFileDeletes": ["r-done", "r-unbound"]}))
+}
+
+async fn confirmed_deletes(harness: &Harness) -> Vec<String> {
+    let mut ids = harness
+        .mock
+        .statuses
+        .lock()
+        .await
+        .iter()
+        .filter(|(_, body)| body["status"] == "canceled")
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+/// 断线期间错过的「连文件一起删」：重连快照补上，已下载完的也删文件，处理完向云端确认。
+#[tokio::test]
+async fn reconnect_snapshot_deletes_files_the_user_asked_to_delete() {
+    let harness = Harness::with_daemon("deferred_delete", |router| {
+        command_mock(router).route("/api/v1/tasks/remote", get(snapshot_with_file_deletes))
+    })
+    .await;
+    seed_daemon_tasks(
+        &harness,
+        vec![local_task("l-done", 3), local_task("l-plain", 1)],
+    );
+    bind(&harness, "r-done", "l-done").await;
+    bind(&harness, "r-plain", "l-plain").await;
+    harness.service.refresh_snapshot().await.expect("snapshot");
+    assert_eq!(
+        daemon_deletes(&harness).await,
+        [("l-done".to_owned(), true), ("l-plain".to_owned(), false)]
+    );
+    assert!(bound_remote_ids(&harness).await.is_empty());
+    assert_eq!(confirmed_deletes(&harness).await, ["r-done", "r-unbound"]);
+    harness.finish().await;
+}
+
+/// 先看到记录消失、没收到指令：查明要不要删文件再动手；查不到时什么都不删，下一轮重新上报。
+#[tokio::test]
+async fn a_removed_record_is_checked_for_file_deletion_before_the_local_task_goes() {
+    let removed = json!({"type": "task.removed", "taskId": "r-done"});
+    let harness = Harness::with_daemon("removed_with_files", |router| {
+        command_mock(router).route("/api/v1/tasks/remote", get(snapshot_with_file_deletes))
+    })
+    .await;
+    seed_daemon_tasks(&harness, vec![local_task("l1", 1)]);
+    bind(&harness, "r-done", "l1").await;
+    harness
+        .service
+        .apply_remote_event(removed.clone())
+        .await
+        .expect("removed");
+    assert_eq!(daemon_deletes(&harness).await, [("l1".to_owned(), true)]);
+    assert_eq!(confirmed_deletes(&harness).await, ["r-done", "r-unbound"]);
+    harness.finish().await;
+
+    let harness = Harness::with_daemon("removed_unknown", |router| {
+        command_mock(router).route(
+            "/api/v1/tasks/remote",
+            get(|| async { StatusCode::BAD_GATEWAY }),
+        )
+    })
+    .await;
+    seed_daemon_tasks(&harness, vec![local_task("l1", 1)]);
+    bind(&harness, "r-done", "l1").await;
+    harness
+        .service
+        .runtime
+        .lock()
+        .await
+        .reported_statuses
+        .insert("r-done".to_owned(), RemoteTaskStatus::Downloading);
+    harness
+        .service
+        .apply_remote_event(removed)
+        .await
+        .expect("removed");
+    assert!(daemon_deletes(&harness).await.is_empty());
+    assert_eq!(bound_remote_ids(&harness).await, ["r-done"]);
+    assert!(
+        harness
+            .service
+            .runtime
+            .lock()
+            .await
+            .reported_statuses
+            .is_empty()
+    );
+    harness.finish().await;
+}
+
+/// 送出后没有得到可信答复的指令报为结果不明；云端明确拒绝的照原因回报。
+#[tokio::test]
+async fn commands_without_a_trustworthy_reply_are_reported_as_uncertain() {
+    use fluxdown_protocol::ErrorReason::{DispatchDeliveryUncertain, TargetDeviceOffline};
+    async fn offline() -> impl IntoResponse {
+        (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"code": "target_device_offline", "message": "offline"})),
+        )
+    }
+    async fn bad_gateway() -> StatusCode {
+        StatusCode::BAD_GATEWAY
+    }
+    for (label, reason) in [
+        ("command_lost", DispatchDeliveryUncertain),
+        ("command_refused", TargetDeviceOffline),
+    ] {
+        let harness = Harness::new(label, |router| {
+            if reason == TargetDeviceOffline {
+                router
+                    .route("/api/v1/tasks/{id}/command", post(offline))
+                    .route("/api/v1/tasks/commands", post(offline))
+            } else {
+                router
+                    .route("/api/v1/tasks/{id}/command", post(bad_gateway))
+                    .route("/api/v1/tasks/commands", post(bad_gateway))
+            }
+        })
+        .await;
+        seed_remote_task(&harness, "downloading").await;
+        let single = harness
+            .service
+            .command(RemoteCommandParams {
+                action: RemoteCommandAction::Pause,
+                delete_files: false,
+                ..delete_params(None)
+            })
+            .await
+            .expect_err(label)
+            .into_rpc_error();
+        assert_eq!(single.reason, Some(reason), "{label}");
+        let many = harness
+            .service
+            .command_many(fluxdown_protocol::RemoteCommandManyParams {
+                task_ids: vec!["r1".to_owned()],
+                action: RemoteCommandAction::Pause,
+                delete_files: false,
+            })
+            .await
+            .expect(label);
+        assert_eq!(many.failed[0].error.reason, Some(reason), "{label}");
+        assert_eq!(harness.service.tasks().await.len(), 1);
+        harness.finish().await;
+    }
 }
 
 #[tokio::test]
@@ -3535,6 +3730,7 @@ async fn cloud_dispatch_delivers_filename_intent_without_pinning_legacy_tasks() 
     let epoch = harness.service.cloud.request_epoch();
     for (device, name, is_hint) in [
         ("modern", "browser.zip", true),
+        ("modern", "CON.zip", true),
         ("legacy", "browser.zip", true),
         ("legacy", "chosen.zip", false),
     ] {
@@ -3574,7 +3770,12 @@ async fn cloud_dispatch_delivers_filename_intent_without_pinning_legacy_tasks() 
                 params["nameIsHint"].as_bool().unwrap_or_default(),
             )
         });
-    assert!(names.eq([("browser.zip", true), ("", false), ("chosen.zip", false)]));
+    assert!(names.eq([
+        ("browser.zip", true),
+        ("", false),
+        ("", false),
+        ("chosen.zip", false)
+    ]));
     drop(calls);
     harness.finish().await;
 }

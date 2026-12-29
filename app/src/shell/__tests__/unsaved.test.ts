@@ -65,6 +65,23 @@ describe("离开有没保存内容的页", () => {
   }
 });
 
+test("手机：插件跳到订阅列表时，正在编辑的页先问，同意后回到列表", async () => {
+  const { app, asked, answer } = await openSettings(phone);
+  await app.press("role:tab[订阅]");
+  await app.press("过滤规则");
+  await app.type("id:address", "https://a.example");
+  await app.press("查看说明");
+  answer("继续编辑");
+  await app.host.send("test.showFeeds", null);
+  await app.waitUntil(() => asked.length === 1);
+  expect(app.shows(title("说明"))).toBe(true);
+  answer("放弃");
+  await app.host.send("test.showFeeds", null);
+  await app.waitFor("id:address", { state: "gone" });
+  await app.waitFor(title("订阅页"));
+  expect(asked).toHaveLength(2);
+});
+
 describe("后台换好主机时有没保存的内容", () => {
   for (const [name, screen] of [["手机", phone], ["平板", tablet]] as const) {
     test(`${name}：先问；留下时主机与内容都不变，同意才换`, async () => {

@@ -1,7 +1,7 @@
 Subject: fix(macos): avoid UniformTypeIdentifiers for macOS 10.15 compatibility
 
 diff --git a/Cargo.toml b/Cargo.toml
-index 5ec348aacbfdd8b2a8c41e769084ba1ecae5b82a..88f662586d164927e751d7c2ec9bc8688acc1ba5 100644
+index 7619803f828e7a9ac89fea5f2c219c92d8944ba4..471755d80f50401467d3f66096effd379a2b9678 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -185,7 +185,6 @@ features = [
@@ -29,7 +29,7 @@ index 5ec348aacbfdd8b2a8c41e769084ba1ecae5b82a..88f662586d164927e751d7c2ec9bc868
  version = "0.3"
  features = [
 diff --git a/src/window.rs b/src/window.rs
-index 9fd0243ecb7a220c74f2ed1919d6a2dcda4b8f79..08b03d1a3512e226db39d76a8f3aed7adcc5c684 100644
+index 6bacd9f6f02565ccfdfb54c297bd3fd301ddc06b..8585a7f2111cd6b638f0cfd98a0696984282fdd6 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -30,7 +30,7 @@ use futures::channel::oneshot;
@@ -49,7 +49,7 @@ index 9fd0243ecb7a220c74f2ed1919d6a2dcda4b8f79..08b03d1a3512e226db39d76a8f3aed7a
  use parking_lot::Mutex;
  use raw_window_handle as rwh;
  use smallvec::SmallVec;
-@@ -2593,17 +2592,16 @@ impl PlatformWindow for MacWindow {
+@@ -2598,17 +2597,16 @@ impl PlatformWindow for MacWindow {
                          NSDraggingImageComponentIconKey,
                      );
                      let workspace = NSWorkspace::sharedWorkspace();

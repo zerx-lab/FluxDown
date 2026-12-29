@@ -228,7 +228,7 @@ flowchart TD
 
 ## ソースからのビルド
 
-まず、[Rust のツールチェーン](https://www.rust-lang.org/tools/install)と、お使いのプラットフォームのネイティブのビルドツール（Windows では MSVC、macOS では Xcode のコマンドラインツール）を用意してください。Linux のデスクトップのビルドには、グラフィックス、オーディオ、トレイの開発用ライブラリも必要です。メンテナンスされている Ubuntu のパッケージの一覧は [CI](.github/workflows/ci.yml) にあります。Web UI には [Bun](https://bun.sh) が必要です。Android では Android Studio の JBR、Android SDK/NDK、`cargo-ndk` を使い、iOS では Xcode を使います。
+まず、[Rust のツールチェーン](https://www.rust-lang.org/tools/install)と、お使いのプラットフォームのネイティブのビルドツール（Windows では MSVC、macOS では Xcode のコマンドラインツール）を用意してください。Linux のデスクトップのビルドには、グラフィックス、オーディオ、トレイの開発用ライブラリも必要です。メンテナンスされている Ubuntu のパッケージの一覧は [CI](.github/workflows/ci.yml) にあります。Web UI には [Bun](https://bun.sh) と、`PATH` に置いた [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.11.0)（バージョンは 0.11.0 ちょうど。プラグイン画面のランタイムのビルドに使います）が必要です。Windows でデスクトップ版をビルドするには、`libclang` を提供する [LLVM](https://llvm.org) も必要です。Android では Android Studio の JBR、Android SDK/NDK、`cargo-ndk` を使い、iOS では Xcode を使います。
 
 ```shell
 # Clone the development branch (main = active development, stable = stable releases)
@@ -309,7 +309,8 @@ cargo test -p fluxdown_mobile        # Shared native mobile core
 
 ```shell
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --exclude fluxdown_ui_app --exclude fluxdown_ui_plugin_ui --all-targets -- -D warnings
+cargo clippy -p fluxdown_ui_app -p fluxdown_ui_plugin_ui --all-targets -- -D warnings
 ```
 
 ワークフロー全体については [CONTRIBUTING.md](CONTRIBUTING.md) をご覧ください。

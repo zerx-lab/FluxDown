@@ -17,6 +17,7 @@ import {
   siteResolution,
   safeHttpUrl,
   truncateChallengeText,
+  submitValue,
   validateField,
 } from './logic'
 
@@ -58,6 +59,17 @@ function entry(id: string, name: string, description: string, author: string, ta
     networkHosts: [],
   }
 }
+
+test('submitValue 不发引擎会拒绝的空值', () => {
+  const number = field('number', 'number')
+  expect(submitValue(number, ' 5 ')).toBe('5')
+  expect(submitValue(number, '  ')).toBeNull()
+  expect(submitValue(field('string', 'select', { options: [{ value: 'a', label: 'A' }] }), '')).toBeNull()
+  expect(submitValue(field('string', 'select', { options: [{ value: '', label: '-' }] }), '')).toBe('')
+  expect(submitValue(field('string', 'text', { pattern: '^x+$' }), '')).toBeNull()
+  expect(submitValue(field('string', 'text'), ' a ')).toBe(' a ')
+  expect(submitValue(field('string', 'text'), '')).toBe('')
+})
 
 describe('validateField', () => {
   test('required 只拒绝空白', () => {

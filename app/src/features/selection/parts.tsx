@@ -14,6 +14,9 @@ export interface ChoiceRowProps {
   title: string;
   detail?: string;
   badge?: string;
+  /** 名称与说明最多几行；来历不明的长文字要限。缺省不限。 */
+  titleLines?: number;
+  detailLines?: number;
   selected: boolean;
   disabled?: boolean;
   /** 与上一行之间画发丝线。 */
@@ -49,14 +52,14 @@ export function ChoiceRow(props: ChoiceRowProps): JSX.Element {
       </View>
       <View class="min-w-0 flex-1 gap-0.5">
         <View class="flex-row flex-wrap items-center gap-x-2">
-          <Text weight="medium" numeric>
+          <Text weight="medium" numeric lines={props.titleLines}>
             {props.title}
           </Text>
           <If when={props.badge}>{(badge) => <Badge label={badge()} />}</If>
         </View>
         <If when={props.detail}>
           {(detail) => (
-            <Text variant="meta" tone="muted" numeric>
+            <Text variant="meta" tone="muted" numeric lines={props.detailLines}>
               {detail()}
             </Text>
           )}

@@ -51,6 +51,7 @@ export function createDeviceCalls(
   let prefs = { ...params.prefs };
   let clipboard: string | null = null;
   let browserEntry: BrowserEntry = { isDefault: false, icon: false };
+  const stagedPlugins = new Set<string>();
   const directories = [`${root}/Download`, `${root}/Movies`, `${root}/Download/FluxDown`];
   const permissions: Record<PermissionName, PermissionState> = {
     notifications: "undetermined",
@@ -203,6 +204,15 @@ export function createDeviceCalls(
     "browser.setIcon": ({ on }) => (browserEntry = { ...browserEntry, icon: on }),
     "browser.closeTab": () => null,
     "browser.clearData": () => null,
+    "plugins.stage": ({ key }) => {
+      stagedPlugins.add(key);
+      return null;
+    },
+    "plugins.staged": ({ key }) => ({ staged: stagedPlugins.has(key) }),
+    "plugins.forget": () => {
+      stagedPlugins.clear();
+      return null;
+    },
     "diagnostics.collect": () => ({ device: { model: params.deviceName, os: params.osVersion }, report: "" }),
     "diagnostics.exportLogs": () => ({ completed: true }),
     "diagnostics.sharedLogs": () => ({ state: "needsPermission", folder: "Documents/FluxDown/Logs" }),

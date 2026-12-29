@@ -35,7 +35,7 @@ class RemoteTasksTest {
         val all = RemoteCommandAction.entries
         fun allowed(s: RemoteTaskStatus) = all.filter { s.allows(it) }
         val running = listOf(RemoteCommandAction.Pause, RemoteCommandAction.Cancel, RemoteCommandAction.Delete)
-        assertEquals(running, allowed(RemoteTaskStatus.Pending))
+        assertEquals(listOf(RemoteCommandAction.Cancel, RemoteCommandAction.Delete), allowed(RemoteTaskStatus.Pending))
         assertEquals(running, allowed(RemoteTaskStatus.Accepted))
         assertEquals(running, allowed(RemoteTaskStatus.Downloading))
         assertEquals(listOf(RemoteCommandAction.Resume, RemoteCommandAction.Cancel, RemoteCommandAction.Delete), allowed(RemoteTaskStatus.Paused))

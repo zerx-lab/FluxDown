@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.87"
 name = "quickjs-jit-runtime"
-version = "0.14.1"
+version = "0.15.3"
 authors = [
     "Mees Delzenne <mees.delzenne@gmail.com>",
     "K. <kayo@illumium.org>",
@@ -27,7 +27,7 @@ autobenches = false
 description = "Tiered JIT runtime for the quickjs-jit distribution"
 readme = false
 license = "MIT"
-repository = "https://github.com/longbridge/rquickjs.git"
+repository = "https://github.com/longbridge/quickjs-jit"
 
 [features]
 bindgen = ["rquickjs-core/bindgen"]
@@ -443,7 +443,7 @@ path = "benches/tiering.rs"
 harness = false
 
 [dependencies.rquickjs-core]
-version = "=0.14.1"
+version = "=0.15.3"
 features = [
     "jit-abi",
     "loader",
@@ -473,7 +473,7 @@ version = "1"
 version = "1"
 
 [build-dependencies.rquickjs-sys]
-version = "=0.14.1"
+version = "=0.15.3"
 features = ["jit-abi"]
 package = "quickjs-jit-sys"
 
