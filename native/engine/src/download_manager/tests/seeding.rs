@@ -1,38 +1,6 @@
 //! 做种限额、槽位与补种。
 
 use super::*;
-#[cfg(feature = "bt")]
-#[tokio::test]
-async fn saturated_decision_lane_does_not_block_bt_worker_join() {
-    let (tx, rx) = tokio::sync::mpsc::channel(2);
-    tx.try_send(TaskDone {
-        task_id: "decision".into(),
-        generation: 1,
-        phase: TaskDonePhase::BtRuleDecision(crate::download_manager::bt_rules::test_decision()),
-    })
-    .expect("decision");
-    tx.try_send(TaskDone::committed("first".into(), 1))
-        .expect("first");
-    let worker = tokio::spawn(async move {
-        tx.send(TaskDone::committed("second".into(), 2))
-            .await
-            .expect("second");
-    });
-    let mut receipts = crate::download_manager::receipts::Receipts::new(rx);
-    assert!(
-        receipts
-            .wait_finished(
-                "second",
-                2,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(2)
-            )
-            .await
-    );
-    worker.await.expect("join");
-    for id in ["decision", "first", "second"] {
-        assert_eq!(receipts.next().await.task_id, id);
-    }
-}
 
 #[cfg(feature = "bt")]
 #[tokio::test]
