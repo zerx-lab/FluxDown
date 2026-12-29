@@ -65,13 +65,19 @@ fn root(path: &Path) -> Checked<Root> {
     })
 }
 
+/// Linux before 5.8 has no `faccessat2`, and rustix can only emulate `EACCESS`
+/// alone. A name swapped for a symlink between the caller's `NOFOLLOW` open and
+/// this fallback can skew the answer, but contents are only read from descriptors
+/// opened with `NOFOLLOW` and matched by device and inode.
+fn check_access(mut access: impl FnMut(AtFlags) -> Result<(), Errno>) -> Result<(), Errno> {
+    match access(AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOSYS) => access(AtFlags::EACCESS),
+        result => result,
+    }
+}
+
 fn require_read_only(dir: &File, name: &OsStr) -> Checked<()> {
-    match accessat(
-        dir,
-        name,
-        Access::WRITE_OK,
-        AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-    ) {
+    match check_access(|flags| accessat(dir, name, Access::WRITE_OK, flags)) {
         Err(Errno::ACCESS | Errno::ROFS | Errno::PERM) => Ok(()),
         _ => Err("permission"),
     }
@@ -319,4 +325,25 @@ fn read_stable(file: File, expected: &Stamp) -> Checked<Vec<u8>> {
         return Err("incomplete");
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+#[test]
+fn access_check_falls_back_only_when_the_syscall_is_missing() {
+    let run = |first: Result<(), Errno>, second: Result<(), Errno>| {
+        let mut calls = Vec::new();
+        let result = check_access(|flags| {
+            calls.push(flags);
+            if calls.len() == 1 { first } else { second }
+        });
+        (result, calls)
+    };
+    let strict = AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW;
+    for answer in [Ok(()), Err(Errno::ACCESS), Err(Errno::ROFS)] {
+        assert_eq!(run(answer, Err(Errno::IO)), (answer, vec![strict]));
+        assert_eq!(
+            run(Err(Errno::NOSYS), answer),
+            (answer, vec![strict, AtFlags::EACCESS])
+        );
+    }
 }
