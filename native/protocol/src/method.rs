@@ -197,6 +197,8 @@ pub const DAEMON_PLUGIN_SNIFF_RULES: &str = "daemon.plugin.sniffRules";
 pub const DAEMON_PLUGIN_PAGE_SCRIPTS: &str = "daemon.plugin.pageScripts";
 /// 读取单个页面脚本源码（`PluginPageScriptSourceParams` → `PluginPageScriptSourceDto`）。
 pub const DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE: &str = "daemon.plugin.pageScriptSource";
+/// 读取视图的界面文件（`PluginUiPackageParams` → `PluginUiPackageDto`）。
+pub const DAEMON_PLUGIN_UI_PACKAGE: &str = "daemon.plugin.ui.package";
 pub const DAEMON_PLUGIN_AUTH: &str = "daemon.plugin.auth";
 pub const DAEMON_PLUGIN_SET_ENABLED: &str = "daemon.plugin.setEnabled";
 pub const DAEMON_PLUGIN_UPDATE_SETTINGS: &str = "daemon.plugin.updateSettings";
@@ -237,6 +239,8 @@ pub const DAEMON_PLUGIN_VIEW_EVENT: &str = "daemon.plugin.view.event";
 pub const DAEMON_PLUGIN_VIEW_CLOSE: &str = "daemon.plugin.view.close";
 /// 取会话当前 `{seq, tree}`（序号断档 / 重连后重新同步）。
 pub const DAEMON_PLUGIN_VIEW_SNAPSHOT: &str = "daemon.plugin.view.snapshot";
+/// 取会话内 `flux-image:` 引用的图片（`{session, id}` → `{pngBase64}`）；没有 HTTP 通道的客户端用。
+pub const DAEMON_PLUGIN_VIEW_IMAGE: &str = "daemon.plugin.view.image";
 /// Update one view session's client locale and re-render without resetting its state.
 pub const DAEMON_PLUGIN_VIEW_SET_LOCALE: &str = "daemon.plugin.view.setLocale";
 /// 会话续期（`{sessions: [...]}`）；90 s 无续期的会话会被关闭。
@@ -403,6 +407,8 @@ pub const AGENT_LINK_PROBE: &str = "agent.link.probe";
 /// `LinkPairBeginParams` → `LinkPairBeginResponse`。
 pub const AGENT_LINK_PAIR_BEGIN: &str = "agent.link.pairBegin";
 /// `LinkPairFinishParams` → `LinkPairFinishResponse`。
+/// `accept=true` 以 `pairingPeerUnreachable` 失败表示没收到对端答复，不等于没有配对：10 分钟内可用
+/// 同一 token 再次调用，得到对端的同一结论。
 pub const AGENT_LINK_PAIR_FINISH: &str = "agent.link.pairFinish";
 /// `LinkApproveParams`：响应端确认 / 拒绝入站配对请求。
 pub const AGENT_LINK_APPROVE: &str = "agent.link.approve";
@@ -412,8 +418,8 @@ pub const AGENT_LINK_REMOVE: &str = "agent.link.remove";
 pub const AGENT_LINK_RENAME: &str = "agent.link.rename";
 /// 探测全部已配对设备在线状态 → `Vec<LinkDeviceInfo>`（同时推送 `LinkedDevicesChanged`）。
 pub const AGENT_LINK_REFRESH: &str = "agent.link.refresh";
-/// `LinkDeviceParams` → `LinkControlCredentialDto`：为「本机可控制」的已配对主机签发 `/rpc`
-/// 设备控制凭据（仅 `controllable && !revoked` 的记录）。
+/// `LinkControlCredentialParams` → `LinkControlCredentialDto`：为「本机可控制」的已配对主机签发
+/// `/rpc` 设备控制凭据（仅 `controllable && !revoked` 的记录）。
 pub const AGENT_LINK_CONTROL_CREDENTIAL: &str = "agent.link.controlCredential";
 /// `LinkDispatchParams` → `LinkDispatchResult`：下发下载到已配对设备。
 pub const AGENT_LINK_DISPATCH: &str = "agent.link.dispatch";
@@ -651,6 +657,10 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_CHANGE_URL,
     DAEMON_TASK_RENEW_OFFLINE,
     DAEMON_TASK_OFFLINE_RENEWAL_TARGET,
+    DAEMON_TASK_BROWSER_START,
+    DAEMON_TASK_BROWSER_PROGRESS,
+    DAEMON_TASK_BROWSER_COMPLETE,
+    DAEMON_TASK_BROWSER_FAIL,
     DAEMON_TASK_SET_SEGMENTS,
     DAEMON_TASK_SET_PROXY,
     DAEMON_TASK_EDIT_INFO,
@@ -734,6 +744,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_ARCHIVE_RULES,
     DAEMON_PLUGIN_PAGE_SCRIPTS,
     DAEMON_PLUGIN_PAGE_SCRIPT_SOURCE,
+    DAEMON_PLUGIN_UI_PACKAGE,
     DAEMON_PLUGIN_AUTH,
     DAEMON_PLUGIN_SET_ENABLED,
     DAEMON_PLUGIN_UPDATE_SETTINGS,
@@ -757,6 +768,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_PLUGIN_VIEW_EVENT,
     DAEMON_PLUGIN_VIEW_CLOSE,
     DAEMON_PLUGIN_VIEW_SNAPSHOT,
+    DAEMON_PLUGIN_VIEW_IMAGE,
     DAEMON_PLUGIN_VIEW_SET_LOCALE,
     DAEMON_PLUGIN_VIEW_KEEPALIVE,
     DAEMON_PLUGIN_COMMAND,
@@ -970,6 +982,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_PLUGIN_MARKET_LIST,
     DAEMON_PLUGIN_MARKET_INSTALL,
     DAEMON_PLUGIN_INSTALL_PRIVATE,
+    DAEMON_PLUGIN_UI_PACKAGE,
     DAEMON_PLUGIN_VIEW_OPEN,
     DAEMON_PLUGIN_COMMAND,
     DAEMON_PLUGIN_INVOKE,
@@ -1000,6 +1013,7 @@ pub const SLOW_DAEMON_METHODS: &[&str] = &[
     DAEMON_TASK_CLEAR_FILE,
     DAEMON_TASK_RESTART_FILE,
     DAEMON_TASK_EDIT,
+    DAEMON_TASK_BROWSER_COMPLETE,
     DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_PREFLIGHT_CREATE,
     DAEMON_EGRESS_PLAN,

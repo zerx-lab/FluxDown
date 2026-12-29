@@ -20,9 +20,14 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::download_manager::NewTaskSpec;
+use fluxdown_engine::model::TaskActivityQuery;
 use fluxdown_engine::proxy_config::ProxyConfig;
-use fluxdown_engine::task_activity::TaskActivityQuery;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+
+use crate::driver::next_finished;
+
+/// 单轮下载收尾的等待上限。
+const RUN_LIMIT: Duration = Duration::from_secs(60);
 
 fn uniq() -> String {
     let n = std::time::SystemTime::now()
@@ -130,6 +135,60 @@ async fn plugin_notes(engine: &Engine, task_id: &str) -> Vec<String> {
         .filter(|e| e.kind == "plugin")
         .map(|e| e.message)
         .collect()
+}
+
+/// 驱动引擎直到有失败任务排程了重试，返回等待重试的任务。重试本身尚未执行。
+async fn until_retry_scheduled(engine: &mut Engine) -> Vec<String> {
+    let scheduled = async {
+        loop {
+            let pending = engine.manager.retry_pending_task_ids();
+            if !pending.is_empty() {
+                return pending;
+            }
+            let wake = engine.next().await;
+            engine.handle(wake).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), scheduled)
+        .await
+        .expect("failed stage requests retry")
+}
+
+/// 收集本线程的 WARN 以上日志；引擎事件由测试线程处理，收尾诊断会落在这里。
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    fn install(&self) -> tracing::subscriber::DefaultGuard {
+        let log = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || log.clone())
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .finish(),
+        )
+    }
+
+    /// 已记录的「下载最终失败」日志行。
+    fn terminal_failures(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().expect("log buffer"))
+            .lines()
+            .filter(|line| line.contains("download failed"))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 async fn cleanup(work: &Path) {
@@ -358,11 +417,6 @@ async fn prepare_patch_survives_adaptation_and_retry_without_persisting() {
         SCRIPT_A,
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
-    let mut retry_rx = engine
-        .manager
-        .take_plugin_retry_rx()
-        .expect("plugin retry rx");
 
     let id = engine
         .manager
@@ -376,34 +430,20 @@ async fn prepare_patch_survives_adaptation_and_retry_without_persisting() {
         .await
         .expect("create task");
 
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("first run finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 4, "first run must fail under 403");
 
-    let event = tokio::time::timeout(Duration::from_secs(10), retry_rx.recv())
-        .await
-        .expect("failed stage requests retry")
-        .expect("retry channel open");
-    let fluxdown_engine::download_manager::PluginRetryEvent::Retry {
-        task_id: retry_id,
-        delay_ms: delay,
-    } = event
-    else {
-        panic!("expected a retry before completion");
-    };
-    assert_eq!((retry_id.as_str(), delay), (id.as_str(), 5));
+    assert_eq!(until_retry_scheduled(&mut engine).await, [id.as_str()]);
+    let notes = plugin_notes(&engine, &id).await;
+    assert!(
+        notes.iter().any(|n| n.contains("请求在 5 毫秒后重试")),
+        "{notes:?}"
+    );
 
     armed.store(false, Ordering::SeqCst);
     engine.manager.resume_task(&id).await;
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("retry run finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "retry failed: {}", task.error_message);
     let bytes = tokio::fs::read(work.join(&task.file_name))
@@ -500,22 +540,9 @@ fn playlist_b() -> String {
     )
 }
 
-async fn run_to_done(
-    engine: &mut Engine,
-    done_rx: &mut tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
-    spec: NewTaskSpec,
-) -> fluxdown_engine::model::TaskInfo {
+async fn run_to_done(engine: &mut Engine, spec: NewTaskSpec) -> fluxdown_engine::model::TaskInfo {
     let id = engine.manager.create_task(spec).await.expect("create task");
-    loop {
-        let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-            .await
-            .expect("task finishes")
-            .expect("done channel open");
-        engine.manager.on_task_done(&done).await;
-        if done.task_id == id {
-            break;
-        }
-    }
+    while next_finished(engine, RUN_LIMIT).await.task_id != id {}
     engine.db.load_task_by_id(&id).await.unwrap().unwrap()
 }
 
@@ -540,11 +567,9 @@ async fn prepare_renews_hinted_hls_signature_for_this_run_only() {
         };"#,
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let original = format!("http://127.0.0.1:{port}/encfile?sign=old");
     let task = run_to_done(
         &mut engine,
-        &mut done_rx,
         NewTaskSpec {
             url: original.clone(),
             save_dir: work.to_string_lossy().into_owned(),
@@ -588,13 +613,11 @@ async fn hls_segment_filter_and_finalize_fail() {
         &script_b(),
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
 
     let ok_dir = work.join("ok");
     tokio::fs::create_dir_all(&ok_dir).await.expect("mkdir ok");
     let task = run_to_done(
         &mut engine,
-        &mut done_rx,
         NewTaskSpec {
             url: format!("http://127.0.0.1:{port}/v.m3u8"),
             save_dir: ok_dir.to_string_lossy().into_owned(),
@@ -626,7 +649,6 @@ async fn hls_segment_filter_and_finalize_fail() {
         .expect("mkdir blocked");
     let task = run_to_done(
         &mut engine,
-        &mut done_rx,
         NewTaskSpec {
             url: format!("http://127.0.0.1:{port}/blocked/v.m3u8"),
             save_dir: blocked_dir.to_string_lossy().into_owned(),
@@ -761,10 +783,8 @@ async fn ephemeral_prepare_and_refresh_issue_one_token_per_request() {
         &script_c(body.len()),
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
     let task = run_to_done(
         &mut engine,
-        &mut done_rx,
         NewTaskSpec {
             url: format!("http://127.0.0.1:{port}/file.bin"),
             save_dir: work.to_string_lossy().into_owned(),
@@ -840,6 +860,8 @@ async fn failed_stage_retry_works_with_auto_retry_disabled() {
 
     let mut engine = make_engine(&work).await;
     engine.manager.set_max_auto_retries(0);
+    let log = LogCapture::default();
+    let _subscriber = log.install();
     install_plugin(
         &engine,
         &work.join("plugin_src"),
@@ -848,12 +870,6 @@ async fn failed_stage_retry_works_with_auto_retry_disabled() {
         SCRIPT_D,
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
-    let mut plugin_retry_rx = engine
-        .manager
-        .take_plugin_retry_rx()
-        .expect("plugin retry rx");
-    let mut retry_rx = engine.manager.take_retry_rx().expect("retry rx");
 
     let id = engine
         .manager
@@ -866,61 +882,55 @@ async fn failed_stage_retry_works_with_auto_retry_disabled() {
         .await
         .expect("create task");
 
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("first run finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 4, "first run must fail under 403");
 
-    let event = tokio::time::timeout(Duration::from_secs(10), plugin_retry_rx.recv())
-        .await
-        .expect("failed stage requests retry")
-        .expect("retry channel open");
-    let fluxdown_engine::download_manager::PluginRetryEvent::Retry {
-        task_id: retry_id,
-        delay_ms: delay,
-    } = event
-    else {
-        panic!("expected a retry before completion");
-    };
-    assert_eq!((retry_id.as_str(), delay), (id.as_str(), 5));
+    // 关闭自动重试（max_auto_retries == 0）时仍须排程，且用插件给的延迟。
+    assert_eq!(until_retry_scheduled(&mut engine).await, [id.as_str()]);
+    let notes = plugin_notes(&engine, &id).await;
+    assert!(
+        notes.iter().any(|n| n.contains("请求在 5 毫秒后重试")),
+        "{notes:?}"
+    );
 
+    // 没有手动恢复：第二轮只可能来自这次排程。
     armed.store(false, Ordering::SeqCst);
-    engine
-        .manager
-        .handle_plugin_retry_event(fluxdown_engine::download_manager::PluginRetryEvent::Retry {
-            task_id: retry_id,
-            delay_ms: delay,
-        })
-        .await;
-    let settled = tokio::time::timeout(Duration::from_secs(10), plugin_retry_rx.recv())
-        .await
-        .ok()
-        .flatten();
-    assert!(matches!(
-        settled,
-        Some(fluxdown_engine::download_manager::PluginRetryEvent::FailureSettled { generation, .. })
-            if generation == done.generation
-    ));
-    if let Some(settled) = settled {
-        engine.manager.handle_plugin_retry_event(settled).await;
-    }
-    let scheduled = tokio::time::timeout(Duration::from_secs(10), retry_rx.recv())
-        .await
-        .expect("retry must be scheduled despite max_auto_retries == 0")
-        .expect("retry channel open");
-    assert_eq!(scheduled, id);
-    engine.manager.resume_task_auto(&scheduled).await;
-
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("retry run finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "retry failed: {}", task.error_message);
+
+    // 重试用尽后才报最终失败，且只报一次，指向最后失败的那一轮。
+    armed.store(true, Ordering::SeqCst);
+    let exhausted = engine
+        .manager
+        .create_task(NewTaskSpec {
+            url: format!("http://127.0.0.1:{port}/exhausted.bin"),
+            save_dir: work.to_string_lossy().into_owned(),
+            file_name: "exhausted.bin".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("create task");
+    let mut last_generation = None;
+    tokio::time::timeout(RUN_LIMIT, async {
+        while log.terminal_failures().is_empty() {
+            let wake = engine.next().await;
+            if let Some(run) = engine.handle(wake).await.finished {
+                last_generation = Some(run.generation);
+            }
+        }
+    })
+    .await
+    .expect("failure settles once retries are exhausted");
+    let failures = log.terminal_failures();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let generation = last_generation.expect("a run finished");
+    assert!(failures[0].contains(&exhausted), "{failures:?}");
+    assert!(
+        failures[0].contains(&format!("generation={generation} ")),
+        "expected generation {generation}: {failures:?}"
+    );
 
     cleanup(&work).await;
 }
@@ -1061,7 +1071,6 @@ async fn prepare_max_range_bytes_applies_on_every_run() {
         SCRIPT_RANGE_CAP,
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
 
     let id = engine
         .manager
@@ -1075,21 +1084,13 @@ async fn prepare_max_range_bytes_applies_on_every_run() {
         .await
         .expect("create task");
 
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("first run finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 4, "first run must fail under 403");
 
     armed.store(false, Ordering::SeqCst);
     engine.manager.resume_task(&id).await;
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("second run finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "second run failed: {}", task.error_message);
     let bytes = tokio::fs::read(work.join(&task.file_name))
@@ -1142,7 +1143,6 @@ async fn run_routed_payload(
     let (port, _server) = spawn_range_server(body.clone(), armed);
     let mut engine = make_engine(work).await;
     install_archive_plugin(&engine, &work.join("archive_plugin"), script).await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
     let task_id = engine
         .manager
         .create_task(NewTaskSpec {
@@ -1155,11 +1155,7 @@ async fn run_routed_payload(
         })
         .await
         .expect("create task");
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("task finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "download failed: {}", task.error_message);
     assert_eq!(task.file_name, file_name, "archive routing must not rename");
@@ -1506,7 +1502,6 @@ async fn nested_archive_download(collision: bool) {
     let mut engine = make_engine(&work).await;
     let archive_js = r#"globalThis.archive = async () => ({directories:["视频","哔哩哔哩","小猪仔步履不停","小猪仔评财报"]});"#;
     install_archive_plugin(&engine, &work.join("archive_plugin"), archive_js).await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
     let name = "clip.mp4";
     let expected = work.join("视频/哔哩哔哩/小猪仔步履不停/小猪仔评财报");
     if collision {
@@ -1541,11 +1536,7 @@ async fn nested_archive_download(collision: bool) {
         })
         .await
         .expect("create task");
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("task finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "download failed: {}", task.error_message);
     assert_eq!(Path::new(&task.save_dir), expected.as_path());
@@ -1582,7 +1573,6 @@ async fn explicit_save_directory_bypasses_archive_callback() {
         r#"globalThis.archive = async () => ({directories:["must","not","be","used"]});"#,
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
     let name = "manual.mkv";
     let save_dir = work.join("picked").to_string_lossy().into_owned();
     let task_id = engine
@@ -1603,11 +1593,7 @@ async fn explicit_save_directory_bypasses_archive_callback() {
         r#"{"archiveMetadata":{"platform":"bilibili","mediaKind":"post","creatorName":"Manual creator"}}"#,
     ).await.expect("persist metadata without route authorization");
     engine.manager.resume_task(&task_id).await;
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("task finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "download failed: {}", task.error_message);
     assert_eq!(task.save_dir, save_dir);
@@ -1636,7 +1622,6 @@ async fn archive_plugin_unsafe_directories_do_not_escape_base() {
         r#"globalThis.archive = async () => ({directories:["..","escape"]});"#,
     )
     .await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
     let name = "unsafe.mkv";
     let task_id = engine
         .manager
@@ -1650,11 +1635,7 @@ async fn archive_plugin_unsafe_directories_do_not_escape_base() {
         })
         .await
         .expect("create task");
-    let done = tokio::time::timeout(Duration::from_secs(60), done_rx.recv())
-        .await
-        .expect("task finishes")
-        .expect("done channel open");
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, RUN_LIMIT).await;
     let task = engine.db.load_task_by_id(&task_id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "download failed: {}", task.error_message);
     assert_eq!(Path::new(&task.save_dir), work.as_path());
@@ -1666,7 +1647,7 @@ async fn archive_plugin_unsafe_directories_do_not_escape_base() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archive_plugin_group_preserves_member_tree_under_authorized_base() {
     use fluxdown_engine::category_route::CategoryRoute;
-    use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec, TaskDonePhase};
+    use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec};
     let work = std::env::temp_dir().join(format!("fluxdown-archive-group-{}", uniq()));
     tokio::fs::create_dir_all(&work)
         .await
@@ -1680,7 +1661,6 @@ async fn archive_plugin_group_preserves_member_tree_under_authorized_base() {
     let mut engine = make_engine(&work).await;
     let script = r#"globalThis.archive = ctx => ({directories:["视频","哔哩哔哩",ctx.metadata.creatorName,ctx.metadata.collectionTitle]});"#;
     install_archive_plugin(&engine, &work.join("archive_plugin"), script).await;
-    let mut done_rx = engine.manager.take_done_rx().expect("done channel");
     let group_id = engine
         .manager
         .create_task_group(CreateGroupSpec {
@@ -1729,18 +1709,9 @@ async fn archive_plugin_group_preserves_member_tree_under_authorized_base() {
         expected.join("chapter").as_path()
     );
     assert_eq!(group.name, "chapter");
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let mut finished = 0;
-        while finished < 2 {
-            let done = done_rx.recv().await.expect("done channel open");
-            engine.manager.on_task_done(&done).await;
-            if matches!(done.phase, TaskDonePhase::Finished) {
-                finished += 1;
-            }
-        }
-    })
-    .await
-    .expect("group members finish");
+    for _ in 0..2 {
+        next_finished(&mut engine, RUN_LIMIT).await;
+    }
     assert_eq!(
         tokio::fs::read(expected.join("chapter/one/one.mp4"))
             .await

@@ -13,12 +13,14 @@
 
 use std::sync::Arc;
 
-use crate::auto_proxy::{AutoProxyCtx, CandidateSource, PathCandidate, RoutePath, route};
-use crate::downloader::DownloadParams;
+use crate::auto_proxy::{AutoProxyCtx, PathCandidate};
 use crate::events::EngineEvent;
+use crate::job::DownloadParams;
 use crate::logger::log_info;
 use crate::pac::PacEntry;
 use crate::proxy_config::{ProxyConfig, ProxyMode};
+use crate::route;
+use crate::route::{CandidateSource, RoutePath};
 
 /// 本任务适用的 PAC 路由（manager 按全局代理模式与任务级代理折算）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +86,7 @@ async fn apply_system(params: &mut DownloadParams, pac_url: &str) -> Option<Prox
         }
         PacEntry::Proxy(cfg) => cfg.clone(),
     };
-    let client = match crate::downloader::build_client_with_tls_policy(
+    let client = match crate::http_client::build_client_with_tls_policy(
         &chosen,
         &params.run_meta.user_agent,
         params.run_meta.ignore_tls_errors,
@@ -132,22 +134,15 @@ pub(crate) fn route_through_proxy(params: &mut DownloadParams) {
     restrict_direct_routes(params, false, false);
 }
 
-/// System 模式任务结束：以传输层失败告终时把经 PAC 选中的代理标坏 5 分钟。
-pub(crate) async fn report_outcome(db: &crate::db::Db, task_id: &str, used: &ProxyConfig) {
-    match db.load_task_by_id(task_id).await {
-        Ok(Some(task))
-            if task.status == 4
-                && crate::auto_proxy::is_route_transport_error(&task.error_message) =>
-        {
-            log_info!(
-                "[pac] task {task_id} 经 PAC 代理 {}:{} 传输失败，5 分钟内排到列表最后",
-                used.host,
-                used.port
-            );
-            crate::pac::mark_bad(used);
-        }
-        Ok(_) => {}
-        Err(error) => log_info!("[pac] task {task_id} 读取任务结果失败: {error}"),
+/// System 模式任务以传输层失败告终：把经 PAC 选中的代理标坏 5 分钟。
+pub(crate) fn report_failure(task_id: &str, message: &str, used: &ProxyConfig) {
+    if crate::auto_proxy::is_route_transport_error(message) {
+        log_info!(
+            "[pac] task {task_id} 经 PAC 代理 {}:{} 传输失败，5 分钟内排到列表最后",
+            used.host,
+            used.port
+        );
+        crate::pac::mark_bad(used);
     }
 }
 
@@ -210,7 +205,7 @@ async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
         if let Some(ctx) = params.auto_proxy.clone() {
             match system {
                 Some(cfg) => {
-                    if let Ok(client) = crate::downloader::build_client_with_tls_policy(
+                    if let Ok(client) = crate::http_client::build_client_with_tls_policy(
                         &cfg,
                         &ctx.user_agent,
                         params.run_meta.ignore_tls_errors,
@@ -221,7 +216,7 @@ async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
                 }
                 None => {
                     let direct_cfg = ProxyConfig::default();
-                    if let Ok(client) = crate::downloader::build_client_with_tls_policy(
+                    if let Ok(client) = crate::http_client::build_client_with_tls_policy(
                         &direct_cfg,
                         &ctx.user_agent,
                         params.run_meta.ignore_tls_errors,
@@ -313,7 +308,7 @@ async fn refine_auto(params: &mut DownloadParams, pac_url: &str) {
     let start_moved = new_start.route != ctx.start_route
         || new_start.config.to_proxy_url() != params.proxy_config.to_proxy_url();
     if start_moved {
-        match crate::downloader::build_client_with_tls_policy(
+        match crate::http_client::build_client_with_tls_policy(
             &new_start.config,
             &ctx.user_agent,
             false,

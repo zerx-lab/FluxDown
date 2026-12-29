@@ -1,5 +1,4 @@
-// 插件活动页 `/plugins/$pluginId/$viewId`：页头（插件名 + 视图标题 + palette 命令按钮）+ 可移植视图。
-// 只有桌面实现的视图不在 Web 出现，直接访问其地址按「不存在」处理。
+// 插件活动页 `/plugins/$pluginId/$viewId`：页头（插件名 + 视图标题 + palette 命令按钮）+ 插件界面。
 
 import { useParams } from '@tanstack/react-router'
 import { MonitorSmartphone } from 'lucide-react'
@@ -34,7 +33,7 @@ export function PluginViewPage() {
   const { pluginId, viewId } = useParams({ strict: false }) as { pluginId?: string; viewId?: string }
   const plugins = usePlugins()
   const plugin = plugins.find((item) => item.identity === pluginId)
-  const view = plugin?.contributions.views.find((item) => item.id === viewId && item.portable)
+  const view = plugin?.contributions.views.find((item) => item.id === viewId)
 
   if (!plugin || !view) {
     return <EmptyState icon={MonitorSmartphone} title={t('pluginViewClosed')} className="flex-1" />
@@ -51,7 +50,7 @@ export function PluginViewPage() {
           <CommandButton key={command.id} identity={plugin.identity} command={command} />
         ))}
       </header>
-      <div className="view-viewport min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4">
         <PluginViewHost key={`${plugin.identity}/${view.id}`} identity={plugin.identity} view={view.id} />
       </div>
     </div>

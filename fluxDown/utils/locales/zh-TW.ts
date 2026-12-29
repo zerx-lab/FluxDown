@@ -171,6 +171,7 @@ const zhTW = {
   "notify.deliveryReport": "{failed} 項失敗，{uncertain} 項未確認。請在重試前檢查 FluxDown 或目標裝置。",
   "notify.deliveryPending": "{count} 項下載正在 FluxDown 中等待確認。",
   "notify.deliveryUncertain": "下載派送未確認",
+  "notify.deliveryUncertainKept": "FluxDown did not confirm this download, so the browser is continuing it. If the same task also appears in FluxDown, remove either one.",
   "notify.deliveryUncertainDetail": "重試前請先檢查所選裝置上的 FluxDown。瀏覽器未重新下載。",
   "notify.connectionFailed": "無法連線至 FluxDown 應用程式：{message}",
   "notify.androidUnsupported": "此下載無法交給 FluxDown Android 應用程式（影音分軌、表單提交與 FTP 連結需要桌面或遠端通道）",

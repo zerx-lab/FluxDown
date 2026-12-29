@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, dialog_title, field_error, form, form_field,
+    ButtonVariant, ControlExt as _, FluxIcon, dialog_title, field_error, form, form_field,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -22,8 +22,8 @@ use super::SectionContext;
 use crate::{
     store::SettingsStore,
     ui::{
-        SettingsRow, SettingsSection, body_text, dialog_footer, meta_text, row_button,
-        row_danger_button,
+        SettingsRow, SettingsSection, SettingsTab, body_text, dialog_footer, empty_state,
+        meta_text, row_button, row_danger_button,
     },
 };
 
@@ -168,12 +168,48 @@ fn label_targets(choices: Vec<(String, &str, &str)>) -> Vec<RuleDevice> {
         .collect()
 }
 
-pub(crate) fn group(ctx: &SectionContext) -> SettingsSection {
+/// 有效规则条数。
+pub(super) fn count(store: &SettingsStore) -> usize {
+    rules(store)
+        .lines()
+        .filter(|line| rule(line).is_some())
+        .count()
+}
+
+pub(super) fn tab(ctx: &SectionContext, id: &'static str, cx: &App) -> SettingsTab {
     let store = ctx.store();
     let translator = ctx.translator.clone();
+    let has_devices = !targets(ctx.store.read(cx)).is_empty();
+    let tab = ctx.subtab(id, "DeviceRules").section(list_section(ctx));
+    if !has_devices {
+        return tab;
+    }
+    tab.action(move |cx| {
+        let store = store.clone();
+        let translator = translator.clone();
+        let state = store.read(cx);
+        let disabled = state.is_read_only() || state.preference_pending(PREF);
+        row_button(
+            "capture-rule-add",
+            translator.text("captureDeviceRuleAdd").to_owned(),
+            ButtonVariant::Primary,
+            cx,
+        )
+        .disabled(disabled)
+        .on_click(move |_, window, cx| {
+            open_editor(store.clone(), translator.clone(), None, window, cx)
+        })
+        .into_any_element()
+    })
+}
+
+fn list_section(ctx: &SectionContext) -> SettingsSection {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
+    let empty_title = ctx.t("setRulesEmpty");
+    let empty_desc = ctx.t("setDeviceRulesEmptyDesc");
     SettingsSection::new()
-        .title(ctx.t("captureDeviceRules"))
-        .subtitle(ctx.t("captureDeviceRulesDesc"))
+        .subtitle(ctx.t("setSubDeviceRulesNote"))
         .row(
             SettingsRow::custom(move |disabled, _, _, cx: &mut App| {
                 let gap = active_theme(cx).tokens().spacing.sm;
@@ -253,39 +289,24 @@ pub(crate) fn group(ctx: &SectionContext) -> SettingsSection {
                             ),
                     );
                 }
-                let add_store = store.clone();
-                let add_translator = translator.clone();
-                column
-                    .when(choices.is_empty(), |column| {
-                        column.child(
-                            meta_text(cx)
-                                .child(translator.text("captureDeviceRuleNoDevices").to_owned()),
-                        )
-                    })
-                    .child(
-                        h_flex().justify_end().child(
-                            row_button(
-                                "capture-rule-add",
-                                translator.text("captureDeviceRuleAdd").to_owned(),
-                                ButtonVariant::Primary,
-                                cx,
-                            )
-                            .disabled(disabled || choices.is_empty())
-                            .on_click(move |_, window, cx| {
-                                open_editor(
-                                    add_store.clone(),
-                                    add_translator.clone(),
-                                    None,
-                                    window,
-                                    cx,
-                                )
-                            }),
-                        ),
+                let no_devices = choices.is_empty().then(|| {
+                    SharedString::from(translator.text("captureDeviceRuleNoDevices").to_owned())
+                });
+                if count(store.read(cx)) == 0 {
+                    return empty_state(
+                        FluxIcon::HardDrive,
+                        empty_title.clone(),
+                        no_devices.unwrap_or_else(|| empty_desc.clone()),
+                        cx,
                     )
+                    .into_any_element();
+                }
+                column
+                    .children(no_devices.map(|text| meta_text(cx).child(text)))
                     .into_any_element()
             })
             .keywords([
-                ctx.t("captureDeviceRules"),
+                ctx.t("setSubDeviceRules"),
                 ctx.t("captureDeviceRuleExtension"),
             ]),
         )

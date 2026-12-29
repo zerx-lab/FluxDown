@@ -1,13 +1,39 @@
 use super::{
     dash_db, dash_params, hit_targets, request_target, scratch_dir, serve, serve_with_headers,
 };
-use crate::dash_downloader::{TEMP_EXT, run_dash_download, run_dash_download_with_identity};
-use crate::downloader::DownloadParams;
+use crate::dash_downloader::TEMP_EXT;
+use crate::job::DownloadParams;
 use crate::recording::Control;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+// Standalone tests exercise the same claim that the manager performs before
+// each generation. A failed previous attempt must not remain the starting state.
+async fn run_dash_download(params: DownloadParams) {
+    params
+        .db
+        .update_task_status(&params.task_id, 5, "")
+        .await
+        .unwrap();
+    crate::dash_downloader::run_dash_download(params).await;
+}
+
+async fn run_dash_download_with_identity(
+    params: DownloadParams,
+    _identity: Option<()>,
+    control: &Control,
+) {
+    let db = params.db.clone();
+    let id = params.task_id.clone();
+    let tx = params.progress_tx.clone();
+    db.update_task_status(&id, 5, "").await.unwrap();
+    crate::dash_downloader::run_dash_download_with_identity(params, None, Some(control))
+        .await
+        .commit_standalone(&db, &id, &tx)
+        .await;
+}
 
 const TASK: &str = "t-dash";
 const PRIMARY: &str = "hls_resume_t-dash";
@@ -160,8 +186,8 @@ async fn ordinary_static_mpd_needs_no_live_clock_or_refresh() {
 
 #[tokio::test]
 async fn live_segments_filter_applies_to_each_new_window() {
-    use crate::intercept::InterceptStage::LiveSegments;
     use crate::intercept::drive::tests::{ScriptedInterceptor, entry};
+    use crate::intercept_port::InterceptStage::LiveSegments;
 
     let f = Fixture::new().await;
     let count = AtomicUsize::new(0);
@@ -270,7 +296,7 @@ async fn stop_publishes_only_complete_media_and_never_overwrites() {
     .await;
     let mut p = f.params(&format!("http://{addr}/m.mpd"), false);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    p.progress_tx = tx;
+    p.progress_tx = tx.into();
     let token = p.cancel_token.clone();
     let control = Control::new(TASK);
     let observe = async {
@@ -322,7 +348,7 @@ async fn preserve_then_resume_static_uses_saved_quality_and_absolute_watermark()
     let url = format!("http://{addr}/m.mpd");
     let mut p = f.params(&url, false);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    p.progress_tx = tx;
+    p.progress_tx = tx.into();
     let token = p.cancel_token.clone();
     let control = Control::new(TASK);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -383,7 +409,7 @@ async fn static_tail_without_new_media_can_finish_after_init_expires() {
     let url = format!("http://{addr}/m.mpd");
     let mut p = f.params(&url, false);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    p.progress_tx = tx;
+    p.progress_tx = tx.into();
     let token = p.cancel_token.clone();
     let control = Control::new(TASK);
     tokio::join!(run_dash_download_with_identity(p, None, &control), async {
@@ -606,7 +632,7 @@ async fn future_media_waits_for_static_tail_and_window_jump_reports_a_gap() {
         ]
     );
     let page =
-        f.db.query_task_activity(&crate::task_activity::TaskActivityQuery {
+        f.db.query_task_activity(&crate::model::TaskActivityQuery {
             task_id: TASK.into(),
             ..Default::default()
         })
@@ -744,7 +770,7 @@ async fn assert_signed_segment_failure(location: Option<&'static str>, reason: &
         .build()
         .expect("manual redirect client");
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    p.progress_tx = tx;
+    p.progress_tx = tx.into();
     run_dash_download(p).await;
     let task = f.db.load_task_by_id(TASK).await.unwrap().unwrap();
     assert_eq!(task.status, 4);

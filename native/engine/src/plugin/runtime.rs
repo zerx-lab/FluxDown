@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -366,6 +367,9 @@ pub enum PluginError {
     MissingRequiredSetting(String),
     #[error("插件运行时错误: {0}")]
     Runtime(String),
+    /// 脚本自己抛出的错误；内容写给用户看，可原样显示。
+    #[error("插件运行时错误: {0}")]
+    Thrown(String),
     /// 插件目录 / dev 登记存在但加载失败；内容即加载诊断原文。
     #[error("插件加载失败: {0}")]
     LoadFailed(String),
@@ -448,6 +452,8 @@ pub struct BridgeHttpResponse {
 pub struct FfmpegSpec {
     /// ffmpeg 参数数组（不含二进制名与自动注入的 `-nostdin`）。
     pub args: Vec<String>,
+    /// 只用于常驻 `main`：在这个已完成任务的保存目录里运行。钩子的目录由宿主给定，不看它。
+    pub task_id: Option<String>,
     /// 牢笼根下的工作子目录（可空；须为安全相对路径）。缺省时 cwd = 牢笼根本身。
     pub subdir: Option<String>,
     /// 本次调用超时（毫秒）。缺省取 bridge 默认值，并被 bridge 上限裁剪。
@@ -585,7 +591,7 @@ pub struct HostContext {
     /// manifest `permissions` 是否含 `"ffmpeg"`——决定是否注入 `flux.ffmpeg` 门面。
     pub ffmpeg_permitted: bool,
     /// Host-supplied working directory or isolated remux workspace. `None` disallows tool execution.
-    pub ffmpeg_root: Option<crate::intercept::FileScope>,
+    pub ffmpeg_root: Option<crate::intercept_port::FileScope>,
     /// manifest `permissions` 是否含 `"ytdlp"`——决定是否注入 `flux.ytdlp` 门面。
     /// yt-dlp 的文件牢笼由 bridge 自持（每插件 scratch 目录），故此处只需授权门，
     /// 无需牢笼根：resolve 与全部 hook 上下文下授权即可用（区别于 ffmpeg）。
@@ -598,6 +604,46 @@ pub struct HostContext {
     pub private_network_allowed: bool,
     /// 本次调用的出口（见 [`super::call_egress`]）；`None` = 全局出口。
     pub egress: Option<Arc<super::call_egress::CallEgress>>,
+    /// 常驻 `main` 按 `taskId` 处理已完成任务的文件；只在同时有 `ffmpeg` 与 `tasks` 权限时给出。
+    pub finished_tasks: Option<Arc<dyn FinishedTasks>>,
+    /// 常驻宿主的进行中计数：外部工具运行期间持有，免得宿主被空闲回收并连带结束工具。
+    pub inflight: Option<Inflight>,
+}
+
+/// 进行中工作的计数。
+#[derive(Clone, Debug, Default)]
+pub struct Inflight(Arc<AtomicUsize>);
+
+impl Inflight {
+    /// 计入一项工作，直到守卫释放。
+    #[must_use]
+    pub fn guard(&self) -> InflightGuard {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        InflightGuard(self.0.clone())
+    }
+
+    /// 是否还有未结束的工作。
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.0.load(Ordering::Acquire) > 0
+    }
+}
+
+/// 一项进行中的工作（见 [`Inflight::guard`]）。
+#[derive(Debug)]
+pub struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 已完成任务的文件入口（见 [`HostContext::finished_tasks`]）。
+#[async_trait::async_trait]
+pub trait FinishedTasks: Send + Sync + std::fmt::Debug {
+    /// 任务的保存目录；任务不存在或还没下载完时报错。
+    async fn directory(&self, task_id: &str) -> Result<std::path::PathBuf, PluginError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +754,8 @@ pub trait PluginHost: Send + Sync {
 pub trait HostEvents: Send + Sync {
     /// `ctx.refresh()`：请求重新渲染某个会话。
     fn request_render(&self, session: &str);
+    /// 后台任务反复用尽 CPU 预算，宿主已自行停止；按一次超时处理。
+    fn runaway(&self, _identity: &str) {}
     /// `flux.ui.toast`。
     fn toast(&self, identity: &str, level: &str, text: &str);
     /// `ctx.close()`：以 `requested` 原因结束调用方自己的会话。
@@ -925,7 +973,7 @@ pub trait PluginBridge: Send + Sync {
         &self,
         _plugin_id: &str,
         _auth_ref: &str,
-    ) -> Result<Option<crate::auth::AuthProfile>, PluginError> {
+    ) -> Result<Option<crate::model::AuthProfile>, PluginError> {
         Ok(None)
     }
 
@@ -933,7 +981,7 @@ pub trait PluginBridge: Send + Sync {
     async fn auth_save(
         &self,
         _plugin_id: &str,
-        _profile: crate::auth::AuthProfile,
+        _profile: crate::model::AuthProfile,
     ) -> Result<String, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持认证存储".to_string()))
     }
@@ -1020,7 +1068,7 @@ pub trait PluginBridge: Send + Sync {
     async fn run_ffmpeg(
         &self,
         _plugin_id: &str,
-        _jail_root: crate::intercept::FileScope,
+        _jail_root: crate::intercept_port::FileScope,
         _spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持 ffmpeg".to_string()))
@@ -1032,7 +1080,7 @@ pub trait PluginBridge: Send + Sync {
     async fn run_ffprobe(
         &self,
         _plugin_id: &str,
-        _jail_root: crate::intercept::FileScope,
+        _jail_root: crate::intercept_port::FileScope,
         _spec: FfmpegSpec,
     ) -> Result<FfmpegOutcome, PluginError> {
         Err(PluginError::Runtime("此 bridge 不支持 ffprobe".to_string()))

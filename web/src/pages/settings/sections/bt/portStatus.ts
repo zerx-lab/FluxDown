@@ -1,8 +1,8 @@
 // 端口映射状态行（GPUI `sections/bt.rs::port_mapping_segments` / `port_segment_text`）：纯数据 → 各段文字。
 
-import type { BtPortStatusDto } from '../../../../lib/rpc'
+import type { BtPortStatusDto } from '../../../../lib/rpc/protocol'
 
-/** `daemon.bt.portStatus` 轮询间隔（设置页「连接」可见时）。 */
+/** `daemon.bt.portStatus` 轮询间隔（BT 主页面与「端口与传输」子页可见时）。 */
 export const PORT_STATUS_POLL_MS = 5000
 
 export type PortSegmentState =
@@ -55,6 +55,15 @@ export function portMappingSegments(status: BtPortStatusDto): PortSegment[] {
   const ip = mappings.map((mapping) => (mapping.externalIp ?? '').trim()).find((value) => value !== '')
   if (ip !== undefined) segments.push({ kind: 'externalIp', ip })
   return segments
+}
+
+/** 全部映射的汇总状态文案键（入口行摘要）：任一失败按失败，任一进行中按进行中，全部成功才算已映射。 */
+export function mappingSummaryKey(status: BtPortStatusDto): string | null {
+  const mappings = status.mappings ?? []
+  if (mappings.some((mapping) => mapping.state === 'failed')) return 'btPortMappingFailed'
+  if (mappings.some((mapping) => mapping.state === 'pending')) return 'btPortMappingPending'
+  if (mappings.length > 0 && mappings.every((mapping) => mapping.state === 'mapped')) return 'setValueMapped'
+  return null
 }
 
 type Translate = (key: string, params?: Record<string, string | number>) => string

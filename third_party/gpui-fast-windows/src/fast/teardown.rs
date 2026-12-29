@@ -25,7 +25,7 @@ use std::{cell::Cell, future::Future, rc::Rc};
 use gpui::{Scene, Task};
 use gpui_util::ResultExt;
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{ERROR_INVALID_WINDOW_HANDLE, HWND, POINT},
     Graphics::Gdi::ScreenToClient,
     System::Ole::RevokeDragDrop,
     UI::{
@@ -35,6 +35,16 @@ use windows::Win32::{
 };
 
 use crate::{WindowsWindow, WindowsWindowInner};
+
+/// The VSync worker can still see a tracked HWND after DestroyWindow returns.
+/// Even a successful IsWindow check cannot keep it alive through the next call.
+pub(crate) fn ignore_closed_window(error: windows::core::Error) -> windows::core::Result<()> {
+    if error.code() == ERROR_INVALID_WINDOW_HANDLE.to_hresult() {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
 
 /// How far a window's teardown has gone.
 #[derive(Default)]
@@ -52,6 +62,13 @@ impl Teardown {
     pub(crate) fn destroyed(&self) -> bool {
         self.destroyed.get()
     }
+}
+
+/// The HWND can still receive WM_SIZE and WM_MOVE after GPUI removes
+/// the window and before the deferred DestroyWindow runs.
+pub(crate) fn clear_bounds_callbacks(callbacks: &crate::window::Callbacks) {
+    callbacks.resize.take();
+    callbacks.moved.take();
 }
 
 /// Called from `WM_DESTROY`, while the handle is still valid.
@@ -173,7 +190,9 @@ mod tests {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{
         Foundation::HWND,
-        UI::WindowsAndMessaging::{DestroyWindow, IsWindow, PostQuitMessage},
+        UI::WindowsAndMessaging::{
+            DestroyWindow, IsWindow, PostQuitMessage, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        },
     };
 
     use crate::{
@@ -230,6 +249,85 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn vsync_dispatch_during_close_logs_nothing() {
+        use crate::fast::frame_schedule::{FrameRequest, take_request};
+        use gpui_util::ResultExt;
+        use std::sync::mpsc;
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
+                UI::WindowsAndMessaging::{CreateWindowExW, PostMessageW},
+            },
+            core::w,
+        };
+
+        // Let the owner destroy the HWND after the worker's IsWindow check,
+        // but before the worker posts the visibility change or invalidates it.
+        let (created, window) = mpsc::channel();
+        let (close, requested) = mpsc::channel();
+        let owner = thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("gpui_vsync_close"),
+                Default::default(),
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            created.send(crate::SafeHwnd::from(hwnd)).unwrap();
+            requested.recv().unwrap();
+            DestroyWindow(hwnd).unwrap();
+        });
+
+        capture_log();
+        let hwnd = window.recv().unwrap().as_raw();
+        let request = FrameRequest::new(Default::default());
+        request.request();
+        assert!(take_request(hwnd, &request));
+        close.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+
+        unsafe {
+            PostMessageW(
+                Some(hwnd),
+                crate::events::WM_GPUI_PRESENTABILITY_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .or_else(super::ignore_closed_window)
+            .log_err();
+            RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE)
+                .ok()
+                .or_else(super::ignore_closed_window)
+                .log_err();
+        }
+        assert_eq!(logged(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn vsync_dispatch_logs_other_errors() {
+        use gpui_util::ResultExt;
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        capture_log();
+        let error = windows::core::Error::from(ERROR_ACCESS_DENIED.to_hresult());
+        let message = error.to_string();
+        super::ignore_closed_window(error).log_err();
+        let errors = logged();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains(&message));
+    }
+
     fn hwnd_of(window: &Window) -> HWND {
         let RawWindowHandle::Win32(handle) =
             HasWindowHandle::window_handle(window).unwrap().as_raw()
@@ -240,7 +338,7 @@ mod tests {
     }
 
     /// Opens a window, shows it without activating it, removes it from GPUI
-    /// and waits for its HWND to be destroyed.
+    /// and changes its bounds before deferred destruction runs.
     #[test]
     fn removing_a_window_logs_nothing() {
         capture_log();
@@ -272,6 +370,12 @@ mod tests {
                         HWND(handle.hwnd.get() as *mut _)
                     })
                     .unwrap();
+                // The HWND still receives WM_MOVE and WM_SIZE, but GPUI no
+                // longer has a window for the bounds callbacks to update.
+                unsafe {
+                    SetWindowPos(hwnd, None, 80, 80, 480, 320, SWP_NOACTIVATE | SWP_NOZORDER)
+                        .unwrap();
+                }
                 let removed = Instant::now();
                 while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                     assert!(

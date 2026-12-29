@@ -5,7 +5,7 @@
 
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { useState } from 'react'
-import { useFileSizeUnits } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
 import { useT } from '../../../i18n'
 import { rpc } from '../../../lib/rpc'
 import type { SeedTorrentVersion } from '../../../lib/rpc'

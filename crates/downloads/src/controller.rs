@@ -14,7 +14,7 @@ use fluxdown_protocol::{
 };
 
 use crate::model::{
-    CategoryIndex, DownloadTaskView, TaskState, TaskStore,
+    CategoryIndex, DownloadTaskView, RowKey, TaskState, TaskStore,
     devices::{DeviceEntry, local_device_id, other_devices},
     file_conflict::FileConflictSet,
     group_tree::{GroupAggregate, GroupMeta},
@@ -758,6 +758,26 @@ impl DownloadsController {
     #[must_use]
     pub(crate) fn local_device_id(&self) -> Option<String> {
         local_device_id(self.session_device.as_deref(), &self.cloud_devices)
+    }
+
+    /// 所选远程任务里，「连文件一起删」送不到目标设备的个数：任务已结束，或设备没连上账号。
+    /// 只看账号在线状态：远程任务的指令不走局域网直连。在线与否未知时不计入。
+    #[must_use]
+    pub(crate) fn remote_files_kept(&self, keys: &[RowKey]) -> usize {
+        use fluxdown_protocol::RemoteTaskStatus::{Canceled, Completed, Failed};
+        let presence_known = !self.agent_stale && self.cloud_connected;
+        keys.iter()
+            .filter(|key| !key.is_local())
+            .filter_map(|key| self.store.get(key))
+            .filter(|row| {
+                matches!(row.remote_status, Some(Completed | Failed | Canceled))
+                    || (presence_known
+                        && self
+                            .cloud_devices
+                            .iter()
+                            .any(|device| device.device_id == row.to_device && !device.is_online))
+            })
+            .count()
     }
 
     /// 「其他设备」：云设备（去掉本机、去重）+ 已配对设备，同名已消歧。
@@ -2616,6 +2636,48 @@ mod tests {
             "url": "https://example.com/a", "status": "downloading"
         }))
         .expect("remote task")
+    }
+
+    #[test]
+    fn remote_files_are_kept_when_the_task_ended_or_its_device_is_offline() {
+        use crate::model::RowKey;
+
+        let mut controller = DownloadsController::new(Arc::new(NullPort));
+        let mut ended = remote_task("ended", "dev-me", "dev-on");
+        ended.status = fluxdown_protocol::RemoteTaskStatus::Completed;
+        let mut snapshot = fluxdown_protocol::AgentSnapshot {
+            cloud_devices: serde_json::from_value(json!([
+                {"id":"1","deviceId":"dev-me","isCurrent":true,"isOnline":true},
+                {"id":"2","deviceId":"dev-on","isOnline":true},
+                {"id":"3","deviceId":"dev-off","isOnline":false}
+            ]))
+            .expect("devices"),
+            remote_tasks: vec![
+                ended,
+                remote_task("running", "dev-me", "dev-on"),
+                remote_task("offline", "dev-me", "dev-off"),
+            ],
+            ..fluxdown_protocol::AgentSnapshot::default()
+        };
+        snapshot.cloud_connection.state = fluxdown_protocol::CloudConnectionState::Connected;
+        controller.replace_snapshot(&snapshot);
+        let kept = |controller: &DownloadsController, id: &str| {
+            controller.remote_files_kept(&[RowKey::Remote(id.to_owned())])
+        };
+        assert_eq!(kept(&controller, "ended"), 1);
+        assert_eq!(kept(&controller, "running"), 0);
+        assert_eq!(kept(&controller, "offline"), 1);
+        assert_eq!(
+            controller.remote_files_kept(&[RowKey::Local("ended".to_owned())]),
+            0
+        );
+
+        // 账号断线后在线状态不可信：不断言设备离线，已结束的仍然删不到。
+        controller.apply_event(&agent(AgentEvent::CloudConnectionChanged(
+            fluxdown_protocol::CloudConnectionDto::default(),
+        )));
+        assert_eq!(kept(&controller, "offline"), 0);
+        assert_eq!(kept(&controller, "ended"), 1);
     }
 
     #[test]

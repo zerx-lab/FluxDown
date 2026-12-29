@@ -3,7 +3,6 @@
 //! 本模块不做 IO；磁盘探测与等待由 `download_manager` 的启动序幕完成，
 //! 此处只把已探测到的事实映射为动作，便于确定性测试。
 
-use crate::download_manager::FileExistsBehavior;
 use crate::selection::FileExistsChoice;
 
 /// 覆盖旧文件的授权范围。
@@ -157,6 +156,39 @@ pub fn decide(facts: &ExistsFacts) -> ExistsAction {
                     allow_skip: skip_ok,
                 }
             }
+        }
+    }
+}
+
+/// 文件已存在时的处理策略（config `file_exists_behavior`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileExistsBehavior {
+    /// 自动追加序号重命名（默认，现状）。
+    Rename,
+    /// 冲突仅来自磁盘上已存在的最终文件时保留原名，完成时覆盖旧文件；
+    /// `.fdownloading` 临时文件与并发任务的预订名仍按编号改名，绝不
+    /// 覆盖其他任务的在途/产物。
+    Overwrite,
+    /// 磁盘上已存在同名最终文件时直接跳过本次下载（不重命名、不覆盖、
+    /// 不产生任何网络流量），任务立即标记为已完成并采纳已有文件（任务不
+    /// 拥有它）。仅对文件名在任务启动序幕即可确定的协议生效（HTTP/FTP）；
+    /// HLS 的落盘名在归一化前是临时占位、BT 的最终产物要到完成期才确定
+    /// 布局，两者都无法在启动序幕安全判定"最终文件已存在"，故不参与此策略。
+    Skip,
+    /// 每次询问：有可作答的界面时让出并发槽挂起任务并询问（重命名 / 覆盖 /
+    /// 跳过 / 取消）；无人值守、无界面、协议不支持询问（HLS、BT、DASH 轨对）
+    /// 时按重命名处理。BT 完成期按重命名处理。
+    Ask,
+}
+
+impl FileExistsBehavior {
+    /// 解析持久化的 config 字符串值；未识别的值回退到默认的 `Rename`。
+    pub fn from_config_str(value: &str) -> Self {
+        match value {
+            "overwrite" => Self::Overwrite,
+            "skip" => Self::Skip,
+            "ask" => Self::Ask,
+            _ => Self::Rename,
         }
     }
 }

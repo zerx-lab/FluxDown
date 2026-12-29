@@ -452,6 +452,9 @@ export interface ChangePasswordParams {
   code?: string;
 }
 
+/** 注销账号：`currentPassword` 与 `code`（`sendDeleteCode` 发到绑定邮箱）二选一。 */
+export type DeleteAccountParams = { currentPassword: string } | { code: string };
+
 /** 未登录重置密码：`sendPasswordResetCode` 发到该邮箱的验证码 + 新密码。 */
 export interface ResetPasswordParams {
   email: string;
@@ -644,6 +647,12 @@ export interface LinkApproveParams {
 
 export interface LinkDeviceParams {
   fingerprint: string;
+}
+
+export interface LinkControlCredentialParams {
+  fingerprint: string;
+  /** 凭据将要发往的地址：先核对那里确实是这台设备，核对不过不签发。 */
+  address?: string;
 }
 
 export interface LinkRenameParams {

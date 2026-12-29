@@ -2,9 +2,9 @@
 // 本地任务来自 daemon 快照 + 引擎 taskProgress 的实时速度；远程任务来自 agent.remoteTasks。
 
 import { byteUnit, type FileSizeUnits } from '../../../lib/fileSizeUnits'
-import { fileKindOf } from '../../../lib/icon-pack'
-import type { FileKind } from '../../../lib/icon-pack'
-import type { RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc'
+import { fileKindOf } from '../../../lib/icon-pack/pack'
+import type { FileKind } from '../../../lib/icon-pack/pack'
+import type { RemoteTaskDto, TaskDto, TaskRuntimeDto } from '../../../lib/rpc/protocol'
 
 export type TaskState = 'pending' | 'downloading' | 'paused' | 'completed' | 'failed'
 
@@ -108,10 +108,13 @@ export interface DownloadTaskView {
   dto: TaskDto | undefined
 }
 
-/** URL host（不含端口 / 凭据）；非 URL 返回空串。 */
+/** 指向站点的协议。`torrent-file`、`ed2k`、`thunder` 的 `://` 之后是文件名、校验值或编码内容，不是主机。 */
+const SITE_SCHEME = /^(?:https?|ftps?|sftp)$/i
+
+/** URL host（不含端口 / 凭据）；不指向站点的链接返回空串。 */
 export function urlHost(url: string): string {
   const split = url.indexOf('://')
-  if (split < 0) return ''
+  if (split < 0 || !SITE_SCHEME.test(url.slice(0, split))) return ''
   const rest = url.slice(split + 3)
   const authority = rest.split(/[/?#]/, 1)[0] ?? ''
   const at = authority.lastIndexOf('@')

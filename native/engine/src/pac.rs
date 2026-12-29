@@ -25,8 +25,11 @@
 //! WPAD：系统开启「自动发现」且没有显式 PAC URL 时，由 [`crate::proxy_config`]
 //! 给出 [`WPAD_URL`]（同 Chromium 的 DNS 方式；DHCP 方式需要系统底层接口，不支持）。
 
+use crate::proxy_config::WPAD_URL;
+use crate::proxy_config::detect_system_proxy;
+use crate::proxy_config::system_pac_url;
 use std::collections::HashMap;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -35,8 +38,6 @@ use url::Url;
 use crate::logger::log_info;
 use crate::proxy_config::{ProxyConfig, ProxyMode, ProxyType};
 
-/// WPAD 的 DNS 发现地址：解析 `wpad` 时由系统 DNS 套用搜索域。
-pub(crate) const WPAD_URL: &str = "http://wpad/wpad.dat";
 /// PAC 脚本体上限；超限直接拒绝（截断后的脚本可能缺失关键分支，不如不用）。
 const MAX_PAC_BYTES: usize = 2 * 1024 * 1024;
 /// 取脚本的总时限。
@@ -571,49 +572,19 @@ fn parse_endpoint(raw: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-/// 剩余预算；耗尽返回错误（`recv_timeout` 的 0 时长没有意义）。
-#[cfg_attr(not(feature = "plugins"), allow(dead_code))] // 仅 PAC 脚本内 DNS（plugins）调用
-fn remaining(deadline: Instant) -> Result<Duration, String> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        Err("超时".to_string())
-    } else {
-        Ok(left)
+/// `ProxyMode::Auto` 的系统代理候选端点（Auto 自己按 host 实测选路，这里只
+/// 判定「有没有系统代理、指向哪个端点」）。静态系统代理优先；否则系统配置了
+/// PAC（含 WPAD 自动发现）时取已缓存 PAC 脚本里出现的第一个代理端点——只读
+/// 缓存、不在调用线程上做网络 IO（见 [`crate::pac`]），逐链接的 PAC 结论由
+/// 任务起跑时的 [`crate::pac_route`] 修正。探测失败按无候选处理并记日志。
+pub fn detect_auto_system_proxy() -> Option<ProxyConfig> {
+    match detect_system_proxy() {
+        Ok(Some(found)) => return Some(found),
+        Ok(None) => {}
+        Err(error) => log_info!("[auto-proxy] 系统代理检测失败: {error}"),
     }
-}
-
-/// 在独立线程里解析域名，调用方最多等到 `deadline`；超时按失败处理，解析线程
-/// 自然结束、不 join。`localhost` 直接解析（走 hosts，不会卡网络）。PAC 脚本里
-/// 的 `dnsResolve` 等经此保证有界。
-#[cfg_attr(not(feature = "plugins"), allow(dead_code))] // 仅 PAC 脚本内 DNS（plugins）调用
-pub(crate) fn resolve_bounded<F>(
-    name: &str,
-    port: u16,
-    deadline: Instant,
-    resolver: F,
-) -> Result<Vec<SocketAddr>, String>
-where
-    F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
-{
-    if name.eq_ignore_ascii_case("localhost") {
-        return resolver(name.to_string(), port).map_err(|e| format!("解析 {name} 失败: {e}"));
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    let owned = name.to_string();
-    std::thread::Builder::new()
-        .name("pac-dns".to_string())
-        .spawn(move || {
-            // 接收端超时后已丢弃，发送失败属预期。
-            if tx.send(resolver(owned, port)).is_err() {
-                crate::logger::log_info!("[pac] DNS 结果在超时后到达，已丢弃");
-            }
-        })
-        .map_err(|e| format!("启动解析线程失败: {e}"))?;
-    match rx.recv_timeout(remaining(deadline)?) {
-        Ok(Ok(addrs)) => Ok(addrs),
-        Ok(Err(e)) => Err(format!("解析 {name} 失败: {e}")),
-        Err(_) => Err(format!("解析 {name} 超时")),
-    }
+    let pac_url = system_pac_url()?;
+    crate::pac::resolve_pac_endpoint(&pac_url)
 }
 
 #[cfg(test)]
@@ -900,33 +871,5 @@ mod tests {
         let decision = decide(&format!("http://127.0.0.1:{port}/p.pac"), "http://a.test/f").await;
         assert!(decision.is_none());
         assert!(started.elapsed() < TASK_FETCH_WAIT + Duration::from_secs(1));
-    }
-
-    #[test]
-    fn dns_resolution_is_bounded_by_the_deadline() {
-        let started = Instant::now();
-        let result = resolve_bounded(
-            "slow.invalid",
-            80,
-            Instant::now() + Duration::from_millis(200),
-            |_, _| {
-                std::thread::sleep(Duration::from_secs(3));
-                Ok(Vec::new())
-            },
-        );
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn dns_resolution_returns_resolver_addresses_in_time() {
-        let addr: SocketAddr = "127.0.0.1:80".parse().expect("addr");
-        let got = resolve_bounded(
-            "fast.invalid",
-            80,
-            Instant::now() + Duration::from_secs(1),
-            move |_, _| Ok(vec![addr]),
-        );
-        assert_eq!(got, Ok(vec![addr]));
     }
 }

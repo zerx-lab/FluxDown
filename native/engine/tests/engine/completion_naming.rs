@@ -14,6 +14,8 @@ use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::driver::next_finished;
+
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-test-body";
 
 /// 每个连接读一个请求，`handler(method, path)` 给出完整原始响应。
@@ -131,10 +133,6 @@ async fn download_in_directory(
     )
     .await
     .unwrap();
-    let mut done_rx = engine.manager.take_done_rx().unwrap();
-    let mut progress_rx = engine.manager.take_progress_rx().unwrap();
-    tokio::spawn(async move { while progress_rx.recv().await.is_some() {} });
-
     let id = engine
         .manager
         .create_task(NewTaskSpec {
@@ -148,11 +146,7 @@ async fn download_in_directory(
         })
         .await
         .unwrap();
-    let done = tokio::time::timeout(std::time::Duration::from_secs(20), done_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    engine.manager.on_task_done(&done).await;
+    next_finished(&mut engine, std::time::Duration::from_secs(20)).await;
     let task = engine.db.load_task_by_id(&id).await.unwrap().unwrap();
     assert_eq!(task.status, 3, "download failed: {}", task.error_message);
     let content = tokio::fs::read(work.join(&task.file_name)).await.unwrap();

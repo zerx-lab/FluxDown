@@ -38,6 +38,10 @@ mod ios_paths;
 /// 等 daemon 首次连上并投影进快照的上限；超时说明宿主提供的 daemon 不可用。
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 关停时等 `agent.lock` 释放的上限，须大于云端请求的 15 秒超时：已丢弃的连接要等在途请求结束。
+/// 只有宿主仍握着连接时才会等满。
+const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// 嵌入式 agent 的启动参数。
 #[derive(Clone, Debug)]
 pub struct EmbeddedConfig {
@@ -87,8 +91,10 @@ pub struct EmbeddedAgent {
     events: AgentEventHub,
     /// 宿主自身下载（App 自更新）经它取 daemon 的统一出口方案。
     daemon: Arc<DaemonClient>,
+    hosted: crate::hosted::HostedDownloads,
     /// App 自更新附带的会员凭据来源（本 agent 的 FluxCloud 账号）。
     member: Arc<dyn crate::update::MemberTokenSource>,
+    link: Option<Arc<crate::link::LinkService>>,
     cancel: CancellationToken,
     tasks: Vec<(&'static str, JoinHandle<()>)>,
     /// 持有 `agent.lock` 直到关停。
@@ -124,7 +130,7 @@ pub async fn start_embedded(
     // 嵌入式宿主没有对外监听端口：不论持久化状态如何都不是局域网可达。
     state.gateway.lan_active = false;
     #[cfg(any(target_os = "ios", all(test, unix)))]
-    if ios_paths::rebase_categories(&mut state.preferences, &engine_data_dir) {
+    if ios_paths::rebase_preferences(&mut state.preferences, &engine_data_dir) {
         store.save(&state).await?;
     }
     let new_device = state.device_id.is_empty();
@@ -277,6 +283,7 @@ pub async fn start_embedded(
         crate::capture::CaptureService::new(daemon.clone(), events.clone(), shell.clone())
             .with_dispatch(remote.clone(), link.clone()),
     );
+    let hosted = crate::hosted::HostedDownloads::new(daemon.clone(), capture.clone());
     // 兼容 API 不存在：开关恒关、令牌为空，诊断省略网关 / 兼容 API / 硬盘休眠检查。
     let api_switches = Arc::new(fluxdown_api::server::ApiRuntimeSwitches::new(
         false, false, false, false, false,
@@ -354,12 +361,16 @@ pub async fn start_embedded(
         service,
         events: events.clone(),
         daemon,
+        hosted,
         member: Arc::new(cloud_api),
+        link: link.clone(),
         cancel,
         tasks,
         store,
     };
     if let Err(error) = wait_daemon_connected(&events, &agent.cancel).await {
+        // 互联服务也握着状态目录，不放手关停会等满时限。
+        drop(link);
         agent.shutdown().await;
         return Err(error);
     }
@@ -391,10 +402,23 @@ impl EmbeddedAgent {
         self.daemon.clone()
     }
 
+    /// 内置浏览器自己写盘的下载。返回值握着状态目录的引用，用完即放，否则关停会等满时限。
+    #[must_use]
+    pub fn hosted_downloads(&self) -> crate::hosted::HostedDownloads {
+        self.hosted.clone()
+    }
+
     /// 原生 App 自更新的会员凭据来源：本 agent 登录的官方 FluxCloud 会员账号。
     #[must_use]
     pub fn member_tokens(&self) -> Arc<dyn crate::update::MemberTokenSource> {
         Arc::clone(&self.member)
+    }
+
+    /// 宿主界面进入前台 / 退到后台：后台期间暂停已配对设备的周期探测，回到前台立即补一轮。
+    pub fn set_host_visible(&self, visible: bool) {
+        if let Some(link) = &self.link {
+            link.set_host_visible(visible);
+        }
     }
 
     /// 停止 agent 并等待全部后台任务结束。已有的 [`LocalConnection`] 的事件流以 `Closed`
@@ -405,13 +429,18 @@ impl EmbeddedAgent {
             service,
             events,
             daemon,
+            hosted,
             member,
+            link,
             cancel,
             tasks,
             store,
         } = self;
         drop(daemon);
+        drop(hosted);
         drop(member);
+        // 互联服务握着状态目录，须先放手才能等到目录锁释放。
+        drop(link);
         events.close_captures().await;
         cancel.cancel();
         for (task, handle) in tasks {
@@ -425,8 +454,16 @@ impl EmbeddedAgent {
                 }
             }
         }
+        // 已丢弃的连接在后台收尾，期间仍握着服务与状态目录：等它们放手，调用方才能立即重启。
+        let released = store.lock_released();
         drop(service);
         drop(store);
+        if tokio::time::timeout(LOCK_RELEASE_TIMEOUT, released.cancelled())
+            .await
+            .is_err()
+        {
+            tracing::warn!("agent data directory is still held by an open connection");
+        }
     }
 }
 

@@ -7,6 +7,8 @@
 //! **解析永不 panic**：所有失败路径都收敛成 `Err(String)`，由调用方落进
 //! `rss_sources.last_error`（引擎禁 `unwrap`/`expect` 的红线本就兜底）。
 
+use crate::subscription::ParsedFeed;
+use crate::subscription::ParsedItem;
 use std::collections::HashMap;
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
@@ -19,41 +21,6 @@ use quick_xml::events::Event;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use url::Url;
-
-/// 单次抓取解析出的 feed。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParsedFeed {
-    /// feed 标题（订阅名为空时用它回填）。
-    pub title: String,
-    /// feed 站点主页链接。
-    pub link: String,
-    /// 条目，保持 feed 内原始顺序（多数站点为「新→旧」）。
-    pub items: Vec<ParsedItem>,
-}
-
-/// 一个 feed 条目的引擎投影。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParsedItem {
-    /// 去重主键，见 [`parse_feed`] 的回退链说明。
-    pub guid: String,
-    /// 条目标题（空 = feed 未提供）。
-    pub title: String,
-    /// 条目页面链接。
-    pub link: String,
-    /// enclosure 直链（`.torrent`/媒体直链；空 = 无 enclosure）。
-    pub enclosure_url: String,
-    /// 下载目标声明的 MIME 类型（小写、不含参数；空 = 未声明）。来源优先级同
-    /// enclosure 直链：enclosure / media:content，其次是回退链接的 `type`。
-    pub enclosure_type: String,
-    /// 可选二段解析标识；非空时由核心把条目 link 交给对应 resolver。
-    pub resolver_item: String,
-    /// enclosure 声明大小（字节，0 = 未知）。
-    pub enclosure_length: i64,
-    /// 发布时间（Unix 秒，0 = 未知）。
-    pub pub_date: i64,
-    /// Normalized external image URLs in display order.
-    pub image_urls: Vec<String>,
-}
 
 /// 单个 feed 响应体的大小上限（8 MiB）。
 ///

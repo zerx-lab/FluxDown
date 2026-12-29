@@ -75,6 +75,26 @@ mod arc_string {
     }
 }
 
+/// [`PluginManager::load_archive_rules`] 的来源。
+enum RuleLoad {
+    /// 插件（重新）载入：不信任内存状态，重读库并与随包种子比较。
+    Reload,
+    /// 沿用内存状态，没有才读库。
+    Cached,
+    /// 同 `Cached`，再并入从 `url` 取回的更新。
+    Fetched {
+        url: String,
+        update: Result<Vec<u8>, PluginError>,
+    },
+}
+
+/// 已发布的规则：对外状态，以及是否到期该联网检查。
+struct LoadedRules {
+    status: serde_json::Value,
+    update_url: Option<String>,
+    due: bool,
+}
+
 impl PluginManager {
     /// Read or refresh this plugin's verified signed archive-rule pack.
     ///
@@ -88,14 +108,26 @@ impl PluginManager {
         identity: &str,
         refresh: bool,
     ) -> Result<serde_json::Value, PluginError> {
-        let (plugin_enabled, plugin_dir, declaration) = self.archive_rule_target(identity).await?;
-        if !plugin_enabled {
-            self.archive_rule_packs.write().await.remove(identity);
-            self.archive_rule_status.write().await.remove(identity);
-            return Err(PluginError::Runtime(format!(
-                "插件 {identity} 未启用，无法读取或更新规则"
-            )));
-        }
+        // 未知插件不建锁。
+        self.archive_rule_target(identity).await?;
+        let loaded = self.load_archive_rules(identity, RuleLoad::Cached).await?;
+        let Some(url) = loaded.update_url.filter(|_| refresh || loaded.due) else {
+            return Ok(loaded.status);
+        };
+        // 联网不持规则锁：地址不通时插件开关不必陪着等。
+        let update = self.fetch_archive_rule_update(&url).await;
+        let loaded = self
+            .load_archive_rules(identity, RuleLoad::Fetched { url, update })
+            .await?;
+        Ok(loaded.status)
+    }
+
+    /// 载入并发布规则包，不联网。
+    async fn load_archive_rules(
+        &self,
+        identity: &str,
+        load: RuleLoad,
+    ) -> Result<LoadedRules, PluginError> {
         let plugin_lock = {
             let mut locks = self.archive_rule_locks.lock().await;
             Arc::clone(
@@ -105,6 +137,17 @@ impl PluginManager {
             )
         };
         let _guard = plugin_lock.lock().await;
+        let (plugin_enabled, plugin_dir, declaration) = self.archive_rule_target(identity).await?;
+        if !plugin_enabled {
+            self.archive_rule_packs.write().await.remove(identity);
+            self.archive_rule_status.write().await.remove(identity);
+            return Err(PluginError::Runtime(format!(
+                "插件 {identity} 未启用，无法读取或更新规则"
+            )));
+        }
+        if matches!(load, RuleLoad::Reload) {
+            self.archive_rule_status.write().await.remove(identity);
+        }
         let now = now_ms();
         let key = format!("plugin.{identity}.archive_rules.cache");
         let watermark_key = format!("plugin.{identity}.archive_rules.watermark");
@@ -165,57 +208,40 @@ impl PluginManager {
         }
         let mut current = cache
             .ok_or_else(|| PluginError::Runtime("archiveRules cache unavailable".to_owned()))?;
-        active_verified = self
-            .refresh_archive_rules_if_due(identity, &declaration, &mut current, refresh, now)
-            .await?
-            .or(active_verified);
+        // 联网期间插件换了更新地址：旧地址的结果作废。
+        if let RuleLoad::Fetched { url, update } = load
+            && declaration.update_url.as_deref() == Some(url.as_str())
+        {
+            active_verified = self
+                .process_archive_rule_update(
+                    identity,
+                    &declaration,
+                    &url,
+                    &mut current,
+                    update,
+                    now,
+                )
+                .await?
+                .map(Arc::new)
+                .or(active_verified);
+        }
         let verified = active_verified
             .ok_or_else(|| PluginError::Runtime("verified archive rules unavailable".to_owned()))?;
-        self.publish_archive_rule_status(identity, &declaration, &current, verified)
-            .await
-    }
-    async fn refresh_archive_rules_if_due(
-        &self,
-        identity: &str,
-        declaration: &super::super::manifest::ArchiveRulesDecl,
-        current: &mut ArchiveRuleCache,
-        force: bool,
-        now: u64,
-    ) -> Result<Option<Arc<VerifiedArchiveRules>>, PluginError> {
-        let due = current
-            .last_checked_at
-            .is_none_or(|checked| now.saturating_sub(checked) >= AUTO_UPDATE_INTERVAL_MS);
-        let Some(url) = declaration.update_url.as_deref().filter(|_| force || due) else {
-            return Ok(None);
-        };
-        let update = self.fetch_archive_rule_update(url).await;
-        let verified = self
-            .process_archive_rule_update(identity, declaration, url, current, update, now)
+        let status = self
+            .publish_archive_rule_status(identity, &declaration, &current, verified)
             .await?;
-        let verified = verified.map(Arc::new);
-        if !self
-            .archive_rules_declaration_active(identity, declaration)
-            .await
-        {
-            self.archive_rule_packs.write().await.remove(identity);
-            self.archive_rule_status.write().await.remove(identity);
-            return Err(PluginError::Runtime(format!(
-                "插件 {identity} 已停用或规则声明已变更"
-            )));
-        }
-        Ok(verified)
+        Ok(LoadedRules {
+            status,
+            update_url: declaration.update_url,
+            due: current
+                .last_checked_at
+                .is_none_or(|checked| now.saturating_sub(checked) >= AUTO_UPDATE_INTERVAL_MS),
+        })
     }
     async fn archive_rule_target(
         &self,
         identity: &str,
-    ) -> Result<
-        (
-            bool,
-            std::path::PathBuf,
-            super::super::manifest::ArchiveRulesDecl,
-        ),
-        PluginError,
-    > {
+    ) -> Result<(bool, std::path::PathBuf, crate::model::ArchiveRulesDecl), PluginError> {
         let plugins = self.plugins.read().await;
         let plugin = plugins
             .iter()
@@ -237,7 +263,7 @@ impl PluginManager {
     async fn publish_archive_rule_status(
         &self,
         identity: &str,
-        declaration: &super::super::manifest::ArchiveRulesDecl,
+        declaration: &crate::model::ArchiveRulesDecl,
         current: &ArchiveRuleCache,
         verified: Arc<VerifiedArchiveRules>,
     ) -> Result<serde_json::Value, PluginError> {
@@ -290,7 +316,7 @@ impl PluginManager {
         &self,
         identity: &str,
         plugin_dir: &std::path::Path,
-        declaration: &super::super::manifest::ArchiveRulesDecl,
+        declaration: &crate::model::ArchiveRulesDecl,
         keys: (&str, &str),
         watermark: Option<&RuleWatermark>,
         now: u64,
@@ -338,7 +364,7 @@ impl PluginManager {
         &self,
         identity: &str,
         plugin_dir: &std::path::Path,
-        declaration: &super::super::manifest::ArchiveRulesDecl,
+        declaration: &crate::model::ArchiveRulesDecl,
         keys: (&str, &str),
         current: &ArchiveRuleCache,
         now: u64,
@@ -568,7 +594,7 @@ impl PluginManager {
     pub(super) async fn process_archive_rule_update(
         &self,
         identity: &str,
-        declaration: &super::super::manifest::ArchiveRulesDecl,
+        declaration: &crate::model::ArchiveRulesDecl,
         url: &str,
         current: &mut ArchiveRuleCache,
         result: Result<Vec<u8>, PluginError>,
@@ -643,7 +669,7 @@ impl PluginManager {
     async fn archive_rules_declaration_active(
         &self,
         identity: &str,
-        declaration: &super::super::manifest::ArchiveRulesDecl,
+        declaration: &crate::model::ArchiveRulesDecl,
     ) -> bool {
         self.plugins.read().await.iter().any(|plugin| {
             plugin.manifest.identity == identity
@@ -662,6 +688,7 @@ impl PluginManager {
         })
     }
 
+    /// 只载入本地规则：启动与插件开关都等它，联网检查留给后台更新循环。
     pub(crate) async fn initialize_archive_rule_packs(&self) {
         let identities = self
             .plugins
@@ -679,7 +706,7 @@ impl PluginManager {
             })
             .collect::<Vec<_>>();
         for identity in identities {
-            if let Err(error) = self.archive_rules_status(&identity, false).await {
+            if let Err(error) = self.load_archive_rules(&identity, RuleLoad::Reload).await {
                 self.archive_rule_packs.write().await.remove(&identity);
                 self.archive_rule_status.write().await.remove(&identity);
                 log_info!("[plugin] archive rules load for {identity} failed: {error}");

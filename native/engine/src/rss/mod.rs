@@ -34,7 +34,7 @@ pub mod parser;
 pub mod preview;
 mod schedule;
 
-pub use model::RSS_PROVIDER_ID;
+use crate::model::RSS_PROVIDER_ID;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -45,16 +45,17 @@ use futures_util::FutureExt as _;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::auto_proxy::{self, CandidateSource};
+use crate::auto_proxy;
 use crate::db::Db;
-use crate::downloader;
+use crate::egress_router::EgressRouter;
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::log_error;
+use crate::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 use crate::proxy_config::{ProxyConfig, ProxyMode};
+use crate::route::CandidateSource;
 use crate::rss::filter::{CompiledRule, FilterRule, Verdict};
-use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
-use crate::rss::parser::{MAX_FEED_BYTES, ParsedFeed, parse_feed_at};
-use crate::rule_route::EgressRouter;
+use crate::rss::parser::{MAX_FEED_BYTES, parse_feed_at};
+use crate::subscription::ParsedFeed;
 use crate::subscription::{SubscriptionFetchRequest, SubscriptionProvider};
 
 /// 每源保留的条目上限（超量淘汰最旧的**非已下载**条目）。
@@ -328,7 +329,7 @@ impl RssManager {
 
     /// 交出回流接收端给宿主 actor 的事件循环（同 `take_resolve_rx` 惯例，
     /// 只能取一次）。
-    pub fn take_event_rx(&mut self) -> Option<mpsc::UnboundedReceiver<RssEvent>> {
+    pub(crate) fn take_event_rx(&mut self) -> Option<mpsc::UnboundedReceiver<RssEvent>> {
         self.rx.take()
     }
 
@@ -485,7 +486,7 @@ impl RssManager {
     }
 
     /// 原子重排全部订阅源。成员缺失、重复或列表已过期返回 `false`。
-    pub async fn reorder_sources(&mut self, ids: &[String]) -> Result<bool, crate::db::DbError> {
+    pub async fn reorder_sources(&mut self, ids: &[String]) -> Result<bool, crate::error::DbError> {
         if ids.len() != self.sources.len() || i32::try_from(ids.len()).is_err() {
             return Ok(false);
         }
@@ -1431,7 +1432,7 @@ fn due_sources(
 ///
 /// ```
 /// use fluxdown_engine::rss::effective_interval_secs;
-/// use fluxdown_engine::rss::model::RssSourceInfo;
+/// use fluxdown_engine::model::RssSourceInfo;
 ///
 /// let healthy = RssSourceInfo { interval_minutes: 30, ..Default::default() };
 /// assert_eq!(effective_interval_secs(&healthy), 1800);
@@ -1445,7 +1446,11 @@ fn due_sources(
 /// ```
 #[must_use]
 pub fn effective_interval_secs(source: &RssSourceInfo) -> i64 {
-    let base = i64::from(source.interval_minutes.max(model::MIN_INTERVAL_MINUTES)) * 60;
+    let base = i64::from(
+        source
+            .interval_minutes
+            .max(crate::model::MIN_INTERVAL_MINUTES),
+    ) * 60;
     let shift = source.fail_count.clamp(0, 32) as u32;
     let scaled = base.checked_shl(shift).unwrap_or(i64::MAX);
     scaled.min(MAX_BACKOFF_SECS).max(base)
@@ -1471,7 +1476,11 @@ fn rule_of(source: &RssSourceInfo) -> FilterRule {
     }
 }
 
-fn item_from_parsed(source_id: &str, parsed: &parser::ParsedItem, fetched_at: i64) -> RssItemInfo {
+fn item_from_parsed(
+    source_id: &str,
+    parsed: &crate::subscription::ParsedItem,
+    fetched_at: i64,
+) -> RssItemInfo {
     RssItemInfo {
         source_id: source_id.to_string(),
         guid: parsed.guid.clone(),
@@ -1646,18 +1655,19 @@ impl SubscriptionProvider for BuiltinRssProvider {
 
 /// 抓取并解析一个 feed。**只在 off-actor 任务里调用。**
 async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, String> {
-    let client = downloader::build_client(&req.proxy, &req.user_agent)
+    let client = crate::http_client::build_client(&req.proxy, &req.user_agent)
         .map_err(|e| format!("failed to build http client: {e}"))?;
-    let spec = downloader::RequestSpec {
+    let spec = crate::request_spec::RequestSpec {
         cookies: req.cookies.clone(),
         egress: req.egress.clone(),
-        ..downloader::RequestSpec::empty_get()
+        ..crate::request_spec::RequestSpec::empty_get()
     };
-    let mut resp = downloader::build_request(&client, &req.url, reqwest::Method::GET, &spec)
-        .timeout(FETCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut resp =
+        crate::http_exchange::build_request(&client, &req.url, reqwest::Method::GET, &spec)
+            .timeout(FETCH_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
@@ -1691,15 +1701,15 @@ async fn fetch_feed(req: &FetchRequest) -> Result<ParsedFeed, String> {
 /// 带上订阅级 Cookie 与 Referer——部分 PT 站的种子下载正是靠这两样鉴权
 /// （`send_referer` 开关的实际用武之地）。
 async fn fetch_torrent(req: &FetchRequest, referrer: &str) -> Result<Vec<u8>, String> {
-    let client = downloader::build_client(&req.proxy, &req.user_agent)
+    let client = crate::http_client::build_client(&req.proxy, &req.user_agent)
         .map_err(|e| format!("failed to build http client: {e}"))?;
-    let spec = downloader::RequestSpec {
+    let spec = crate::request_spec::RequestSpec {
         cookies: req.cookies.clone(),
         referrer: referrer.to_string(),
         egress: req.egress.clone(),
-        ..downloader::RequestSpec::empty_get()
+        ..crate::request_spec::RequestSpec::empty_get()
     };
-    let resp = downloader::build_request(&client, &req.url, reqwest::Method::GET, &spec)
+    let resp = crate::http_exchange::build_request(&client, &req.url, reqwest::Method::GET, &spec)
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
@@ -1734,8 +1744,8 @@ mod tests {
         feed_origin, fetch_with_auto_failover, plan_for, rule_of, runtime_needs_persist,
         runtime_reset_on_update, torrent_retry_delay_secs, url_looks_like_torrent,
     };
+    use crate::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
     use crate::proxy_config::{ProxyConfig, ProxyMode};
-    use crate::rss::model::{RssItemInfo, RssItemStatus, RssSourceInfo};
 
     #[tokio::test]
     async fn fetch_rejects_oversized_chunked_feed_before_the_body_finishes() -> anyhow::Result<()> {
@@ -1745,7 +1755,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let req = FetchRequest {
             url: format!("http://{}/feed", listener.local_addr()?),
-            provider_id: super::RSS_PROVIDER_ID.into(),
+            provider_id: crate::model::RSS_PROVIDER_ID.into(),
             source_id: String::new(),
             provider_config: String::new(),
             cookies: String::new(),
@@ -2055,7 +2065,7 @@ mod tests {
 
     use super::{RssFetchOutcome, RssManager};
     use crate::db::Db;
-    use crate::rss::parser::{ParsedFeed, ParsedItem};
+    use crate::subscription::{ParsedFeed, ParsedItem};
 
     async fn manager() -> RssManager {
         let db = Db::connect("sqlite::memory:").await.expect("open mem db");

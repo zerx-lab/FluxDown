@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from 'react'
 import { useT } from '../../../../i18n'
 import { rpc } from '../../../../lib/rpc'
 import type { AgentSessionDto } from '../../../../lib/rpc'
-import { Button, Card, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Input, toast } from '../../../../ui'
+import { Button, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Input, toast } from '../../../../ui'
+import { SettingsCustomRow, SettingsSection } from '../../kit'
 import { ChangePasswordDialog } from './PasswordDialogs'
 import { emailOldCodeKey, forgetCode, recallCode, rememberCode } from './sentCodes'
 import { useCodeTimer, useGuarded } from './useCodeForm'
@@ -160,36 +161,36 @@ export function SecurityCard({ session, disabled }: { session: AgentSessionDto; 
     if (disabled || editingPassword !== session.user.id) setEditingPassword(null)
   }, [disabled, editingPassword, session.user.id])
   return (
-    <section className="flex flex-col gap-1">
-      <div className="flex flex-col gap-0.5">
-        <div className="text-sm font-medium text-foreground">{t('accountSecurityGroup')}</div>
-        <div className="text-xs text-muted-foreground">{t('accountSecurityGroupDesc')}</div>
-      </div>
-      <Card className="mt-1 flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-2 p-3">
-        <div className="text-sm font-medium text-foreground">{t('accountEmailPlaceholder')}</div>
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-sm text-muted-foreground">{session.user.email}</span>
-          <Button disabled={disabled} onClick={() => setEditingUser(session.user.id)}>
-            {t('accountEmailChangeTitle')}
-          </Button>
-        </div>
-      </Card>
-      <Card className="mt-1 flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-2 p-3">
-        <div className="text-sm font-medium text-foreground">{t('accountPasswordTitle')}</div>
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate text-sm text-muted-foreground">
-            {session.user.hasPassword === false ? t('accountPasswordStatusNotSet') : t('accountPasswordStatusSet')}
-          </span>
-          <Button disabled={disabled} onClick={() => setEditingPassword(session.user.id)}>
-            {session.user.hasPassword === false ? t('accountPasswordSetTitle') : t('accountPasswordChangeTitle')}
-          </Button>
-        </div>
-      </Card>
+    <>
+      <SettingsSection title={t('accountSecurityGroup')} subtitle={t('accountSecurityGroupDesc')}>
+        <SettingsCustomRow className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <div className="text-sm font-medium text-foreground">{t('accountEmailPlaceholder')}</div>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 truncate text-sm text-muted-foreground" title={session.user.email}>{session.user.email}</span>
+              <Button disabled={disabled} onClick={() => setEditingUser(session.user.id)}>
+                {t('accountEmailChangeTitle')}
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <div className="text-sm font-medium text-foreground">{t('accountPasswordTitle')}</div>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 truncate text-sm text-muted-foreground">
+                {session.user.hasPassword === false ? t('accountPasswordStatusNotSet') : t('accountPasswordStatusSet')}
+              </span>
+              <Button disabled={disabled} onClick={() => setEditingPassword(session.user.id)}>
+                {session.user.hasPassword === false ? t('accountPasswordSetTitle') : t('accountPasswordChangeTitle')}
+              </Button>
+            </div>
+          </div>
+        </SettingsCustomRow>
+      </SettingsSection>
       {!disabled && editingUser === session.user.id ? <EmailChangeDialog key={session.user.id} userId={session.user.id} current={session.user.email} onClose={() => setEditingUser(null)} /> : null}
       {!disabled && editingPassword === session.user.id ? (
         <ChangePasswordDialog key={session.user.id} userId={session.user.id} hasPassword={session.user.hasPassword} email={session.user.email} onClose={() => setEditingPassword(null)} />
       ) : null}
-    </section>
+    </>
   )
 }
 

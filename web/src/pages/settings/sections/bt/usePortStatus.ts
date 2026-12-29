@@ -7,7 +7,7 @@ import { PORT_STATUS_POLL_MS } from './portStatus'
 const selectDaemonConnected = (snapshot: { daemonConnected: boolean }) => snapshot.daemonConnected
 
 /**
- * `daemon.bt.portStatus` 轮询：挂载（「连接」页签可见）即请求，之后在上一次请求结束 5 s
+ * `daemon.bt.portStatus` 轮询：挂载（BT 主页面或「端口与传输」子页可见）即请求，之后在上一次请求结束 5 s
  * 后再请求；卸载或断开连接时停止读取。瞬态错误保留最后一次成功的快照。
  */
 export function usePortStatus(): BtPortStatusDto | null {

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::db::Db;
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 
 #[cfg(test)]
 pub(crate) mod fixtures;
@@ -244,7 +244,7 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::Control;
-    use crate::downloader::DownloadError;
+    use crate::error::DownloadError;
 
     #[test]
     fn stop_during_append_drains_only_the_admitted_unit() -> Result<(), DownloadError> {

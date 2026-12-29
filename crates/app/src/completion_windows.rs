@@ -264,7 +264,7 @@ fn schedule(cx: &mut App) {
     let generation = state.generation;
     // Exactly one in-flight task and keepalive for the whole batch/cooldown, never per row.
     let work = cx.spawn(async move |cx| {
-        let mut cancelled = Box::pin(cancelled);
+        let mut cancelled = std::pin::pin!(cancelled);
         loop {
             let deadline = cx.update(|cx| {
                 let state = cx.global::<CompletionWindows>();

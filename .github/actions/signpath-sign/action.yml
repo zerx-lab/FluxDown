@@ -1,0 +1,94 @@
+# 用 SignPath release-signing 策略原地签名一个目录下的全部 .exe（release.yml 的 sign-windows job 使用）
+#
+# 调用方 job 必须：Windows runner、已装 Bun、挂 signpath-release 环境（人工审批后才有 approver token）、
+# 有 actions: read + contents: read 权限（SignPath 连接器据此核对来源并下载 artifact）。
+# 签名后逐个核对 Authenticode 状态、签名者与时间戳，任何一个不合格即失败，不会放出未签名文件。
+name: Sign Windows executables with SignPath
+description: 提交、批准并取回 SignPath 签名，原地替换 dir 下的全部 .exe
+
+inputs:
+  dir:
+    description: 待签名目录（递归；只处理 .exe）
+    required: true
+  name:
+    description: 本次签名的唯一标识（用于中间 artifact 与临时目录）
+    required: true
+  api-token:
+    description: SignPath 提交者 token（SIGNPATH_API_TOKEN）
+    required: true
+  approver-token:
+    description: SignPath 审批者 token（环境 secret SIGNPATH_APPROVER_TOKEN）
+    required: true
+  organization-id:
+    description: SignPath 组织 ID
+    required: false
+    default: 8e88ecd8-8099-49f5-9edf-e43053de7d3e
+  policy:
+    description: SignPath 签名策略
+    required: false
+    default: release-signing
+
+runs:
+  using: composite
+  steps:
+    - name: Collect executables
+      shell: pwsh
+      env:
+        DIR: ${{ inputs.dir }}
+        FLAT: ${{ runner.temp }}/signpath-${{ inputs.name }}
+        API_TOKEN: ${{ inputs.api-token }}
+        APPROVER_TOKEN: ${{ inputs.approver-token }}
+      run: |
+        if (-not $env:API_TOKEN) { throw "Secret SIGNPATH_API_TOKEN is missing" }
+        if (-not $env:APPROVER_TOKEN) { throw "Secret SIGNPATH_APPROVER_TOKEN is missing from the signpath-release environment" }
+        bun "$env:GITHUB_ACTION_PATH/../../scripts/signpath.ts" collect $env:DIR "$env:FLAT/unsigned"
+
+    - name: Upload executables for signing
+      id: upload
+      uses: actions/upload-artifact@v4
+      with:
+        overwrite: true
+        retention-days: 3
+        name: signpath-${{ inputs.name }}
+        path: ${{ runner.temp }}/signpath-${{ inputs.name }}/unsigned/*.exe
+        if-no-files-found: error
+
+    # 钉提交（v2）：该 action 会接触签名提交凭据。
+    - name: Submit signing request
+      id: submit
+      uses: SignPath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627
+      with:
+        api-token: ${{ inputs.api-token }}
+        organization-id: ${{ inputs.organization-id }}
+        project-slug: FluxDown
+        signing-policy-slug: ${{ inputs.policy }}
+        artifact-configuration-slug: windows-exe-zip
+        github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+        wait-for-completion: "false"
+
+    - name: Approve, verify and replace executables
+      shell: pwsh
+      env:
+        DIR: ${{ inputs.dir }}
+        FLAT: ${{ runner.temp }}/signpath-${{ inputs.name }}
+        REQUEST_ID: ${{ steps.submit.outputs.signing-request-id }}
+        REQUEST_URL: ${{ steps.submit.outputs.signing-request-web-url }}
+        SIGNPATH_ORGANIZATION_ID: ${{ inputs.organization-id }}
+        SIGNPATH_POLICY: ${{ inputs.policy }}
+        SIGNPATH_API_TOKEN: ${{ inputs.api-token }}
+        SIGNPATH_APPROVER_TOKEN: ${{ inputs.approver-token }}
+      run: |
+        $script = "$env:GITHUB_ACTION_PATH/../../scripts/signpath.ts"
+        "SignPath request: $env:REQUEST_URL" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+        bun $script complete $env:REQUEST_ID "$env:FLAT/signed.zip"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Expand-Archive "$env:FLAT/signed.zip" "$env:FLAT/signed"
+        foreach ($file in Get-ChildItem "$env:FLAT/signed" -Filter *.exe) {
+          $signature = Get-AuthenticodeSignature $file.FullName
+          if ($signature.Status -ne 'Valid') { throw "$($file.Name): signature is $($signature.Status): $($signature.StatusMessage)" }
+          if ($signature.SignerCertificate.Subject -notmatch 'CN=SignPath Foundation') { throw "$($file.Name): unexpected signer $($signature.SignerCertificate.Subject)" }
+          if (-not $signature.TimeStamperCertificate) { throw "$($file.Name): signature has no timestamp" }
+          Write-Host "Signed: $($file.Name)"
+        }
+        bun $script restore "$env:FLAT/signed" $env:DIR
+        exit $LASTEXITCODE

@@ -85,7 +85,7 @@ fn alpn_protocols(data: &[u8]) -> Vec<String> {
 
 #[tokio::test]
 async fn download_client_hello_carries_status_request_and_http11_alpn() {
-    let client = fluxdown_engine::downloader::build_client(&ProxyConfig::default(), "").unwrap();
+    let client = fluxdown_engine::http_client::build_client(&ProxyConfig::default(), "").unwrap();
     let hello = capture_client_hello(client).await;
     let exts = extensions(&hello);
 
@@ -124,7 +124,7 @@ fn cipher_suites(handshake: &[u8]) -> Vec<u8> {
 async fn handshake_eof_retries_with_cbc_before_sending_post() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let client = fluxdown_engine::downloader::build_client(&ProxyConfig::default(), "").unwrap();
+    let client = fluxdown_engine::http_client::build_client(&ProxyConfig::default(), "").unwrap();
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let request = client
             .post(format!("https://{address}/"))
@@ -162,7 +162,7 @@ async fn handshake_eof_retries_with_cbc_before_sending_post() {
 #[tokio::test]
 async fn shared_tls_config_sends_the_same_client_hello_as_reqwest() {
     for ignore_tls_errors in [false, true] {
-        let shared = fluxdown_engine::downloader::build_client_with_tls_policy(
+        let shared = fluxdown_engine::http_client::build_client_with_tls_policy(
             &ProxyConfig::default(),
             "",
             ignore_tls_errors,

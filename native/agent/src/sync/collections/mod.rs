@@ -28,6 +28,7 @@ use fluxdown_protocol::{
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use super::SyncItem;
 use crate::daemon_client::DaemonClient;
 use crate::state::{
     AgentState, HistoryRecord, MemberView, PendingRecord, SYNC_HISTORY_LIMIT, SyncMemberRecord,
@@ -137,6 +138,8 @@ pub(super) struct Ctx<'a> {
     pub policy: SyncCollectionPolicyDto,
     /// 用户标记「地址不含凭据」的成员键。
     pub url_safe: &'a BTreeSet<String>,
+    /// 本机产品版本:按它判断插件的 `minAppVersion`。
+    pub app_version: &'a str,
     /// FluxCloud 私有插件安装入口(宿主未装配时为 `None`)。
     pub private: Option<&'a dyn PrivateInstaller>,
 }
@@ -425,14 +428,28 @@ pub(super) fn withhold(wire: &mut Map<String, Value>, names: &[&str]) -> bool {
 }
 
 /// 关闭「同时同步凭据」:从该集合的云端条目里移除凭据并标脏推送。返回是否有条目被改动。
+///
+/// 仅本机的成员不接收云端更新,手里的值可能已经过时,推回去会盖掉别的设备的改动:只记下这个集合,
+/// 等下一轮整拉取得现值再去凭据(见 [`withhold_purging`])。调用方须与同步轮次串行。
 pub(super) fn purge_credentials(state: &mut AgentState, scope: &str, edited_at: i64) -> bool {
     let Some(col) = collection(scope) else {
         return false;
     };
+    if state.sync_is_local(scope)
+        || state
+            .sync_choices
+            .iter()
+            .any(|(key, synced)| !synced && collection_scope_of(key) == Some(scope))
+    {
+        state.sync_collections.purging.insert(scope.to_owned());
+        state.reset_sync_watermark();
+    }
     let keys: Vec<String> = state
         .sync_entries
         .iter()
-        .filter(|(key, entry)| collection_scope_of(key) == Some(scope) && !entry.deleted)
+        .filter(|(key, entry)| {
+            collection_scope_of(key) == Some(scope) && !entry.deleted && !state.sync_is_local(key)
+        })
         .map(|(key, _)| key.clone())
         .collect();
     let mut purged = false;
@@ -451,6 +468,20 @@ pub(super) fn purge_credentials(state: &mut AgentState, scope: &str, edited_at: 
         }
     }
     purged
+}
+
+/// 集合正在清凭据时,去掉拉取到的成员现值里的凭据。返回是否去掉了内容:去掉了就要推回云端。
+pub(super) fn withhold_purging(state: &AgentState, item: &mut SyncItem) -> bool {
+    let Some(scope) = collection_scope_of(&item.key) else {
+        return false;
+    };
+    if item.deleted || !state.sync_collections.purging.contains(scope) {
+        return false;
+    }
+    let url_safe = state.sync_url_safe.contains(&item.key);
+    collection(scope)
+        .zip(item.value.as_object_mut())
+        .is_some_and(|(col, wire)| col.remove_credentials(wire, url_safe))
 }
 
 /// 引擎的出站 + 入站规划(同步,只改状态,不做 I/O)。
@@ -1412,14 +1443,18 @@ mod test_support {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
 
+    use fluxdown_protocol::version::preferred_market_entry;
     use fluxdown_protocol::{
-        ApplicationErrorCode, ErrorReason, RpcErrorData, SYNC_CATALOG_GENERATION,
+        ApplicationErrorCode, ErrorReason, MarketEntryDto, RpcErrorData, SYNC_CATALOG_GENERATION,
         SyncCollectionPolicyDto, method,
     };
     use serde_json::{Value, json};
 
     use super::{Ctx, DaemonRpc};
     use crate::state::{AgentState, PersistedSyncEntry};
+
+    /// 测试里的本机版本:固定成发布版号,本地构建的 `APP_VERSION` 对门槛从宽放行。
+    pub(super) const HOST_VERSION: &str = "1.0.0";
 
     /// 记录调用、按方法返回脚本化响应的 daemon。市场安装与真实 daemon 一致:只装最新可装版本,
     /// 请求里钉的 `version` 与之不同就以 `Conflict` 拒绝。
@@ -1456,19 +1491,17 @@ mod test_support {
 
         fn market_install(&self, params: &Value) -> Result<Value, RpcErrorData> {
             let identity = params["pluginId"].as_str().unwrap_or_default();
-            let latest = self
-                .market
-                .lock()
-                .expect("market lock")
-                .iter()
-                .filter(|entry| entry["pluginId"] == identity && entry["yanked"] == "none")
-                .max_by_key(|entry| entry["sequence"].as_u64().unwrap_or(0))
-                .cloned()
-                .ok_or_else(|| {
+            // 与引擎 `install_latest` 同规则:本版本可装的最新条目。
+            let entries: Vec<MarketEntryDto> = serde_json::from_value(Value::Array(
+                self.market.lock().expect("market lock").clone(),
+            ))
+            .expect("market entries");
+            let latest =
+                preferred_market_entry(&entries, identity, HOST_VERSION).ok_or_else(|| {
                     RpcErrorData::new(ApplicationErrorCode::NotFound, false)
                         .with_reason(ErrorReason::PluginNotInMarket)
                 })?;
-            let version = latest["version"].as_str().unwrap_or_default();
+            let version = latest.version.as_str();
             if params["version"]
                 .as_str()
                 .is_some_and(|pinned| pinned != version)
@@ -1525,6 +1558,7 @@ mod test_support {
             daemon,
             policy: SyncCollectionPolicyDto::default(),
             url_safe,
+            app_version: HOST_VERSION,
             private: None,
         }
     }

@@ -78,6 +78,20 @@ impl Projection {
         })
     }
 
+    pub(crate) fn agent_snapshot(&self) -> &AgentSnapshot {
+        &self.snapshot
+    }
+
+    /// 任务表与排队位置表都已载全。
+    pub(crate) fn tables_complete(&self) -> bool {
+        let daemon = &self.snapshot.daemon;
+        daemon.task_total.is_none() && daemon.queue_total.is_none()
+    }
+
+    pub(crate) fn into_agent_snapshot(self) -> AgentSnapshot {
+        self.snapshot
+    }
+
     pub(crate) fn epoch(&self) -> &str {
         &self.epoch
     }
@@ -279,7 +293,7 @@ impl Projection {
             }
             DaemonEvent::TaskActivityAdded(_)
             | DaemonEvent::TaskNotice(_)
-            // 插件可移植视图事件：v1 移动端不渲染插件 UI，不改变投影。
+            // 插件可移植视图事件：不改变投影，由 `WireStream` 原样交给 TSX 界面。
             | DaemonEvent::PluginViewFrame(_)
             | DaemonEvent::PluginViewClosed { .. }
             | DaemonEvent::PluginToast { .. }

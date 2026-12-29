@@ -27,6 +27,7 @@ pub(super) fn edit_error(error: String) -> ActorError {
         value
             if value.starts_with("db:")
                 || value.starts_with("move")
+                || value.starts_with("rename:")
                 || value.starts_with("credentials:") =>
         {
             ActorError::Operation(error)

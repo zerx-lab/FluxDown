@@ -1,21 +1,49 @@
 ---
-title: Native Desktop UI
-description: Build native desktop windows and embedded panels for a plugin with a gpui-shell ES module — manifest, View classes, the fluxdown module, theming, trust model and troubleshooting.
+title: Native Desktop UI (legacy)
+description: "Legacy approach: native desktop windows and panels for a plugin with a gpui-shell ES module, with a migration table to NSH plugin interfaces."
 section: plugins
 order: 8
 ---
 
+> **This is the legacy approach.** New plugins should use [Plugin Interfaces](/docs/en/plugins/interface/) (NSH). Existing desktop scripts keep working and this page is for maintaining them; to move over, see [Migrating to NSH](#migrating-to-nsh).
+
 A **desktop script** is an ES module that the FluxDown desktop app (GPUI) runs inside its own process to draw a fully native interface: your own layout, controls and styling instead of the fixed node kinds of [portable views](/docs/en/plugins/ui-guide/). This guide builds two plugins from scratch — a stand-alone **window** and an **embedded panel** — and then covers everything a desktop script can and cannot do.
 
-Desktop scripts are a power feature. They run with **full trust** and exist only in the desktop app; they do not run in the daemon, on the Web UI or on mobile. If your interface can be expressed with the portable node kinds, a portable view is simpler, safer and works everywhere.
+Desktop scripts run with **full trust**. The desktop app runs them natively with GPUI Shell; the Web UI runs them through a compatibility layer, without local interfaces such as files and processes; the mobile apps (full edition) do the same; the daemon never executes them. Circular `import`s between plugin modules fail to open in the Web UI; bundling into a single file with the SDK avoids them.
+
+## Migrating to NSH
+
+First set up the project as in [Adding an NSH interface to an existing project](/docs/en/plugins/interface/#adding-an-nsh-interface-to-an-existing-project) (`src/ui/nsh.json`, `src/ui/tsconfig.json`, the root `tsconfig.json` `exclude`, and a warning about older app versions). Then, in the manifest, replace the view's `desktop` with `nsh` (see [Plugin Interfaces](/docs/en/plugins/interface/#2-manifest-and-build-configuration)), set `minAppVersion` to `0.6.15` or newer and rewrite the script in TSX. Keep the `desktop` permission only if you still use `call`, files or clipboard reads. When a view declares both, `nsh` wins. Data in `localStorage` is not carried over; the new interface keeps persistent data in `flux.storage` through `main`.
+
+| GPUI Shell | NSH |
+|---|---|
+| `export default class X extends View` | A function component plus `mountView(() => <X />)` |
+| `init(props, cx)` | The component body (runs once) |
+| `render(cx)`, `cx.notify()` | JSX with `signal()`; whatever reads a signal updates |
+| `v_flex()` / `h_flex().gap(n).child(…)` | `<View style={{ flexDirection, gap }}>` |
+| `Label.new(text)` | `<Text>` |
+| `Button.new(id).label(…).primary().on_click(…)` | `<Button label variant="primary" onPress />` |
+| `cx.theme().colors.muted_foreground` | `theme().color.mutedForeground` |
+| `fluxdown.theme().tokens` | `themeTokens().tokens` |
+| `identity`, `taskId`, `locale`, `call`, `invoke`, `toast`, `close`, `navigate` | Same names, from `fluxdown-plugin-sdk/nsh` |
+| `cx.open_url(url)` | `openUrl(url)` |
+| `window.push_toast` | `toast(level, text)` |
+| `window.open_dialog` / `open_sheet` | `Dialog` / `Sheet` from `nsh/base` |
+| `cx.spawn(async …)` | Ordinary `async` functions |
+| `cx.timer.after` / `every`, `cx.sleep` | `setTimeout` / `setInterval` |
+| `localStorage` | `flux.storage` through `invoke` |
+| `fetch`, `fs/promises` | Same names; files only on desktop and with `desktop` |
+| `process` | Not available; run external tools in `main` (`flux.ffmpeg`, `flux.ytdlp`) |
 
 ## Desktop or portable?
+
+The table below compares the two legacy approaches.
 
 | | Portable view | Desktop view |
 |---|---|---|
 | Written as | `main` script returning data nodes `{ k, p, c }` | ES module with a `View` subclass drawing gpui elements |
 | Where it runs | Daemon (QuickJS) | Desktop app process (gpui-shell, QuickJS) |
-| Clients | Desktop app, Web UI | Desktop app only |
+| Clients | Desktop app, Web UI | Desktop app; Web UI through a compatibility layer (limited) |
 | Look | The fixed node set, themed by the client | Anything gpui can draw, styled by your code |
 | Locations | `activity`, `settings`, `taskDetail`, `auth` | all five, including `window` |
 | Permission | none beyond what `main` needs | `desktop` (risk level **Full**) |
@@ -33,7 +61,7 @@ Choose desktop when you need a stand-alone window, custom drawing, local files o
 
 ## Tutorial 1: a stand-alone window
 
-We will build **Release Checker**: a window with a *Check* button that fetches the latest FluxDown release from the GitHub API, shows it, and remembers the last release it saw through the plugin's `main` script. It needs no portable view and no UI in the Web client.
+We will build **Release Checker**: a window with a *Check* button that fetches the latest FluxDown release from the GitHub API, shows it, and remembers the last release it saw through the plugin's `main` script. It needs no portable view, and the Web client has no entry for windows.
 
 ### 1. The manifest
 
@@ -215,7 +243,7 @@ Embedded views live inside the main window: as an **activity-bar page**, a **tab
 }
 ```
 
-There is no `main` and no `portable`: the tab exists only in the desktop app. (`width` and `height` are rejected here — they belong to `window` views.)
+There is no `main` and no `portable`: the Web UI runs the same script through the compatibility layer. (`width` and `height` are rejected here — they belong to `window` views.)
 
 ### 2. The script
 
@@ -336,7 +364,7 @@ Import it by bare name inside a desktop script: `import { identity, taskId, call
 | Situation | What you see |
 |---|---|
 | `call` with a method outside `daemon.*` / `agent.*` | Throws **synchronously at the call**: ``fluxdown.call: `system.shutdown` is not allowed; only daemon.* and agent.* methods``. The attempt is recorded in the audit log as `denied`. |
-| `call` / `invoke` whose RPC fails | The promise **rejects** with the error details serialized as JSON text, for example `{"code":"invalidArgument","retryable":false,"field":"name"}`. The fields are `code`, `retryable` and optionally `field`, `reason`, `revision`. Parse `error.message` (or the value itself) with `JSON.parse`. |
+| `call` / `invoke` whose RPC fails | The promise **rejects** with the error details serialized as JSON text, for example `{"code":"invalidArgument","retryable":false,"field":"name"}`. The fields are `code`, `retryable` and optionally `field`, `reason`, `revision` and `pluginDetail`; when an `invoke` function throws, `pluginDetail` is `{"kind":"scriptError","message":"…"}`. Parse `error.message` (or the value itself) with `JSON.parse`. |
 | `toast` with another level | Throws ``fluxdown.toast: unknown level `x`; expected info, success, warning or error``. |
 | `theme()` when no theme is available | Throws `fluxdown.theme: theme is not available`. |
 | `toast` outside a script call (for example in a stray callback) | Throws `fluxdown.toast: no active application scope`. |
@@ -384,6 +412,7 @@ window.open_dialog(() => div().child("Press Esc to close"));
 The script's network access is restricted to the hosts you list in `desktop.networkHosts`:
 
 - Entries are lowercase DNS host names (RFC 1123 labels, up to 253 characters) or IP literals; no scheme, port, path or wildcard. At most 64 per view, no duplicates.
+- A listed host is allowed on any port. IPv6 literals (such as `::1`) work only in the desktop app: the browser's CSP does not accept them, so use a host name or IPv4 if the view should work in the Web UI.
 - The global `fetch`, `net` and `websocket` modules may only reach those exact hosts; every redirect target is checked too. A host that is not listed is refused — the call rejects.
 - `fetch` has a 30 second timeout and buffers at most 8 MiB per response.
 - The host list is shown in the consent dialog. If an update adds a host, the user is asked again for the new set.
@@ -415,8 +444,8 @@ A view can have both implementations:
 |---|---|
 | Desktop app, script file readable on this machine | The desktop script |
 | Desktop app, daemon on another machine (the package path is not readable locally) | The portable view if `portable: true`; otherwise the notice “This view is only available in the desktop app” |
-| Web UI | The portable view if `portable: true`; otherwise nothing at all (the entry is hidden) |
-| Mobile apps | Nothing (plugin views are not rendered) |
+| Web UI | The portable view if `portable: true`; otherwise the desktop script through the compatibility layer (`window` views have no entry on the web) |
+| Mobile apps (full edition) | The portable view if `portable: true`; otherwise the desktop script through the same compatibility layer, scrolling sideways on narrow screens |
 
 There is no fallback in the other direction: if the desktop script is chosen but fails to load or throws while mounting, the view shows an error panel (“The plugin interface failed to load” with the cause) instead of the portable view. `window` views need a `desktop` entry; a portable-only `window` view is never shown.
 
@@ -520,7 +549,7 @@ Check **Settings → Extensions → Plugins → Audit log** to confirm what actu
 | Manifest rejected: `view 'x' 声明 desktop 时 permissions 必须包含 desktop` (“the view declares desktop, so permissions must include desktop”) | Add `"desktop"` to `permissions`. |
 | Manifest rejected: `view 'x' 的 width 仅允许用于 location 为 window 的 view` (“width is only allowed for window views”) | Remove `width` / `height` or change `location` to `window`. |
 | Manifest rejected: `view 'x' 有可移植实现，必须声明 main` (“the view has a portable implementation, so main must be declared”) | Add a `main` entry, or drop `portable: true`. |
-| Manifest rejected: `view 'x' 的 portable 仅允许与 desktop 同时声明` (“portable is only allowed together with desktop”) | Remove `portable`, or add a `desktop` entry. |
+| Manifest rejected: `view 'x' 的 portable 仅允许与 nsh 或 desktop 同时声明` (“portable is only allowed together with nsh or desktop”) | Remove `portable`, or add an `nsh` / `desktop` entry. |
 
 ## Next steps
 

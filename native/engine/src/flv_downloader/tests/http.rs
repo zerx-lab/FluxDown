@@ -7,8 +7,18 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::{AAC_CONFIG, HEADER, stream, tag};
-use crate::downloader::{DownloadParams, ProgressUpdate, TEMP_EXT, test_support};
-use crate::flv_downloader::run;
+use crate::downloader::test_support;
+use crate::job::{DownloadParams, ProgressUpdate};
+use crate::path_guard::TEMP_EXT;
+async fn run(params: DownloadParams, control: &Control) {
+    let db = params.db.clone();
+    let task_id = params.task_id.clone();
+    let progress_tx = params.progress_tx.clone();
+    crate::flv_downloader::run(params, control)
+        .await
+        .commit_standalone(&db, &task_id, &progress_tx)
+        .await;
+}
 use crate::recording::{Control, store::insert_test_task};
 
 const TASK: &str = "flv-test";
@@ -63,7 +73,7 @@ impl Fixture {
             .extra_headers
             .insert("Range".into(), "bytes=123-".into());
         let (tx, rx) = mpsc::channel(64);
-        p.progress_tx = tx;
+        p.progress_tx = tx.into();
         (p, rx)
     }
 

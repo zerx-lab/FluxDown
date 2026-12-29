@@ -1,6 +1,8 @@
 name: i18n MT
 
-# qwen-mt 自动翻译（scripts/i18n-mt）：en 原文 / 术语表变化后补齐非基线语言并直接推回 main。
+# qwen-mt 自动翻译（scripts/i18n-mt）：每日把 en 原文的变化补齐到非基线语言并直接推回 main。
+# 译文按 token 计费，只有推回 main 才算数，所以：不随 push 触发（一天合并成一轮）；脚本用 --minutes
+# 自行收尾并提交已译部分，不能等 job 超时；检查或推送失败时译文存成 artifact，可 git apply 补回。
 # - assets/i18n 非基线语言（GPUI / Web / Android / iOS）：来源锁 i18n/source-lock.json
 # - 浏览器扩展 fluxDown/utils/locales 的 ru / zh-TW：来源锁 i18n/extension-lock.json
 # - 官网界面文案 website-v2/src/i18n/messages → src/i18n/locales/<lang>.json（来源锁 i18n/website-lock.json），
@@ -9,22 +11,8 @@ name: i18n MT
 # Secrets：DASHSCOPE_API_KEY（必填）、I18N_BOT_TOKEN（可选，PAT / App token；用它推送才会触发
 # 后续 CI，且 main 有保护规则时须具备绕过权限）。Variables：QWEN_MT_MODEL、DASHSCOPE_BASE_URL（可选）。
 on:
-  push:
-    branches: [main]
-    paths:
-      - "assets/i18n/en.json"
-      - "assets/i18n/zh.json"
-      - "fluxDown/utils/locales/en.ts"
-      - "fluxDown/utils/locales/zh-CN.ts"
-      - "website-v2/src/content/docs/en/**"
-      - "website-v2/src/i18n/messages/**"
-      - "website-v2/src/i18n/config.ts"
-      - "website-v2/scripts/i18n-messages.ts"
-      - "i18n/glossary/**"
-      - "scripts/i18n-mt/**"
-      - ".github/workflows/i18n-mt.yml"
   schedule:
-    # 每日 06:30（UTC+8）补跑：重试上轮失败 / 顺延的条目。
+    # 每日 06:30（UTC+8）：翻译前一天的变化，并重试上轮失败 / 顺延的条目。
     - cron: "30 22 * * *"
   workflow_dispatch:
     inputs:
@@ -75,7 +63,10 @@ jobs:
       - name: Unit tests (offline)
         run: python3 -m unittest discover -s scripts/i18n-mt -p 'test_*.py'
 
+      # 中途出错也继续往下走：已落盘的译文照常检查、提交，最后一步再把本轮标为失败。
       - name: Translate
+        id: translate
+        continue-on-error: true
         env:
           DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
           QWEN_MT_MODEL: ${{ vars.QWEN_MT_MODEL }}
@@ -85,7 +76,7 @@ jobs:
           LIMIT: ${{ inputs.limit || 1500 }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         run: |
-          args=("$TARGET" --locales "$LOCALES" --limit "$LIMIT" --summary "$GITHUB_STEP_SUMMARY")
+          args=("$TARGET" --locales "$LOCALES" --limit "$LIMIT" --minutes 60 --summary "$GITHUB_STEP_SUMMARY")
           if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
           python3 scripts/i18n-mt/main.py "${args[@]}"
 
@@ -97,6 +88,7 @@ jobs:
           if git diff --cached --quiet -- assets/i18n; then echo "app=false" >> "$GITHUB_OUTPUT"; else echo "app=true" >> "$GITHUB_OUTPUT"; fi
           if git diff --cached --quiet -- website-v2; then echo "site=false" >> "$GITHUB_OUTPUT"; else echo "site=true" >> "$GITHUB_OUTPUT"; fi
           git diff --cached --stat
+          git diff --cached --binary > "$RUNNER_TEMP/i18n-mt.patch"
 
       # 直接推 main 前跑契约守卫：非基线语言占位符不越界（与 ci.yml 同一单测）。
       - uses: dtolnay/rust-toolchain@stable
@@ -131,5 +123,16 @@ jobs:
             sleep $((attempt * 5))
             git pull --rebase origin main
           done
-          echo "::error::推送 main 失败（3 次），下一轮会重新计算待译"
+          echo "::error::推送 main 失败（3 次），译文见本轮 artifact"
           exit 1
+
+      - name: Keep translations when checks or push fail
+        if: failure() && steps.changes.outputs.any == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: i18n-mt-patch
+          path: ${{ runner.temp }}/i18n-mt.patch
+
+      - name: Report translate failure
+        if: steps.translate.outcome == 'failure'
+        run: exit 1

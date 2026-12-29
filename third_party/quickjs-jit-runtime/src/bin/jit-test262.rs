@@ -10,7 +10,7 @@ use rquickjs_jit::{
         ExclusionManifest, FeatureDisposition, NativeEvidence, NegativePhase, RunMode, SuiteReport,
         Test262Variant,
     },
-    JitConfig, JitRuntime,
+    JitConfig, JitRuntime, JitTierPolicy,
 };
 use std::{
     env, fs,
@@ -601,6 +601,14 @@ fn run(options: Options) -> Result<SuiteReport, String> {
                         JitConfig::default()
                     } else {
                         let builder = JitConfig::builder().call_threshold(1).loop_threshold(1);
+                        // Forced Tier1 asks for Baseline explicitly: automatic tiering
+                        // keeps entry-dominated leaves out of native code for
+                        // interpreter callers, which a forced replay is.
+                        let builder = if options.mode == RunMode::ForceTier1 {
+                            builder.tier_policy(JitTierPolicy::BaselineOnly)
+                        } else {
+                            builder
+                        };
                         #[cfg(feature = "test-support")]
                         let builder =
                             builder.force_optimized_for_test(options.mode == RunMode::ForceTier2);

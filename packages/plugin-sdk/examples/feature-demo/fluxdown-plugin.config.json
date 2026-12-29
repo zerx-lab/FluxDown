@@ -1,0 +1,4 @@
+{
+  "nsh": { "ui/nsh/bundle.js": "src/ui/panel.tsx" },
+  "assets": []
+}

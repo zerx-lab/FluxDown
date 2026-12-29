@@ -23,6 +23,8 @@ use fluxdown_engine::download_manager::{CreateGroupSpec, GroupItemSpec, NewTaskS
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
+use crate::driver::next_finished;
+
 const FILE_BODY: &[u8] = b"fluxdown plugin state freshness payload\n";
 const SHARE_URL: &str = "http://share.test/album/xyz";
 
@@ -91,9 +93,6 @@ struct Fixture {
     /// 测试服务器收到的请求路径。
     requests: Requests,
     engine: Engine,
-    resolve_rx:
-        tokio::sync::mpsc::UnboundedReceiver<fluxdown_engine::download_manager::ResolveOutcome>,
-    done_rx: tokio::sync::mpsc::Receiver<fluxdown_engine::download_manager::TaskDone>,
 }
 
 impl Fixture {
@@ -104,7 +103,7 @@ impl Fixture {
         ));
         tokio::fs::create_dir_all(&work).await.expect("mkdir work");
         let (port, requests) = spawn_server();
-        let mut engine = Engine::new(
+        let engine = Engine::new(
             EngineConfig {
                 max_concurrent: 4,
                 speed_limit_bps: 0,
@@ -122,15 +121,11 @@ impl Fixture {
         )
         .await
         .expect("engine");
-        let resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-        let done_rx = engine.manager.take_done_rx().expect("done_rx");
         Self {
             work,
             port,
             requests,
             engine,
-            resolve_rx,
-            done_rx,
         }
     }
 
@@ -201,31 +196,22 @@ impl Fixture {
             .expect("create task")
     }
 
-    /// 处理恰好一个 resolve 回流。
+    /// 处理恰好一个事件：调用时唯一在途的是 resolve 回流，不会有运行收尾。
     async fn pump_one_resolve(&mut self) {
-        let out = tokio::time::timeout(Duration::from_secs(15), self.resolve_rx.recv())
+        let wake = tokio::time::timeout(Duration::from_secs(15), self.engine.next())
             .await
-            .expect("resolve outcome timeout")
-            .expect("resolve channel closed");
-        self.engine.manager.on_resolve_ready(out).await;
+            .expect("resolve outcome timeout");
+        let handled = self.engine.handle(wake).await;
+        assert_eq!(handled.finished, None, "no download may have run");
     }
 
     /// 驱动 resolve 回流直到 `task_id` 下载完成。
     async fn pump_until_done(&mut self, task_id: &str) {
-        loop {
-            tokio::select! {
-                Some(out) = self.resolve_rx.recv() => {
-                    self.engine.manager.on_resolve_ready(out).await;
-                }
-                Some(finished) = self.done_rx.recv() => {
-                    self.engine.manager.on_task_done(&finished).await;
-                    if finished.task_id == task_id {
-                        break;
-                    }
-                }
-                () = tokio::time::sleep(Duration::from_secs(15)) => panic!("timeout driving {task_id}"),
-            }
-        }
+        while next_finished(&mut self.engine, Duration::from_secs(15))
+            .await
+            .task_id
+            != task_id
+        {}
     }
 
     async fn status_and_error(&self, task_id: &str) -> (i32, String) {

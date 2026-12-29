@@ -1,8 +1,10 @@
 /**
- * Release 下载入口（仅 302，不代理文件流量）。
- * 下载源优先级：123 云盘直链（仅应用内更新）→ dl-cn 镜像（中国大陆访客）→ GitHub。
- * 两个镜像都不能回退 GitHub，302 前必须确认镜像有该资产且大小与 GitHub 资产一致。
- * 镜像只发给像正常客户端的请求（24 小时内读过发布清单、非脚本 User-Agent，见 download-gate.ts）；
+ * Release 下载入口（安装包仅 302，不代理文件流量；`SHA256SUMS*.txt` 直接返回正文，见 checksum-file.ts）。
+ * 下载源优先级：CNB（中国大陆访客，浏览器与应用内更新）→ 123 云盘直链（仅应用内更新）→ dl-cn 镜像（中国大陆访客）→ GitHub。
+ * 镜像都不能自己回退 GitHub，302 前必须确认镜像有该资产且大小与 GitHub 资产一致。
+ * CNB（cnb.ts）不收流量费：只排除脚本 User-Agent，不要求读过清单、验证码、IPv4 或成本配额；同一 IP 短时间内
+ * 重复请求同一文件视为 CNB 下载失败，改走后续来源（shouldTryCnb）。
+ * 以下准入只针对 123 与 dl-cn：只发给像正常客户端的请求（24 小时内读过发布清单、非脚本 User-Agent，见 download-gate.ts）；
  * 浏览器等非更新器请求还须带验证码通行证 Cookie（ESA AI 验证码换取，见 download-pass.ts / pass.ts），
  * 更新器类请求只能经镜像拿当前更新清单里的资产（mirrorAssetAllowed）。
  * 大陆按边缘（阿里云 ESA）判定的访客国家（X-Client-Country = CN，见 client-ip.ts）判定，且须为 IPv4：
@@ -17,7 +19,9 @@
  * 合作链接来源（`fd_src` Cookie，见 traffic-source.ts）：浏览器下载成功 302 后异步上报一次 download，不阻塞；更新器 UA 不报。
  */
 import type { APIContext, APIRoute } from "astro";
-import { CN_CDN_DAILY_BUDGET_GB, DOWNLOAD_PASS_SECRET, GITHUB_TOKEN, GITHUB_REPO } from "astro:env/server";
+import {
+  CN_CDN_DAILY_BUDGET_GB, CNB_DOWNLOAD_ENABLED, DOWNLOAD_PASS_SECRET, GITHUB_TOKEN, GITHUB_REPO,
+} from "astro:env/server";
 import { cacheGeneration, getCached, setCached } from "@/lib/api-cache";
 import { getClientCountry, getClientIp } from "@/lib/client-ip";
 import { hasMemberPass, readDownloadPass, verifyDownloadPass } from "@/lib/download-pass";
@@ -28,17 +32,22 @@ import {
   checkMirrorQuota,
   hasPan123Quota,
   isPan123Updater,
+  isScriptUserAgent,
   isUpdateAsset,
   mayUseMirror,
   mirrorAssetAllowed,
   mirrorNetworkId,
   needsDownloadPass,
+  recordCnbLink,
   recordMirrorLink,
   recordPan123Link,
+  shouldTryCnb,
 } from "@/lib/download-gate";
+import { checksumText, isChecksumFile } from "@/lib/checksum-file";
+import { cnbDownloadUrl, cnbHasAsset } from "@/lib/cnb";
 import { cdnConfigured, cdnDownloadUrl, ossConfigured, presignOssHeadUrl, releaseObjectKey } from "@/lib/oss";
 import { DownloadLookupCache } from "@/lib/download-cache";
-import { createOssProbe } from "@/lib/download-probe";
+import { createMirrorProbe } from "@/lib/download-probe";
 import { pan123Configured, pan123DownloadUrl } from "@/lib/pan123";
 import {
   DownloadLookupError,
@@ -59,7 +68,7 @@ const GITHUB_HEADERS: Record<string, string> = {
   "X-GitHub-Api-Version": "2022-11-28",
   ...(GITHUB_TOKEN ? { Authorization: `Bearer ${GITHUB_TOKEN}` } : {}),
 };
-const ossHasAsset = createOssProbe((key) => presignOssHeadUrl(key, 60));
+const ossHasAsset = createMirrorProbe((key) => presignOssHeadUrl(key, 60));
 
 function releaseCache(): DownloadLookupCache<DownloadRelease[]> {
   const key = "download:lookup-cache:v2";
@@ -139,7 +148,10 @@ async function serveDownload({ params, url, request, clientAddress }: APIContext
     verifyDownloadPass(DOWNLOAD_PASS_SECRET, readDownloadPass(request), ip);
   const admitted = source !== "github" && mayUseMirror(ip, userAgent, hasPass);
   const network = mirrorNetworkId(ip);
-  const wantsMirror = admitted && network !== null && getClientCountry(request) === "CN";
+  const mainland = getClientCountry(request) === "CN";
+  const wantsCnb = CNB_DOWNLOAD_ENABLED && source !== "github" && mainland &&
+    !isScriptUserAgent(userAgent) && !isChecksumFile(filename);
+  const wantsMirror = admitted && network !== null && mainland;
   const wantsPan123 = admitted && isPan123Updater(userAgent);
   let limit: MirrorLimit | null = null;
 
@@ -159,8 +171,29 @@ async function serveDownload({ params, url, request, clientAddress }: APIContext
       return jsonError(404, `Asset "${filename}" not found in release "${release.tag_name}"`);
     }
 
+    if (source !== "github" && isChecksumFile(filename)) {
+      const text = await checksumText(release.tag_name, asset, CNB_DOWNLOAD_ENABLED);
+      if (text !== null) {
+        return new Response(text, {
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "private, no-cache",
+            "X-Download-Source": "site",
+          },
+        });
+      }
+    }
+
     // 只有 GitHub 新鲜元数据确认的 tag + asset 才有资格获得镜像链接；探测结果按资产缓存。
     // 过期缓存只允许 GitHub 公共 URL：撤回/转草稿后由 GitHub 自身拒绝访问。
+    if (!stale && wantsCnb) {
+      const cnbAsset = `${release.tag_name}/${asset.name}`;
+      const link = cnbDownloadUrl(release.tag_name, asset.name);
+      if (shouldTryCnb(ip, cnbAsset, !needsDownloadPass(userAgent)) && await cnbHasAsset(link, asset.size)) {
+        if (request.method !== "HEAD") recordCnbLink(ip, cnbAsset);
+        return downloadRedirect(link, "cnb");
+      }
+    }
     if (!stale && (wantsPan123 || wantsMirror)) {
       const key = releaseObjectKey(release.tag_name, asset.name);
       // 只有更新器会带访问令牌，且只在拿镜像链接前核验一次（缓存见 download-member.ts）。

@@ -16,7 +16,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-use crate::downloader::DownloadError;
 use crate::ed2k::hash;
 use crate::ed2k::proto::{
     self, MAX_SERVER_FRAME, OP_ACCEPTUPLOADREQ, OP_COMPRESSEDPART, OP_FILEREQANSWER, OP_FILESTATUS,
@@ -26,6 +25,7 @@ use crate::ed2k::proto::{
     RequestParts,
 };
 use crate::ed2k::server::PeerAddr;
+use crate::error::DownloadError;
 
 // ---------------------------------------------------------------------------
 // 测试数据辅助
@@ -335,6 +335,8 @@ async fn send_compressed_part(
 pub struct MockServer {
     /// 监听地址（`127.0.0.1:<临时端口>`）。
     pub addr: SocketAddr,
+    /// 收到的 `OP_GETSOURCES` 总数。
+    pub source_queries: Arc<AtomicUsize>,
     handle: JoinHandle<()>,
 }
 
@@ -354,17 +356,24 @@ impl MockServer {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let peers = Arc::new(peers);
+        let source_queries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&source_queries);
         let handle = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let p = Arc::clone(&peers);
+                let counter = Arc::clone(&counter);
                 tokio::spawn(async move {
-                    if let Err(error) = serve_server(stream, p).await {
+                    if let Err(error) = serve_server(stream, p, counter).await {
                         tracing::debug!(%error, "ED2K mock server connection ended");
                     }
                 });
             }
         });
-        Ok(Self { addr, handle })
+        Ok(Self {
+            addr,
+            source_queries,
+            handle,
+        })
     }
 
     /// `find_sources` 服务器列表用的 `host:port` 串。
@@ -377,6 +386,7 @@ impl MockServer {
 async fn serve_server(
     mut stream: TcpStream,
     peers: Arc<Vec<PeerAddr>>,
+    source_queries: Arc<AtomicUsize>,
 ) -> Result<(), DownloadError> {
     loop {
         let (_proto, opcode, payload) = match proto::read_frame(&mut stream, MAX_SERVER_FRAME).await
@@ -394,6 +404,7 @@ async fn serve_server(
                     .map_err(DownloadError::Io)?;
             }
             OP_GETSOURCES => {
+                source_queries.fetch_add(1, Ordering::Relaxed);
                 let mut fh = [0u8; 16];
                 if payload.len() >= 16 {
                     fh.copy_from_slice(&payload[..16]);

@@ -50,7 +50,12 @@ pub(crate) struct AuditBuffer {
 }
 
 impl AuditBuffer {
+    /// 界面调用插件自己的函数（`desktop.invoke`）时，同一批里重复的只记一次：每秒查一次进度的界面
+    /// 不应把授权、安装等记录挤出上限。其他动作逐条记。
     pub(crate) fn push(&mut self, entry: AuditEntry, now: Instant) {
+        if entry.action == "desktop.invoke" && self.entries.contains(&entry) {
+            return;
+        }
         if self.entries.is_empty() {
             self.first_at = Some(now);
         }
@@ -178,6 +183,21 @@ mod tests {
         buffer.push(entry(1), start + Duration::from_secs(4));
         assert!(!buffer.due(start + Duration::from_secs(4)));
         assert!(buffer.due(start + FLUSH_INTERVAL));
+    }
+
+    #[test]
+    fn polling_own_functions_is_recorded_once_per_batch() {
+        let now = Instant::now();
+        let mut buffer = AuditBuffer::default();
+        let invoke = |target: &str| AuditEntry::new("a@b", "desktop.invoke", target, "ok", "");
+        for _ in 0..3 {
+            buffer.push(invoke("progress"), now);
+            buffer.push(entry(0), now);
+        }
+        buffer.push(invoke("convert"), now);
+        assert_eq!(buffer.take().len(), 5);
+        buffer.push(invoke("progress"), now);
+        assert_eq!(buffer.len(), 1);
     }
 
     #[test]

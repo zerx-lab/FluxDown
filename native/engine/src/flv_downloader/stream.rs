@@ -7,7 +7,8 @@ use reqwest::{Method, Response, StatusCode};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use super::{DownloadError, DownloadParams, Progress, Track, parser::Parser};
-use crate::downloader::{build_request, detect_content_encoding, unsupported_content_encoding};
+use crate::http_exchange::build_request;
+use crate::http_resume::{detect_content_encoding, unsupported_content_encoding};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);

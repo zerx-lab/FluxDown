@@ -16,7 +16,7 @@
 //!   安装前（替换旧版本之前）强制核对 manifest 的 identity / version 与条目完全相等、
 //!   permissions 为条目声明的子集，否则拒绝（第三方 fork 索引不可信）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,16 @@ use crate::proxy_config::ProxyConfig;
 use super::manager::PluginManager;
 use super::manifest::PluginManifest;
 use super::runtime::PluginError;
+use super::semver::{parse_semver, supports_min_app_version};
+
+/// Optional display text supplied by a market index.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MarketLocalization {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
 
 /// 内置官方索引候选源（不同法域/托管，共享同一 index_id；任一存活即可用）。
 /// 首个成功者胜出；用户可经配置覆盖/追加。
@@ -81,6 +91,8 @@ pub struct MarketEntry {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub localizations: std::collections::BTreeMap<String, MarketLocalization>,
     #[serde(default)]
     pub author: String,
     #[serde(default)]
@@ -189,7 +201,7 @@ impl MarketClient {
             )
         })
         .map_err(client_build_error)?;
-        let egress = crate::egress::Egress::new(db.clone()).with_plugins(manager.clone());
+        let egress = crate::egress::Egress::new(db.clone()).with_rewriter(manager.clone());
         Ok(Self {
             manager,
             db,
@@ -200,8 +212,16 @@ impl MarketClient {
         })
     }
 
-    /// 拉取索引（逐源 failover，首个成功者胜出）。校验 sequence 不回退（防回滚）。
+    /// 拉取索引（逐源 failover，首个成功者胜出）。校验 sequence 不回退（防回滚）后，剔除本版本
+    /// 装不上而同插件另有可装版本的条目（见 [`retain_installable`]）。
     pub async fn fetch_index(&self) -> Result<MarketIndex, MarketError> {
+        let mut idx = self.fetch_verified_index().await?;
+        retain_installable(&mut idx.entries, self.manager.app_version());
+        Ok(idx)
+    }
+
+    /// 通过高水位校验的完整索引。
+    async fn fetch_verified_index(&self) -> Result<MarketIndex, MarketError> {
         let mirror_base = crate::components::component_mirror_base(&self.db).await;
         let mut last_err = MarketError::AllMirrorsFailed;
         for src in &self.sources {
@@ -335,16 +355,13 @@ impl MarketClient {
         Ok(())
     }
 
-    /// 找到某 plugin_id 的最新非 yanked 版本条目。
+    /// 某 plugin_id 在本版本应安装的非 yanked 条目（见 [`preferred_entry`]）。
     pub fn latest_entry<'a>(
         &self,
         idx: &'a MarketIndex,
         plugin_id: &str,
     ) -> Option<&'a MarketEntry> {
-        idx.entries
-            .iter()
-            .filter(|e| e.plugin_id == plugin_id && e.yanked == "none")
-            .max_by(|a, b| a.sequence.cmp(&b.sequence))
+        preferred_entry(&idx.entries, plugin_id, self.manager.app_version())
     }
 
     /// 安装指定条目：多镜像择优下载 → content_hash 钉住校验 → install_from_zip。
@@ -363,6 +380,7 @@ impl MarketClient {
         if entry.yanked != "none" && !allow_yanked {
             return Err(MarketError::Yanked(entry.yanked.clone()));
         }
+        require_app_version(self.manager.app_version(), &entry.min_app_version)?;
         let bytes = self.download_verified(entry).await?;
         // 联网前的快速拒绝在上面；这里把「公开路径不得覆盖私有来源」下沉到安装锁内重查，
         // 关闭检查与落盘之间的窗口。
@@ -511,12 +529,26 @@ impl MarketClient {
         plugin_id: &str,
         expected_version: Option<&str>,
     ) -> Result<String, MarketError> {
-        let idx = self.fetch_index().await?;
+        // 不用过滤后的索引：要知道是否跳过了更新的版本。
+        let idx = self.fetch_verified_index().await?;
         let entry = self
             .latest_entry(&idx, plugin_id)
             .ok_or_else(|| MarketError::NotFound(plugin_id.to_string()))?
             .clone();
         check_expected_version(expected_version, &entry.version)?;
+        // 因 minAppVersion 回落到旧版本时，不得借此把更新的已装版本降级。
+        if let Some(skipped) = idx
+            .entries
+            .iter()
+            .filter(|e| {
+                e.plugin_id == plugin_id && e.yanked == "none" && e.sequence > entry.sequence
+            })
+            .max_by_key(|e| e.sequence)
+            && let Some(installed) = self.manager.installed_version(plugin_id).await
+            && parse_semver(&installed) > parse_semver(&entry.version)
+        {
+            return Err(app_too_old(self.manager.app_version(), &skipped.min_app_version).into());
+        }
         self.install_entry(&entry, false).await
     }
 
@@ -550,6 +582,7 @@ pub async fn install_private_package(
     if entry.yanked != "none" {
         return Err(MarketError::Yanked(entry.yanked.clone()));
     }
+    require_app_version(manager.app_version(), &entry.min_app_version)?;
     if bytes.len() > MAX_FXPLUG_BYTES {
         return Err(MarketError::TooLarge);
     }
@@ -566,6 +599,61 @@ pub async fn install_private_package(
         .install_private_checked(bytes, |manifest| verify_package_claim(entry, manifest))
         .await?;
     Ok(identity)
+}
+
+/// 某插件应展示 / 安装的在架条目：本版本能装的里 `sequence` 最大者；一个都装不上时取最新的
+/// 在架条目（安装时拒绝）。与 `fluxdown_protocol::version::preferred_market_entry` 同规则
+/// （`fluxdown_engine_protocol` 对照测试）。
+#[must_use]
+pub fn preferred_entry<'a>(
+    entries: &'a [MarketEntry],
+    plugin_id: &str,
+    app_version: &str,
+) -> Option<&'a MarketEntry> {
+    entries
+        .iter()
+        .filter(|e| e.plugin_id == plugin_id && e.yanked == "none")
+        .max_by_key(|e| {
+            (
+                supports_min_app_version(app_version, &e.min_app_version),
+                e.sequence,
+            )
+        })
+}
+
+/// 剔除本版本装不上、而同插件另有可装在架版本的条目，让只按 `sequence` 选版的客户端拿到可装
+/// 版本。撤回条目一律保留（撤回下发与已装版本的撤回标记要用）。与
+/// `fluxdown_protocol::version::retain_installable_market_entries` 同规则。
+pub fn retain_installable(entries: &mut Vec<MarketEntry>, app_version: &str) {
+    let supported = |e: &MarketEntry| supports_min_app_version(app_version, &e.min_app_version);
+    let keep: Vec<bool> = {
+        let installable: HashSet<&str> = entries
+            .iter()
+            .filter(|e| e.yanked == "none" && supported(e))
+            .map(|e| e.plugin_id.as_str())
+            .collect();
+        entries
+            .iter()
+            .map(|e| {
+                e.yanked != "none" || supported(e) || !installable.contains(e.plugin_id.as_str())
+            })
+            .collect()
+    };
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().unwrap_or(true));
+}
+
+/// 条目要求的 App 版本高于本机时拒绝安装，避免装上后才因 manifest 未知字段或加载门槛失败。
+fn require_app_version(app_version: &str, min_app_version: &str) -> Result<(), PluginError> {
+    if supports_min_app_version(app_version, min_app_version) {
+        return Ok(());
+    }
+    Err(app_too_old(app_version, min_app_version))
+}
+
+/// 与加载门槛同一条错误。
+fn app_too_old(app_version: &str, min_app_version: &str) -> PluginError {
+    PluginError::LoadFailed(format!("需要 App ≥ {min_app_version}，当前 {app_version}"))
 }
 
 /// 日志仅保留 URL 的 scheme、域名/端口和路径，绝不带凭据/query/fragment。
@@ -598,7 +686,7 @@ fn network_error(error: reqwest::Error) -> MarketError {
     MarketError::Network(safe_error_chain(&error.without_url()))
 }
 
-fn client_build_error(error: crate::downloader::DownloadError) -> MarketError {
+fn client_build_error(error: crate::error::DownloadError) -> MarketError {
     MarketError::Network(format!(
         "构造市场 HTTP 客户端失败: {}",
         safe_error_chain(&error)
@@ -775,11 +863,170 @@ fn parsed_url_allowed(parsed: &url::Url) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{
-        IndexOrigin, MarketError, MarketIndex, check_expected_version, index_attempts,
-        mirror_index_acceptable, mirror_url_allowed, next_watermark, package_attempts,
-        safe_error_chain, safe_url, sha256_hex, user_mirror_url,
+        IndexOrigin, MarketClient, MarketEntry, MarketError, MarketIndex, check_expected_version,
+        index_attempts, install_private_package, mirror_index_acceptable, mirror_url_allowed,
+        next_watermark, package_attempts, retain_installable, safe_error_chain, safe_url,
+        sha256_hex, user_mirror_url,
     };
     use crate::egress::EgressAttempt;
+    use crate::plugin::PluginError;
+    use crate::plugin::consent_tests::{Fixture, ID, fixture};
+    use crate::proxy_config::ProxyConfig;
+
+    /// 按请求顺序返回预置索引的本地源。
+    fn serve_indexes(bodies: Vec<String>) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/index.json", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().expect("accept");
+                // 读到空行（请求头结束）再应答：提前关闭会让客户端收到连接重置。
+                BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.expect("read request"))
+                    .find(|line| line.is_empty());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+            }
+        });
+        url
+    }
+
+    /// `entries` = (version, sequence, minAppVersion)；镜像是 http，走到下载阶段必得
+    /// `AllMirrorsFailed`。
+    fn market_index(sequence: u64, entries: &[(&str, u64, &str)]) -> String {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(version, sequence, min)| {
+                serde_json::json!({
+                    "pluginId": ID, "version": version, "sequence": sequence,
+                    "contentHash": "sha256:00", "minAppVersion": min,
+                    "mirrors": ["http://127.0.0.1:9/p.fxplug"],
+                })
+            })
+            .collect();
+        serde_json::json!({ "indexId": "idx", "sequence": sequence, "entries": entries })
+            .to_string()
+    }
+
+    fn client(f: &Fixture, url: String) -> MarketClient {
+        MarketClient::new(
+            f.manager.clone(),
+            f.db.clone(),
+            vec![url],
+            &ProxyConfig::default(),
+        )
+        .expect("market client")
+    }
+
+    fn assert_needs_app(error: MarketError, required: &str) {
+        let MarketError::Plugin(PluginError::LoadFailed(message)) = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(message.contains(required), "{message}");
+    }
+
+    async fn installed_versions(f: &Fixture) -> Vec<String> {
+        f.manager
+            .list()
+            .await
+            .into_iter()
+            .map(|p| p.version)
+            .collect()
+    }
+
+    /// 宿主 1.0.0：最新版要 2.0.0 时回落到旧版，但不得借回落覆盖更新的已装版本。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incompatible_latest_falls_back_without_downgrading() {
+        let f = fixture().await;
+        let body = market_index(2, &[("1.5.0", 1, "1.0.0"), ("2.0.0", 2, "2.0.0")]);
+        let market = client(&f, serve_indexes(vec![body.clone(), body.clone(), body]));
+
+        let listed = market.fetch_index().await.expect("fetch");
+        let versions: Vec<&str> = listed.entries.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, ["1.5.0"]);
+
+        let error = market.install_latest(ID, Some("1.5.0")).await.unwrap_err();
+        assert!(matches!(error, MarketError::AllMirrorsFailed), "{error:?}");
+
+        f.manager
+            .install_from_zip(fxplug(ID, "1.6.0", &[]))
+            .await
+            .expect("local install");
+        assert_needs_app(market.install_latest(ID, None).await.unwrap_err(), "2.0.0");
+        assert_eq!(installed_versions(&f).await, ["1.6.0"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plugin_with_no_installable_version_is_listed_but_refused() {
+        let f = fixture().await;
+        let body = market_index(1, &[("2.0.0", 1, "2.0.0")]);
+        let market = client(&f, serve_indexes(vec![body.clone(), body]));
+
+        assert_eq!(market.fetch_index().await.expect("fetch").entries.len(), 1);
+        assert_needs_app(market.install_latest(ID, None).await.unwrap_err(), "2.0.0");
+
+        let bytes = fxplug(ID, "2.0.0", &[]);
+        let entry: MarketEntry = serde_json::from_value(serde_json::json!({
+            "pluginId": ID, "version": "2.0.0", "sequence": 1,
+            "contentHash": format!("sha256:{}", sha256_hex(&bytes)), "minAppVersion": "2.0.0",
+        }))
+        .expect("entry");
+        assert_needs_app(
+            install_private_package(&f.manager, bytes, &entry)
+                .await
+                .unwrap_err(),
+            "2.0.0",
+        );
+        assert!(installed_versions(&f).await.is_empty());
+    }
+
+    /// 剔除不兼容条目不改变高水位：索引级 sequence 照常防回滚。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn filtering_keeps_the_index_rollback_baseline() {
+        let f = fixture().await;
+        let newer = market_index(5, &[("1.5.0", 4, ""), ("2.0.0", 5, "2.0.0")]);
+        let older = market_index(4, &[("1.5.0", 4, "")]);
+        let market = client(&f, serve_indexes(vec![newer, older]));
+
+        market.fetch_index().await.expect("fetch");
+        let error = market.fetch_index().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MarketError::SequenceRollback {
+                    seen: 4,
+                    watermark: 5
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_preview_host_keeps_versions_requiring_its_release() {
+        let mut entries: Vec<MarketEntry> = [("1.0.0", 1, ""), ("2.0.0", 2, "0.6.15")]
+            .into_iter()
+            .map(|(version, sequence, min)| {
+                serde_json::from_value(serde_json::json!({
+                    "pluginId": ID, "version": version, "sequence": sequence,
+                    "contentHash": "", "minAppVersion": min,
+                }))
+                .expect("entry")
+            })
+            .collect();
+        retain_installable(&mut entries, "0.6.15-rc.1");
+        assert_eq!(entries.len(), 2);
+        retain_installable(&mut entries, "0.6.14");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].version, "1.0.0");
+    }
 
     #[test]
     fn index_attempts_direct_first_then_mirror() {

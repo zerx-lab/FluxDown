@@ -36,6 +36,8 @@ start_service() {
 		procd_append_param env FLUXDOWN_TOKEN="$token" FLUXDOWN_TOKEN_FORCE=1
 	fi
 	procd_set_param respawn 3600 5 5
+	# 停机时要保存下载进度与 BT 状态；procd 默认几秒后强杀
+	procd_set_param term_timeout 100
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

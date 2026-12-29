@@ -20,9 +20,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fluxdown_engine::cdn::{ClientTemplate, NodePool};
 use fluxdown_engine::db::Db;
-use fluxdown_engine::downloader::{ProgressUpdate, RequestSpec, build_client};
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::http_client::build_client;
+use fluxdown_engine::job::ProgressUpdate;
 use fluxdown_engine::proxy_config::ProxyConfig;
+use fluxdown_engine::request_spec::RequestSpec;
 use fluxdown_engine::segment_coordinator::{ReportScope, run_coordinated_download};
 use fluxdown_engine::speed_limiter::SpeedLimiter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -218,7 +220,7 @@ async fn run_with_pool(
     segments: i32,
     candidates: Vec<IpAddr>,
 ) -> (
-    Result<i64, fluxdown_engine::downloader::DownloadError>,
+    Result<i64, fluxdown_engine::error::DownloadError>,
     std::path::PathBuf,
 ) {
     let dest = dir.join(format!("{task_id}.bin"));
@@ -269,10 +271,10 @@ async fn run_with_pool(
         segments,
         nodes,
         &db,
-        &tx,
+        &tx.clone().into(),
         &cancel,
         &speed_limiter,
-        &std::sync::Arc::new(fluxdown_engine::downloader::DownloadSpec::new(
+        &std::sync::Arc::new(fluxdown_engine::http_exchange::DownloadSpec::new(
             RequestSpec::empty_get(),
         )),
         &NoopTestSink,

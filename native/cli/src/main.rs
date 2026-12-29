@@ -294,6 +294,7 @@ fn main() -> ProcExitCode {
         }
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(fluxdown_engine::WORKER_STACK_SIZE)
         .enable_all()
         .build()
     {
@@ -805,7 +806,7 @@ async fn cmd_rss_list(client: &ApiClient, json: bool) -> Result<(), ClientError>
         let minutes = if s.interval_minutes > 0 {
             s.interval_minutes
         } else {
-            fluxdown_engine::rss::model::DEFAULT_INTERVAL_MINUTES
+            fluxdown_engine::model::DEFAULT_INTERVAL_MINUTES
         };
         println!(
             "{:<36}  {:<32}  {:>6}  {:>6}  {}",
@@ -846,10 +847,10 @@ async fn cmd_rss_add(client: &ApiClient, a: RssAddArgs, json: bool) -> Result<()
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .unwrap_or(fluxdown_engine::rss::model::RSS_PROVIDER_ID)
+        .unwrap_or(fluxdown_engine::model::RSS_PROVIDER_ID)
         .to_string();
     let provider_config = a.provider_config.as_deref().map_or("", str::trim);
-    if provider_id == fluxdown_engine::rss::model::RSS_PROVIDER_ID && !provider_config.is_empty() {
+    if provider_id == fluxdown_engine::model::RSS_PROVIDER_ID && !provider_config.is_empty() {
         return Err(ClientError {
             message: "--provider-config requires --provider <plugin provider id>".to_string(),
             exit: ExitCode::BadRequest,

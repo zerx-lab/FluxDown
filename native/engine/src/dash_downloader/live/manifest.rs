@@ -529,9 +529,9 @@ impl TrackPlan {
         let mut filtered = filter_segments(
             p.interceptor.as_ref(),
             &p.cancel_token,
-            &crate::intercept::ctx::task_ctx(p, crate::intercept::ProtocolKind::Dash),
+            &crate::intercept::ctx::task_ctx(p, crate::url_kind::ProtocolKind::Dash),
             &crate::intercept::ActivityNotes::of(p),
-            crate::intercept::InterceptStage::LiveSegments,
+            crate::intercept_port::InterceptStage::LiveSegments,
             track,
             &snapshot.1,
             0,

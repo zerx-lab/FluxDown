@@ -1,7 +1,7 @@
 //! `TaskDto` 必须在 wire 上保留任务来源页与加速来源累计。
 
+use fluxdown_engine::model::TaskRuntime;
 use fluxdown_engine::model::{SourceBytes, TaskInfo};
-use fluxdown_engine::transfer_activity::TaskRuntime;
 
 #[test]
 fn task_dto_json_carries_referrer() -> Result<(), serde_json::Error> {

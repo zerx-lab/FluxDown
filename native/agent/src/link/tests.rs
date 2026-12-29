@@ -147,6 +147,8 @@ struct Node<T = RecordingTasks> {
     state: Arc<Mutex<AgentState>>,
     store: Arc<StateStore>,
     tasks: Arc<T>,
+    /// 置位后对所有请求都不再应答成功，模拟设备离开局域网。
+    gone: Arc<std::sync::atomic::AtomicBool>,
     addr: SocketAddr,
     dir: PathBuf,
 }
@@ -276,6 +278,22 @@ impl<T: LinkTaskCreator + 'static> Node<T> {
             }),
             ApiServerConfig::from_config_map(&HashMap::new(), "test"),
         );
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let router = router.layer(axum::middleware::from_fn({
+            let gone = gone.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let gone = gone.load(std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    if gone {
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        )
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            }
+        }));
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -290,6 +308,7 @@ impl<T: LinkTaskCreator + 'static> Node<T> {
             state,
             store,
             tasks,
+            gone,
             addr,
             dir,
         }
@@ -312,6 +331,28 @@ async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn probing_pauses_while_the_host_is_hidden_and_resumes_at_once() {
+    let period = Duration::from_secs(45);
+    let visible = tokio::sync::watch::Sender::new(true);
+    let mut gate = super::service::ProbeGate::new(period, visible.subscribe());
+    gate.due().await;
+
+    visible.send_replace(false);
+    assert!(
+        tokio::time::timeout(period * 10, gate.due()).await.is_err(),
+        "a hidden host must not probe"
+    );
+
+    // 上一次 `due` 已被取消；恢复可见后仍须立即触发，而不是等满一个间隔。
+    visible.send_replace(true);
+    let resumed = tokio::time::Instant::now();
+    gate.due().await;
+    assert_eq!(resumed.elapsed(), Duration::ZERO);
+    gate.due().await;
+    assert_eq!(resumed.elapsed(), period);
 }
 
 /// 完整配对：`initiator` 用 `responder` 展示的码配对，响应端批准。
@@ -754,6 +795,39 @@ async fn receiver_uses_default_for_foreign_paths_but_never_replays_after_uncerta
     );
 }
 
+/// 设备离开局域网后，名册要在第一次下发失败时就改为离线：界面据此改走账号，而不是一直重试直连。
+#[tokio::test]
+async fn dispatching_to_a_peer_that_left_the_lan_marks_it_offline_at_once() {
+    let responder = Node::start("nas").await;
+    let initiator = Node::start("laptop").await;
+    pair(&responder, &initiator).await;
+    assert!(initiator.service.refresh().await.unwrap()[0].online);
+
+    responder
+        .gone
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut may_have_sent = false;
+    let error = initiator
+        .service
+        .dispatch_with_delivery(
+            &responder.fingerprint(),
+            "https://example.com/a.bin",
+            None,
+            None,
+            false,
+            Some(&mut may_have_sent),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LinkOpError::Link(LinkError::Unreachable)));
+    assert!(!may_have_sent, "the task was never sent");
+    assert!(
+        !initiator
+            .events
+            .inspect(|snapshot| snapshot.linked_devices[0].online)
+    );
+}
+
 #[tokio::test]
 async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
     let responder = Node::start("nas").await;
@@ -770,7 +844,7 @@ async fn authenticated_link_validation_refusal_proves_no_task_was_created() {
             "https://example.com/a.bin",
             None,
             Some("../invalid"),
-            true,
+            false,
         )
         .await
         .unwrap_err();
@@ -1693,6 +1767,71 @@ async fn pair_requesting_control(
     (request, device)
 }
 
+/// 凭据只交给能用配对密钥应答的地址：别的设备、只报出相同指纹的设备、连不上的地址都拿不到。
+#[tokio::test]
+async fn a_credential_for_an_address_requires_proof_of_the_pairing_key() {
+    let host = Node::start("nas").await;
+    let phone = Node::start("phone").await;
+    let other = Node::start("other").await;
+    pair_requesting_control(&host, &phone).await;
+    let host_fp = host.fingerprint();
+
+    let claimed = serde_json::json!({
+        "linkFingerprint": host_fp,
+        "linkProtocol": fluxdown_link::crypto::LINK_PROTOCOL_VERSION,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let impostor = listener.local_addr().unwrap().to_string();
+    let router = axum::Router::new()
+        .route(
+            "/ping",
+            axum::routing::get(move || async move { axum::Json(claimed) }),
+        )
+        .fallback(|| async { axum::Json(serde_json::json!({})) });
+    tokio::spawn(async move { axum::serve(listener, router).await.expect("serve impostor") });
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap().to_string();
+    drop(closed);
+
+    for (address, reason) in [
+        (other.address(), ErrorReason::PairingSignatureInvalid),
+        (impostor, ErrorReason::PairingSignatureInvalid),
+        (dead, ErrorReason::PairingPeerUnreachable),
+    ] {
+        let error = phone
+            .service
+            .control_credential(&host_fp, Some(&address))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rpc_error(&error, ErrorContext::Pairing).reason,
+            Some(reason),
+            "{address}"
+        );
+    }
+
+    let endpoint = format!("http://{}", host.address());
+    let token = phone
+        .service
+        .control_credential(&host_fp, Some(&endpoint))
+        .await
+        .unwrap()
+        .token;
+    assert_eq!(
+        verified(&host.service, &token).await,
+        Some(phone.fingerprint())
+    );
+}
+
+/// 凭据校验通过时的设备指纹；互联服务在这些用例里都已启动。
+async fn verified(service: &LinkService, token: &str) -> Option<String> {
+    service
+        .verify_control_credential(token)
+        .await
+        .ok()
+        .flatten()
+}
+
 #[tokio::test]
 async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     let host = Node::start("nas").await;
@@ -1705,6 +1844,7 @@ async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     assert!(request.ttl_ms > 0 && request.ttl_ms <= 60_000);
     // 发起方得到「本机可控制」的设备；响应端的名册里该设备被授权控制本机。
     assert!(device.controllable && !device.grants_control);
+    assert_eq!(device.address, Some(host.address()));
     let host_view = host
         .events
         .inspect(|snapshot| snapshot.linked_devices.clone());
@@ -1720,40 +1860,32 @@ async fn control_request_is_announced_granted_and_turned_into_a_credential() {
     let phone_fp = phone.fingerprint();
     let token = phone
         .service
-        .control_credential(&host_fp)
+        .control_credential(&host_fp, None)
         .await
         .unwrap()
         .token;
     assert!(token.starts_with(&format!("fdl1.{phone_fp}.")));
     assert_eq!(
-        host.service.verify_control_credential(&token).await,
+        verified(&host.service, &token).await,
         Some(phone_fp.clone())
     );
     let mut tampered = token.clone();
     tampered.pop();
     tampered.push('x');
-    assert_eq!(
-        host.service.verify_control_credential(&tampered).await,
-        None
-    );
-    assert_eq!(
-        host.service
-            .verify_control_credential("not-a-credential")
-            .await,
-        None
-    );
+    assert_eq!(verified(&host.service, &tampered).await, None);
+    assert_eq!(verified(&host.service, "not-a-credential").await, None);
 
     // 同一指纹重新配对且这次不请求控制：授权消失，旧凭据（link_secret 也变了）立即失效。
     pair(&host, &phone).await;
-    assert_eq!(host.service.verify_control_credential(&token).await, None);
+    assert_eq!(verified(&host.service, &token).await, None);
     assert!(matches!(
-        phone.service.control_credential(&host_fp).await,
+        phone.service.control_credential(&host_fp, None).await,
         Err(LinkOpError::Link(LinkError::NotPaired))
     ));
     let data = rpc_error(
         &phone
             .service
-            .control_credential(&host_fp)
+            .control_credential(&host_fp, None)
             .await
             .unwrap_err(),
         ErrorContext::Peer,
@@ -1790,7 +1922,7 @@ async fn plain_pairing_grants_nothing_and_yields_no_usable_credential() {
     let host_fp = host.fingerprint();
     let phone_fp = phone.fingerprint();
     assert!(matches!(
-        phone.service.control_credential(&host_fp).await,
+        phone.service.control_credential(&host_fp, None).await,
         Err(LinkOpError::Link(LinkError::NotPaired))
     ));
     let secret = phone
@@ -1809,10 +1941,7 @@ async fn plain_pairing_grants_nothing_and_yields_no_usable_credential() {
             .inspect(|snapshot| (!snapshot.linked_devices.is_empty()).then_some(()))
     })
     .await;
-    assert_eq!(
-        host.service.verify_control_credential(&hand_made).await,
-        None
-    );
+    assert_eq!(verified(&host.service, &hand_made).await, None);
 }
 
 #[tokio::test]

@@ -1,11 +1,18 @@
-// 站点默认记录的读取：站点默认子页与插件页冲突卡共用。
+// 站点默认记录的读取：默认插件子页与首页冲突卡、入口卡共用。
 // 成功读到（或 daemon 不支持插件）才算已加载；其余失败保持上一次列表。
 
 import { useCallback, useEffect, useState } from 'react'
 import { RpcError, rpc } from '../../../../lib/rpc'
 import type { PluginDto, PluginSiteDefaultDto } from '../../../../lib/rpc'
 
-export function useSiteDefaults(plugins: readonly PluginDto[], active: boolean) {
+export interface SiteDefaults {
+  entries: readonly PluginSiteDefaultDto[]
+  loaded: boolean
+  refresh: () => Promise<void>
+}
+
+/** `page`：当前需要记录的页面（null = 不需要）。 */
+export function useSiteDefaults(plugins: readonly PluginDto[], page: string | null): SiteDefaults {
   const [entries, setEntries] = useState<readonly PluginSiteDefaultDto[]>([])
   const [loaded, setLoaded] = useState(false)
 
@@ -23,8 +30,8 @@ export function useSiteDefaults(plugins: readonly PluginDto[], active: boolean) 
 
   // 进入页面 / 插件列表变化时重新拉取。
   useEffect(() => {
-    if (active) void refresh()
-  }, [refresh, plugins, active])
+    if (page !== null) void refresh()
+  }, [refresh, plugins, page])
 
   return { entries, loaded, refresh }
 }

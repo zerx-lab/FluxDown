@@ -1,7 +1,7 @@
 // 任务级做种限制表单（对齐 qBittorrent 5 单种子分享限制）：每项 = 模式（跟随全局 / 不限制 / 自定义）+ 数值。
 // 线上哨兵：-2 跟随全局、-1 不限制（0 同义）、>0 自定义；分享率为千分比（1500 = 1.5）。
 
-import { SEED_LIMIT_INHERIT, SEED_LIMIT_UNLIMITED } from '../../../lib/rpc'
+import { SEED_LIMIT_INHERIT, SEED_LIMIT_UNLIMITED } from '../../../lib/rpc/protocol'
 
 export type SeedMode = 'global' | 'unlimited' | 'custom'
 export type SeedLimitKind = 'ratio' | 'minutes'

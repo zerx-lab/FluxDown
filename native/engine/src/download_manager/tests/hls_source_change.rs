@@ -6,7 +6,7 @@ use tokio::net::TcpListener;
 use super::{FiletrackTestDir, sched_manager};
 use crate::db::Db;
 use crate::download_manager::{DownloadManager, NewTaskSpec};
-use crate::downloader::TEMP_EXT;
+use crate::path_guard::TEMP_EXT;
 
 const PLAYLIST: &[u8] = b"\xef\xbb\xbf#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n\
     #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nfirst\n#EXTINF:1,\nlast\n#EXT-X-ENDLIST\n";
@@ -49,22 +49,31 @@ async fn serve(
             _ => b"unexpected",
         };
         requests.push(request.trim().to_owned());
+        // 不处理 Range 请求，所以也不声明支持：否则正文没被一次读完时下载端会拆段并反复重试。
         let status = if path == "/partial" {
             "206 Partial Content\r\nContent-Range: bytes 0-11/256"
         } else {
             "200 OK"
         };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
-        );
-        stream
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
+        )
+        .into_bytes();
         if !request.starts_with("HEAD ") {
-            stream.get_mut().write_all(body).await.unwrap();
+            response.extend_from_slice(body);
+        }
+        // 客户端认出内容类型后就可能断开，不等正文收完。
+        if let Err(error) = stream.get_mut().write_all(&response).await {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+                "{error}"
+            );
         }
     }
 }
@@ -79,7 +88,7 @@ async fn resume(db: &Db, id: &str) -> crate::model::TaskInfo {
         .unwrap()
         .unwrap();
     assert_eq!(done.task_id, id);
-    manager.on_task_done(&done).await;
+    manager.on_task_done(done).await;
     db.load_task_by_id(id).await.unwrap().unwrap()
 }
 
@@ -115,7 +124,7 @@ async fn single_track_hint_never_moves_unregistered_audio() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     let mut manager = sched_manager(&db, 1);
     let id = paused(&mut manager, &dir, "https://example.com", true).await;
-    let audio = crate::dash_downloader::build_audio_path(&dir.0.join("clip.mp4"));
+    let audio = crate::output::build_audio_path(&dir.0.join("clip.mp4"));
     let partial = std::path::PathBuf::from(format!("{}{TEMP_EXT}", audio.display()));
     for file in [&audio, &partial] {
         std::fs::write(file, b"foreign").unwrap();
@@ -253,7 +262,7 @@ async fn queued_hls_starts_with_replacement_instead_of_stale_request() {
             .await
             .unwrap()
             .unwrap();
-        manager.on_task_done(&done).await;
+        manager.on_task_done(done).await;
     }
     stop.send(()).unwrap();
     let requests = server.await.unwrap();

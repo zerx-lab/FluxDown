@@ -35,8 +35,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fluxdown_protocol::{
-    AgentEvent, CloudConnectionState, DaemonConfigPatch, ErrorReason, RpcErrorData, ServiceEvent,
-    SyncStatusDto, daemon_config_default, sync_scope_key,
+    APP_VERSION, AgentEvent, CloudConnectionState, DaemonConfigPatch, ErrorReason, RpcErrorData,
+    ServiceEvent, SyncStatusDto, daemon_config_default, sync_scope_key,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -156,6 +156,8 @@ pub struct SyncService {
     notifier: OnceLock<Arc<crate::notification::Notifier>>,
     /// 上一轮集合对账有成员应用失败 / 被推迟:到点重试。
     reconcile_retry: AtomicBool,
+    /// 本机产品版本(测试可换发布版号,本地构建的版本对插件门槛从宽放行)。
+    app_version: &'static str,
 }
 
 impl SyncService {
@@ -181,6 +183,7 @@ impl SyncService {
             private: OnceLock::new(),
             notifier: OnceLock::new(),
             reconcile_retry: AtomicBool::new(false),
+            app_version: APP_VERSION,
         }
     }
 
@@ -923,6 +926,12 @@ impl SyncService {
                         {
                             entry.dirty = false;
                         }
+                        let purges = &mut state.sync_collections.purges;
+                        if purges.get(key).is_some_and(|purge| {
+                            purge.version == sent.version && purge.value == sent.value
+                        }) {
+                            purges.remove(key);
+                        }
                     }
                     if conflicts.is_empty() {
                         (BTreeMap::new(), Vec::new())
@@ -970,6 +979,16 @@ impl SyncService {
             state.sync_reset_from = None;
             idle = idle && state.sync_pulled && state.sync.last_error.is_none();
             state.sync_pulled = true;
+            // 整拉与推送都已完成:没有因冲突留待重推的集合就清完了凭据。
+            let crate::state::SyncCollectionData {
+                purging, purges, ..
+            } = &mut state.sync_collections;
+            purging.retain(|scope| {
+                purges.keys().any(|key| {
+                    fluxdown_protocol::sync_collections::collection_scope_of(key)
+                        == Some(scope.as_str())
+                })
+            });
             state.refresh_sync_projection();
             state.sync.last_error = None;
             state.sync.last_error_reason = None;

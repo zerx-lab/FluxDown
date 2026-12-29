@@ -23,11 +23,14 @@ use std::time::Duration;
 
 use fluxdown_engine::bt_config::BtConfig;
 use fluxdown_engine::download_manager::{
-    CreateGroupSpec, FileExistsBehavior, GroupCreation, GroupItemSpec, NewTaskSpec, TaskDonePhase,
+    CreateGroupSpec, GroupCreation, GroupItemSpec, NewTaskSpec,
 };
 use fluxdown_engine::events::{EngineEvent, EventSink};
+use fluxdown_engine::file_exists::FileExistsBehavior;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+
+use crate::driver::next_finished;
 
 const FILE_BODY: &[u8] = b"fluxdown plugin manifest flow integration payload!!\n";
 
@@ -286,9 +289,6 @@ async fn run_fission_download(
     .await
     .expect("set settings");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
-
     let mother_tid = engine
         .manager
         .create_task(NewTaskSpec {
@@ -301,24 +301,10 @@ async fn run_fission_download(
         .await
         .expect("create task");
 
-    // 驱动：初段 resolve(manifest) → on_resolve_ready 触发裂变（内部同步
-    // spawn 母任务 + 兄弟任务各自的二段 resolve worker）→ 继续泵 resolve/done
-    // 直到两个任务都完成下载。
-    let mut done_count = 0u32;
-    while done_count < 2 {
-        tokio::select! {
-            Some(out) = resolve_rx.recv() => {
-                engine.manager.on_resolve_ready(out).await;
-            }
-            Some(done) = done_rx.recv() => {
-                let finished = matches!(&done.phase, TaskDonePhase::Finished);
-                engine.manager.on_task_done(&done).await;
-                done_count += u32::from(finished);
-            }
-            _ = tokio::time::sleep(Duration::from_secs(20)) => {
-                panic!("timeout waiting for fission downloads (done_count={done_count})");
-            }
-        }
+    // 驱动：初段 resolve(manifest) 回流触发裂变（内部同步 spawn 母任务 +
+    // 兄弟任务各自的二段 resolve worker）→ 继续驱动直到两个任务都完成下载。
+    for _ in 0..2 {
+        next_finished(&mut engine, Duration::from_secs(20)).await;
     }
 
     // 组行存在，母任务 task_id 不变，成员数=2。
@@ -892,29 +878,20 @@ async fn fission_over_threshold_pauses_all_members_without_downloading() {
     .await
     .expect("set settings");
 
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve_rx");
-    let mut done_rx = engine.manager.take_done_rx().expect("done_rx");
-
     let save = work.to_string_lossy().into_owned();
     let mother_tid = create(&mut engine, "http://share.test/album/huge", &save, "").await;
 
     // 仅需一次 resolve（初段清单）；超阈值裂变检测到后不会再发起二段 resolve。
-    let out = tokio::time::timeout(Duration::from_secs(10), resolve_rx.recv())
+    let manifest = tokio::time::timeout(Duration::from_secs(10), engine.next())
         .await
-        .expect("resolve timeout")
-        .expect("resolve channel closed");
-    engine.manager.on_resolve_ready(out).await;
+        .expect("resolve timeout");
+    engine.handle(manifest).await;
 
-    // 短暂等待确认没有后续 resolve / 下载在途（channel 应保持空）。
-    let extra_resolve = tokio::time::timeout(Duration::from_millis(300), resolve_rx.recv()).await;
+    // 短暂等待确认没有后续 resolve / 下载在途（引擎不应再有任何事件）。
+    let extra = tokio::time::timeout(Duration::from_millis(600), engine.next()).await;
     assert!(
-        extra_resolve.is_err(),
-        "over-threshold fission must not trigger any second-stage resolve"
-    );
-    let extra_done = tokio::time::timeout(Duration::from_millis(300), done_rx.recv()).await;
-    assert!(
-        extra_done.is_err(),
-        "over-threshold fission must not start any download"
+        extra.is_err(),
+        "over-threshold fission must not trigger any second-stage resolve or start any download"
     );
 
     let groups = engine.db.load_all_groups().await.expect("load groups");
@@ -943,6 +920,51 @@ async fn fission_over_threshold_pauses_all_members_without_downloading() {
     {
         eprintln!("best-effort test directory cleanup: {error}");
     }
+}
+
+/// 超阈值清单全员暂停后，解析占住的槽位要让给排队任务。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fission_over_threshold_frees_its_slot() -> Result<(), Box<dyn std::error::Error>> {
+    let work = tempfile::tempdir()?;
+    let (port, _srv) = spawn_server();
+    let real_url = format!("http://127.0.0.1:{port}/real");
+    let plugin_src = work.path().join("plugin_src");
+    write_manifest_plugin(&plugin_src).await;
+    let config = EngineConfig {
+        max_concurrent: 1,
+        ..engine_config(work.path())
+    };
+    let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection)).await?;
+    let plugins = engine.manager.plugin_manager().ok_or("plugin manager")?;
+    plugins.install_from_dir(&plugin_src).await?;
+    let size = 6_i64 * 1024 * 1024 * 1024;
+    let manifest = serde_json::json!({
+        "name": "huge",
+        "items": [
+            {"id": "h1", "name": "big1.bin", "path": "", "size": size},
+            {"id": "h2", "name": "big2.bin", "path": "", "size": size},
+        ],
+    });
+    plugins
+        .update_settings(
+            "test@multiresolver",
+            &[
+                ("target".to_owned(), real_url.clone()),
+                ("manifestJson".to_owned(), manifest.to_string()),
+            ],
+        )
+        .await?;
+
+    let save = work.path().to_string_lossy().into_owned();
+    create(&mut engine, "http://share.test/album/huge", &save, "").await;
+    let waiting = create(&mut engine, &real_url, &save, "waiting.bin").await;
+    let status = |row: Option<fluxdown_engine::model::TaskInfo>| row.map(|task| task.status);
+    assert_eq!(status(engine.db.load_task_by_id(&waiting).await?), Some(0));
+
+    let resolved = tokio::time::timeout(Duration::from_secs(10), engine.next()).await?;
+    engine.handle(resolved).await;
+    assert_ne!(status(engine.db.load_task_by_id(&waiting).await?), Some(0));
+    Ok(())
 }
 
 /// 设置校验失败携带失败字段的 key（含未知键），宿主据此把错误归因到具体字段。
@@ -1113,7 +1135,6 @@ async fn source_archive_groups_preserve_paths_and_explicit_directory_choice() ->
     )
     .await
     .expect("resolver settings");
-    let mut resolve_rx = engine.manager.take_resolve_rx().expect("resolve channel");
     let mother = engine
         .manager
         .create_task(NewTaskSpec {
@@ -1124,11 +1145,10 @@ async fn source_archive_groups_preserve_paths_and_explicit_directory_choice() ->
         })
         .await
         .expect("create source task");
-    let outcome = tokio::time::timeout(Duration::from_secs(10), resolve_rx.recv())
+    let resolved = tokio::time::timeout(Duration::from_secs(10), engine.next())
         .await
-        .expect("resolve timeout")
-        .expect("resolve outcome");
-    engine.manager.on_resolve_ready(outcome).await;
+        .expect("resolve timeout");
+    engine.handle(resolved).await;
     let automatic = video_dir.join("Creator").join("parts");
     let persisted = engine
         .db

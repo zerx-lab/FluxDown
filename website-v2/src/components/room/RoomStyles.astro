@@ -1,0 +1,959 @@
+---
+/**
+ * 「开发者的房间」整屏界面样式。固定暗色,不跟随站点主题:画面是夜里的屋子。
+ * React 渲染的标记无法被 Astro 作用域样式命中,故用全局样式并放入 components 层。
+ *
+ * 界面层 `.room-ui` 是三行网格:顶栏、空出来的中间、底栏。卡片与引线标注只待在中间那行,
+ * 因此不会与两头重叠;抽屉打开时整层让出它的宽度,断点按这一层(而非窗口)的宽度算。
+ */
+---
+
+<style is:global>
+  @layer theme, base, components, utilities;
+
+  @property --fade-start {
+    syntax: "<length>";
+    inherits: false;
+    initial-value: 0px;
+  }
+  @property --fade-end {
+    syntax: "<length>";
+    inherits: false;
+    initial-value: 0px;
+  }
+
+  @layer components {
+    .room {
+      --ink: oklch(0.96 0.005 260);
+      --soft: oklch(0.8 0.01 260);
+      --paper: #0a0b0e;
+      --accent-blue: oklch(0.72 0.16 255);
+      --glass: oklch(0.14 0.012 265 / 0.62);
+      --edge: oklch(1 0 0 / 0.12);
+      --pad: clamp(14px, 2vw, 28px);
+      --tap: 36px;
+      --drawer: min(400px, 52vw);
+      /* 抽屉占去的宽与高 */
+      --side: 0px;
+      --sheet: 0px;
+      position: fixed;
+      inset: 0;
+      overflow: hidden;
+      background: #050609;
+      color: var(--ink);
+      color-scheme: dark;
+      font-size: 14px;
+      line-height: 1.5;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .room[data-panel] {
+      --side: var(--drawer);
+    }
+    .room button {
+      cursor: pointer;
+    }
+    .room :focus-visible {
+      outline: 2px solid var(--accent-blue);
+      outline-offset: 2px;
+    }
+
+    .room-poster,
+    .room-canvas {
+      position: absolute;
+      inset: 0;
+      inline-size: 100%;
+      block-size: 100%;
+    }
+    .room-poster {
+      object-fit: cover;
+      opacity: 0.16;
+      filter: blur(14px);
+      transform: scale(1.06);
+      transition: opacity 900ms;
+    }
+    .room-canvas {
+      opacity: 0;
+      touch-action: none;
+      cursor: grab;
+      transition: opacity 500ms;
+    }
+    .room-canvas:active {
+      cursor: grabbing;
+    }
+    /* 画布铺满窗口,焦点框要画在里面才看得见 */
+    .room-canvas:focus-visible {
+      outline-offset: -4px;
+    }
+    .room[data-ready] .room-canvas {
+      opacity: 1;
+    }
+    .room[data-ready] .room-poster {
+      opacity: 0;
+    }
+
+    /* 浮在画面上的东西才用玻璃底 */
+    .room-glass {
+      background: var(--glass);
+      box-shadow: inset 0 0 0 1px var(--edge);
+      backdrop-filter: blur(18px) saturate(1.3);
+      -webkit-backdrop-filter: blur(18px) saturate(1.3);
+    }
+
+    .room-ui {
+      position: absolute;
+      inset: 0 var(--side) max(var(--keyboard, 0px), var(--sheet)) 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+      container: room-ui / size;
+      pointer-events: none;
+    }
+    .room-ui :is(a, button, input, label, .room-glass) {
+      pointer-events: auto;
+    }
+
+    /* ── 顶部 ── */
+    .room-top {
+      grid-row: 1;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
+      align-items: start;
+      gap: 4px 24px;
+      padding: calc(var(--pad) + env(safe-area-inset-top)) var(--pad) 0;
+      color: var(--soft);
+      text-shadow: 0 1px 12px oklch(0 0 0 / 0.7);
+    }
+    .room-back {
+      display: inline-flex;
+      align-items: center;
+      justify-self: start;
+      gap: 8px;
+      min-block-size: var(--tap);
+      font-weight: 550;
+      transition: color 140ms;
+    }
+    .room-back:hover {
+      color: var(--ink);
+    }
+    .room-status {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 2px 12px;
+      padding-block-start: 5px;
+    }
+    .room-status strong {
+      font-size: 17px;
+      font-weight: 580;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+    .room-status button {
+      min-block-size: var(--tap);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .room-tools {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .room-clock {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      line-height: var(--tap);
+      white-space: nowrap;
+    }
+    .room-tool {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      gap: 7px;
+      min-inline-size: var(--tap);
+      block-size: var(--tap);
+      border-radius: 9px;
+      color: var(--soft);
+      transition:
+        color 140ms,
+        background-color 140ms;
+    }
+    .room-tool-text {
+      padding-inline: 10px;
+    }
+    .room-tool:is(:hover, [aria-expanded="true"], [aria-pressed="true"]) {
+      color: var(--ink);
+      background: oklch(1 0 0 / 0.1);
+    }
+
+    /* ── 加载 ── */
+    .room-loading {
+      grid-row: 3;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: baseline;
+      gap: 10px 14px;
+      margin: 0 var(--pad) calc(var(--pad) + 8px + env(safe-area-inset-bottom));
+      color: var(--soft);
+    }
+    .room-loading strong {
+      min-inline-size: 4ch;
+      font-family: var(--font-mono);
+      font-size: 28px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+      color: var(--ink);
+    }
+    .room-loading-size {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .room-loading-bar {
+      position: relative;
+      grid-column: 1 / -1;
+      block-size: 4px;
+      border-radius: 2px;
+      overflow: hidden;
+      background: oklch(1 0 0 / 0.16);
+    }
+    .room-loading-bar i {
+      position: absolute;
+      inset: 0;
+      background: var(--accent-blue);
+      transform-origin: 0 50%;
+      transition: transform 200ms linear;
+    }
+    /* 流光只动 transform:主线程编译着色器时也不停,字节数不动时仍看得出在跑 */
+    .room-loading-bar::before {
+      content: "";
+      position: absolute;
+      z-index: 1;
+      inset-block: 0;
+      inset-inline-start: 0;
+      inline-size: 25%;
+      background: linear-gradient(90deg, transparent, oklch(1 0 0 / 0.75), transparent);
+      transform: translateX(-100%);
+      animation: room-sweep 1.4s linear infinite;
+    }
+
+    /* ── 引线标注:位置由 stage.ts 逐帧写入 ── */
+    .room-pin {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: 0;
+      pointer-events: none;
+    }
+    .room-pin::before {
+      content: "";
+      position: absolute;
+      inset: -3px auto auto -3px;
+      inline-size: 6px;
+      block-size: 6px;
+      border-radius: 50%;
+      background: var(--ink);
+      box-shadow: 0 0 0 2px oklch(0 0 0 / 0.4);
+    }
+    .room-pin p {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: 0;
+      inline-size: max-content;
+      max-inline-size: min(320px, 100vw - var(--side) - var(--pad) * 2);
+      padding: 6px 10px;
+      border-radius: 9px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .room-pin p:empty {
+      display: none;
+    }
+    .room-pin span {
+      margin-inline-end: 8px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      color: var(--soft);
+    }
+
+    /* ── 中间空出来的区域与卡片 ── */
+    .room-free {
+      /* 与开场白叠在同一格;不写明列,自动排布会把它挤到第二列 */
+      grid-row: 2;
+      grid-column: 1;
+      display: grid;
+      grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+      align-items: center;
+      justify-items: end;
+      min-block-size: 0;
+      margin: 12px var(--pad);
+    }
+    .room-card {
+      --enter: 12px 0;
+      position: relative;
+      display: grid;
+      justify-items: start;
+      gap: 8px;
+      inline-size: min(300px, 100%);
+      /* 矮窗口里卡片自己滚,不去挤两头 */
+      max-block-size: 100%;
+      overflow: auto;
+      padding: 18px;
+      border-radius: 14px;
+      user-select: text;
+      -webkit-user-select: text;
+      animation: room-enter 280ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .room-card > .room-tool {
+      position: absolute;
+      inset-block-start: 8px;
+      inset-inline-end: 8px;
+    }
+    .room-card p {
+      /* 让开右上角的关闭按钮 */
+      padding-inline-end: calc(var(--tap) - 4px);
+      font-size: 16px;
+      font-weight: 550;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .room-card-code {
+      font-family: var(--font-mono);
+      color: var(--soft);
+    }
+    .room-card-meta {
+      color: var(--soft);
+    }
+    .room-card a {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-block-size: 40px;
+      margin-block-start: 8px;
+      padding-inline: 14px;
+      border-radius: 9px;
+      background: var(--ink);
+      color: var(--paper);
+      font-weight: 560;
+      transition: background-color 140ms;
+    }
+    .room-card a:hover {
+      background: #fff;
+    }
+
+    /* ── 底部 ── */
+    .room-bottom {
+      grid-row: 3;
+      display: grid;
+      /* 两侧至少放得下自己的内容,不够时让中间的站位栏变窄、自己横向滚动 */
+      grid-template-columns: minmax(min-content, 1fr) minmax(0, auto) minmax(min-content, 1fr);
+      align-items: center;
+      gap: 10px 24px;
+      padding: 0 var(--pad) calc(var(--pad) + env(safe-area-inset-bottom));
+    }
+    .room-hint,
+    .room-seat {
+      --enter: 0 10px;
+      grid-column: 1 / -1;
+      grid-row: 1;
+      justify-self: center;
+      text-align: center;
+      text-wrap: balance;
+      text-shadow: 0 1px 14px oklch(0 0 0 / 0.85);
+      /* 等人走到了再说话 */
+      animation: room-enter 700ms 1.4s both cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .room-seat {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px 12px;
+    }
+    .room-type {
+      position: relative;
+    }
+    .room-type input {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      opacity: 0;
+      /* 小于 16px 会让 iOS 聚焦时放大页面 */
+      font-size: 16px;
+    }
+    .room-stand {
+      min-block-size: var(--tap);
+      padding-inline: 14px;
+      border-radius: 11px;
+      text-shadow: none;
+    }
+    .room-stand:hover {
+      background: oklch(0.26 0.012 265 / 0.8);
+    }
+    .room-dock,
+    .room-paper,
+    .room-replay {
+      grid-row: 2;
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      border-radius: 13px;
+    }
+    .room-dock {
+      grid-column: 2;
+    }
+    /* 宽屏上是底栏里的一组按钮;窄屏上才当弹出层用(见 680px 断点) */
+    .room-paper {
+      grid-column: 1;
+      justify-self: start;
+      position: relative;
+      inset: auto;
+      display: flex;
+      align-items: center;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      overflow: visible;
+      color: var(--ink);
+    }
+    .room-paper > span {
+      flex: none;
+      padding-inline: 14px 6px;
+      color: var(--soft);
+      white-space: nowrap;
+    }
+    .room-paper .room-row {
+      min-inline-size: 0;
+    }
+    .room-fold {
+      display: none;
+    }
+    /* 放不下就横向滚动,被切掉的那头渐隐;放得下时滚动时间线不生效,也就没有渐隐 */
+    .room-row {
+      --fade-size: 28px;
+      position: relative;
+      display: flex;
+      gap: 2px;
+      padding: 4px;
+      border-radius: inherit;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      scroll-behavior: smooth;
+      scroll-padding-inline: var(--fade-size);
+      scrollbar-width: none;
+      mask:
+        linear-gradient(black, black) no-clip subtract,
+        linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+        linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+      animation:
+        room-fade-start linear both,
+        room-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range:
+        0 var(--fade-size),
+        calc(100% - var(--fade-size)) 100%;
+    }
+    .room-row::-webkit-scrollbar {
+      display: none;
+    }
+    .room-row button {
+      flex: none;
+      min-block-size: var(--tap);
+      padding-inline: 13px;
+      border-radius: 9px;
+      color: var(--soft);
+      white-space: nowrap;
+      transition:
+        color 140ms,
+        background-color 140ms;
+    }
+    .room-row button:hover {
+      color: var(--ink);
+    }
+    .room-row :is([aria-current], [aria-pressed="true"]),
+    .room-row :is([aria-current], [aria-pressed="true"]):hover {
+      color: var(--paper);
+      background: var(--ink);
+    }
+
+    /* ── 回放 ── */
+    .room-replay {
+      grid-column: 3;
+      justify-self: end;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      inline-size: 100%;
+      min-inline-size: 240px;
+      max-inline-size: 340px;
+      padding: 4px;
+    }
+    .room-timeline {
+      position: relative;
+      flex: 1;
+      min-inline-size: 0;
+      block-size: var(--tap);
+    }
+    .room-days {
+      position: absolute;
+      /* 滑块宽 3px,它的中心从 1.5px 走到另一头的 1.5px */
+      inset: 8px 1.5px;
+      inline-size: calc(100% - 3px);
+      block-size: calc(100% - 16px);
+      fill: oklch(1 0 0 / 0.26);
+      pointer-events: none;
+    }
+    .room-days-past {
+      fill: var(--soft);
+    }
+    .room-timeline input {
+      position: relative;
+      display: block;
+      appearance: none;
+      inline-size: 100%;
+      block-size: 100%;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      cursor: pointer;
+    }
+    .room-timeline input::-webkit-slider-thumb {
+      appearance: none;
+      inline-size: 3px;
+      block-size: 26px;
+      border-radius: 2px;
+      background: var(--ink);
+      box-shadow: 0 0 0 1px oklch(0 0 0 / 0.45);
+    }
+    .room-timeline input::-moz-range-thumb {
+      inline-size: 3px;
+      block-size: 26px;
+      border: 0;
+      border-radius: 2px;
+      background: var(--ink);
+      box-shadow: 0 0 0 1px oklch(0 0 0 / 0.45);
+    }
+    .room-day {
+      flex: none;
+      min-inline-size: 5ch;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      text-align: end;
+      white-space: nowrap;
+      color: var(--soft);
+    }
+    .room-live {
+      flex: none;
+      min-block-size: var(--tap);
+      padding-inline: 8px;
+      border-radius: 9px;
+      white-space: nowrap;
+      color: var(--soft);
+      transition: color 140ms;
+    }
+    .room-live:is(:hover, [aria-pressed="true"]) {
+      color: var(--ink);
+    }
+    .room-when {
+      display: contents;
+    }
+
+    /* ── 清单抽屉:标题固定,只有列表滚动 ── */
+    .room-panel {
+      --glass: oklch(0.13 0.012 265 / 0.86);
+      --enter: 28px 0;
+      position: absolute;
+      inset-block: 0;
+      inset-inline-end: 0;
+      display: flex;
+      flex-direction: column;
+      inline-size: var(--drawer);
+      padding-block-start: env(safe-area-inset-top);
+      animation: room-enter 360ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .room-panel header {
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: var(--pad) var(--pad) 8px;
+    }
+    .room-panel h2 {
+      font-size: 18px;
+      font-weight: 580;
+    }
+    .room-legend {
+      flex: 1;
+      min-block-size: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding: 0 max(var(--pad), env(safe-area-inset-right)) calc(var(--pad) + env(safe-area-inset-bottom)) var(--pad);
+    }
+    .room-legend > li + li {
+      border-block-start: 1px solid var(--edge);
+    }
+    .room-legend > li > button {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 2px 14px;
+      inline-size: 100%;
+      padding-block: 12px;
+      text-align: start;
+    }
+    /* 列表边缘会裁掉外扩的焦点框 */
+    .room-legend :focus-visible {
+      outline-offset: -2px;
+    }
+    .room-legend strong {
+      font-weight: 550;
+    }
+    .room-legend-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .room-legend-means {
+      grid-column: 1 / -1;
+      color: var(--soft);
+      line-height: 1.45;
+    }
+    .room-inventory {
+      margin: 0 -8px 12px;
+    }
+    .room-inventory li {
+      display: flex;
+      align-items: start;
+      gap: 4px;
+    }
+    .room-inventory a {
+      flex: 1;
+      min-inline-size: 0;
+      padding: calc((var(--tap) - 1.4em) / 2) 8px;
+      border-radius: 9px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .room-inventory a span {
+      margin-inline-end: 9px;
+      font-family: var(--font-mono);
+      color: var(--soft);
+    }
+    .room-show {
+      flex: none;
+      min-block-size: var(--tap);
+      min-inline-size: var(--tap);
+      padding-inline: 10px;
+      border-radius: 9px;
+      font-size: 13px;
+      color: var(--soft);
+    }
+    .room-inventory :is(a, button):hover {
+      color: var(--ink);
+      background: oklch(1 0 0 / 0.09);
+    }
+    .room-inventory-empty {
+      padding-block-end: 14px;
+      color: var(--soft);
+    }
+
+    @keyframes room-enter {
+      from {
+        opacity: 0;
+        translate: var(--enter);
+      }
+    }
+    @keyframes room-sweep {
+      to {
+        transform: translateX(400%);
+      }
+    }
+    @keyframes room-fade-start {
+      to {
+        --fade-start: var(--fade-size);
+      }
+    }
+    @keyframes room-fade-end {
+      from {
+        --fade-end: var(--fade-size);
+      }
+    }
+
+    /* 两列:这些纸 | 回放,站位栏独占一行 */
+    @container room-ui (max-width: 1080px) {
+      .room-bottom {
+        grid-template-columns: minmax(0, auto) minmax(240px, 1fr);
+      }
+      .room-replay {
+        grid-column: 2;
+      }
+      .room-dock {
+        grid-column: 1 / -1;
+        grid-row: 3;
+        justify-self: center;
+      }
+      /* 走到别处时「这些纸」不在,回放独占一行 */
+      .room-bottom:not(:has(.room-paper)) .room-replay {
+        grid-column: 1 / -1;
+        justify-self: center;
+      }
+    }
+    @container room-ui (max-width: 900px) {
+      .room-free {
+        align-items: end;
+        justify-items: center;
+      }
+      .room-card {
+        --enter: 0 12px;
+        inline-size: min(420px, 100%);
+        padding: 14px 16px;
+      }
+      /* 至少留一半地方给手里的纸 */
+      .room[data-reading] .room-card {
+        max-block-size: 50%;
+      }
+    }
+    /* 够高时纸上的标题不小于 13px:卡片里不重复,读屏仍能读到。再矮就得靠卡片看标题 */
+    @container room-ui (max-width: 900px) and (min-height: 760px) {
+      .room[data-reading] .room-card p {
+        position: absolute;
+        inline-size: 1px;
+        block-size: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+    }
+    /* 一列:「这些纸」的按钮与回放一行,站位栏一行 */
+    @container room-ui (max-width: 680px) {
+      .room-top {
+        grid-template-columns: minmax(0, 1fr) auto;
+        column-gap: 12px;
+      }
+      .room-tools {
+        grid-column: 2;
+        grid-row: 1;
+      }
+      .room-status {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        padding-block-start: 0;
+      }
+      .room-clock {
+        display: none;
+      }
+      /* 数据旧了要说出来,窄屏也不例外 */
+      .room-clock[data-stale] {
+        display: block;
+        grid-column: 1 / -1;
+        grid-row: 3;
+        line-height: inherit;
+      }
+      .room-tool-text span {
+        display: none;
+      }
+      .room-bottom {
+        grid-template-columns: auto minmax(0, 1fr);
+        column-gap: 8px;
+      }
+      .room-replay {
+        min-inline-size: 0;
+        max-inline-size: none;
+      }
+      /* 日期叠在「实时」上面,省下的宽度给时间轴 */
+      .room-when {
+        display: grid;
+        flex: none;
+      }
+      .room-when > * {
+        grid-area: 1 / 1;
+        line-height: 1.2;
+      }
+      .room-day {
+        align-self: start;
+        justify-self: center;
+        padding-block-start: 3px;
+        pointer-events: none;
+      }
+      .room-live {
+        padding-block: 18px 2px;
+      }
+      .room-fold {
+        display: block;
+        grid-column: 1;
+        grid-row: 2;
+        min-block-size: calc(var(--tap) + 8px);
+        padding-inline: 14px;
+        border-radius: 13px;
+        white-space: nowrap;
+        color: var(--soft);
+      }
+      .room-fold:hover {
+        color: var(--ink);
+      }
+      .room-paper:not(:popover-open) {
+        display: none;
+      }
+      /* 弹出层按窗口定位:停在按钮上方,往下依次是按钮那行、间隔、站位栏 */
+      .room-paper {
+        --enter: 0 8px;
+        position: fixed;
+        inset: auto auto calc(var(--pad) + env(safe-area-inset-bottom) + (var(--tap) + 8px) * 2 + 18px) calc(var(--pad) + env(safe-area-inset-left));
+        flex-direction: column;
+        align-items: stretch;
+        animation: room-enter 200ms cubic-bezier(0.16, 1, 0.3, 1);
+      }
+      .room-paper > span {
+        padding: 10px 17px 2px;
+      }
+      .room-paper .room-row {
+        flex-direction: column;
+        mask: none;
+      }
+      .room-paper button {
+        text-align: start;
+      }
+    }
+    /* 矮的手机上读纸:底栏让出来,整张纸才放得下 */
+    @container room-ui (max-width: 680px) and (max-height: 759px) {
+      .room[data-reading] .room-bottom > :is(.room-dock, .room-paper, .room-fold, .room-replay) {
+        display: none;
+      }
+    }
+    /* 横放的手机:有卡片时底栏让位。坐下时的输入框在底栏里,不能连它一起藏 */
+    @container room-ui (max-height: 480px) {
+      .room-free:has(.room-card) ~ .room-bottom > :is(.room-dock, .room-paper, .room-fold, .room-replay) {
+        display: none;
+      }
+    }
+    @container room-ui (max-height: 480px) and (min-width: 520px) {
+      .room-free {
+        align-items: center;
+        justify-items: end;
+      }
+      .room-card {
+        --enter: 12px 0;
+        inline-size: min(300px, 50%);
+      }
+      .room[data-reading] .room-card {
+        max-block-size: 100%;
+      }
+    }
+
+    /* 窄窗口的清单是底部抽屉,上面留出屋子;断点与 RoomApp 的 SHEET 一致 */
+    @media (max-width: 680px) {
+      .room[data-panel] {
+        --side: 0px;
+        --sheet: 72svh;
+      }
+      .room-panel {
+        --enter: 0 28px;
+        inset-block-start: auto;
+        inline-size: 100%;
+        block-size: 72svh;
+        padding-block-start: 0;
+        border-radius: 16px 16px 0 0;
+      }
+      .room[data-panel] :is(.room-bottom, .room-card) {
+        display: none;
+      }
+    }
+    /* 横放的手机:抽屉或键盘占掉地方后,底栏收起 */
+    @media (max-height: 480px) {
+      .room[data-panel] :is(.room-dock, .room-paper, .room-fold, .room-replay) {
+        display: none;
+      }
+    }
+    .room[data-keyboard] :is(.room-dock, .room-paper, .room-fold, .room-replay) {
+      display: none;
+    }
+
+    @media (pointer: coarse) {
+      .room {
+        --tap: 40px;
+      }
+    }
+
+    /* 没有滚动时间线的浏览器:两头固定留一点渐隐,只落在按钮的内边距上 */
+    @supports not (animation-timeline: scroll()) {
+      @container room-ui (max-width: 680px) {
+        .room-dock .room-row {
+          --fade-start: 14px;
+          --fade-end: 14px;
+        }
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      /* `.room-row` 的动画只跟着滚动位置走,不是动效 */
+      .room *:not(.room-row),
+      .room *::before {
+        animation: none;
+        transition: none;
+      }
+      .room-row {
+        scroll-behavior: auto;
+      }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      .room,
+      .room-panel {
+        --glass: oklch(0.17 0.012 265);
+        --edge: oklch(1 0 0 / 0.22);
+      }
+      .room-glass {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+    }
+
+    /* 强制配色会去掉底色与阴影:边界改用描边,选中与进度改用系统色 */
+    @media (forced-colors: active) {
+      .room-glass {
+        border: 1px solid CanvasText;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+      .room-row :is([aria-current], [aria-pressed="true"]),
+      .room-row :is([aria-current], [aria-pressed="true"]):hover,
+      .room-tool:is([aria-expanded="true"], [aria-pressed="true"]) {
+        forced-color-adjust: none;
+        color: HighlightText;
+        background: Highlight;
+      }
+      .room-live[aria-pressed="true"] {
+        text-decoration: underline;
+      }
+      .room-card a {
+        border: 1px solid LinkText;
+      }
+      .room-days {
+        fill: GrayText;
+      }
+      .room-days-past {
+        fill: CanvasText;
+      }
+      .room-loading-bar {
+        border: 1px solid CanvasText;
+      }
+      .room-pin::before,
+      .room-loading-bar i {
+        forced-color-adjust: none;
+        background: Highlight;
+      }
+      .room-timeline input::-webkit-slider-thumb {
+        forced-color-adjust: none;
+        background: Highlight;
+      }
+      .room-timeline input::-moz-range-thumb {
+        forced-color-adjust: none;
+        background: Highlight;
+      }
+    }
+  }
+</style>

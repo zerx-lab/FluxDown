@@ -48,6 +48,7 @@ pub(crate) struct DownloadStrings {
     group_delete_confirm_keep_file: SharedString,
     batch_delete_confirm_with_file: SharedString,
     batch_delete_confirm_keep_file: SharedString,
+    remote_delete_keeps_files: SharedString,
     pub(crate) too_many_windows_hint: SharedString,
     pub(crate) confirm: SharedString,
     pub(crate) cancel: SharedString,
@@ -282,6 +283,7 @@ impl DownloadStrings {
             batch_delete_confirm_keep_file: shared(
                 translator.text("batchDeleteConfirmDescKeepFile"),
             ),
+            remote_delete_keeps_files: shared(translator.text("remoteDeleteKeepsFiles")),
             too_many_windows_hint: shared(translator.text("tooManyWindowsHint")),
             main_queue: shared(translator.text(keys::MAIN_QUEUE)),
             pause: shared(translator.text(keys::PAUSE)),
@@ -458,6 +460,14 @@ impl DownloadStrings {
             };
             SharedString::from(template.replace("{count}", &keys.len().to_string()))
         }
+    }
+
+    /// 「删除任务和文件」里有几个远程任务的文件删不到；没有时为 `None`。
+    pub(crate) fn remote_files_kept_note(&self, count: usize) -> Option<String> {
+        (count > 0).then(|| {
+            self.remote_delete_keeps_files
+                .replace("{n}", &count.to_string())
+        })
     }
 
     /// 单任务删除确认文案：按是否同时删除文件选模板，代入任务名。
@@ -1285,12 +1295,12 @@ impl DownloadStrings {
     }
 }
 
-/// 镜像引擎 `native/engine/src/downloader.rs` 的 `POST_ONLY_ENDPOINT_MESSAGE`；改动须同步。
+/// 镜像引擎 `native/engine/src/http_exchange.rs` 的 `POST_ONLY_ENDPOINT_MESSAGE`；改动须同步。
 const POST_ONLY_ENDPOINT_MESSAGE: &str =
     "This link only accepts POST requests (HTTP 405); start the download from the browser";
-/// 镜像引擎 `native/engine/src/downloader.rs` 的 `POST_ONLY_RESUME_MESSAGE`；改动须同步。
+/// 镜像引擎 `native/engine/src/error.rs` 的 `POST_ONLY_RESUME_MESSAGE`；改动须同步。
 const POST_ONLY_RESUME_MESSAGE: &str = "This task was started by a browser POST request and cannot be resumed; start it again from the browser";
-/// 镜像引擎 `native/engine/src/downloader.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`；改动须同步。
+/// 镜像引擎 `native/engine/src/error.rs` 的 `BROWSER_ONLY_RESUME_MESSAGE`；改动须同步。
 const BROWSER_ONLY_RESUME_MESSAGE: &str = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser";
 /// 镜像引擎 `native/engine/src/downloader.rs` 的 `BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE`；改动须同步。
 const BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE: &str =

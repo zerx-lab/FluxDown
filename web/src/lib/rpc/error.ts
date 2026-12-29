@@ -42,6 +42,16 @@ export class RpcError extends Error {
     return this.data?.retryable ?? false
   }
 
+  /**
+   * 插件脚本自己抛出的原因：写给用户看的，可直接显示。
+   * 脚本被中止（超时、内存超限）时错误码是 `internal`，不算。
+   */
+  get scriptMessage(): string | undefined {
+    const detail = this.data?.pluginDetail
+    if (this.appCode !== 'invalidArgument' || detail?.kind !== 'scriptError') return undefined
+    return detail.message || undefined
+  }
+
   get reason(): ErrorReason | undefined {
     return this.data?.reason ?? undefined
   }
@@ -77,6 +87,20 @@ export function transportError(
 
 /** Only local failures have this type; a peer can send the same numeric code. */
 export class TransportError extends RpcError {}
+
+/** 上传失败类别：网络错误 / 调用方中止 / 服务端 HTTP 应答；`message` 仅作诊断，展示走 `describeUploadError`。 */
+export type UploadErrorKind = 'network' | 'aborted' | 'http'
+
+export class UploadError extends Error {
+  readonly status: number
+  readonly kind: UploadErrorKind
+  constructor(status: number, message: string, kind: UploadErrorKind) {
+    super(message)
+    this.name = 'UploadError'
+    this.status = status
+    this.kind = kind
+  }
+}
 
 /** 任意抛出值 → 可展示文本（`{e:#}` 风格：优先 Error.message）。 */
 export function errorMessage(error: unknown): string {

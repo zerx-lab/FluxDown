@@ -25,6 +25,7 @@
 [![Portainer](https://img.shields.io/badge/Portainer-Template-13BEF9?style=flat-square&logo=portainer&logoColor=white)](https://portainer-templates.as93.net/fluxdown)
 [![Unraid CA](https://img.shields.io/badge/Unraid-CA-F15A2C?style=flat-square)](https://github.com/selfhosters/unRAID-CA-templates/blob/master/templates/fluxdown.xml)
 [![Chinese Indie Dev](https://img.shields.io/badge/Chinese%20Indie-Dev-ef4444?style=flat-square)](https://github.com/1c7/chinese-independent-developer)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-zerx-lab-fluxdown-85b3eb26/badge.svg)](https://www.tensorblock.co/mcp/servers/github-zerx-lab-fluxdown-85b3eb26)
 
 [**官网**](https://fluxdown.com) · [**下载**](https://fluxdown.com/#download) · [**更新日志**](https://fluxdown.com/changelog) · [**常见问题**](https://fluxdown.com/faq) · [**反馈**](https://fluxdown.com/feedback)
 
@@ -243,7 +244,7 @@ flowchart TD
 
 ## 从源码构建
 
-首先安装 [Rust 工具链](https://www.rust-lang.org/tools/install) 与平台原生构建工具（Windows 使用 MSVC，macOS 使用 Xcode 命令行工具）。Linux 桌面构建还需要图形、音频与托盘开发库，维护中的 Ubuntu 依赖列表见 [CI 配置](.github/workflows/ci.yml)。Web UI 需要 [Bun](https://bun.sh)；Android 使用 Android Studio 的 JBR、Android SDK/NDK 与 `cargo-ndk`，iOS 使用 Xcode。
+首先安装 [Rust 工具链](https://www.rust-lang.org/tools/install) 与平台原生构建工具（Windows 使用 MSVC，macOS 使用 Xcode 命令行工具）。Linux 桌面构建还需要图形、音频与托盘开发库，维护中的 Ubuntu 依赖列表见 [CI 配置](.github/workflows/ci.yml)。Web UI 需要 [Bun](https://bun.sh)，以及 `PATH` 中的 [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.11.0)（版本必须是 0.11.0，用于构建插件界面运行时）；在 Windows 上构建桌面端还需要 [LLVM](https://llvm.org)（提供 `libclang`）。Android 使用 Android Studio 的 JBR、Android SDK/NDK 与 `cargo-ndk`，iOS 使用 Xcode。
 
 ```shell
 # 克隆开发分支（main = 日常开发，stable = 稳定版本）
@@ -324,7 +325,8 @@ cargo test -p fluxdown_mobile        # 原生移动端共享核心
 
 ```shell
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --exclude fluxdown_ui_app --exclude fluxdown_ui_plugin_ui --all-targets -- -D warnings
+cargo clippy -p fluxdown_ui_app -p fluxdown_ui_plugin_ui --all-targets -- -D warnings
 ```
 
 完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

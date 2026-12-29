@@ -130,6 +130,41 @@ export function needsDownloadPass(userAgent: string | null): boolean {
   return !!userAgent && !UPDATER_USER_AGENT.test(userAgent);
 }
 
+/**
+ * CNB 302 之后的失败（限速、中断、附件站故障）官网看不到，只能从「同一 IP 又来要同一文件」推断：
+ * 30 分钟内更新器拿过 1 次、浏览器拿过 3 次（多线程下载器会对原地址开多个连接）后，不再给 CNB，
+ * 由后续来源（123 → dl-cn → GitHub）接手。
+ */
+const CNB_RETRY_WINDOW_MS = 30 * 60_000;
+const CNB_LINKS_UPDATER = 1;
+const CNB_LINKS_BROWSER = 3;
+/** `<访客 IP> <tag>/<文件名>` → 窗口起点与已签发次数。 */
+const cnbIssued = new Map<string, { first: number; count: number }>();
+
+/** 该 IP 对该文件是否还应先试 CNB。 */
+export function shouldTryCnb(ip: string, asset: string, updater: boolean, now = Date.now()): boolean {
+  const issued = cnbIssued.get(`${ip} ${asset}`);
+  if (!issued || now - issued.first >= CNB_RETRY_WINDOW_MS) return true;
+  return issued.count < (updater ? CNB_LINKS_UPDATER : CNB_LINKS_BROWSER);
+}
+
+/** 记一次 CNB 签发。 */
+export function recordCnbLink(ip: string, asset: string, now = Date.now()): void {
+  const key = `${ip} ${asset}`;
+  const issued = cnbIssued.get(key);
+  if (issued && now - issued.first < CNB_RETRY_WINDOW_MS) {
+    issued.count++;
+    return;
+  }
+  cnbIssued.delete(key);
+  cnbIssued.set(key, { first: now, count: 1 });
+  while (cnbIssued.size > MAX_VIEWERS) {
+    const oldest = cnbIssued.keys().next();
+    if (oldest.done) break;
+    cnbIssued.delete(oldest.value);
+  }
+}
+
 /** 该请求能否使用 CDN 镜像；`hasPass` = 带有效验证码通行证或未启用通行证。 */
 export function mayUseMirror(ip: string, userAgent: string | null, hasPass: boolean, now = Date.now()): boolean {
   return !isScriptUserAgent(userAgent) && recentViewer(ip, now) && (hasPass || !needsDownloadPass(userAgent));
@@ -241,6 +276,7 @@ export function resetReleaseViewers(): void {
   viewers.clear();
   updateAssets.clear();
   pan123Issued.clear();
+  cnbIssued.clear();
   mirrorGrants.clear();
   budgetDay = -1;
   budgetUsed = 0;

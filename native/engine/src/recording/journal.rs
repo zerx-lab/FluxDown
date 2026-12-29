@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Db, RecordingChange};
-use crate::downloader::DownloadError;
+use crate::error::DownloadError;
 use crate::file_hash::PersistentFileVersion;
 
 #[cfg(all(test, unix))]
@@ -434,7 +434,7 @@ pub(crate) async fn reconcile(db: &Db, id: &str) -> Result<(), DownloadError> {
                 .path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| name.ends_with(crate::downloader::TEMP_EXT))
+                .is_some_and(|name| name.ends_with(crate::path_guard::TEMP_EXT))
             || PersistentFileVersion::capture(&input.path).await?.as_ref() != Some(&input.version)
         {
             continue;

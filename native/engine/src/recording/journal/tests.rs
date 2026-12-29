@@ -1,7 +1,7 @@
 use std::fs;
 
 use super::*;
-use crate::downloader::TEMP_EXT;
+use crate::path_guard::TEMP_EXT;
 use crate::recording::{Control, store::Track};
 
 mod source_drift;

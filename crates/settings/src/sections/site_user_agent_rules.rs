@@ -6,14 +6,15 @@ use std::rc::Rc;
 
 use fluxdown_protocol::{DaemonConfigSnapshot, RpcErrorData, method};
 use fluxdown_ui_components::{
-    BusyHold, ButtonVariant, DialogIntent, FluxIcon, button, dialog_title, field_error,
-    icon_button, loading_icon_button, tooltip_view, truncated_text,
+    BusyHold, ButtonVariant, DialogIntent, FluxIcon, Reveal, button, dialog_title, field_error,
+    icon_button, level_transition, loading_icon_button, tooltip_view, truncated_text,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, Context, Div, Entity, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, prelude::FluentBuilder as _,
+    AnyElement, App, Context, Div, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{Icon, WindowExt as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,7 @@ use serde_json::json;
 
 use super::SectionContext;
 use crate::store::{SettingsErrorKind, SettingsStore};
-use crate::ui::{SettingsRow, body_text, meta_text};
+use crate::ui::{SettingsRow, body_text, empty_state, meta_text};
 
 const KEY: &str = "site_user_agent_rules";
 const MAX_RULES: usize = 200;
@@ -169,6 +170,8 @@ struct ListWrites {
     action: Option<(usize, RowAction)>,
     hold: BusyHold,
     error: Option<&'static str>,
+    /// 最近一次错误；错误清除后收起动画期间仍按它绘制。
+    last_error: Option<&'static str>,
 }
 
 impl ListWrites {
@@ -210,86 +213,119 @@ impl ListWrites {
                     };
                 }
                 state.error = result.err();
+                state.last_error = state.error.or(state.last_error);
                 cx.notify();
             },
         );
     }
 }
 
-/// `None` on hosts that predate the setting, matching how site request headers hide there.
-pub(super) fn row(ctx: &SectionContext, cx: &App) -> Option<SettingsRow> {
-    ctx.store.read(cx).daemon_value(KEY)?;
+/// 规则条数；`None` = 后台服务版本过旧，没有这项设置。
+pub(super) fn rule_count(ctx: &SectionContext, cx: &App) -> Option<usize> {
+    ctx.store
+        .read(cx)
+        .daemon_value(KEY)
+        .map(|raw| parse(raw).map_or(0, |rules| rules.len()))
+}
+
+/// 页标题右侧的「添加规则」。
+pub(super) fn add_action(ctx: &SectionContext) -> impl Fn(&mut App) -> AnyElement + 'static {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    let title = ctx.t("siteUserAgentRules");
-    let desc = ctx.t("siteUserAgentRulesDesc");
-    let render_title = title.clone();
-    let render_desc = desc.clone();
-    let mut row = SettingsRow::custom(move |disabled, key, window, cx| {
-        let writes = window.use_keyed_state(
-            SharedString::from(format!("{key}-site-ua-writes")),
-            cx,
-            |_, _| ListWrites::default(),
-        );
+    let add = ctx.t("proxyRulesAdd");
+    move |cx: &mut App| {
         let state = store.read(cx);
-        let list = parse(&state.daemon_str(KEY));
-        let disabled = disabled
-            || !state.daemon_connected()
-            || state.daemon_value(KEY).is_none()
-            || writes.read(cx).pending;
-        let spacing = active_theme(cx).tokens().spacing;
-        let header = v_flex()
-            .min_w_0()
-            .gap(spacing.xxs)
-            .child(body_text(cx).child(render_title.clone()))
-            .child(meta_text(cx).child(render_desc.clone()));
-        let column = v_flex().w_full().min_w_0().gap(spacing.sm).child(header);
-        let rules = match list {
-            Ok(rules) => Rc::new(rules),
-            Err(key) => return column.child(field_error(translator.text(key), cx)),
-        };
-        let add_rules = rules.clone();
+        let ready = state.daemon_connected()
+            && state
+                .daemon_value(KEY)
+                .is_some_and(|raw| parse(raw).is_ok_and(|rules| rules.len() < MAX_RULES));
         let add_store = store.clone();
         let add_translator = translator.clone();
-        column
-            .children(rules.iter().enumerate().map(|(index, rule)| {
-                RuleRow {
-                    index,
-                    rules: &rules,
-                    store: &store,
-                    writes: &writes,
-                    translator: &translator,
-                    disabled,
-                }
-                .render(rule, cx)
-            }))
-            .when_some(writes.read(cx).error, |column, key| {
-                column.child(field_error(translator.text(key), cx))
+        button("site-ua-add", add.clone(), ButtonVariant::Primary, cx)
+            .disabled(!ready)
+            .on_click(move |_, window, cx| {
+                // 点击时取当前列表作为改动基准。
+                let Ok(rules) = parse(&add_store.read(cx).daemon_str(KEY)) else {
+                    return;
+                };
+                editor::open(
+                    add_store.clone(),
+                    add_translator.clone(),
+                    Rc::new(rules),
+                    None,
+                    window,
+                    cx,
+                );
             })
-            .child(
-                h_flex().justify_end().child(
-                    button(
-                        "site-ua-add",
-                        translator.text("siteUserAgentAdd"),
-                        ButtonVariant::Primary,
-                        cx,
-                    )
-                    .disabled(disabled || rules.len() >= MAX_RULES)
-                    .on_click(move |_, window, cx| {
-                        editor::open(
-                            add_store.clone(),
-                            add_translator.clone(),
-                            add_rules.clone(),
-                            None,
-                            window,
-                            cx,
-                        );
-                    }),
-                ),
-            )
-    });
-    row.title = title;
-    Some(row.description(desc))
+            .into_any_element()
+    }
+}
+
+pub(super) fn row(ctx: &SectionContext) -> SettingsRow {
+    let store = ctx.store();
+    let translator = ctx.translator.clone();
+    let empty_title = ctx.t("setRulesEmpty");
+    let empty_desc = ctx.t("setSiteUaEmptyDesc");
+    ctx.describe(
+        "SiteUserAgentRules",
+        SettingsRow::custom(move |disabled, key, window, cx| {
+            let writes = window.use_keyed_state(
+                SharedString::from(format!("{key}-site-ua-writes")),
+                cx,
+                |_, _| ListWrites::default(),
+            );
+            let state = store.read(cx);
+            let list = parse(&state.daemon_str(KEY));
+            let disabled = disabled
+                || !state.daemon_connected()
+                || state.daemon_value(KEY).is_none()
+                || writes.read(cx).pending;
+            let column = v_flex().w_full().min_w_0();
+            let rules = match list {
+                Ok(rules) => Rc::new(rules),
+                Err(key) => return column.child(field_error(translator.text(key), cx)),
+            };
+            let (failed, error) = {
+                let writes = writes.read(cx);
+                (writes.error.is_some(), writes.last_error)
+            };
+            let progress = level_transition(
+                SharedString::from(format!("{key}-site-ua-error")),
+                if failed { 1. } else { 0. },
+                window,
+                cx,
+            );
+            let error = error
+                .filter(|_| progress > 0.)
+                .map(|key| field_error(translator.text(key), cx));
+            let empty = rules
+                .is_empty()
+                .then(|| empty_state(FluxIcon::Globe, empty_title.clone(), empty_desc.clone(), cx));
+            let count = rules.len();
+            column
+                .children(empty)
+                .children(rules.iter().enumerate().map(|(index, rule)| {
+                    let hairline = active_theme(cx).extended().colors.hairline;
+                    RuleRow {
+                        index,
+                        rules: &rules,
+                        store: &store,
+                        writes: &writes,
+                        translator: &translator,
+                        disabled,
+                    }
+                    .render(rule, cx)
+                    .when(index + 1 < count, |row| {
+                        row.border_b_1().border_color(hairline)
+                    })
+                }))
+                .child(Reveal::new(
+                    SharedString::from(format!("{key}-site-ua-error-reveal")),
+                    progress,
+                    div().w_full().children(error),
+                ))
+        }),
+    )
 }
 
 struct RuleRow<'a> {

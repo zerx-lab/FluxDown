@@ -98,7 +98,7 @@ Your edit loop now depends on what you change:
 |---|---|
 | `resolver.js` (and hooks, auth, subscription scripts) | Save, then add or resume a matching download. These files are **re-read on every call** — no reinstall, no reload. |
 | `manifest.json` (patterns, version, settings, permissions, entry paths) | Press **Reload** on the plugin row. It re-reads the manifest and every script, re-runs the install checks, and shows the error if something is wrong — your dev registration is kept so you can fix it and reload again. |
-| a resident `main` script (views, commands — see [UI guide](/docs/en/plugins/ui-guide/)) | Press **Reload**. Unlike a resolver, `main` keeps running between calls and is not re-read on every call. |
+| a resident `main` script (functions the interface calls, commands — see [Plugin Interfaces](/docs/en/plugins/interface/)) | Press **Reload**. Unlike a resolver, `main` keeps running between calls and is not re-read on every call. |
 
 ## 5. Test and debug
 
@@ -172,7 +172,7 @@ Zip the folder into a `.fxplug` and share it, or publish it to the plugin market
 
 ## Next steps
 
-- [TypeScript project](/docs/en/plugins/typescript-project/) — the same plugin with types, plus a hook, a view and settings, built with the SDK.
+- [TypeScript project](/docs/en/plugins/typescript-project/) — the same plugin with types, plus a hook, an interface and settings, built with the SDK.
 - [Hooks guide](/docs/en/plugins/hooks-guide/) — react to task events and post-process finished files.
-- [UI guide](/docs/en/plugins/ui-guide/) — pages, commands and settings tabs from a resident `main` script.
+- [Plugin Interfaces](/docs/en/plugins/interface/) — add pages, settings tabs and task-detail tabs with one TSX source.
 - [Debugging](/docs/en/plugins/debugging/) — logs, reload rules and an error-message table.

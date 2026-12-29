@@ -6,11 +6,7 @@ use std::path::Path;
 const CHILD_DIR: &str = "FLUXDOWN_TEST_RECORDING_CHILD_DIR";
 const INTERRUPTED: i32 = 87;
 
-async fn open(
-    db: &Db,
-    dir: &Path,
-    resume: bool,
-) -> Result<Track, crate::downloader::DownloadError> {
+async fn open(db: &Db, dir: &Path, resume: bool) -> Result<Track, crate::error::DownloadError> {
     Track::open(
         db,
         &Control::new("restart"),

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { byteUnit, useFileSizeUnits } from '../../../lib/fileSizeUnits'
+import { byteUnit } from '../../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../../lib/useFileSizeUnits'
 import { useT } from '../../../i18n'
 import type { TFunction } from '../../../i18n'
 import { copyText } from '../../../lib/copy'

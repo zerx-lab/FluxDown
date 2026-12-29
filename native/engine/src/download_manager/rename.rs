@@ -29,7 +29,7 @@ impl Source {
                 if !crate::file_hash::same_file(&file, &open_regular(src)?)? {
                     return Err(io::Error::other("rename source replaced"));
                 }
-                exclusive(src, dst)
+                crate::exclusive_rename::rename_noreplace(src, dst)
             };
             if !alias {
                 return owned_move(&from, &to);
@@ -58,68 +58,6 @@ fn open_regular(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("rename requires a regular file"));
     }
     File::open(path)
-}
-
-// std::fs::rename replaces existing files. A create_new placeholder followed
-// by rename is also replaceable; hard links are not supported on all volumes.
-#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    #[cfg(target_vendor = "apple")]
-    // SAFETY: both paths are live, NUL-terminated C strings for this synchronous call.
-    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: renameat2 takes two (dirfd, live C path) pairs and an integer flag.
-    // The syscall also works on Android levels without a bionic renameat2 symbol.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(windows)]
-fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |path: &Path| -> io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        units.push(0);
-        Ok(units)
-    };
-    let (from, to) = (wide(from)?, wide(to)?);
-    // SAFETY: both UTF-16 buffers are live and terminated; flags exclude replacement.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(
-    windows,
-    target_vendor = "apple",
-    target_os = "linux",
-    target_os = "android"
-)))]
-fn exclusive(from: &Path, to: &Path) -> io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
 }
 
 #[cfg(test)]

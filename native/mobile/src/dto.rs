@@ -250,6 +250,8 @@ pub struct RuntimeStatsDto {
     pub disk_free_bytes: Option<u64>,
     pub save_dir: String,
     pub retry_pending_tasks: u32,
+    /// 正在进行的本机校验、收尾、插件工具与组件安装；旧主机不提供时为 0。
+    pub local_work_count: u32,
 }
 
 impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
@@ -262,6 +264,7 @@ impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
             disk_free_bytes: stats.disk_free_bytes,
             save_dir: stats.save_dir.clone(),
             retry_pending_tasks: stats.retry_pending_tasks,
+            local_work_count: stats.local_work_count.unwrap_or(0),
         }
     }
 }
@@ -953,8 +956,19 @@ pub enum HostSignalDto {
     Fatal { error: HostErrorDto },
 }
 
+/// 协议里 `null` 与缺省同义的字段。
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// `CreateTaskRequest` 的移动端子集（N1 / N2）；空串 = 由引擎推断 / 跟随全局。
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+/// TSX 界面经 `HostSession::invoke` 传入时，字段名同协议（camelCase），缺省字段取空值。
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CreateTaskRequestDto {
     pub url: String,
     pub file_name: String,
@@ -969,6 +983,7 @@ pub struct CreateTaskRequestDto {
     pub proxy_url: String,
     pub checksum: String,
     pub ignore_tls_errors: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub headers: HashMap<String, String>,
     pub http_user: String,
     pub http_password: String,

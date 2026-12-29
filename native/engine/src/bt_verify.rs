@@ -12,10 +12,9 @@ use std::sync::Arc;
 use crate::task_jobs::TaskJobGuard;
 use bytes::Bytes;
 
-use crate::bt_downloader::{
-    VerifyFileSpec, VerifySource, torrent_relative_path_is_safe, verify_pieces_core,
-};
+use crate::bt_downloader::{VerifyFileSpec, VerifySource, verify_pieces_core};
 use crate::bt_partfile;
+use crate::bt_types::torrent_relative_path_is_safe;
 use crate::logger::{log_info, log_warn};
 
 /// 校验结论。
@@ -550,6 +549,7 @@ mod tests {
             files: vec![
                 crate::bt_partfile::PartsFileMeta {
                     relative_path: "a.bin".into(),
+                    original_path: "a.bin".into(),
                     len: 6,
                     offset_in_torrent: 0,
                     piece_range: 0..2,
@@ -557,6 +557,7 @@ mod tests {
                 },
                 crate::bt_partfile::PartsFileMeta {
                     relative_path: "b.bin".into(),
+                    original_path: "b.bin".into(),
                     len: 6,
                     offset_in_torrent: 6,
                     piece_range: 1..3,

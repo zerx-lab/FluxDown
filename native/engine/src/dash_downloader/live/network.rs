@@ -206,8 +206,8 @@ impl Meter {
         {
             return Err(Abort(invalid("expected media, received HTML or JSON")));
         }
-        let encoding = downloader::detect_content_encoding(resp.headers());
-        if downloader::unsupported_content_encoding(resp.headers()).is_some() {
+        let encoding = crate::http_resume::detect_content_encoding(resp.headers());
+        if crate::http_resume::unsupported_content_encoding(resp.headers()).is_some() {
             return Err(Abort(invalid("unsupported response encoding")));
         }
         let expected = if let Some(requested) = range {

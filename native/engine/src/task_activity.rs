@@ -1,48 +1,16 @@
 //! 引擎源端活动：同步事件只入有界队列；持久化成功后才发布活动通知。
 
+use crate::model::TaskActivity;
+use crate::model::timestamp_ms;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::db::{Db, DbError};
+use crate::db::Db;
+use crate::error::DbError;
 use crate::events::{EngineEvent, EventSink};
-
-/// 源端任务活动；持久化前 ID 为 0，提交后获得数据库分配的递增 ID。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskActivity {
-    pub id: i64,
-    pub task_id: String,
-    pub timestamp_ms: i64,
-    pub kind: String,
-    pub message: String,
-    pub status: Option<i32>,
-}
-
-/// 按任务查询活动历史；前向、后向游标互斥，页内结果按 ID 升序排列。
-#[derive(Clone, Debug, Default)]
-pub struct TaskActivityQuery {
-    pub task_id: String,
-    pub before_id: Option<i64>,
-    pub after_id: Option<i64>,
-    pub limit: u32,
-}
-
-/// 活动历史页及当前保留范围；`truncated` 表示请求游标已越过保留边界。
-#[derive(Clone, Debug, Default)]
-pub struct TaskActivityPage {
-    pub entries: Vec<TaskActivity>,
-    pub has_more: bool,
-    pub oldest_id: Option<i64>,
-    pub newest_id: Option<i64>,
-    pub truncated: bool,
-}
-
-/// 记录事件产生时的 UTC 毫秒时间，不用于判断运行态样本的新旧。
-pub fn timestamp_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
 
 /// 用于源端真实重试等异步调用点；任务已删除时不再生成孤儿活动。
 /// DB 失败会返回错误，不会伪造一个成功的推送。
@@ -59,7 +27,8 @@ pub async fn record(
         task_id: task_id.to_owned(),
         timestamp_ms: timestamp_ms(),
         kind: kind.to_owned(),
-        message: message.into(),
+        // 分类标签只供重试与换路判断，活动直接给用户看。
+        message: crate::net_failure::without_tag(message.into()),
         status,
     };
     let saved = db.append_task_activity(&entry).await?;

@@ -1,0 +1,10 @@
+{
+  "name": "FluxDown Plugin UI",
+  "id": "com.fluxdown.plugin-ui",
+  "version": "1.0.0",
+  "nsh": ">=0.11, <0.12",
+  "entry": "portable.tsx",
+  "capabilities": {
+    "host": ["fluxdown.*", "portable.*"]
+  }
+}

@@ -61,7 +61,8 @@ export interface GuardStateResult {
   patch: (update: (prev: BtGuardStateDto) => BtGuardStateDto) => void
 }
 
-export function useGuardState(): GuardStateResult {
+/** `poll = false`（主页面入口行）：只取一次，之后仅随变化事件重取。 */
+export function useGuardState(poll = true): GuardStateResult {
   const [data, setData] = useState<BtGuardStateDto | null>(null)
   const [error, setError] = useState<string | null>(null)
   const seq = useRef(0)
@@ -82,14 +83,16 @@ export function useGuardState(): GuardStateResult {
 
   useEffect(() => {
     load()
-    const timer = window.setInterval(() => {
-      if (!document.hidden) load()
-    }, STATE_POLL_MS)
+    const timer = poll
+      ? window.setInterval(() => {
+          if (!document.hidden) load()
+        }, STATE_POLL_MS)
+      : undefined
     return () => {
       window.clearInterval(timer)
       seq.current += 1
     }
-  }, [load])
+  }, [load, poll])
   useGuardChanged(load)
 
   const patch = useCallback((update: (prev: BtGuardStateDto) => BtGuardStateDto) => setData((prev) => (prev ? update(prev) : prev)), [])

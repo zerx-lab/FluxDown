@@ -697,7 +697,16 @@ struct NoopBackend {
         )
     )
 )))]
-unsafe impl rquickjs_core::runtime::JitBackend for NoopBackend {}
+unsafe impl rquickjs_core::runtime::JitBackend for NoopBackend {
+    /// Without a compiler no function can ever get native code, so turn off
+    /// the probes and feedback of every function at its first hot event, as
+    /// the production backend does for generations no tier can compile.
+    /// Otherwise each call, loop poll and feedback site keeps paying a
+    /// C -> Rust callback for nothing.
+    fn record_hot(&mut self, _event: &rquickjs_core::qjs::JSJitHotEvent) -> u32 {
+        2
+    }
+}
 
 /// Upper bound on consecutive per-call ticks that may skip the full
 /// maintenance pass when no completion, feedback change, or installation
@@ -884,6 +893,9 @@ struct ProductionBackend {
     /// not a terminal function blacklist: stable feedback may still justify
     /// one of the coordinator's bounded optimizing-tier trials.
     profitability_blacklisted: rustc_hash::FxHashSet<runtime::FunctionKey>,
+    /// Straight-line leaves whose native body is shorter than an interpreter
+    /// or host entry; compiled callers still link or inline them directly.
+    entry_dominated: rustc_hash::FxHashSet<runtime::FunctionKey>,
     /// Generations whose bytecode Tier 2 can never translate and whose
     /// baseline decision is settled; they leave the optimizing scan.
     tier2_untranslatable: rustc_hash::FxHashSet<runtime::FunctionKey>,
@@ -1151,6 +1163,48 @@ fn automatic_deferred_tier1_rejection(
     })
 }
 
+/// Most bytecode instructions in a function automatic tiering keeps
+/// interpreted because native entry would cost more than its body.
+#[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+const AUTOMATIC_ENTRY_DOMINATED_MAX_INSTRUCTIONS: usize = 8;
+
+/// A straight-line leaf as short as a sort comparator (`(a, b) => b.x - a.x`
+/// is six instructions) runs in a few nanoseconds in the interpreter. Entering
+/// native code from an interpreter or host call (`Array.prototype.sort`,
+/// `Array.prototype.map`, a closure called from an interpreted loop) pays
+/// frame validation, entry bookkeeping and exit accounting on every call, so
+/// the compiled body made such callers about twice as slow. Without loops or
+/// calls the body cannot amortize that cost, so automatic tiering leaves it
+/// interpreted; explicit tier policies and forced test tiers still compile it.
+#[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+fn automatic_entry_dominated_leaf(
+    config: &JitConfig,
+    verified: &bytecode::VerifiedFunction,
+) -> bool {
+    #[cfg(feature = "test-support")]
+    if config.force_optimized() {
+        return false;
+    }
+    let instructions = verified.instructions();
+    config.tier_policy() == JitTierPolicy::Automatic
+        && instructions.len() <= AUTOMATIC_ENTRY_DOMINATED_MAX_INSTRUCTIONS
+        && instructions.iter().all(|instruction| {
+            let name = instruction.opcode().name();
+            !(name.contains("call")
+                || name.contains("apply")
+                || name.starts_with("goto")
+                || name.starts_with("if_")
+                || name.contains("closure")
+                || name.starts_with("catch")
+                || name.starts_with("for_")
+                || name.starts_with("with_")
+                || name == "gosub"
+                || name == "ret"
+                || name.contains("yield")
+                || name.contains("await"))
+        })
+}
+
 /// Fastest Baseline execution below which exhausted Tier2 profitability
 /// retries still return a function to the interpreter. Native entry and exit
 /// bookkeeping (including two `Instant` reads) costs a fraction of a
@@ -1383,7 +1437,11 @@ const fn is_generated_osr_retry(pc: u32, exit_kind: u32, validation_retry: bool)
         && !validation_retry
 }
 
-#[cfg(all(feature = "compiler", not(target_family = "wasm")))]
+#[cfg(all(
+    feature = "compiler",
+    any(test, feature = "test-support"),
+    not(target_family = "wasm")
+))]
 fn apply_stress_gc_after_validation(
     frame: &mut rquickjs_core::qjs::JSJitExecFrame,
     stress_gc: bool,
@@ -1992,8 +2050,8 @@ mod production_osr_validation_tests {
         frame: *mut qjs::JSJitExecFrame,
     ) -> qjs::JSJitExit {
         let frame = unsafe { &mut *frame };
-        let case = unsafe { (*frame.arg_buf).u.int32 };
-        unsafe { (*frame.var_buf).u.int32 += 1 };
+        let case = unsafe { (*frame.arg_buf).u.uint64 as i32 };
+        unsafe { (*frame.var_buf).u.uint64 = ((*frame.var_buf).u.uint64 as i32 + 1) as u32 as u64 };
         frame.pc = unsafe { frame.bytecode_start.add(2) };
         match case {
             6 => frame.arg_buf = core::ptr::NonNull::dangling().as_ptr(),
@@ -2124,7 +2182,7 @@ mod production_osr_validation_tests {
                     rejected.kind,
                     qjs::JSJitExitKind_JS_JIT_EXIT_RETRY_INTERPRETER
                 );
-                assert_eq!(unsafe { locals[0].u.int32 }, 0);
+                assert_eq!(unsafe { locals[0].u.uint64 as i32 }, 0);
                 assert_eq!(bytes(&frame), rejected_before);
                 assert!(!unsafe { qjs::JS_HasException(frame.ctx) });
                 frame.frame_cookie = 9;
@@ -2140,7 +2198,11 @@ mod production_osr_validation_tests {
                 }
 
                 let exit = unsafe { production_entry_trampoline(&mut frame) };
-                assert_eq!(unsafe { locals[0].u.int32 }, 1, "native effect runs once");
+                assert_eq!(
+                    unsafe { locals[0].u.uint64 as i32 },
+                    1,
+                    "native effect runs once"
+                );
                 assert_eq!(
                     bytes(&frame),
                     bytes(&expected_frame),
@@ -2523,6 +2585,7 @@ impl ProductionBackend {
             profitability_backoff: std::collections::HashMap::new(),
             next_profitability_retry: u64::MAX,
             profitability_blacklisted: rustc_hash::FxHashSet::default(),
+            entry_dominated: rustc_hash::FxHashSet::default(),
             tier2_untranslatable: rustc_hash::FxHashSet::default(),
             native_recursive: rustc_hash::FxHashSet::default(),
             native_call_plans: rustc_hash::FxHashMap::default(),
@@ -2597,11 +2660,16 @@ impl ProductionBackend {
     /// the bounded profitability trial is over (or cannot run without
     /// baseline samples), or its baseline artifact is installed and the
     /// optimizing tier is terminally blacklisted, so neither hot counts nor
-    /// baseline timing feed a pending promotion. Hot counts, call feedback
+    /// baseline timing feed a pending promotion. A baseline whose optimizing
+    /// trial is deferred (`Cold` with a kept snapshot in `tier2_deferred`) is
+    /// granted too: the deferred trial is re-checked by maintenance, which
+    /// invalidates every grant first, so sampling it once per grant only
+    /// delays the re-check. Without this, small hot callees stayed on the
+    /// per-call enter/exit path and ran slower than the interpreter. Hot counts, call feedback
     /// and timing are then only sampled on the full call that renews each
     /// fast-entry grant.
     fn fast_entry_steady(&self, key: runtime::FunctionKey) -> Option<runtime::Tier> {
-        if self.feedback_disabled.contains(&key) {
+        if self.feedback_disabled.contains(&key) || self.entry_dominated.contains(&key) {
             return None;
         }
         let tier = *self.entry_tiers.get(&key)?;
@@ -2616,13 +2684,16 @@ impl ProductionBackend {
             runtime::Tier::Baseline => {
                 // Baseline-only refresh probing consumes every hot event.
                 self.config.tier_policy() != JitTierPolicy::BaselineOnly
-                    && optimizing == runtime::CompileState::Blacklisted
+                    && (optimizing == runtime::CompileState::Blacklisted
+                        || (optimizing == runtime::CompileState::Cold
+                            && self.tier2_deferred.contains_key(&key)))
                     && matches!(
                         self.coordinator.tier_state(key, runtime::Tier::Baseline),
                         runtime::CompileState::Installed(_)
                     )
                     && !self.optimizing_requested.contains(&key)
-                    && !self.optimizing_snapshots.contains_key(&key)
+                    && (!self.optimizing_snapshots.contains_key(&key)
+                        || self.tier2_deferred.contains_key(&key))
             }
         };
         steady.then_some(tier)
@@ -3536,6 +3607,17 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
             return 2;
         }
         self.maintenance_if_due(false);
+        // An entry-dominated leaf never runs natively from the interpreter.
+        // Once its optimizing tier has settled, compiled callers link it
+        // directly, so stop the probes that only tax its interpreted calls.
+        if self.entry_dominated.contains(&key)
+            && matches!(
+                self.coordinator.tier_state(key, runtime::Tier::Optimizing),
+                runtime::CompileState::Installed(_) | runtime::CompileState::Blacklisted
+            )
+        {
+            return 2;
+        }
         // Maintenance may publish code. Feedback below cannot change this state;
         // a successful direct refresh returns before the cached value is reused.
         let baseline_state = self.coordinator.tier_state(key, runtime::Tier::Baseline);
@@ -3879,6 +3961,9 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
             self.maintenance();
             return;
         }
+        if automatic_entry_dominated_leaf(&self.config, &verified) {
+            self.entry_dominated.insert(key);
+        }
         if let Some(reason) = automatic_deferred_tier1_rejection(&self.config, &verified) {
             self.coordinator
                 .reject_tier1(key, runtime::Tier::Baseline, reason);
@@ -3986,6 +4071,11 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
         };
         let key = runtime::FunctionKey::new(id, generation);
         if self.feedback_disabled.contains(&key) {
+            return empty;
+        }
+        // Interpreter and host calls of an entry-dominated leaf stay in the
+        // interpreter; its artifact remains published for compiled callers.
+        if pc == 0 && self.entry_dominated.contains(&key) {
             return empty;
         }
         // Profitability-demoted functions have no publishable native entry.
@@ -4322,6 +4412,7 @@ unsafe impl rquickjs_core::runtime::JitBackend for ProductionBackend {
         self.optimizing_snapshots.remove(&key);
         self.tier2_deferred.remove(&key);
         self.tier2_untranslatable.remove(&key);
+        self.entry_dominated.remove(&key);
         self.tier2_sources.remove(&key);
         self.optimized_vocabulary.remove(&key);
         self.baseline_property_refreshed.remove(&key);

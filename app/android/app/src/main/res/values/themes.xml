@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- 窗口底色 = 界面底色，避免首帧白闪与小窗 / 折叠变化时露黑边；界面全部由 NshView 绘制。
+         windowSplashScreen*（API 31）/ windowLightNavigationBar（API 27）在更低版本系统上被忽略。 -->
+    <style name="Theme.FluxDown" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/window_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/splash_mark</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="27">true</item>
+    </style>
+
+    <!-- App 内强制明 / 暗时的启动画面（WindowAppearance 经 SplashScreen.setSplashScreenTheme 持久化，下次冷启动生效；仅 API 33+） -->
+    <style name="Theme.FluxDown.Splash.Light" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/window_background_light</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/splash_mark</item>
+    </style>
+
+    <style name="Theme.FluxDown.Splash.Dark" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowSplashScreenBackground" tools:targetApi="31">@color/window_background_dark</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/splash_mark</item>
+    </style>
+
+    <!-- 外部下载唤起（ExternalDownloadActivity）：透明窗口，弹窗下方透出来源应用；深浅色沿用父主题的夜间变体 -->
+    <style name="Theme.FluxDown.External">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

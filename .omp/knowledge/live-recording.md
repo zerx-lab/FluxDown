@@ -19,9 +19,15 @@
 - FLV：首响应复用 HTTP 出口与逐跳身份、限速、取消、空闲超时。增量解析 FLV v1 header、DataOffset、PreviousTagSize0、Tag 头、StreamID、24 位长、内容和尾长，限制头 64 KiB、单 Tag 16 MiB，任意切块结果一致。不认可仅脚本或配置、零音视频负载为有效内容；支持 AVC/AAC 配置后媒体和 MP3，拒绝未知/加密格式。输出原 FLV，只保存到最后完整 Tag，用户停止不等待下一块，截断错误不能悄悄成功。网络字节和落盘量分离。
 - dynamic DASH：支持单 Period 显式有限 SegmentTimeline 的 SegmentTemplate（Number/Time、初始化段、音视频独立轨），只选一次画质，锁定 Period、轨 ID、timescale 和编码；按每轨绝对起始时间和持续时间去重，签名 URL 不参与身份，滑窗跳跃报告缺口；刷新沿用最终 URL 和请求授权，minimumUpdatePeriod 有界 1–30s，重复清单不重复写；动态转静态消费最后增量后收尾。拒绝 DRM、未界定的 r=-1、无时间线、轨道/Period 不兼容、异常计数和溢出，展开前限每轨 10000 段。媒体与初始化分开，不能只有 init 就完成；复用现有音视频输出和暂停删除边界。请求有界重试，持续无新媒体有截止；已录内容失败保留。
 
+## 主干生命周期与 NSH 接入
+
+- 主干的单一终态提交路径是 `download_manager/settle.rs`：每轮 `RunRegistry` 持有录制 Control，先锁存 save / preserve / delete，再取消读令牌；HLS、DASH、HTTP-FLV worker 交回 `WorkerOutcome`，不能直接落状态 3 / 4 或发布终态帧。录制交付日志先写 Landed，再由 actor 提交完成，清理凭证先于 onDone / 完成通知；否则插件可先移动成品、使日志无法核对。独立测试走 `commit_standalone`，不模拟旧 worker 的直接终态写库。
+- HLS 继续使用主干拆分后的 `playlist/segment/transfer/live` 模块及 VOD 落名恢复（`landed_output`）；录制专用路径持 `Track` 及交付凭证，不提前删检查点。主干旧 `live1|变体` 明确表示直播，仅精确旧前缀可迁入证明型检查点；未标记的三字段检查点遇 ENDLIST 仍属歧义。源消失或原画质撤下仅保存已核验的本地前缀，不从不同源拼接。
+- NSH `app/src` 与现役移动端沿同一契约：表单显式选择 HTTP-FLV 录制，校验一个字面 HTTP(S) URL，不作站点解析、批量拆分或普通文件探测；只调用录制方法，旧主机不支持时显示真实错误，不退回普通 create。调用结果不明时提示先检查任务列表、关闭表单避免重复发起；列表和详情使用运行时 recording 投影显示停止并保存，已完成显式 FLV 不提供重新下载旧录制。
+
 ## 投影与测试交接
 
-引擎运行时事实 TaskRuntime.recording（可选协议字符串 hls/flv/dash）→ engine_protocol → protocol `recording` → GPUI/Web/UniFFI → Android/iOS。仅活动状态显示录制中和停止保存含义，未知或缺失沿用旧 UI；不按 URL、大小推断。保留原暂停 RPC、远程和批量动作，旧客户端不需要发送新方法。文案 en/zh，共享说明明确旧主机拒绝 FLV 入口。没有新凭据或上报。四端及官网说明新增入口与限制。
+引擎运行时事实 TaskRuntime.recording（可选协议字符串 hls/flv/dash）→ engine_protocol → protocol `recording` → GPUI/Web/UniFFI → Android/iOS/NSH。仅活动状态显示录制中和停止保存含义，未知或缺失沿用旧 UI；不按 URL、大小推断。保留原暂停 RPC、远程和批量动作，旧客户端不需要发送新方法。文案 en/zh，共享说明明确旧主机拒绝 FLV 入口。没有新凭据或上报。现役各端、NSH 及官网说明新增入口与限制。
 
 门禁：逐项核对控制优先级、零媒体、写失败、世代隔离及游标边界；以本机 HTTP 夹具检验滑窗→结束、停止、删除、重开、重放去重、断流、畸形输入；验证普通下载不变、插件与默认构建、序列化缺省及四端显示。转测独立于开发评审。每次故障记录输入、受损不变式、相邻协议与回归，并加强故障测试。平台矩阵为 macOS arm64 本地文件/SQLite、本机及远端 agent、Android、iOS、Web；未执行的 Windows/Linux、PG、网络卷、真机、旧宿主组合单独列明，不将静态检查算实测。
 

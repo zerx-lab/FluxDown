@@ -8,6 +8,7 @@ services:
     image: ghcr.io/zerx-lab/fluxdown-server:0.2.3
     container_name: fluxdown-server
     restart: unless-stopped
+    stop_grace_period: 100s
     ports:
       - target: 17800
         published: "17800"

@@ -25,9 +25,7 @@ use serde_json::json;
 
 use super::SectionContext;
 use crate::store::{SettingsStore, rpc_error_text};
-use crate::ui::{
-    Control, DROPDOWN_MIN_WIDTH, Setter, SettingsSection, dropdown_button, meta_text, row_button,
-};
+use crate::ui::{Control, Setter, SettingsSection, dropdown_button, meta_text, row_button};
 
 /// 自定义文件名文字的最大宽度档位（超出省略，完整路径在悬浮提示里）。
 const FILE_NAME_MAX_WIDTH: f32 = 150.;
@@ -37,39 +35,13 @@ const MODE_OFF: &str = "off";
 const MODE_SYSTEM: &str = "system";
 const MODE_CUSTOM: &str = "custom";
 
-/// 一行：偏好键 + 标题 / 描述文案键（顺序即展示顺序）。
-struct EventRow {
-    pref: &'static str,
-    title: &'static str,
-    description: &'static str,
-}
-
-const EVENT_ROWS: [EventRow; 5] = [
-    EventRow {
-        pref: SOUND_PREF_TASK_STARTED,
-        title: "soundTaskStarted",
-        description: "soundTaskStartedDesc",
-    },
-    EventRow {
-        pref: SOUND_PREF_TASK_COMPLETED,
-        title: "soundTaskCompleted",
-        description: "soundTaskCompletedDesc",
-    },
-    EventRow {
-        pref: SOUND_PREF_TASK_FAILED,
-        title: "soundTaskFailed",
-        description: "soundTaskFailedDesc",
-    },
-    EventRow {
-        pref: SOUND_PREF_QUEUE_STARTED,
-        title: "soundQueueStarted",
-        description: "soundQueueStartedDesc",
-    },
-    EventRow {
-        pref: SOUND_PREF_QUEUE_FINISHED,
-        title: "soundQueueFinished",
-        description: "soundQueueFinishedDesc",
-    },
+/// 偏好键与文案名（顺序即展示顺序）。
+const EVENT_ROWS: [(&str, &str); 5] = [
+    (SOUND_PREF_TASK_STARTED, "SoundTaskStarted"),
+    (SOUND_PREF_TASK_COMPLETED, "SoundTaskCompleted"),
+    (SOUND_PREF_TASK_FAILED, "SoundTaskFailed"),
+    (SOUND_PREF_QUEUE_STARTED, "SoundQueueStarted"),
+    (SOUND_PREF_QUEUE_FINISHED, "SoundQueueFinished"),
 ];
 
 /// 偏好值对应的选择状态。
@@ -113,14 +85,11 @@ fn is_supported_file(path: &Path) -> bool {
 }
 
 pub(super) fn section(ctx: &SectionContext) -> SettingsSection {
-    EVENT_ROWS.iter().fold(
-        SettingsSection::new()
-            .title(ctx.t("soundGroup"))
-            .subtitle(ctx.t("soundGroupDesc")),
-        |section, row| {
-            section.row(ctx.item(row.title, Some(row.description), control(ctx, row.pref)))
-        },
-    )
+    EVENT_ROWS
+        .into_iter()
+        .fold(ctx.section("Sounds"), |section, (pref, name)| {
+            section.row(ctx.setting(name, control(ctx, pref)))
+        })
 }
 
 fn control(ctx: &SectionContext, pref: &'static str) -> Control {
@@ -133,111 +102,94 @@ fn control(ctx: &SectionContext, pref: &'static str) -> Control {
     ];
     let choose_label = ctx.t("soundChoose");
     let preview_label = ctx.t("soundPreview");
-    Control::field(
-        DROPDOWN_MIN_WIDTH,
-        move |disabled, key, width, window, cx| {
-            let value = store.read(cx).pref_str(pref, SOUND_VALUE_OFF);
-            let mode = Mode::of(&value);
-            let off = mode == Mode::Off;
-            let window_handle = window.window_handle();
-            let theme = active_theme(cx);
-            let spacing = theme.tokens().spacing.sm;
-            let icon_size = theme.extended().icon.md;
+    Control::field(move |disabled, key, width, window, cx| {
+        let value = store.read(cx).pref_str(pref, SOUND_VALUE_OFF);
+        let mode = Mode::of(&value);
+        let off = mode == Mode::Off;
+        let window_handle = window.window_handle();
+        let theme = active_theme(cx);
+        let spacing = theme.tokens().spacing.sm;
+        let icon_size = theme.extended().icon.md;
 
-            let mut row = h_flex().items_center().gap(spacing);
-            if let Mode::Custom(path) = &mode {
-                let name = Path::new(path).file_name().map_or_else(
-                    || (*path).to_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                let full_path = SharedString::from((*path).to_owned());
-                row = row
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{key}-file")))
-                            .min_w_0()
-                            .max_w(theme.text_extent(FILE_NAME_MAX_WIDTH))
-                            .tooltip(move |window, cx| tooltip_view(full_path.clone(), window, cx))
-                            .child(meta_text(cx).truncate().child(SharedString::from(name))),
-                    )
-                    .child(
-                        row_button(
-                            SharedString::from(format!("{key}-choose")),
-                            choose_label.clone(),
-                            ButtonVariant::Secondary,
-                            cx,
-                        )
-                        .disabled(disabled)
-                        .on_click({
-                            let store = store.clone();
-                            let translator = translator.clone();
-                            move |_, _, cx| {
-                                choose_file(
-                                    store.clone(),
-                                    pref,
-                                    translator.clone(),
-                                    window_handle,
-                                    cx,
-                                );
-                            }
-                        }),
-                    );
-            }
-            row = row.child(
-                icon_button(
-                    SharedString::from(format!("{key}-preview")),
-                    preview_label.clone(),
-                    Icon::new(FluxIcon::Play).size(icon_size),
-                    ButtonVariant::Secondary,
-                    cx,
-                )
-                .disabled(disabled || off)
-                .tooltip({
-                    let label = preview_label.clone();
-                    move |window, cx| tooltip_view(label.clone(), window, cx)
-                })
-                .on_click({
-                    let store = store.clone();
-                    let translator = translator.clone();
-                    move |_, _, cx| {
-                        preview(store.clone(), pref, translator.clone(), window_handle, cx)
-                    }
-                }),
+        let mut row = h_flex().items_center().gap(spacing);
+        if let Mode::Custom(path) = &mode {
+            let name = Path::new(path).file_name().map_or_else(
+                || (*path).to_owned(),
+                |name| name.to_string_lossy().into_owned(),
             );
-            let set: Setter<SharedString> = {
+            let full_path = SharedString::from((*path).to_owned());
+            row = row
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{key}-file")))
+                        .min_w_0()
+                        .max_w(theme.text_extent(FILE_NAME_MAX_WIDTH))
+                        .tooltip(move |window, cx| tooltip_view(full_path.clone(), window, cx))
+                        .child(meta_text(cx).truncate().child(SharedString::from(name))),
+                )
+                .child(
+                    row_button(
+                        SharedString::from(format!("{key}-choose")),
+                        choose_label.clone(),
+                        ButtonVariant::Secondary,
+                        cx,
+                    )
+                    .disabled(disabled)
+                    .on_click({
+                        let store = store.clone();
+                        let translator = translator.clone();
+                        move |_, _, cx| {
+                            choose_file(store.clone(), pref, translator.clone(), window_handle, cx);
+                        }
+                    }),
+                );
+        }
+        row = row.child(
+            icon_button(
+                SharedString::from(format!("{key}-preview")),
+                preview_label.clone(),
+                Icon::new(FluxIcon::Play).size(icon_size),
+                ButtonVariant::Secondary,
+                cx,
+            )
+            .disabled(disabled || off)
+            .tooltip({
+                let label = preview_label.clone();
+                move |window, cx| tooltip_view(label.clone(), window, cx)
+            })
+            .on_click({
                 let store = store.clone();
                 let translator = translator.clone();
-                Rc::new(
-                    move |selected: SharedString, cx: &mut App| match selected.as_ref() {
-                        MODE_OFF => write(&store, pref, SOUND_VALUE_OFF.to_owned(), cx),
-                        MODE_SYSTEM => write(&store, pref, SOUND_VALUE_SYSTEM.to_owned(), cx),
-                        _ => {
-                            // 已是自定义文件时重复选择不再弹出文件框；否则必须先选定文件才进入该状态。
-                            let current = store.read(cx).pref_str(pref, SOUND_VALUE_OFF);
-                            if !matches!(Mode::of(&current), Mode::Custom(_)) {
-                                choose_file(
-                                    store.clone(),
-                                    pref,
-                                    translator.clone(),
-                                    window_handle,
-                                    cx,
-                                );
-                            }
+                move |_, _, cx| preview(store.clone(), pref, translator.clone(), window_handle, cx)
+            }),
+        );
+        let set: Setter<SharedString> = {
+            let store = store.clone();
+            let translator = translator.clone();
+            Rc::new(
+                move |selected: SharedString, cx: &mut App| match selected.as_ref() {
+                    MODE_OFF => write(&store, pref, SOUND_VALUE_OFF.to_owned(), cx),
+                    MODE_SYSTEM => write(&store, pref, SOUND_VALUE_SYSTEM.to_owned(), cx),
+                    _ => {
+                        // 已是自定义文件时重复选择不再弹出文件框；否则必须先选定文件才进入该状态。
+                        let current = store.read(cx).pref_str(pref, SOUND_VALUE_OFF);
+                        if !matches!(Mode::of(&current), Mode::Custom(_)) {
+                            choose_file(store.clone(), pref, translator.clone(), window_handle, cx);
                         }
-                    },
-                )
-            };
-            row.child(dropdown_button(
-                SharedString::from(format!("{key}-mode")),
-                &options,
-                SharedString::from(mode.dropdown_value()),
-                disabled,
-                width,
-                set,
-                cx,
-            ))
-        },
-    )
+                    }
+                },
+            )
+        };
+        row.child(dropdown_button(
+            SharedString::from(format!("{key}-mode")),
+            &options,
+            SharedString::from(mode.dropdown_value()),
+            disabled,
+            width,
+            set,
+            cx,
+        ))
+    })
 }
 
 fn write(store: &Entity<SettingsStore>, pref: &'static str, value: String, cx: &mut App) {
@@ -339,7 +291,7 @@ mod tests {
 
     #[test]
     fn rows_cover_every_sound_pref_in_order() {
-        let keys: Vec<_> = EVENT_ROWS.iter().map(|row| row.pref).collect();
+        let keys: Vec<_> = EVENT_ROWS.iter().map(|(pref, _)| *pref).collect();
         assert_eq!(keys, SOUND_PREF_KEYS);
     }
 

@@ -7,10 +7,10 @@ use std::time::Duration;
 use super::{
     EXTERNAL_TOOL_HOOK_BUDGET, LoadedPlugin, PluginManager, build_typed_settings_json, value_of,
 };
-use crate::intercept::{
+use crate::intercept_port::{
     FileScope, InterceptStage, InterceptorEntry, TaskEgressView, TaskInterceptor,
 };
-use crate::plugin::audit::PluginAuditRow;
+use crate::model::PluginAuditRow;
 use crate::plugin::call_egress::CallEgress;
 use crate::plugin::manifest::{
     InterceptFailure, PERMISSION_ARCHIVE, PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_INTERCEPT,
@@ -160,6 +160,8 @@ impl PluginManager {
         let host = HostContext {
             ffmpeg_permitted,
             ffmpeg_root: if file_stage { file_root } else { None },
+            finished_tasks: None,
+            inflight: None,
             ytdlp_permitted,
             auth_permitted: manifest.has_permission(PERMISSION_AUTH),
             private_network_allowed: dev_mode,

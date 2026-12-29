@@ -20,13 +20,18 @@ pub(super) enum Checkpoint<'a> {
     Legacy {
         position: (u64, i64, u64),
         tag: Option<&'a str>,
+        explicit_live: bool,
     },
 }
 
 // None rejects an ambiguous transition before either track can open a file.
 fn recording_mode(saved: Checkpoint<'_>, rolling: bool) -> Option<bool> {
     match saved {
-        Checkpoint::Live(_) => Some(true),
+        Checkpoint::Live(_)
+        | Checkpoint::Legacy {
+            explicit_live: true,
+            ..
+        } => Some(true),
         Checkpoint::Vod if rolling => None,
         // ENDLIST cannot tell an old live next_seq from a VOD start_seq.
         Checkpoint::Legacy { .. } if !rolling => None,
@@ -98,18 +103,30 @@ impl<'a> Checkpoint<'a> {
             return Ok(Self::Vod);
         };
         let next = seq.parse::<u64>().map_err(|_| conflict())?;
-        let tag = parts.next();
+        let raw_tag = parts.next();
+        let explicit_live = raw_tag.is_some_and(|tag| tag.starts_with("live1|"));
+        if explicit_live && bytes < 0 {
+            return Err(conflict());
+        }
+        let tag = raw_tag
+            .map(|tag| tag.strip_prefix("live1|").unwrap_or(tag))
+            .filter(|tag| !tag.is_empty());
         if tag.is_some_and(|value| VariantId::decode(value).is_none()) {
             return Err(conflict());
         }
         // The old live writer committed one or more bytes per parent and
         // always advanced next by at least one for every recorded parent.
         if next < units {
-            return Ok(Self::Vod);
+            return if explicit_live {
+                Err(conflict())
+            } else {
+                Ok(Self::Vod)
+            };
         }
         Ok(Self::Legacy {
             position: (units, bytes, next),
             tag,
+            explicit_live,
         })
     }
 
@@ -155,6 +172,7 @@ impl<'a> Checkpoint<'a> {
             Self::Legacy {
                 position,
                 tag: saved,
+                ..
             } if saved == tag => Track::adopt_legacy(db, control, path, key, id, position).await,
             Self::Live(expected) if expected == id => {
                 Track::open(db, control, path, key, true, id).await
@@ -186,6 +204,21 @@ pub(super) fn identity(
 #[cfg(test)]
 mod tests {
     use super::{Checkpoint, HlsVariant, VariantId, identity};
+
+    #[test]
+    fn explicit_legacy_live_marker_is_not_a_vod_or_ambiguous_cursor() {
+        let legacy = Checkpoint::parse(Some("2:8:5:live1|")).unwrap();
+        assert!(legacy.is_recording(false).unwrap());
+        assert!(legacy.is_recording(true).unwrap());
+        assert!(Checkpoint::parse(Some("2:8:1:live1|")).is_err());
+        assert!(Checkpoint::parse(Some("2:-8:5:live1|")).is_err());
+        assert!(
+            Checkpoint::parse(Some("2:8:5"))
+                .unwrap()
+                .is_recording(false)
+                .is_err()
+        );
+    }
 
     #[test]
     fn rotating_signatures_preserve_the_selected_rendition_but_not_changed_audio() {

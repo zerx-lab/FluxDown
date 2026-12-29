@@ -11,9 +11,9 @@ use tokio::io::AsyncWriteExt as _;
 
 use super::{Claim, Control, journal};
 use crate::db::Db;
-use crate::downloader::{DownloadError, TEMP_EXT};
+use crate::error::DownloadError;
 use crate::file_hash::PersistentFileVersion as Version;
-use crate::output;
+use crate::path_guard::TEMP_EXT;
 use crate::temp_file_guard::TempFileGuard;
 
 #[cfg(test)]
@@ -206,7 +206,10 @@ fn legacy_position(raw: &str, expected: (u64, i64, u64)) -> Option<Position> {
     if (pos.units, pos.bytes, pos.next) != expected {
         return None;
     }
-    if let Some(tag) = tag {
+    if let Some(tag) = tag
+        .map(|tag| tag.strip_prefix("live1|").unwrap_or(tag))
+        .filter(|tag| !tag.is_empty())
+    {
         let mut fields = tag.splitn(3, '|');
         fields.next()?.parse::<u64>().ok()?;
         let resolution = fields.next()?;
@@ -301,7 +304,7 @@ impl Track {
         if db.recording_journal(task_id).await?.is_some() {
             return Err(conflict());
         }
-        let name = output::file_name(path)?;
+        let name = crate::path_guard::file_name(path)?;
         let base = name.strip_suffix(TEMP_EXT).ok_or_else(conflict)?;
         if identity.is_empty() || base.is_empty() {
             return Err(conflict());
@@ -317,7 +320,7 @@ impl Track {
         if !audio && !task.http_partial_name.is_empty() && !registered {
             return Err(conflict());
         }
-        output::ensure_parent(path).await?;
+        crate::path_guard::ensure_parent(path).await?;
         let lease = TempFileGuard::acquire(path, task_id).await?;
         let raw = db.get_config(key).await?;
         let (pos, proof) = match (mode, raw.as_deref()) {

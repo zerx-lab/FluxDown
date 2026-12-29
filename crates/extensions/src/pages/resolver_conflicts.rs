@@ -1,24 +1,22 @@
-//! 插件页「多个插件可处理同一链接」卡：把 `PluginDto.resolverUrlConflicts` 按站点分组，
-//! 卡内直接为站点选定默认插件（`daemon.plugin.setSiteDefault` 携带候选，尚无记录也能写）。
-//! 用户确认过、且覆盖全部冲突插件的站点移出本卡，改由「站点默认」子页管理——卡片只列
+//! 插件页「多个插件可处理同一链接」：把 `PluginDto.resolverUrlConflicts` 按站点分组，
+//! 首页提示卡直接为站点选定默认插件（`daemon.plugin.setSiteDefault` 携带候选，尚无记录也能写）。
+//! 用户确认过、且覆盖全部冲突插件的站点移出提示卡，改由「默认插件」子页管理——卡片只列
 //! 还需要处理的事项。两侧主机都是通配（或 `magnet:` 等无主机链接）的重叠无法按站点
 //! 解决，只说明后果；同插件重复声明属于插件作者的问题，只在开发模式显示；待授权插件
 //! 尚未参与匹配，不进卡片，只在安装 / 启用后的提示里预告。
 
 use fluxdown_protocol::{PluginDto, PluginSiteDefaultDto};
-use fluxdown_ui_components::{BusyExt as _, ControlExt as _, FluxIcon, tooltip_view};
+use fluxdown_ui_components::{
+    ButtonVariant, FluxIcon, card, choice_chip, loading_button, tooltip_view,
+};
 use fluxdown_ui_i18n::Translator;
 use gpui::{
-    Context, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px,
+    App, Context, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _,
 };
-use gpui_component::{
-    Disableable as _, Icon,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
-};
+use gpui_component::{Icon, Sizable as _, h_flex, v_flex};
 
-use super::{Frame, plugins::list_row, site_defaults::plugin_display_name};
+use super::{Frame, site_defaults::plugin_display_name};
 use crate::{ExtensionsView, ui};
 
 /// 两个已启用插件在同一站点上的重叠（按站点合并）。
@@ -226,24 +224,39 @@ pub(crate) fn conflict_notice(
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// 悬停显示参与重叠的匹配规则（插件名：模式），行内只放图标，不让技术细节占版面。
-fn patterns_hint(
-    id: impl Into<ElementId>,
+/// 首页「多个插件可用」提示卡的数据（自有快照：卡片移除时用它播收起动画）。
+#[derive(Clone)]
+pub(crate) struct AskCard {
+    pub site: String,
+    /// （identity，展示名，图标）。
+    options: Vec<(String, SharedString, FluxIcon)>,
+    /// 无人值守下载自动选用、尚未确认的插件。
+    automatic: Option<String>,
+    patterns: SharedString,
+}
+
+/// 参与重叠的匹配规则（插件名：模式）。
+fn patterns_text(
     plugins: &[PluginDto],
     patterns: &[(&str, &str)],
-    frame: Frame<'_>,
-) -> impl IntoElement {
-    let mut text = frame
-        .translator
-        .text("pluginResolverConflictPatterns")
-        .to_owned();
+    translator: &Translator,
+) -> SharedString {
+    let mut text = translator.text("pluginResolverConflictPatterns").to_owned();
     for (plugin, pattern) in patterns {
         text.push('\n');
         text.push_str(plugin_display_name(plugins, plugin));
         text.push_str(": ");
         text.push_str(pattern);
     }
-    let text = SharedString::from(text);
+    SharedString::from(text)
+}
+
+/// 悬停显示匹配规则，行内只放图标，不让技术细节占版面。
+fn patterns_hint(
+    id: impl Into<ElementId>,
+    text: SharedString,
+    frame: Frame<'_>,
+) -> impl IntoElement {
     div()
         .id(id)
         .flex_none()
@@ -256,79 +269,191 @@ fn patterns_hint(
 }
 
 impl ExtensionsView {
-    /// 插件列表上方的冲突卡；没有需要处理的事项时不渲染。
-    pub(crate) fn render_resolver_conflicts(
+    /// 尚需用户决定的站点冲突。
+    pub(crate) fn ask_cards(&self, cx: &App) -> Vec<AskCard> {
+        let defaults = &self.plugins.site_defaults;
+        // 首次读取站点默认在途：先不渲染，避免已处理的站点闪现。
+        if !defaults.loaded && defaults.loading {
+            return Vec::new();
+        }
+        let translator = self.translator.read(cx);
+        let plugins = self.controller.plugins();
+        conflict_report(plugins, None)
+            .sites
+            .iter()
+            .filter_map(|site| {
+                let automatic = match site_resolution(site, &defaults.entries) {
+                    SiteResolution::Confirmed => return None,
+                    SiteResolution::Automatic(identity) => Some(identity.to_owned()),
+                    SiteResolution::Unset => None,
+                };
+                let options = site
+                    .plugins
+                    .iter()
+                    .map(|identity| {
+                        let plugin = plugins.iter().find(|plugin| plugin.identity == *identity);
+                        let glyph = plugin.map_or(FluxIcon::Package, |plugin| {
+                            ui::plugin_glyph(
+                                &plugin.name,
+                                &plugin.description,
+                                &[],
+                                &plugin.permissions,
+                                plugin.dev_mode,
+                            )
+                        });
+                        let name = plugin_display_name(plugins, identity).to_owned();
+                        ((*identity).to_owned(), SharedString::from(name), glyph)
+                    })
+                    .collect();
+                Some(AskCard {
+                    site: site.site.to_owned(),
+                    options,
+                    automatic,
+                    patterns: patterns_text(plugins, &site.patterns, translator),
+                })
+            })
+            .collect()
+    }
+
+    /// 一张「这个网站默认用哪个插件」卡片：点插件即设为默认；自动选用项另给「确认」。
+    pub(crate) fn render_ask_card(
         &self,
+        ask: &AskCard,
         frame: Frame<'_>,
         cx: &Context<Self>,
-    ) -> Option<Div> {
-        let plugins = self.controller.plugins();
-        let report = conflict_report(plugins, None);
-        let defaults_state = &self.plugins.site_defaults;
-        // 首次读取站点默认在途：先不渲染，避免已处理的站点闪现。
-        let defaults_ready = defaults_state.loaded || !defaults_state.loading;
-        let open_sites: Vec<(&SiteConflict<'_>, SiteResolution<'_>)> = if defaults_ready {
-            report
-                .sites
-                .iter()
-                .map(|site| (site, site_resolution(site, &defaults_state.entries)))
-                .filter(|(_, resolution)| *resolution != SiteResolution::Confirmed)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let duplicates = if self.plugins.dev_mode {
-            report.duplicates.as_slice()
-        } else {
-            &[]
-        };
-        if open_sites.is_empty() && report.unscoped.is_empty() && duplicates.is_empty() {
-            return None;
-        }
+    ) -> gpui::AnyElement {
         let translator = frame.translator;
         let tokens = frame.tokens;
-
-        let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        if !open_sites.is_empty() || !report.unscoped.is_empty() {
-            rows.push(
+        let site_busy = self.plugins.site_defaults.busy.contains(&ask.site);
+        let busy = frame.stale || site_busy;
+        let candidates = ask
+            .options
+            .iter()
+            .map(|(identity, _, _)| identity.clone())
+            .collect::<Vec<_>>();
+        let pick = |identity: String| {
+            let site = ask.site.clone();
+            let candidates = candidates.clone();
+            cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                this.set_site_default(
+                    site.clone(),
+                    Some(identity.clone()),
+                    candidates.clone(),
+                    window,
+                    cx,
+                );
+            })
+        };
+        let options = ask.options.iter().map(|(identity, name, glyph)| {
+            let selected = ask.automatic.as_deref() == Some(identity.as_str());
+            choice_chip(
+                SharedString::from(identity.clone()),
+                name.clone(),
+                selected,
+                cx,
+            )
+            // 图标排在名称前：按钮自带的标签子节点在前，反向排布。
+            .flex_row_reverse()
+            .gap(tokens.spacing.xs)
+            .child(
+                Icon::new(*glyph)
+                    .with_size(gpui_component::Size::Size(frame.extended.icon.md))
+                    .text_color(tokens.colors.muted_foreground),
+            )
+            .disabled(busy)
+            .on_click(pick(identity.clone()))
+        });
+        let count = ask.options.len().to_string();
+        card(cx)
+            .id(SharedString::from(format!("ask-{}", ask.site)))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(tokens.spacing.sm)
+            .p(tokens.spacing.md)
+            .child(
                 h_flex()
                     .w_full()
-                    .gap(tokens.spacing.sm)
                     .items_start()
-                    .px(tokens.spacing.md)
-                    .py(tokens.spacing.sm)
-                    .child(
-                        div().flex_none().pt(px(2.)).child(
-                            Icon::new(FluxIcon::TriangleAlert)
-                                .size(frame.extended.icon.md)
-                                .text_color(frame.extended.colors.warning),
-                        ),
-                    )
+                    .gap(tokens.spacing.sm)
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .gap(tokens.spacing.xxs)
                             .child(ui::title_text(
-                                translator.text("pluginResolverConflictsHeading").to_owned(),
+                                translator.text_with(
+                                    "pluginAskDefault",
+                                    &[("site", &ask.site), ("count", &count)],
+                                ),
                                 frame,
                             ))
                             .child(ui::meta_text(
-                                translator.text("pluginResolverConflictsDesc").to_owned(),
+                                translator.text("pluginAskHint").to_owned(),
                                 frame,
                             )),
                     )
-                    .into_any_element(),
-            );
+                    .when(ask.automatic.is_some(), |this| {
+                        this.child(ui::tone_pill(
+                            translator.text("pluginSiteDefaultAutomatic").to_owned(),
+                            frame.extended.colors.warning,
+                            frame,
+                        ))
+                    })
+                    .child(patterns_hint("patterns", ask.patterns.clone(), frame)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(tokens.spacing.sm)
+                    .children(options)
+                    .when_some(ask.automatic.clone(), |this, identity| {
+                        this.child(
+                            loading_button(
+                                "confirm",
+                                translator.text("pluginSiteDefaultConfirm").to_owned(),
+                                ButtonVariant::Primary,
+                                site_busy,
+                                cx,
+                            )
+                            .disabled(busy)
+                            .on_click(pick(identity)),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// 无法按站点设默认的重叠，以及开发模式下的重复规则；没有时不渲染。
+    pub(crate) fn render_conflict_notes(
+        &self,
+        frame: Frame<'_>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let plugins = self.controller.plugins();
+        let report = conflict_report(plugins, None);
+        let duplicates = if self.plugins.dev_mode {
+            report.duplicates.as_slice()
+        } else {
+            &[]
+        };
+        if report.unscoped.is_empty() && duplicates.is_empty() {
+            return None;
         }
-        for (index, (site, resolution)) in open_sites.iter().enumerate() {
-            rows.push(self.site_conflict_row(index, site, resolution, frame, cx));
-        }
+        let translator = frame.translator;
+        let tokens = frame.tokens;
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
         for (index, pair) in report.unscoped.iter().enumerate() {
             let first = plugin_display_name(plugins, pair.owner);
             let second = plugin_display_name(plugins, pair.other);
             rows.push(
-                list_row(frame)
+                h_flex()
+                    .w_full()
+                    .gap(tokens.spacing.sm)
+                    .items_center()
+                    .p(tokens.spacing.md)
                     .child(
                         v_flex()
                             .flex_1()
@@ -348,8 +473,11 @@ impl ExtensionsView {
                     )
                     .child(patterns_hint(
                         ("resolver-conflict-any-patterns", index),
-                        plugins,
-                        &[(pair.owner, pair.pattern), (pair.other, pair.other_pattern)],
+                        patterns_text(
+                            plugins,
+                            &[(pair.owner, pair.pattern), (pair.other, pair.other_pattern)],
+                            translator,
+                        ),
                         frame,
                     ))
                     .into_any_element(),
@@ -359,8 +487,7 @@ impl ExtensionsView {
             let mut block = v_flex()
                 .w_full()
                 .gap(tokens.spacing.xxs)
-                .px(tokens.spacing.md)
-                .py(tokens.spacing.sm)
+                .p(tokens.spacing.md)
                 .child(ui::title_text(
                     translator
                         .text("pluginResolverConflictDuplicates")
@@ -380,117 +507,7 @@ impl ExtensionsView {
             }
             rows.push(block.into_any_element());
         }
-        Some(super::plugins::list_card(rows, frame, cx))
-    }
-
-    fn site_conflict_row(
-        &self,
-        index: usize,
-        conflict: &SiteConflict<'_>,
-        resolution: &SiteResolution<'_>,
-        frame: Frame<'_>,
-        cx: &Context<Self>,
-    ) -> gpui::AnyElement {
-        let translator = frame.translator;
-        let tokens = frame.tokens;
-        let plugins = self.controller.plugins();
-        let view = cx.entity();
-        let site = conflict.site.to_owned();
-        let site_busy = self.plugins.site_defaults.busy.contains(&site);
-        let busy = frame.stale || site_busy;
-        let candidates: Vec<String> = conflict.plugins.iter().map(|id| (*id).to_owned()).collect();
-        let automatic = match resolution {
-            SiteResolution::Automatic(identity) => Some((*identity).to_owned()),
-            SiteResolution::Confirmed | SiteResolution::Unset => None,
-        };
-        let names = join_names(plugins, &conflict.plugins, translator);
-        let label = match &automatic {
-            Some(identity) => plugin_display_name(plugins, identity).to_owned(),
-            None => translator.text("pluginResolverConflictPick").to_owned(),
-        };
-        let options: Vec<(String, SharedString)> = conflict
-            .plugins
-            .iter()
-            .map(|id| {
-                (
-                    (*id).to_owned(),
-                    SharedString::from(plugin_display_name(plugins, id).to_owned()),
-                )
-            })
-            .collect();
-        let picker = ui::select_button(
-            Button::new(("resolver-conflict-pick", index))
-                .label(label)
-                .busy(site_busy)
-                .disabled(busy),
-            options,
-            automatic.clone(),
-            {
-                let site = site.clone();
-                let candidates = candidates.clone();
-                move |target, window, cx| {
-                    let site = site.clone();
-                    let candidates = candidates.clone();
-                    view.update(cx, |this, cx| {
-                        this.set_site_default(site, Some(target), candidates, window, cx);
-                    });
-                }
-            },
-            cx,
-        );
-        list_row(frame)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(tokens.spacing.xxs)
-                    .child(
-                        h_flex()
-                            .gap(tokens.spacing.sm)
-                            .items_center()
-                            .flex_wrap()
-                            .child(ui::title_text(site.clone(), frame))
-                            .when(automatic.is_some(), |this| {
-                                this.child(ui::tone_pill(
-                                    translator.text("pluginSiteDefaultAutomatic").to_owned(),
-                                    frame.extended.colors.warning,
-                                    frame,
-                                ))
-                            }),
-                    )
-                    .child(ui::meta_text(
-                        translator
-                            .text_with("pluginResolverConflictHandledBy", &[("plugins", &names)]),
-                        frame,
-                    )),
-            )
-            .child(patterns_hint(
-                ("resolver-conflict-patterns", index),
-                plugins,
-                &conflict.patterns,
-                frame,
-            ))
-            .child(picker)
-            .when_some(automatic, |this, identity| {
-                let site = site.clone();
-                this.child(
-                    Button::new(("resolver-conflict-confirm", index))
-                        .primary()
-                        .control(cx)
-                        .label(translator.text("pluginSiteDefaultConfirm").to_owned())
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_site_default(
-                                site.clone(),
-                                Some(identity.clone()),
-                                candidates.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-            })
-            .into_any_element()
+        Some(ui::list_card(rows, frame, cx))
     }
 }
 

@@ -335,10 +335,18 @@ pub struct DaemonCreateFromTorrentParams {
 }
 
 /// Outcome of `daemon.task.restartFile` with `recreateIfPresent` enabled.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+///
+/// Callers also send the full create parameters as `recreate`. The host then validates them,
+/// deletes the original and creates the replacement in one operation, so a rejected or
+/// interrupted request can no longer lose both the task and its link.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RestartFileReply")]
 pub enum TaskRestartFileOutcome {
     RestartedInPlace,
+    /// The original is gone and the host created this replacement.
+    Recreated(String),
+    /// The original is gone and the caller must create the replacement: the host predates
+    /// the `recreate` parameter.
     Recreate,
 }
 
@@ -346,7 +354,13 @@ pub enum TaskRestartFileOutcome {
 #[serde(untagged)]
 enum RestartFileReply {
     Recreate(bool),
-    Legacy { ok: bool },
+    Legacy {
+        ok: bool,
+    },
+    Recreated {
+        #[serde(rename = "taskId")]
+        task_id: String,
+    },
 }
 
 impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
@@ -359,6 +373,7 @@ impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
                 Ok(Self::RestartedInPlace)
             }
             RestartFileReply::Legacy { ok: false } => Err("restart not acknowledged"),
+            RestartFileReply::Recreated { task_id } => Ok(Self::Recreated(task_id)),
         }
     }
 }
@@ -366,10 +381,11 @@ impl TryFrom<RestartFileReply> for TaskRestartFileOutcome {
 #[cfg(test)]
 #[test]
 fn restart_file_receipts_only_allow_recreation_on_true() {
-    use TaskRestartFileOutcome::{Recreate, RestartedInPlace};
+    use TaskRestartFileOutcome::{Recreate, Recreated, RestartedInPlace};
 
     for (wire, outcome) in [
         ("true", Recreate),
+        (r#"{"taskId":"new"}"#, Recreated("new".to_owned())),
         ("false", RestartedInPlace),
         (r#"{"ok":true}"#, RestartedInPlace),
     ] {
@@ -2634,6 +2650,46 @@ pub struct PluginPageScriptSourceDto {
     pub code: String,
 }
 
+/// `daemon.plugin.ui.package` 参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiPackageParams {
+    pub identity: String,
+    pub view: String,
+}
+
+/// 运行一个视图所需的包内文件，供读不到插件目录的客户端使用（总大小有上限）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiPackageDto {
+    /// `app`（视图声明了 `nsh`）/ `gpui`（只有 `desktop`，经兼容层运行）。
+    pub mode: String,
+    /// 入口文件，与 `files[].path` 同一基准。
+    pub entry: String,
+    #[serde(default)]
+    pub network_hosts: Vec<String>,
+    /// 插件有 `desktop` 权限：界面可用 `fluxdown.call` 与系统能力。
+    #[serde(default)]
+    pub privileged: bool,
+    /// 同 [`PluginDto::package_revision`]，只做相等比较。
+    #[serde(default)]
+    pub revision: u64,
+    pub files: Vec<PluginUiFileDto>,
+}
+
+/// 界面包内的一个文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiFileDto {
+    pub path: String,
+    /// `utf8` / `base64`。
+    pub encoding: String,
+    pub data: String,
+}
+
 /// 已安装插件视图（列表/设置表单）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -2692,7 +2748,7 @@ pub struct PluginDto {
     /// 全部桌面视图声明的网络主机（排序去重）。
     #[serde(default)]
     pub network_hosts: Vec<String>,
-    /// 插件包在 daemon 主机上的绝对目录（仅已加载插件有值）；本机桌面端据此读取 `desktop.entry`。
+    /// 插件包在 daemon 主机上的绝对目录（仅已加载插件有值）；本机桌面端据此读取界面文件。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_dir: Option<String>,
     /// 插件包修订号：包代码被替换（安装 / 升级 / dev 安装 / dev 重载）后变化，只做相等比较；
@@ -2763,25 +2819,28 @@ pub struct PluginViewDeclDto {
     pub title: String,
     /// `activity` / `settings` / `taskDetail` / `window`。
     pub location: String,
-    /// 是否有可移植实现（由 main 内的 `flux.ui.view` 提供）：无 `desktop` 的视图恒为 true，
-    /// 带 `desktop` 的视图仅在 manifest 显式 `portable: true` 时为 true。
+    /// 是否有可移植实现（由 main 内的 `flux.ui.view` 提供）：没有自带界面的视图恒为 true，
+    /// 带 `nsh` / `desktop` 的视图仅在 manifest 显式 `portable: true` 时为 true。
     #[serde(default)]
     pub portable: bool,
-    /// 桌面增强实现（仅 GPUI 桌面端经 gpui-shell 运行，daemon 不执行）。
+    /// NSH 应用入口，各端同一份；客户端优先使用它。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub desktop: Option<PluginDesktopEntryDto>,
+    pub nsh: Option<PluginUiEntryDto>,
+    /// GPUI Shell 脚本入口：桌面端原生运行，其他端经兼容层运行；daemon 不执行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<PluginUiEntryDto>,
     /// 视图图标 SVG 文本（manifest `icon` 指向的包内文件，加载期读入并校验）；客户端
     /// 只把它当单色蒙版按主题着色渲染。未声明时为 `None`，客户端用默认图标。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,
 }
 
-/// 视图的桌面增强入口。
+/// 视图自带的界面入口。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PluginDesktopEntryDto {
-    /// 包内相对路径（`.js` / `.mjs`），默认导出继承 `View` 的类。
+pub struct PluginUiEntryDto {
+    /// 包内相对路径：`nsh` 为 `nsh build` 的 bundle，`desktop` 为默认导出 `View` 子类的 ES 模块。
     pub entry: String,
     /// 初始窗口宽度（逻辑像素，仅 `window` 视图）。
     #[serde(default)]
@@ -2789,7 +2848,7 @@ pub struct PluginDesktopEntryDto {
     /// 初始窗口高度（逻辑像素，仅 `window` 视图）。
     #[serde(default)]
     pub height: Option<f32>,
-    /// 界面脚本可直连的网络主机（gpui-shell 网络授权只接受逐个主机名）。
+    /// 界面可直连的网络主机（逐个主机名，无通配）。
     #[serde(default)]
     pub network_hosts: Vec<String>,
 }
@@ -3049,6 +3108,9 @@ pub struct MarketEntryDto {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub localizations:
+        std::collections::BTreeMap<String, crate::plugin_i18n::MarketLocalizationDto>,
     #[serde(default)]
     pub author: String,
     #[serde(default)]
@@ -3756,6 +3818,10 @@ pub struct LinkProbeResult {
     pub mime: String,
     /// 0 = 未知。
     pub total_bytes: i64,
+    /// 网站对 HEAD 的最终状态码；0 = 没有收到响应，旧版主机没有这个字段。
+    /// 只作提示：有的网站不支持 HEAD，按 GET 签名的链接也会答 403。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
 }
 
 /// 发起配对请求体（`POST /api/v1/link/pair/begin`）。
@@ -3827,6 +3893,10 @@ pub struct LinkDeviceInfo {
     /// 对端自报的客户端版本（经已认证链路获取）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
+    /// 与该设备通信的首选地址（`ip:port` 或完整 `http(s)://` URL）：配对时连上的，或之后经
+    /// 已认证链路确认的。局域网里发现、还没验证的地址不会出现在这里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// 对端已登录云账号时经已认证链路自报的云设备 id。客户端仅当本机云设备名册里存在同 id
     /// 设备时把两者合并为同一台设备展示；直连设备本身永不注册到云端、不占云端设备名额。
     #[serde(default, skip_serializing_if = "Option::is_none")]

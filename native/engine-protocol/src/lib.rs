@@ -4,14 +4,15 @@
 
 mod net_diag;
 mod task_edit;
-use fluxdown_engine::downloader::CapturedRequestBody;
 use fluxdown_engine::model::{
     BtFileEntry, CdnNodeInfo, GroupInfo, HlsQualityOption, QueueInfo, QueueOrderEntry,
     QueuePosition, ResolveVariantOption, SegmentDetail, SourceBytes, TaskInfo,
 };
-use fluxdown_engine::rss::model::{RssItemInfo, RssSourceInfo};
+use fluxdown_engine::model::{RssItemInfo, RssSourceInfo};
+use fluxdown_engine::model::{TaskNotice, WebhookDelivery};
+use fluxdown_engine::request_spec::CapturedRequestBody;
 use fluxdown_engine::selection::PluginCandidate;
-use fluxdown_engine::webhook::{PresetInfo, TaskNotice, WebhookDelivery};
+use fluxdown_engine::webhook::PresetInfo;
 use fluxdown_protocol::daemon::{
     BtFileDto, CdnNodeDto, GroupDto, HlsQualityOptionDto, PluginCandidateDto, QueueDto,
     QueueOrderEntryDto, QueuePositionDto, RequestBody, ResolveVariantOptionDto, RssItemDto,
@@ -136,8 +137,8 @@ pub fn egress_plan_to_dto(
 /// 将站点规则的校验结果与（可选的）路由解释转换为 wire DTO；`index` 从 0 起。
 #[must_use]
 pub fn proxy_route_to_dto(
-    issues: Vec<fluxdown_engine::proxy_rules::RuleIssue>,
-    explanation: Option<fluxdown_engine::proxy_rules::RouteExplanation>,
+    issues: Vec<fluxdown_engine::proxy_config::rules::RuleIssue>,
+    explanation: Option<fluxdown_engine::proxy_config::rules::RouteExplanation>,
 ) -> fluxdown_protocol::ProxyRouteResponse {
     let to_index = |index: usize| u32::try_from(index).unwrap_or(u32::MAX);
     let issues = issues
@@ -174,7 +175,7 @@ pub fn proxy_route_to_dto(
 /// 将引擎实际传输采样转换成 wire DTO，不推测未知并发。
 #[must_use]
 pub fn task_runtime_to_dto(
-    runtime: fluxdown_engine::transfer_activity::TaskRuntime,
+    runtime: fluxdown_engine::model::TaskRuntime,
 ) -> fluxdown_protocol::TaskRuntimeDto {
     fluxdown_protocol::TaskRuntimeDto {
         task_id: runtime.task_id,
@@ -206,7 +207,7 @@ pub fn task_runtime_to_dto(
 /// 将已提交的源端日志转换成 wire DTO。
 #[must_use]
 pub fn task_activity_to_dto(
-    activity: fluxdown_engine::task_activity::TaskActivity,
+    activity: fluxdown_engine::model::TaskActivity,
 ) -> fluxdown_protocol::TaskActivityDto {
     fluxdown_protocol::TaskActivityDto {
         id: activity.id,
@@ -222,7 +223,7 @@ pub fn task_activity_to_dto(
 #[must_use]
 pub fn task_speed_history_to_dto(
     task_id: String,
-    history: fluxdown_engine::speed_history::SpeedHistory,
+    history: fluxdown_engine::model::SpeedHistory,
 ) -> fluxdown_protocol::TaskSpeedHistoryDto {
     fluxdown_protocol::TaskSpeedHistoryDto {
         task_id,
@@ -362,7 +363,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
     RssSourceInfo {
         source_id: source.source_id,
         provider_id: if source.provider_id.trim().is_empty() {
-            fluxdown_engine::rss::model::RSS_PROVIDER_ID.to_string()
+            fluxdown_engine::model::RSS_PROVIDER_ID.to_string()
         } else {
             source.provider_id
         },
@@ -377,7 +378,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
         interval_minutes: if source.interval_minutes > 0 {
             source.interval_minutes
         } else {
-            fluxdown_engine::rss::model::DEFAULT_INTERVAL_MINUTES
+            fluxdown_engine::model::DEFAULT_INTERVAL_MINUTES
         },
         include_pattern: source.include_pattern,
         exclude_pattern: source.exclude_pattern,
@@ -390,7 +391,7 @@ pub fn rss_source_dto_to_engine(source: RssSourceDto) -> RssSourceInfo {
         max_per_fetch: if source.max_per_fetch > 0 {
             source.max_per_fetch
         } else {
-            fluxdown_engine::rss::model::DEFAULT_MAX_PER_FETCH
+            fluxdown_engine::model::DEFAULT_MAX_PER_FETCH
         },
         cookies: source.cookies,
         user_agent: source.user_agent,
@@ -573,9 +574,9 @@ pub fn webhook_preset_to_dto(preset: PresetInfo) -> WebhookPresetDto {
 #[cfg(feature = "plugins")]
 #[must_use]
 pub fn setting_field_to_dto(
-    field: fluxdown_engine::plugin::SettingField,
+    field: fluxdown_engine::model::SettingField,
 ) -> fluxdown_protocol::daemon::SettingFieldDto {
-    use fluxdown_engine::plugin::{SettingType, SettingWidget};
+    use fluxdown_engine::model::{SettingType, SettingWidget};
     use fluxdown_protocol::daemon::{SettingFieldDto, SettingOptionDto};
 
     let sync = field.is_synced();
@@ -639,9 +640,9 @@ pub fn setting_field_to_dto(
 #[cfg(feature = "plugins")]
 #[must_use]
 pub fn plugin_failure_detail_to_dto(
-    diagnostic: fluxdown_engine::plugin::PluginFailureDiagnostic,
+    diagnostic: fluxdown_engine::model::PluginFailureDiagnostic,
 ) -> fluxdown_protocol::PluginFailureDetail {
-    use fluxdown_engine::plugin::PluginFailureDiagnostic as Diagnostic;
+    use fluxdown_engine::model::PluginFailureDiagnostic as Diagnostic;
     use fluxdown_protocol::PluginFailureDetail as Detail;
 
     match diagnostic {
@@ -668,7 +669,7 @@ pub fn plugin_failure_detail_to_dto(
 #[cfg(feature = "plugins")]
 #[must_use]
 pub fn plugin_list_to_dtos(
-    plugins: Vec<fluxdown_engine::plugin::PluginInfo>,
+    plugins: Vec<fluxdown_engine::model::PluginInfo>,
 ) -> Vec<fluxdown_protocol::daemon::PluginDto> {
     plugin_conflicts::annotate(plugins.into_iter().map(plugin_info_to_dto).collect())
 }
@@ -678,7 +679,7 @@ mod plugin_conflicts;
 
 #[cfg(feature = "plugins")]
 fn plugin_info_to_dto(
-    plugin: fluxdown_engine::plugin::PluginInfo,
+    plugin: fluxdown_engine::model::PluginInfo,
 ) -> fluxdown_protocol::daemon::PluginDto {
     fluxdown_protocol::daemon::PluginDto {
         identity: plugin.identity,
@@ -721,12 +722,18 @@ fn plugin_info_to_dto(
 
 #[cfg(feature = "plugins")]
 fn plugin_contributions_to_dto(
-    contributes: &fluxdown_engine::plugin::manifest::ContributesDecl,
+    contributes: &fluxdown_engine::model::ContributesDecl,
     mut view_icons: Vec<(String, String)>,
 ) -> fluxdown_protocol::daemon::PluginContributionsDto {
     use fluxdown_protocol::daemon::{
-        PluginCommandDeclDto, PluginContributionsDto, PluginDesktopEntryDto,
-        PluginPageScriptDeclDto, PluginViewDeclDto,
+        PluginCommandDeclDto, PluginContributionsDto, PluginPageScriptDeclDto, PluginUiEntryDto,
+        PluginViewDeclDto,
+    };
+    let entry = |decl: &fluxdown_engine::model::UiEntryDecl| PluginUiEntryDto {
+        entry: decl.entry.clone(),
+        width: decl.width,
+        height: decl.height,
+        network_hosts: decl.network_hosts.clone(),
     };
     PluginContributionsDto {
         views: contributes
@@ -737,12 +744,8 @@ fn plugin_contributions_to_dto(
                 title: view.title.clone(),
                 location: view.location.as_str().to_owned(),
                 portable: view.is_portable(),
-                desktop: view.desktop.as_ref().map(|d| PluginDesktopEntryDto {
-                    entry: d.entry.clone(),
-                    width: d.width,
-                    height: d.height,
-                    network_hosts: d.network_hosts.clone(),
-                }),
+                nsh: view.nsh.as_ref().map(entry),
+                desktop: view.desktop.as_ref().map(entry),
                 icon_svg: view_icons
                     .iter()
                     .position(|(id, _)| *id == view.id)
@@ -788,6 +791,19 @@ pub fn market_entry_to_dto(
         min_app_version: entry.min_app_version,
         name: entry.name,
         description: entry.description,
+        localizations: entry
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_protocol::plugin_i18n::MarketLocalizationDto {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: entry.author,
         homepage: entry.homepage,
         mirrors: entry.mirrors,
@@ -816,6 +832,19 @@ pub fn market_entry_from_dto(
         min_app_version: dto.min_app_version,
         name: dto.name,
         description: dto.description,
+        localizations: dto
+            .localizations
+            .into_iter()
+            .map(|(locale, text)| {
+                (
+                    locale,
+                    fluxdown_engine::plugin::market::MarketLocalization {
+                        name: text.name,
+                        description: text.description,
+                    },
+                )
+            })
+            .collect(),
         author: dto.author,
         homepage: dto.homepage,
         mirrors: Vec::new(),
@@ -942,7 +971,7 @@ mod tests {
             if let (Some(base), Some(extra)) = (field.as_object_mut(), extra.as_object()) {
                 base.extend(extra.clone());
             }
-            let field: fluxdown_engine::plugin::SettingField = serde_json::from_value(field)?;
+            let field: fluxdown_engine::model::SettingField = serde_json::from_value(field)?;
             Ok(super::setting_field_to_dto(field).sync)
         };
         assert!(sync_of(serde_json::json!({}))?);
@@ -953,6 +982,114 @@ mod tests {
             serde_json::json!({"widget": "password", "sync": true})
         )?);
         assert!(!sync_of(serde_json::json!({"widget": "folder"}))?);
+        Ok(())
+    }
+
+    /// 引擎不依赖 wire 层，版本门槛两边各一份（`engine::plugin::semver` 与
+    /// `protocol::version`）：同一组输入结果须一致。
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn version_gate_matches_between_engine_and_protocol() {
+        use fluxdown_engine::plugin::semver;
+        use fluxdown_protocol::version;
+
+        assert_eq!(
+            semver::UNRELEASED_APP_VERSION,
+            version::UNRELEASED_APP_VERSION
+        );
+        let inputs = [
+            "",
+            version::UNRELEASED_APP_VERSION,
+            "0.6.15",
+            "0.6.15-rc.1",
+            "v0.6.15",
+            "v0.6.15-rc.2",
+            "0.6.15+build.7",
+            " 0.6.15 ",
+            "0.6.14",
+            "0.7.0",
+            "1.0.0",
+            "10.0.0",
+            "0.6",
+            "0.6.15.1",
+            "1.2.x",
+            "vv1.0.0",
+            "abc",
+        ];
+        for have in inputs {
+            assert_eq!(
+                semver::parse_semver(have),
+                version::parse_semver(have),
+                "parse {have:?}"
+            );
+            for min in inputs {
+                assert_eq!(
+                    semver::satisfies_min(have, min),
+                    version::satisfies_min(have, min),
+                    "{have:?} >= {min:?}"
+                );
+                assert_eq!(
+                    semver::supports_min_app_version(have, min),
+                    version::supports_min_app_version(have, min),
+                    "{have:?} supports {min:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn market_selection_matches_between_engine_and_protocol() -> Result<(), serde_json::Error> {
+        use fluxdown_engine::plugin::MarketEntry;
+        use fluxdown_engine::plugin::market::{preferred_entry, retain_installable};
+        use fluxdown_protocol::version::{
+            preferred_market_entry, retain_installable_market_entries,
+        };
+
+        let catalog = [
+            ("a@b", 1, "", "none"),
+            ("a@b", 2, "0.6.0", "none"),
+            ("a@b", 3, "0.6.15", "none"),
+            ("a@b", 4, "0.7.0", "none"),
+            ("a@b", 5, "", "deprecated"),
+            ("c@d", 6, "0.7.0", "none"),
+            ("c@d", 7, "0.8.0", "none"),
+            ("e@f", 8, "broken", "none"),
+            ("e@f", 9, "", "malicious"),
+        ];
+        let engine: Vec<MarketEntry> = catalog
+            .into_iter()
+            .map(|(id, sequence, min, yanked)| {
+                serde_json::from_value(serde_json::json!({
+                    "pluginId": id, "version": format!("{sequence}.0.0"), "sequence": sequence,
+                    "contentHash": "", "minAppVersion": min, "yanked": yanked,
+                }))
+            })
+            .collect::<Result<_, _>>()?;
+        let wire: Vec<_> = engine
+            .iter()
+            .cloned()
+            .map(super::market_entry_to_dto)
+            .collect();
+
+        for app in ["", "0.5.0", "0.6.15-rc.1", "0.7.0", "9.0.0"] {
+            for id in ["a@b", "c@d", "e@f", "missing@x"] {
+                assert_eq!(
+                    preferred_entry(&engine, id, app).map(|e| e.sequence),
+                    preferred_market_entry(&wire, id, app).map(|e| e.sequence),
+                    "{id} on {app:?}"
+                );
+            }
+            let mut from_engine = engine.clone();
+            retain_installable(&mut from_engine, app);
+            let mut from_wire = wire.clone();
+            retain_installable_market_entries(&mut from_wire, app);
+            assert_eq!(
+                from_engine.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                from_wire.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                "{app:?}"
+            );
+        }
         Ok(())
     }
 }

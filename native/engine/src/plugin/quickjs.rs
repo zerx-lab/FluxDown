@@ -66,6 +66,59 @@ pub(super) const QUICKJS_STACK_SIZE: usize = 4 * 1024 * 1024;
 /// 插件专用 runtime worker 线程原生栈：QuickJS 栈上限之上再留 Rust/tokio 帧余量。
 const PLUGIN_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// JS 的中断（CPU）预算：每次 [`Self::arm`] 起最多连续执行 `limit`，超过由中断处理掐断。
+pub(super) struct CpuBudget {
+    base: Instant,
+    limit: Duration,
+    deadline_ns: AtomicU64,
+}
+
+impl CpuBudget {
+    const DISARMED: u64 = u64::MAX;
+
+    pub(super) fn new(limit: Duration) -> Self {
+        Self {
+            base: Instant::now(),
+            limit,
+            deadline_ns: AtomicU64::new(Self::DISARMED),
+        }
+    }
+
+    fn full_deadline(&self) -> u64 {
+        (self.base.elapsed() + self.limit).as_nanos() as u64
+    }
+
+    /// 开始执行：截止 = 此刻 + 整份预算。
+    pub(super) fn arm(&self) {
+        self.deadline_ns
+            .store(self.full_deadline(), Ordering::Release);
+    }
+
+    pub(super) fn disarm(&self) {
+        self.deadline_ns.store(Self::DISARMED, Ordering::Release);
+    }
+
+    /// 从 `started` 挂起到现在：把这段时长补回截止，但剩余预算不超过一整份。常驻宿主的
+    /// 后台工具可能跑几十分钟，期间早已重新计过时，全额补回会让其后的死循环跑同样久。
+    pub(super) fn credit(&self, started: Instant) {
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        if deadline != Self::DISARMED {
+            let credited = deadline.saturating_add(started.elapsed().as_nanos() as u64);
+            self.deadline_ns
+                .store(credited.min(self.full_deadline()), Ordering::Release);
+        }
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.base.elapsed().as_nanos() as u64 >= self.deadline_ns.load(Ordering::Acquire)
+    }
+
+    pub(super) fn handler(self: &Arc<Self>) -> Box<dyn FnMut() -> bool + Send + 'static> {
+        let cpu = self.clone();
+        Box::new(move || cpu.expired())
+    }
+}
+
 /// v1 QuickJS 运行时实现。
 pub struct QuickJsScriptRuntime {
     /// 专用 multi_thread runtime。`Option` 以便在 [`Drop`] 中 `shutdown_background`
@@ -184,23 +237,17 @@ impl QuickJsScriptRuntime {
         let rt = AsyncRuntime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
         rt.set_max_stack_size(QUICKJS_STACK_SIZE).await;
         rt.set_memory_limit(budget.memory_limit_bytes).await;
-        // 中断（CPU）预算与墙钟预算解耦：interrupt handler 掐忙循环，用相对基准 +
-        // 可累加的纳秒截止；`flux.ffmpeg.run` 完成后把挂起时长补进截止（见
-        // inject_bridge），使长时子进程返回后 JS 仍保有中断预算、不被立刻中断。
-        let base = Instant::now();
+        // 中断（CPU）预算与墙钟预算解耦：interrupt handler 掐忙循环；`flux.ffmpeg.run`
+        // 等完成后把挂起时长补进截止（见 [`CpuBudget::credit`]），使长时子进程返回后
+        // JS 仍保有中断预算、不被立刻中断。
         let cpu_ceiling = if entry == "resolve" {
             RESOLVE_TIMEOUT_CEILING
         } else {
             HARD_TIMEOUT_CEILING
         };
-        let interrupt_ns = Arc::new(AtomicU64::new(
-            budget.timeout.min(cpu_ceiling).as_nanos() as u64
-        ));
-        let dl = interrupt_ns.clone();
-        rt.set_interrupt_handler(Some(Box::new(move || {
-            base.elapsed().as_nanos() as u64 >= dl.load(Ordering::Acquire)
-        })))
-        .await;
+        let cpu = Arc::new(CpuBudget::new(budget.timeout.min(cpu_ceiling)));
+        cpu.arm();
+        rt.set_interrupt_handler(Some(cpu.handler())).await;
         let ctx = AsyncContext::full(&rt)
             .await
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
@@ -212,7 +259,9 @@ impl QuickJsScriptRuntime {
         let auth_permitted = host.auth_permitted;
         let private_network_allowed = host.private_network_allowed;
         let egress = host.egress.clone();
-        let interrupt_ns_bridge = interrupt_ns.clone();
+        let finished_tasks = host.finished_tasks.clone();
+        let inflight = host.inflight.clone();
+        let cpu_bridge = cpu.clone();
         // 脚本墙钟里扣除的排队时间（yt-dlp 并发槽等待）。
         let wall_pause = Arc::new(super::runtime::WallPause::default());
         let wall_pause_bridge = wall_pause.clone();
@@ -236,7 +285,9 @@ impl QuickJsScriptRuntime {
                     auth_permitted,
                     private_network_allowed,
                     egress,
-                    interrupt_ns_bridge,
+                    finished_tasks,
+                    inflight,
+                    cpu_bridge,
                     wall_pause_bridge,
                 )
                 .map_err(|e| PluginError::Runtime(format!("注入 flux 失败: {e}")))?;
@@ -272,7 +323,7 @@ impl QuickJsScriptRuntime {
                 .into_future()
                 .await
                 .catch(&ctx)
-                .map_err(|e| caught_error(e, PluginError::Runtime))?;
+                .map_err(|e| caught_error(e, PluginError::Thrown))?;
             Ok(out)
         });
 
@@ -296,14 +347,17 @@ impl QuickJsScriptRuntime {
         match outcome {
             // 中断预算耗尽时 QuickJS 抛的是普通 `Error: interrupted`；按截止判定归一为
             // Timeout（不靠匹配异常文本），让用户看到「执行超时」而非 JS 栈，熔断也能计数。
-            Some(Err(_))
-                if base.elapsed().as_nanos() as u64 >= interrupt_ns.load(Ordering::Acquire) =>
-            {
-                Err(PluginError::Timeout)
-            }
+            Some(Err(_)) if cpu.expired() => Err(PluginError::Timeout),
             Some(r) => {
-                // 尽力回收 job 队列（不阻塞主流程）。
-                rt.idle().await;
+                // 脚本没等的宿主调用（漏写 `await`、`Promise.race` 的落选方）最多等到本次
+                // 执行的截止时间，到点随运行时一起丢弃。
+                let deadline = started + budget.timeout + wall_pause.total();
+                if tokio::time::timeout_at(deadline.into(), rt.idle())
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!(entry, "plugin left host calls running past its timeout");
+                }
                 r.map_err(reclassify_oom)
             }
             None => Err(PluginError::Timeout),
@@ -722,12 +776,14 @@ impl ScriptRuntime for QuickJsScriptRuntime {
 
 /// QuickJS 内存超限不会以独立错误类型浮出：`set_memory_limit` 命中后 JS 侧抛
 /// 「out of memory」异常（rquickjs 侧偶见 allocation 失败），到达本层已是
-/// [`PluginError::Runtime`]/[`PluginError::CompileFailed`] 里的字符串。归一为
+/// [`PluginError::Runtime`] / [`PluginError::Thrown`] / [`PluginError::CompileFailed`] 里的字符串。归一为
 /// [`PluginError::MemoryLimitExceeded`]，让 manager 的熔断器能统计连续 OOM
 /// （否则反复 OOM 的插件永不自动熔断，只有 Timeout 计数）。
 fn reclassify_oom(e: PluginError) -> PluginError {
     let msg = match &e {
-        PluginError::Runtime(m) | PluginError::CompileFailed(m) => m.as_str(),
+        PluginError::Runtime(m) | PluginError::Thrown(m) | PluginError::CompileFailed(m) => {
+            m.as_str()
+        }
         _ => return e,
     };
     if msg.contains("out of memory") || msg.contains("Allocation failed") {
@@ -746,8 +802,20 @@ fn reclassify_oom(e: PluginError) -> PluginError {
 fn caught_error(e: CaughtError<'_>, wrap: fn(String) -> PluginError) -> PluginError {
     match e {
         CaughtError::Value(v) if v.is_null() => PluginError::MemoryLimitExceeded,
+        CaughtError::Value(v) => {
+            wrap(thrown_text(&v).unwrap_or_else(|| CaughtError::Value(v).to_string()))
+        }
         e => wrap(e.to_string()),
     }
+}
+
+/// `throw "原因"` 与 `throw { message: "原因" }` 里的原因，与常驻脚本的 `errMsg` 一致。
+fn thrown_text(value: &rquickjs::Value<'_>) -> Option<String> {
+    if let Some(text) = value.as_string() {
+        return text.to_string().ok();
+    }
+    let message: rquickjs::Value<'_> = value.as_object()?.get("message").ok()?;
+    message.as_string()?.to_string().ok()
 }
 
 /// 构建 `flux.info` 的 JSON。
@@ -810,8 +878,29 @@ pub(super) fn inject_log(
     ctx.globals().set("__flux_log", f)
 }
 
+/// ffmpeg / ffprobe 的工作目录：钩子由宿主给定；`main` 按 `taskId` 取已完成任务的保存目录。
+async fn tool_root(
+    tool: &str,
+    root: Option<crate::intercept_port::FileScope>,
+    finished: Option<&dyn super::runtime::FinishedTasks>,
+    spec: &FfmpegSpec,
+) -> Result<crate::intercept_port::FileScope, PluginError> {
+    if let Some(root) = root {
+        return Ok(root);
+    }
+    match (finished, spec.task_id.as_deref()) {
+        (Some(finished), Some(task_id)) => Ok(finished.directory(task_id).await?.into()),
+        (Some(_), None) => Err(PluginError::Runtime(format!(
+            "flux.{tool}.run 在 main 中需要 taskId（已完成的任务）"
+        ))),
+        (None, _) => Err(PluginError::Runtime(format!(
+            "flux.{tool}.run 仅在有产物文件的钩子（如 onDone），或同时有 tasks 权限的 main 中可用"
+        ))),
+    }
+}
+
 /// 注入低层 `__flux_*` 桥接函数（异步 fetch/storage、同步 log/requestRetry；
-/// 授权时另注入异步 `__flux_ffmpeg_*`）。`interrupt_ns` 供 ffmpeg 调用把子进程
+/// 授权时另注入异步 `__flux_ffmpeg_*`）。`cpu` 供 ffmpeg 调用把子进程
 /// 挂起时长补进中断预算。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inject_bridge(
@@ -821,12 +910,14 @@ pub(super) fn inject_bridge(
     retry_task_id: Option<String>,
     artifact_task_id: Option<String>,
     ffmpeg_permitted: bool,
-    ffmpeg_root: Option<crate::intercept::FileScope>,
+    ffmpeg_root: Option<crate::intercept_port::FileScope>,
     ytdlp_permitted: bool,
     auth_permitted: bool,
     private_network_allowed: bool,
     egress: Option<Arc<super::call_egress::CallEgress>>,
-    interrupt_ns: Arc<AtomicU64>,
+    finished_tasks: Option<Arc<dyn super::runtime::FinishedTasks>>,
+    inflight: Option<super::runtime::Inflight>,
+    cpu: Arc<CpuBudget>,
     wall_pause: Arc<super::runtime::WallPause>,
 ) -> Result<(), rquickjs::Error> {
     let globals = ctx.globals();
@@ -836,13 +927,13 @@ pub(super) fn inject_bridge(
         let b = bridge.clone();
         let pid = plugin_id.to_string();
         let fetch_egress = egress.clone();
-        let dl = interrupt_ns.clone();
+        let cpu = cpu.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |opts: String| {
                 let b = b.clone();
                 let pid = pid.clone();
-                let dl = dl.clone();
+                let cpu = cpu.clone();
                 let fetch_egress = fetch_egress.clone();
                 async move {
                     let req: super::runtime::BridgeHttpRequest =
@@ -854,7 +945,7 @@ pub(super) fn inject_bridge(
                     // 网络等待不烧 CPU：挂起时长补回中断预算（常驻宿主的 2 s CPU 预算依赖它）。
                     let started = Instant::now();
                     let outcome = b.http_request(&pid, req).await;
-                    dl.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Release);
+                    cpu.credit(started);
                     let payload = match outcome {
                         Ok(resp) => serde_json::json!({
                             "value": {
@@ -906,7 +997,7 @@ pub(super) fn inject_bridge(
                 let pid = pid.clone();
                 async move {
                     let payload =
-                        match serde_json::from_str::<crate::auth::AuthProfile>(&profile_json) {
+                        match serde_json::from_str::<crate::model::AuthProfile>(&profile_json) {
                             Ok(profile) => match b.auth_save(&pid, profile).await {
                                 Ok(auth_ref) => serde_json::json!({ "value": auth_ref }),
                                 Err(e) => serde_json::json!({ "__fluxError": e.to_string() }),
@@ -1095,25 +1186,37 @@ pub(super) fn inject_bridge(
         globals.set("__flux_request_retry", f)?;
     }
 
-    // __flux_record_artifact(name) -> Promise<String("" 或错误消息)>（仅 onDone 生效）
+    // __flux_record_artifact(name, taskId) -> Promise<String("" 或错误消息)>：
+    // onDone 用本次任务，main 用给出的已完成任务。
     {
         let b = bridge.clone();
         let pid = plugin_id.to_string();
+        let finished = finished_tasks.clone();
         let f = Function::new(
             ctx.clone(),
-            Async(move |name: String| {
+            Async(move |name: String, task_id: String| {
                 let b = b.clone();
                 let pid = pid.clone();
                 let tid = artifact_task_id.clone();
+                let finished = finished.clone();
                 async move {
-                    let msg = match &tid {
-                        Some(tid) => match b.record_artifact(&pid, tid, &name).await {
-                            Ok(()) => String::new(),
-                            Err(e) => e.to_string(),
-                        },
-                        None => "flux.task.recordArtifact 仅 onDone 钩子可用".to_string(),
+                    let recorded = match (tid, finished) {
+                        (Some(tid), _) => b.record_artifact(&pid, &tid, &name).await,
+                        (None, Some(finished)) if !task_id.is_empty() => {
+                            match finished.directory(&task_id).await {
+                                Ok(_) => b.record_artifact(&pid, &task_id, &name).await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                        _ => Err(PluginError::Runtime(
+                            "flux.task.recordArtifact 仅在 onDone 钩子，或带 taskId 的 main 中可用"
+                                .to_string(),
+                        )),
                     };
-                    Ok::<String, rquickjs::Error>(msg)
+                    Ok::<String, rquickjs::Error>(match recorded {
+                        Ok(()) => String::new(),
+                        Err(e) => e.to_string(),
+                    })
                 }
             }),
         )?
@@ -1155,27 +1258,29 @@ pub(super) fn inject_bridge(
             let b = bridge.clone();
             let pid = plugin_id.to_string();
             let root = ffmpeg_root.clone();
-            let dl = interrupt_ns.clone();
+            let finished = finished_tasks.clone();
+            let inflight = inflight.clone();
+            let cpu = cpu.clone();
             let f = Function::new(
                 ctx.clone(),
                 Async(move |opts: String| {
                     let b = b.clone();
                     let pid = pid.clone();
                     let root = root.clone();
-                    let dl = dl.clone();
+                    let finished = finished.clone();
+                    let busy = inflight.as_ref().map(super::runtime::Inflight::guard);
+                    let cpu = cpu.clone();
                     async move {
-                        let Some(root) = root else {
-                            return Ok::<String, rquickjs::Error>(
-                                serde_json::json!({ "__fluxError":
-                                    "flux.ffmpeg.run 仅在有产物文件的钩子（如 onDone）中可用" })
-                                .to_string(),
-                            );
-                        };
+                        let _busy = busy;
                         let spec: FfmpegSpec = serde_json::from_str(&opts).unwrap_or_default();
                         // 挂起时长补进中断预算：长时子进程返回后 JS 仍保有 CPU 预算。
                         let started = Instant::now();
-                        let out = b.run_ffmpeg(&pid, root, spec).await;
-                        dl.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Release);
+                        let out = match tool_root("ffmpeg", root, finished.as_deref(), &spec).await
+                        {
+                            Ok(root) => b.run_ffmpeg(&pid, root, spec).await,
+                            Err(e) => Err(e),
+                        };
+                        cpu.credit(started);
                         let payload = match out {
                             Ok(o) => serde_json::json!({ "value": {
                                 "code": o.code,
@@ -1200,26 +1305,28 @@ pub(super) fn inject_bridge(
             let b = bridge.clone();
             let pid = plugin_id.to_string();
             let root = ffmpeg_root.clone();
-            let dl = interrupt_ns.clone();
+            let finished = finished_tasks.clone();
+            let inflight = inflight.clone();
+            let cpu = cpu.clone();
             let f = Function::new(
                 ctx.clone(),
                 Async(move |opts: String| {
                     let b = b.clone();
                     let pid = pid.clone();
                     let root = root.clone();
-                    let dl = dl.clone();
+                    let finished = finished.clone();
+                    let busy = inflight.as_ref().map(super::runtime::Inflight::guard);
+                    let cpu = cpu.clone();
                     async move {
-                        let Some(root) = root else {
-                            return Ok::<String, rquickjs::Error>(
-                                serde_json::json!({ "__fluxError":
-                                    "flux.ffprobe.run 仅在有产物文件的钩子（如 onDone）中可用" })
-                                .to_string(),
-                            );
-                        };
+                        let _busy = busy;
                         let spec: FfmpegSpec = serde_json::from_str(&opts).unwrap_or_default();
                         let started = Instant::now();
-                        let out = b.run_ffprobe(&pid, root, spec).await;
-                        dl.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Release);
+                        let out = match tool_root("ffprobe", root, finished.as_deref(), &spec).await
+                        {
+                            Ok(root) => b.run_ffprobe(&pid, root, spec).await,
+                            Err(e) => Err(e),
+                        };
+                        cpu.credit(started);
                         let payload = match out {
                             Ok(o) => serde_json::json!({ "value": {
                                 "code": o.code,
@@ -1273,7 +1380,7 @@ pub(super) fn inject_bridge(
         {
             let b = bridge.clone();
             let pid = plugin_id.to_string();
-            let dl = interrupt_ns.clone();
+            let cpu = cpu.clone();
             let wp = wall_pause.clone();
             let ytdlp_egress = egress.clone();
             let f = Function::new(
@@ -1281,17 +1388,19 @@ pub(super) fn inject_bridge(
                 Async(move |opts: String| {
                     let b = b.clone();
                     let pid = pid.clone();
-                    let dl = dl.clone();
+                    let cpu = cpu.clone();
                     let wp = wp.clone();
                     let ytdlp_egress = ytdlp_egress.clone();
+                    let busy = inflight.as_ref().map(super::runtime::Inflight::guard);
                     async move {
+                        let _busy = busy;
                         let mut spec: YtdlpSpec = serde_json::from_str(&opts).unwrap_or_default();
                         spec.wall_pause = Some(wp);
                         spec.egress = ytdlp_egress;
                         // 挂起时长补进中断预算：长时子进程返回后 JS 仍保有 CPU 预算。
                         let started = Instant::now();
                         let out = b.run_ytdlp(&pid, spec).await;
-                        dl.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Release);
+                        cpu.credit(started);
                         let payload = match out {
                             Ok(o) => serde_json::json!({ "value": {
                                 "code": o.code,
@@ -1377,7 +1486,7 @@ pub(super) const FLUX_PRELUDE: &str = r#"
     },
     task: {
       requestRetry: (opts) => __flux_request_retry(String((opts && opts.delayMs) || 0)),
-      recordArtifact: (name) => __flux_record_artifact(String(name)).then((s) => {
+      recordArtifact: (name, opts) => __flux_record_artifact(String(name), String((opts && opts.taskId) || '')).then((s) => {
         if (s) throw new Error(s);
       }),
     },
@@ -1395,7 +1504,7 @@ pub(super) const FLUX_PRELUDE: &str = r#"
       run: (opts) => __flux_ffmpeg_run(JSON.stringify(opts || {})).then(__ffunwrap),
     };
   }
-  // flux.ffprobe：与 flux.ffmpeg 同由 ffmpeg 权限门 + 同牢笼门控（onDone 才有牢笼）。
+  // flux.ffprobe：与 flux.ffmpeg 同权限、同目录规则。
   if (typeof __flux_ffprobe_run === 'function') {
     const __fpunwrap = (s) => {
       const r = JSON.parse(s);
@@ -1457,12 +1566,32 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::QuickJsScriptRuntime;
+    use super::{CpuBudget, QuickJsScriptRuntime};
     use crate::plugin::runtime::{
         ArchiveRequest, AuthRequest, BridgeHttpRequest, BridgeHttpResponse, ExecutionBudget,
         HostContext, PluginBridge, PluginEntryKind, PluginError, PluginLogLevel, PluginScript,
         ResolveRequest, ResolveResult, ScriptRuntime, SubscriptionRequest,
     };
+
+    #[test]
+    fn waiting_never_leaves_more_than_a_full_cpu_budget() {
+        let limit = Duration::from_millis(40);
+        let cpu = CpuBudget::new(limit);
+        let started = std::time::Instant::now();
+        cpu.credit(started);
+        assert!(!cpu.expired());
+        cpu.arm();
+        // 工具跑得比预算久：剩余的照样够用。
+        std::thread::sleep(limit * 3);
+        assert!(cpu.expired());
+        cpu.credit(started);
+        assert!(!cpu.expired());
+        // 期间已重新计时：不能把整段运行时长再加一遍。
+        cpu.arm();
+        cpu.credit(started);
+        std::thread::sleep(limit * 2);
+        assert!(cpu.expired());
+    }
 
     /// 测试桩：全空实现（OOM 测试不触网/不落盘）。
     struct NullBridge;
@@ -1619,6 +1748,77 @@ mod tests {
             matches!(err, PluginError::Timeout),
             "expected Timeout, got: {err:?}"
         );
+    }
+
+    /// 永不返回的网络请求。
+    struct HangingBridge;
+
+    #[async_trait::async_trait]
+    impl PluginBridge for HangingBridge {
+        async fn http_request(
+            &self,
+            _plugin_id: &str,
+            _req: BridgeHttpRequest,
+        ) -> Result<BridgeHttpResponse, PluginError> {
+            std::future::pending().await
+        }
+        async fn storage_get(&self, _plugin_id: &str, _key: &str) -> Option<String> {
+            None
+        }
+        async fn storage_set(
+            &self,
+            _plugin_id: &str,
+            _key: &str,
+            _value: String,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn log(&self, _plugin_id: &str, _level: PluginLogLevel, _message: &str) {}
+        fn request_retry(&self, _plugin_id: &str, _task_id: &str, _delay_ms: u64) {}
+    }
+
+    /// 脚本返回后仍有没等的网络请求：结果照常交出，且不超过本次执行的时限。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_host_calls_do_not_outlive_the_timeout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rt = QuickJsScriptRuntime::new(1)?;
+        let script = PluginScript {
+            identity: "test@race".to_string(),
+            source: "globalThis.resolve = async () => { \
+                     flux.fetch('http://example.com/'); return null; };"
+                .to_string(),
+            entry_fn_hint: PluginEntryKind::Resolve,
+            version: "1.0.0".to_string(),
+            app_version: "0.0.0".to_string(),
+        };
+        let req = ResolveRequest {
+            task_id: "t1".to_string(),
+            url: "http://example.com/".to_string(),
+            auth_ref: String::new(),
+            cookies: String::new(),
+            referrer: String::new(),
+            user_agent: String::new(),
+            extra_headers: Default::default(),
+            resolver_item: String::new(),
+        };
+        let budget = ExecutionBudget {
+            timeout: Duration::from_millis(500),
+            memory_limit_bytes: 16 * 1024 * 1024,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            rt.invoke_resolve(
+                &script,
+                req,
+                "{}".to_string(),
+                Arc::new(HangingBridge),
+                budget,
+                HostContext::default(),
+            ),
+        )
+        .await?;
+        assert!(result.is_ok(), "{:?}", result.err());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1801,6 +2001,49 @@ mod tests {
         assert_eq!(result.status, "pending");
         assert_eq!(result.session_id, "s1");
         assert_eq!(result.challenge.as_deref(), Some("qr-data"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_thrown_values_keep_only_their_reason() -> std::io::Result<()> {
+        for (thrown, expected) in [
+            ("'链接已过期'", "链接已过期"),
+            ("{ message: '请先登录' }", "请先登录"),
+        ] {
+            let script = PluginScript {
+                identity: "test@auth".to_string(),
+                source: format!("globalThis.authenticate = async () => {{ throw {thrown}; }};"),
+                entry_fn_hint: PluginEntryKind::Auth,
+                version: "1.0.0".to_string(),
+                app_version: "0.0.0".to_string(),
+            };
+            let result = QuickJsScriptRuntime::new(1)?
+                .invoke_auth(
+                    &script,
+                    AuthRequest {
+                        action: "begin".to_string(),
+                        site: "example.com".to_string(),
+                        auth_ref: "test@auth::example.com".to_string(),
+                        session_id: "s1".to_string(),
+                        input: String::new(),
+                    },
+                    "{}".to_string(),
+                    Arc::new(NullBridge),
+                    ExecutionBudget {
+                        timeout: Duration::from_secs(10),
+                        memory_limit_bytes: 32 * 1024 * 1024,
+                    },
+                    HostContext {
+                        auth_permitted: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&result, Err(PluginError::Thrown(message)) if message == expected),
+                "{result:?}"
+            );
+        }
+        Ok(())
     }
 
     /// 授权但无牢笼根（如 resolve 平面）→ run() 抛错、不触达 bridge。

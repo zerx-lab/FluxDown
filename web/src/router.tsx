@@ -59,6 +59,8 @@ const settingsIndexRoute = createRoute({ getParentRoute: () => settingsRoute, pa
 const settingsCategoryRoute = createRoute({
   getParentRoute: () => settingsRoute,
   path: '$category',
+  /** `tab` = 进入时显示的子页（深链接）。 */
+  validateSearch: (search: Record<string, unknown>): { tab?: string } => (typeof search.tab === 'string' ? { tab: search.tab } : {}),
   component: SettingsCategoryRoute,
 })
 

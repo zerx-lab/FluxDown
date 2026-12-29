@@ -20,15 +20,7 @@ use fluxdown_engine::plugin::runtime::{
 use fluxdown_engine::proxy_config::ProxyConfig;
 
 fn unique_dir(tag: &str) -> PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let mut d = std::env::temp_dir();
-    d.push(format!(
-        "fluxdown_ythook_{}_{}_{}",
-        tag,
-        std::process::id(),
-        n
-    ));
+    let d = std::env::temp_dir().join(format!("fluxdown_ythook_{tag}_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&d).expect("mkdir temp");
     d
 }
@@ -88,6 +80,7 @@ async fn make_sample_webm(bridge: &EngineBridge, jail: &Path, name: &str) {
                 .collect(),
                 subdir: None,
                 timeout_ms: Some(60_000),
+                ..Default::default()
             },
         )
         .await
@@ -127,6 +120,7 @@ async fn make_sample(
                 args: args.into_iter().map(String::from).collect(),
                 subdir: None,
                 timeout_ms: Some(60_000),
+                ..Default::default()
             },
         )
         .await
@@ -159,6 +153,7 @@ async fn probe_stream_codecs(
                 .collect(),
                 subdir: None,
                 timeout_ms: Some(60_000),
+                ..Default::default()
             },
         )
         .await

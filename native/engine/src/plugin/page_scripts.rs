@@ -18,10 +18,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::manager::PluginInfo;
-use super::manifest::{PageScriptDecl, concat_page_script};
+use super::manifest::concat_page_script;
 use super::runtime::PluginError;
 use crate::db::Db;
+use crate::model::PageScriptDecl;
+use crate::model::PluginInfo;
 
 pub const SEQUENCE_KEY: &str = "plugin.page_scripts.sequence";
 pub const HASH_KEY: &str = "plugin.page_scripts.hash";
@@ -339,7 +340,7 @@ pub(crate) async fn purge_identity(identity: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::plugin::manifest::{ContributesDecl, PageScriptRunAt, PageScriptWorld, PluginRisk};
+    use crate::model::{ContributesDecl, PageScriptRunAt, PageScriptWorld, PluginRisk};
 
     async fn open_db() -> (Db, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()

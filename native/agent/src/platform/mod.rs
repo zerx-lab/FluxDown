@@ -32,6 +32,7 @@ mod macos_cf;
 mod macos_default_app;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 pub(crate) mod macos_tray;
+mod network_cost;
 #[cfg(windows)]
 pub mod pipe_security;
 mod protocol_registry;
@@ -47,6 +48,7 @@ use fluxdown_protocol::PlatformIntegrationDto;
 #[cfg(feature = "desktop")]
 pub use clipboard_seq::clipboard_change_count;
 pub use file_icon::file_icon_png;
+pub(crate) use network_cost::is_network_metered;
 
 /// 自启动条目传给 agent 的参数。
 pub const AUTOSTART_ARG: &str = "--autostart";
@@ -143,7 +145,7 @@ fn successor_handler(candidates: Vec<String>, mine: &str) -> Option<String> {
         .find(|id| !id.is_empty() && !id.eq_ignore_ascii_case(mine))
 }
 
-/// 引擎下载中临时文件后缀（`fluxdown_engine::downloader::TEMP_EXT`）；agent 不依赖引擎，
+/// 引擎下载中临时文件后缀（`fluxdown_engine::path_guard::TEMP_EXT`）；agent 不依赖引擎，
 /// 此处镜像同一字面量。
 pub(crate) const DOWNLOADING_SUFFIX: &str = ".fdownloading";
 

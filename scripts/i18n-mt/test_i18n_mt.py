@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import email.utils
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
 
-from catalogs import TsCatalog, merge_order
+import docs
+from catalogs import Surface, TsCatalog, merge_order, sync_surface
 from common import (
+    BUDGET,
+    FatalApiError,
     LocaleConfig,
     MemoryPool,
     RateLimitError,
+    Report,
+    SourceLock,
     check_translation,
     configure_batching,
     numbered_mask,
@@ -168,6 +177,98 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(done, {})
         self.assertEqual(set(failures), {"a", "b"})
         self.assertEqual(calls, ["Open\nClose"])
+
+
+class ResumeTest(unittest.TestCase):
+    """中途停止的一轮必须留下已译部分，下一轮只补剩余条目。"""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.lock_path = Path(self.dir.name) / "lock.json"
+        self.store = {"de": {}, "ja": {}}
+        self.calls = []
+        BUDGET.start(0)
+
+    def tearDown(self):
+        BUDGET.start(0)
+        self.dir.cleanup()
+
+    def surface(self):
+        def write(locale, values, order):
+            self.store[locale] = {key: values[key] for key in order}
+
+        return Surface(
+            name="t",
+            lock=SourceLock(self.lock_path, "src"),
+            source={f"k{i}": f"text {i}" for i in range(3)},
+            zh_source={},
+            locales=["de", "ja"],
+            read=lambda locale: dict(self.store[locale]),
+            write=write,
+            protected=(),
+            use_copy_keys=False,
+            config_for=lambda locale: config(locale=locale),
+        )
+
+    def run_sync(self, stop_after=None, stop=None):
+        def translate(text, *rest):
+            self.calls.append(text)
+            if stop_after is not None and len(self.calls) > stop_after:
+                raise FatalApiError("Arrearage")
+            if stop is not None and len(self.calls) == stop:
+                BUDGET.deadline = 0.0
+            return "译" + text
+
+        report = Report()
+        sync_surface(self.surface(), translate, report, None, None, 1)
+        return report
+
+    def assert_resumes(self, report):
+        self.assertEqual(self.store["de"], {f"k{i}": f"译text {i}" for i in range(3)})
+        self.assertEqual(self.store["ja"], {"k0": "译text 0"})
+        self.assertEqual(set(json.loads(self.lock_path.read_text())["locales"]["ja"]), {"k0"})
+        self.assertEqual(report.failures, [])
+        self.assertEqual(report.rows[1][2]["deferred"], 2)
+        BUDGET.start(0)
+        self.calls = []
+        self.run_sync()
+        self.assertEqual(self.calls, ["text 1", "text 2"])
+        self.assertEqual(len(self.store["ja"]), 3)
+        self.calls = []
+        self.run_sync()
+        self.assertEqual(self.calls, [])
+
+    def test_time_budget_keeps_finished_items(self):
+        self.assert_resumes(self.run_sync(stop=4))
+
+    def test_fatal_error_keeps_finished_items(self):
+        report = self.run_sync(stop_after=4)
+        self.assertIsNotNone(BUDGET.fatal)
+        self.assertEqual(len(self.calls), 5)
+        self.assert_resumes(report)
+
+    def test_docs_finish_current_page_and_fix_anchors_next_round(self):
+        root = Path(self.dir.name) / "docs"
+        (root / "en").mkdir(parents=True)
+        (root / "en" / "a.md").write_text("---\ntitle: A\n---\n\nSee [b](/docs/en/b/#setup).\n\nMore.\n", encoding="utf-8")
+        (root / "en" / "b.md").write_text("---\ntitle: B\n---\n\n## Setup\n", encoding="utf-8")
+
+        def translate(text, *rest):
+            BUDGET.deadline = 0.0
+            return "译" + text
+
+        with mock.patch.object(docs, "DOCS", root), mock.patch.object(docs, "ROOT", root):
+            report = Report()
+            docs._sync_docs_lang("de", config(), translate, report, None, 1)
+            page = root / "de" / "a.md"
+            self.assertIn("译More.", page.read_text(encoding="utf-8"))
+            self.assertIn("/docs/de/b/#setup", page.read_text(encoding="utf-8"))
+            self.assertFalse((root / "de" / "b.md").exists())
+            self.assertEqual(report.rows[0][2]["deferred"], 1)
+            BUDGET.start(0)
+            docs._sync_docs_lang("de", config(), translate, Report(), None, 1)
+            self.assertTrue((root / "de" / "b.md").exists())
+            self.assertIn("/docs/de/b/#译setup", page.read_text(encoding="utf-8"))
 
 
 class QwenErrorTest(unittest.TestCase):

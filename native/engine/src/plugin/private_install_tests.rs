@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 use super::consent_tests::{Fixture, ID, fixture, fxplug};
 use super::market::{MarketClient, MarketEntry, MarketError, install_private_package, sha256_hex};
-use super::{PluginError, PluginInfo, SOURCE_PRIVATE};
+use super::{PluginError, SOURCE_PRIVATE};
+use crate::model::PluginInfo;
 use crate::proxy_config::ProxyConfig;
 
 fn entry(version: &str, permissions: &[&str], bytes: &[u8]) -> MarketEntry {

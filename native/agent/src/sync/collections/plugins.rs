@@ -10,9 +10,10 @@ use async_trait::async_trait;
 use fluxdown_protocol::daemon::{PluginRemovalsDto, PluginSettingsUpdateResultDto};
 use fluxdown_protocol::method;
 use fluxdown_protocol::sync_collections::{PLUGIN_SETTINGS_SCOPE, PLUGINS_SCOPE};
+use fluxdown_protocol::version::{preferred_market_entry, supports_min_app_version};
 use fluxdown_protocol::{
-    APP_VERSION, ApplicationErrorCode, ErrorReason, MarketEntryDto, MarketInstallRequest,
-    PluginDto, PrivatePluginInstallRequest, RpcErrorData,
+    ApplicationErrorCode, ErrorReason, MarketEntryDto, MarketInstallRequest, PluginDto,
+    PrivatePluginInstallRequest, RpcErrorData,
 };
 use serde_json::{Map, Value, json};
 
@@ -26,9 +27,6 @@ use crate::update::is_newer;
 
 pub(in crate::sync) struct Plugins;
 pub(in crate::sync) struct PluginSettings;
-
-/// 市场索引里 `yanked` 为该值才可安装。
-const NOT_YANKED: &str = "none";
 
 /// 配置里不上云的控件(凭据 / 本机路径)。
 const DEVICE_WIDGETS: [&str; 2] = ["password", "folder"];
@@ -331,10 +329,10 @@ async fn set_enabled(ctx: &Ctx<'_>, identity: &str, enabled: bool) -> Result<(),
         .map_err(|error| plugin_failure("toggling a plugin", &error))
 }
 
-/// 从市场 / 私有目录安装(或升级到)当前最新可装版本。`Ok(true)` = 实际安装了。
+/// 从市场 / 私有目录安装(或升级到)本版本可装的最新版本。`Ok(true)` = 实际安装了。
 ///
-/// daemon 的市场安装与私有目录只装最新可装版本,不能钉住云端记录的版本;云端版本只用来判断本机是否
-/// 落后(见 `upsert`)。永不降级:最新可装版本不比本机新就不动。
+/// daemon 的市场安装与私有目录只装本版本可装的最新版本,不能钉住云端记录的版本;云端版本只用来判断
+/// 本机是否落后(见 `upsert`)。永不降级:可装版本不比本机新就不动。
 async fn install(
     ctx: &Ctx<'_>,
     origin: &str,
@@ -356,7 +354,7 @@ async fn install(
             rpc_typed(ctx.daemon, method::DAEMON_PLUGIN_MARKET_LIST, None)
                 .await
                 .map_err(|error| plugin_failure("reading the plugin market", &error))?;
-        let entry = latest_market_entry(&entries, identity)
+        let entry = preferred_market_entry(&entries, identity, ctx.app_version)
             .cloned()
             .ok_or(Outcome::Unsupported("pluginUnavailable"))?;
         (entry, false)
@@ -367,9 +365,8 @@ async fn install(
     {
         return Ok(false);
     }
-    if !entry.min_app_version.is_empty()
-        && is_newer(&entry.min_app_version, APP_VERSION).unwrap_or(false)
-    {
+    // 选版已优先可装版本:到这里仍不满足说明一个都装不上。
+    if !supports_min_app_version(ctx.app_version, &entry.min_app_version) {
         return Err(Outcome::Unsupported("needsAppUpdate"));
     }
     if via_private {
@@ -392,17 +389,6 @@ async fn install(
             .map_err(|error| plugin_failure("installing a market plugin", &error))?;
     }
     Ok(true)
-}
-
-/// 市场索引里该插件最新的可装(未撤回)条目,规则与 daemon `latest_entry` 一致:按 `sequence` 取最大。
-fn latest_market_entry<'a>(
-    entries: &'a [MarketEntryDto],
-    identity: &str,
-) -> Option<&'a MarketEntryDto> {
-    entries
-        .iter()
-        .filter(|entry| entry.plugin_id == identity && entry.yanked == NOT_YANKED)
-        .max_by_key(|entry| entry.sequence)
 }
 
 async fn uninstall(ctx: &Ctx<'_>, identity: &str) -> Outcome {
@@ -458,11 +444,7 @@ impl PrivateInstaller for PrivatePluginService {
         if !listing.signed_in {
             return Err(RpcErrorData::new(ApplicationErrorCode::Unauthorized, false));
         }
-        Ok(listing
-            .entries
-            .into_iter()
-            .filter(|entry| entry.plugin_id == identity && entry.yanked == NOT_YANKED)
-            .max_by_key(|entry| entry.sequence))
+        Ok(preferred_market_entry(&listing.entries, identity, self.app_version).cloned())
     }
 
     async fn install_entry(&self, identity: &str, version: &str) -> Result<(), RpcErrorData> {
@@ -766,20 +748,35 @@ mod tests {
 
     // ---- 市场安装 ----
 
-    #[test]
-    fn the_latest_market_entry_skips_yanked_versions_and_other_plugins() {
-        let entries: Vec<MarketEntryDto> = serde_json::from_value(json!([
-            market_json("a@b", "1.0.0", 1, "none"),
-            market_json("a@b", "2.0.0", 2, "none"),
-            market_json("a@b", "3.0.0", 3, "yanked"),
-            market_json("c@d", "9.0.0", 9, "none"),
-        ]))
-        .expect("market entries");
+    /// 1.0.0 可装,2.0.0 要求更高的 App 版本。
+    fn market_with_newer_app_requirement() -> Vec<Value> {
+        let mut latest = market_json("a@b", "2.0.0", 2, "none");
+        latest["minAppVersion"] = json!("999.0.0");
+        vec![market_json("a@b", "1.0.0", 1, "none"), latest]
+    }
+
+    #[tokio::test]
+    async fn an_incompatible_latest_version_is_skipped_for_the_newest_installable_one() {
+        let daemon = daemon_with(Vec::new(), market_with_newer_app_requirement());
+        let url_safe = BTreeSet::new();
+        let outcome = upsert(&ctx(&daemon, &url_safe), "a@b", &wire("a@b", "2.0.0")).await;
+        assert_eq!(outcome, Outcome::Applied { changed: true });
         assert_eq!(
-            latest_market_entry(&entries, "a@b").map(|entry| entry.version.as_str()),
-            Some("2.0.0")
+            installs(&daemon),
+            vec![json!({ "pluginId": "a@b", "version": "1.0.0" })]
         );
-        assert!(latest_market_entry(&entries, "missing@x").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_installed_version_is_kept_when_only_newer_versions_need_an_app_update() {
+        let daemon = daemon_with(
+            vec![plugin_json("a@b", "market", "1.0.0")],
+            market_with_newer_app_requirement(),
+        );
+        let url_safe = BTreeSet::new();
+        let outcome = upsert(&ctx(&daemon, &url_safe), "a@b", &wire("a@b", "2.0.0")).await;
+        assert_eq!(outcome, Outcome::Applied { changed: false });
+        assert!(installs(&daemon).is_empty());
     }
 
     #[tokio::test]

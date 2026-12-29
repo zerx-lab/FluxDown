@@ -10,7 +10,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,14 +21,17 @@ use super::{
 };
 use crate::events::EngineEvent;
 use crate::logger::log_info;
-use crate::plugin::audit::{AuditLog, PluginAuditRow};
+use crate::model::PluginAuditRow;
+use crate::model::ViewLocation;
+use crate::plugin::audit::AuditLog;
 use crate::plugin::manifest::{
     PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_PAGE_SCRIPTS, PERMISSION_TASKS,
-    PERMISSION_YTDLP, PluginManifest, ViewLocation,
+    PERMISSION_YTDLP, PluginManifest,
 };
 use crate::plugin::runtime::{
-    HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginEntryKind, PluginError,
-    PluginEvent, PluginHost, PluginScript, PluginTaskPort, StartedTasks,
+    FinishedTasks, HostCall, HostContext, HostEvents, HostFuture, HostReply, Inflight,
+    InflightGuard, PluginEntryKind, PluginError, PluginEvent, PluginHost, PluginScript,
+    PluginTaskPort, StartedTasks,
 };
 
 /// 非 background 宿主在「无会话、无定时器、无进行中调用」持续这么久后回收。
@@ -65,7 +68,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 面向事件 / JS 的错误文本：`Runtime` 只给原因，其余用 `Display`。
 fn plain(error: &PluginError) -> String {
     match error {
-        PluginError::Runtime(message) => message.clone(),
+        PluginError::Runtime(message) | PluginError::Thrown(message) => message.clone(),
         other => other.to_string(),
     }
 }
@@ -87,10 +90,12 @@ fn host_fingerprint(manifest: &PluginManifest, source: &str) -> u64 {
 
 struct HostEntry {
     host: Arc<dyn PluginHost>,
+    /// 区分同一插件先后启动的宿主。
+    token: Arc<()>,
     fingerprint: u64,
     background: bool,
     /// 进行中的调用数（含排队）。
-    inflight: Arc<AtomicUsize>,
+    inflight: Inflight,
     /// 最近一次观察到「忙」的时刻（空闲回收的起点）。
     last_busy: Instant,
 }
@@ -170,12 +175,31 @@ impl HostState {
     }
 }
 
-/// RAII：进行中调用计数。
-struct InflightGuard(Arc<AtomicUsize>);
+/// 常驻 `main` 取用已完成任务的文件。
+struct FinishedTaskFiles {
+    db: crate::db::Db,
+}
 
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+impl std::fmt::Debug for FinishedTaskFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FinishedTaskFiles").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl FinishedTasks for FinishedTaskFiles {
+    async fn directory(&self, task_id: &str) -> Result<std::path::PathBuf, PluginError> {
+        const COMPLETED: i32 = 3;
+        let task = self
+            .db
+            .load_task_by_id(task_id)
+            .await
+            .map_err(|e| PluginError::Runtime(format!("读取任务失败: {e:#}")))?
+            .ok_or_else(|| PluginError::Runtime(format!("任务不存在: {task_id}")))?;
+        if task.status != COMPLETED {
+            return Err(PluginError::Runtime(format!("任务还没有下载完: {task_id}")));
+        }
+        Ok(task.save_dir.into())
     }
 }
 
@@ -188,10 +212,27 @@ struct Enqueued {
 /// 把宿主回调转给 manager（弱引用，manager 释放后全部变成空操作）。
 struct HostEventsImpl {
     manager: Weak<PluginManager>,
+    /// 同 [`HostEntry::token`]。
+    token: Arc<()>,
 }
 
 #[async_trait::async_trait]
 impl HostEvents for HostEventsImpl {
+    fn runaway(&self, identity: &str) {
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        // 期间插件可能已更新或重新启用：旧宿主的失控不算到新宿主头上。
+        if manager.dispose_host_of(identity, &self.token) {
+            let identity = identity.to_string();
+            tokio::spawn(async move {
+                manager
+                    .count_failure(&identity, &PluginError::Timeout)
+                    .await;
+            });
+        }
+    }
+
     fn request_render(&self, session: &str) {
         if let Some(manager) = self.manager.upgrade() {
             manager.schedule_render(session);
@@ -601,7 +642,7 @@ impl PluginManager {
                 None => return Err(PluginError::Runtime(format!("view not declared: {view}"))),
                 Some(false) => {
                     return Err(PluginError::Runtime(format!(
-                        "view is desktop-only: {view}"
+                        "view has no portable implementation: {view}"
                     )));
                 }
                 Some(true) => {}
@@ -788,14 +829,24 @@ impl PluginManager {
         let fingerprint = host_fingerprint(&plugin.manifest, &source);
         let values = load_setting_values_db(&self.db, identity).await;
         let settings_json = build_typed_settings_json(&plugin.manifest, &values);
+        let inflight = Inflight::default();
+        let ffmpeg_permitted = plugin.manifest.has_permission(PERMISSION_FFMPEG);
+        let finished_tasks = (ffmpeg_permitted && plugin.manifest.has_permission(PERMISSION_TASKS))
+            .then(|| {
+                Arc::new(FinishedTaskFiles {
+                    db: self.db.clone(),
+                }) as Arc<dyn FinishedTasks>
+            });
         let context = HostContext {
-            ffmpeg_permitted: plugin.manifest.has_permission(PERMISSION_FFMPEG),
+            ffmpeg_permitted,
             ffmpeg_root: None,
             ytdlp_permitted: plugin.manifest.has_permission(PERMISSION_YTDLP),
             auth_permitted: plugin.manifest.has_permission(PERMISSION_AUTH),
             private_network_allowed: plugin.dev,
             // 常驻宿主不绑定某次调用：按全局规则 + 全局模式选出口。
             egress: None,
+            finished_tasks,
+            inflight: Some(inflight.clone()),
         };
         let task_port: Option<Arc<dyn PluginTaskPort>> =
             if plugin.manifest.has_permission(PERMISSION_TASKS) {
@@ -814,8 +865,10 @@ impl PluginManager {
             } else {
                 None
             };
+        let token = Arc::new(());
         let events: Arc<dyn HostEvents> = Arc::new(HostEventsImpl {
             manager: Arc::downgrade(self),
+            token: token.clone(),
         });
         let script = PluginScript {
             identity: identity.to_string(),
@@ -846,9 +899,10 @@ impl PluginManager {
             identity.to_string(),
             HostEntry {
                 host: host.clone(),
+                token,
                 fingerprint,
                 background: main.background,
-                inflight: Arc::new(AtomicUsize::new(0)),
+                inflight,
                 last_busy: Instant::now(),
             },
         );
@@ -859,6 +913,26 @@ impl PluginManager {
     /// 释放宿主：停 actor、取消定时器、结束其全部会话（`pluginUnloaded`）。
     pub(super) fn dispose_host(&self, identity: &str) {
         let removed = lock(&self.host.hosts).remove(identity);
+        self.release_host(identity, removed);
+    }
+
+    /// 只在当前宿主仍是 `token` 那一个时释放；返回是否释放。
+    fn dispose_host_of(&self, identity: &str, token: &Arc<()>) -> bool {
+        let removed = {
+            let mut hosts = lock(&self.host.hosts);
+            let current = hosts
+                .get(identity)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.token, token));
+            if !current {
+                return false;
+            }
+            hosts.remove(identity)
+        };
+        self.release_host(identity, removed);
+        true
+    }
+
+    fn release_host(&self, identity: &str, removed: Option<HostEntry>) {
         if let Some(entry) = removed {
             entry.host.dispose();
         }
@@ -941,9 +1015,8 @@ impl PluginManager {
         let entry = hosts
             .get_mut(identity)
             .ok_or_else(|| PluginError::Runtime(format!("plugin host not running: {identity}")))?;
-        entry.inflight.fetch_add(1, Ordering::AcqRel);
         entry.last_busy = Instant::now();
-        let guard = InflightGuard(entry.inflight.clone());
+        let guard = entry.inflight.guard();
         let fut = entry.host.call(call);
         Ok(Enqueued { fut, guard })
     }
@@ -1015,6 +1088,10 @@ impl PluginManager {
             return;
         }
         self.dispose_host(identity);
+        self.count_failure(identity, error).await;
+    }
+
+    async fn count_failure(self: &Arc<Self>, identity: &str, error: &PluginError) {
         let Some(streak) = self.streak_of(identity).await else {
             return;
         };
@@ -1476,8 +1553,7 @@ impl PluginManager {
             let mut hosts = lock(&self.host.hosts);
             let mut idle = Vec::new();
             for (identity, entry) in hosts.iter_mut() {
-                let busy = busy_identities.contains(identity)
-                    || entry.inflight.load(Ordering::Acquire) > 0;
+                let busy = busy_identities.contains(identity) || entry.inflight.is_busy();
                 if busy {
                     entry.last_busy = now;
                 } else if !entry.background && now.duration_since(entry.last_busy) >= IDLE_RECLAIM {
@@ -1546,6 +1622,93 @@ mod tests {
         assert!(!limiter.try_acquire(start));
         // 窗口滑过之后额度恢复。
         assert!(limiter.try_acquire(start + CREATE_WINDOW));
+    }
+
+    /// `run_ytdlp` 一直运行到收到放行。
+    struct SlowToolBridge(tokio::sync::Semaphore);
+
+    #[async_trait::async_trait]
+    impl crate::plugin::PluginBridge for SlowToolBridge {
+        async fn http_request(
+            &self,
+            _plugin_id: &str,
+            _req: crate::plugin::runtime::BridgeHttpRequest,
+        ) -> Result<crate::plugin::runtime::BridgeHttpResponse, PluginError> {
+            Err(PluginError::Runtime("no network in test".to_string()))
+        }
+        async fn storage_get(&self, _plugin_id: &str, _key: &str) -> Option<String> {
+            None
+        }
+        async fn storage_set(
+            &self,
+            _plugin_id: &str,
+            _key: &str,
+            _value: String,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn log(&self, _plugin_id: &str, _level: crate::plugin::runtime::PluginLogLevel, _m: &str) {}
+        fn request_retry(&self, _plugin_id: &str, _task_id: &str, _delay_ms: u64) {}
+        async fn run_ytdlp(
+            &self,
+            _plugin_id: &str,
+            _spec: crate::plugin::runtime::YtdlpSpec,
+        ) -> Result<crate::plugin::runtime::YtdlpOutcome, PluginError> {
+            self.0.acquire().await.unwrap().forget();
+            Err(PluginError::Runtime("done".to_string()))
+        }
+    }
+
+    /// 命令没有等待的 yt-dlp 还在跑时，空闲回收不能结束宿主；跑完后照常回收。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_reclaim_waits_for_a_background_tool() {
+        const ID: &str = "tester@slow";
+        let root = std::env::temp_dir().join(format!("fluxdown-slow-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{ "identity": "tester@slow", "name": "Slow", "version": "1.0.0",
+                 "permissions": ["ytdlp"], "main": { "entry": "main.js" },
+                 "contributes": { "commands": [{ "id": "go", "title": "Go" }] } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("main.js"),
+            r#"flux.commands.register("go", () => {
+                 flux.ytdlp.run({ args: ["-J", "https://example.com/"] }).catch(() => {});
+               });"#,
+        )
+        .unwrap();
+        let bridge = Arc::new(SlowToolBridge(tokio::sync::Semaphore::new(0)));
+        let manager = Arc::new(PluginManager::new(
+            Arc::new(crate::plugin::quickjs::QuickJsScriptRuntime::new(1).unwrap()),
+            bridge.clone(),
+            crate::db::Db::connect("sqlite::memory:").await.unwrap(),
+            root.join("plugins"),
+            "1.0.0".to_string(),
+            Arc::new(crate::NoopSink),
+        ));
+        manager.install_from_dir(&src).await.unwrap();
+        manager
+            .grant_consent(ID, &["ytdlp".to_string()], &[])
+            .await
+            .unwrap();
+        manager.run_command(ID, "go", Vec::new()).await.unwrap();
+
+        let running = |manager: &PluginManager| lock(&manager.host.hosts).contains_key(ID);
+        assert!(manager.sweep_at(Instant::now() + IDLE_RECLAIM * 2));
+        assert!(running(&manager), "the tool is still running");
+
+        bridge.0.add_permits(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&manager.host.hosts)[ID].inflight.is_busy() {
+            assert!(Instant::now() < deadline, "the tool never finished");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        manager.sweep_at(Instant::now() + IDLE_RECLAIM * 4);
+        assert!(!running(&manager), "an idle host is reclaimed");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     struct EchoPort;

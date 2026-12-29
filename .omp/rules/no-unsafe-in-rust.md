@@ -45,8 +45,8 @@ repeatGap: 2
 
 |位置|必要语义；不是目录级自由授权|
 |---|---|
-|`native/engine/src/segment_coordinator.rs`|Linux fallocate / fadvise，Windows 非 sparse 后备物理分配；不能改变并发扩容或错误策略|
-|`native/engine/src/disk_space.rs`|64 位/饱和空间计算与 Windows 目录语义|
+|`native/engine/src/segment_coordinator/file_sync.rs`|Linux fallocate / fadvise，Windows 非 sparse 后备物理分配；不能改变并发扩容或错误策略|
+|`native/engine/src/disk_space.rs`|64 位/饱和空间计算与 Windows 目录语义；Apple 普通 `fsync`（std 只发 `F_FULLFSYNC`，SMB 不支持）|
 |`native/engine/src/bt_sparse.rs`、`bt_downloader.rs`|置 sparse / HIDDEN 属性；读取属性用 std|
 |`native/agent/src/platform/macos_cf.rs`|CF/LaunchServices 单一所有权边界；调用方不得操作裸 CF 引用|
 |`native/agent/src/platform/`|系统图标、Shell 定位/关联变更、环境变量变更广播（`WM_SETTINGCHANGE`）、COM 生命周期；每项遵守上述约束|

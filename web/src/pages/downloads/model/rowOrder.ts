@@ -23,11 +23,6 @@ export function notePointerActivity(now: number = Date.now()): void {
   pointerActivity.lastAt = now
 }
 
-/** 有菜单（右键菜单 / 下拉）处于打开状态。 */
-export function isMenuOpen(): boolean {
-  return typeof document !== 'undefined' && document.querySelector('[role="menu"][data-state="open"]') !== null
-}
-
 export interface HoldInput {
   now: number
   lastPointerAt: number

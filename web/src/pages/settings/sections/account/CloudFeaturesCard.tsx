@@ -1,6 +1,7 @@
-// 云功能：配置同步（agent.sync.*，状态来自快照、范围树来自 `agent.sync.scope`）+ 多设备协同在线数。
+// 云功能（GPUI cloud_features.rs + sync_view.rs）：配置同步（agent.sync.*，状态来自快照、范围树来自 `agent.sync.scope`）
+// + 同步范围区块（版本提示 / 范围摘要 / 待处理）+ 多设备协同在线数。
 
-import { MoreHorizontal, Network, RefreshCw, SlidersHorizontal } from 'lucide-react'
+import { ChevronRight, CircleAlert, MoreHorizontal, Network, RotateCw, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
@@ -8,8 +9,9 @@ import { rpc } from '../../../../lib/rpc'
 import type { CloudConnectionDto, CloudDevice, Entitlements, SyncStatusDto } from '../../../../lib/rpc'
 import { cloudPresenceKnown, maxOnlineDevices, onlineDeviceCount } from '../../../../lib/cloud-presence'
 import { scopeStore, useSyncStore } from '../../../../lib/syncData'
-import { ActionMenu, Badge, Button, Card, Icon, Switch, Tooltip, toast } from '../../../../ui'
+import { ActionMenu, Badge, Button, Icon, Switch, Tooltip, toast } from '../../../../ui'
 import type { MenuEntry } from '../../../../ui'
+import { SettingsCustomRow, SettingsSection } from '../../kit'
 import { accountErrorKey } from './errorText'
 import { SyncBulkDialog } from './SyncBulkDialog'
 import type { SyncBulkMode } from './SyncBulkDialog'
@@ -18,7 +20,7 @@ import { SyncPendingDialog } from './SyncPendingDialog'
 import { SyncScopeDialog } from './SyncScopeDialog'
 import { hostDeviceName, scopeSummary } from './syncScope'
 import { syncPhase } from './syncPhase'
-import { useSyncSubtitle } from './syncSubtitle'
+import { syncSubtitle } from './syncSubtitle'
 import { syncVersionNotices } from './syncVersion'
 
 function RowIcon({ icon }: { icon: LucideIcon }) {
@@ -47,7 +49,7 @@ export function CloudFeaturesCard({
   const t = useT()
   const active = loggedIn && sync.enabled
   const phase = syncPhase(sync)
-  const subtitle = useSyncSubtitle(loggedIn, sync)
+  const subtitle = syncSubtitle(t, loggedIn, sync)
   const online = onlineDeviceCount(devices)
   const maxOnline = maxOnlineDevices(entitlements)
   const pendingCount = sync.pendingCount ?? 0
@@ -87,23 +89,46 @@ export function CloudFeaturesCard({
   ]
 
   return (
-    <section className="flex flex-col gap-2">
-      <div className="flex flex-col gap-0.5">
-        <div className="text-sm font-medium text-foreground">{t('accountGroupCloudFeatures')}</div>
-        <div className="text-xs text-muted-foreground">{t('accountCloudFeaturesDesc')}</div>
-      </div>
-      <Card className="flex w-full flex-col [&>*+*]:border-t [&>*+*]:border-hairline">
-        <div className="flex items-center gap-3 px-3 py-2">
-          <RowIcon icon={RefreshCw} />
-          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+    <>
+      <SettingsSection title={t('accountGroupCloudFeatures')} subtitle={t('accountCloudFeaturesDesc')}>
+        <SettingsCustomRow className="flex flex-wrap items-center gap-3 py-2">
+          <RowIcon icon={RotateCw} />
+          <div className="flex min-w-0 flex-1 basis-40 flex-col gap-0.5">
             <div className="text-sm font-medium text-foreground">{t('cloudSyncTitle')}</div>
             <div className={phase === 'halted' || phase === 'error' ? 'text-xs text-warning' : 'text-xs text-muted-foreground'}>{subtitle}</div>
             {hostName !== null ? <div className="truncate text-xs text-muted-foreground">{t('syncHostLabel', { name: hostName })}</div> : null}
           </div>
-          {active ? (
-            <>
+          <div className="ml-auto flex shrink-0 items-center gap-3">
+            {active ? (
               <Button disabled={disabled} onClick={() => void run(() => rpc.agent.sync.now())}>
                 {t('cloudSyncNow')}
+              </Button>
+            ) : null}
+            <Tooltip content={loggedIn ? null : t('cloudSyncLoginRequired')}>
+              <span>
+                <Switch checked={sync.enabled} disabled={disabled || !loggedIn} onCheckedChange={toggle} aria-label={t('cloudSyncTitle')} />
+              </span>
+            </Tooltip>
+          </div>
+        </SettingsCustomRow>
+        {active ? (
+          <SettingsCustomRow className="flex flex-col gap-2 py-2">
+            {syncVersionNotices(t, sync).map((notice) => (
+              <div key={notice.title} className="flex flex-col gap-0.5 rounded-md bg-muted px-3 py-2">
+                <div className="text-sm font-medium text-foreground">{notice.title}</div>
+                <div className="text-xs break-words text-muted-foreground">{notice.desc}</div>
+              </div>
+            ))}
+            <div className="flex items-center gap-3">
+              <RowIcon icon={SlidersHorizontal} />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <div className="truncate text-sm font-medium text-foreground">{t('syncScopeEntryTitle')}</div>
+                <div className="truncate text-xs text-muted-foreground" title={summaryText}>
+                  {summaryText}
+                </div>
+              </div>
+              <Button disabled={scope.data === null} onClick={() => setScopeOpen(true)}>
+                {t('manage')}
               </Button>
               <ActionMenu
                 title={t('syncMoreActions')}
@@ -114,57 +139,30 @@ export function CloudFeaturesCard({
                   </Button>
                 }
               />
-            </>
-          ) : null}
-          <Tooltip content={loggedIn ? null : t('cloudSyncLoginRequired')}>
-            <span>
-              <Switch checked={sync.enabled} disabled={disabled || !loggedIn} onCheckedChange={toggle} aria-label={t('cloudSyncTitle')} />
-            </span>
-          </Tooltip>
-        </div>
-        {active
-          ? syncVersionNotices(t, sync).map((notice) => (
-              <div key={notice.title} className="flex items-center gap-3 px-3 py-2">
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="text-sm font-medium text-foreground">{notice.title}</div>
-                  <div className="break-words text-xs text-muted-foreground">{notice.desc}</div>
-                </div>
-              </div>
-            ))
-          : null}
-        {active ? (
-          <div className="flex items-center gap-3 px-3 py-2">
-            <RowIcon icon={SlidersHorizontal} />
-            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <div className="text-sm font-medium text-foreground">{t('syncScopeEntryTitle')}</div>
-              <div className="truncate text-xs text-muted-foreground" title={summaryText}>
-                {summaryText}
-              </div>
             </div>
-            <Button disabled={scope.data === null} onClick={() => setScopeOpen(true)}>
-              {t('manage')}
-            </Button>
-          </div>
+            {pendingCount > 0 ? (
+              <button
+                type="button"
+                className="flex w-full items-center gap-3 rounded-md bg-muted px-3 py-2 text-left transition-colors hover:bg-nav-hover disabled:pointer-events-none disabled:opacity-50 coarse:min-h-touch"
+                disabled={disabled}
+                onClick={() => setPendingOpen(true)}
+              >
+                <Icon icon={CircleAlert} size="md" className="text-warning" />
+                <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{t('syncPendingTitle')}</span>
+                <Badge tone="warning">{pendingCount}</Badge>
+                <Icon icon={ChevronRight} size="sm" className="text-text-tertiary" />
+              </button>
+            ) : null}
+          </SettingsCustomRow>
         ) : null}
-        {active && pendingCount > 0 ? (
-          <div className="flex items-center gap-3 px-3 py-2">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <div className="text-sm font-medium text-foreground">{t('syncPendingTitle')}</div>
-              <Badge tone="warning">{pendingCount}</Badge>
-            </div>
-            <Button disabled={disabled} onClick={() => setPendingOpen(true)}>
-              {t('manage')}
-            </Button>
-          </div>
-        ) : null}
-        <div className="flex items-center gap-3 px-3 py-2">
+        <SettingsCustomRow className="flex items-center gap-3 py-2">
           <RowIcon icon={Network} />
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="text-sm font-medium text-foreground">{t('multiDeviceTitle')}</div>
             <div className="text-xs text-muted-foreground">{t('multiDeviceDesc')}</div>
           </div>
           {loggedIn ? (
-            <Badge>
+            <Badge className="shrink-0">
               {cloudPresenceKnown(connection, !disabled)
                 ? maxOnline === null
                   ? t('devicesOnlineCount', { count: online })
@@ -172,12 +170,12 @@ export function CloudFeaturesCard({
                 : t('devicePresenceUnknown')}
             </Badge>
           ) : null}
-        </div>
-      </Card>
+        </SettingsCustomRow>
+      </SettingsSection>
       <SyncScopeDialog open={active && scopeOpen} scope={scope.data} disabled={disabled} onClose={() => setScopeOpen(false)} />
       <SyncPendingDialog open={pendingOpen} sync={sync} disabled={disabled} onClose={() => setPendingOpen(false)} />
       <SyncHistoryDialog open={historyOpen} sync={sync} disabled={disabled} onClose={() => setHistoryOpen(false)} />
       <SyncBulkDialog mode={bulk} onClose={() => setBulk(null)} />
-    </section>
+    </>
   )
 }

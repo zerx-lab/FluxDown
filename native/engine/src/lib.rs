@@ -4,6 +4,12 @@
 //! 与 [`selection::HostSelection`] 两个 trait 与宿主（daemon / CLI / 原生移动端）
 //! 解耦,不绑定具体的 FFI/信号/传输协议。
 
+/// 驱动引擎的 tokio 运行时应设的线程栈大小（`thread_stack_size`）。
+///
+/// 建任务到起跑是一条很深的 async 调用链，未优化构建里要用掉约 2 MiB，正好是 tokio 的默认值；
+/// 溢出时整个进程被信号终止，没有 panic 也没有日志。栈按页提交，没用到的部分只占地址空间。
+pub const WORKER_STACK_SIZE: usize = 4 * 1024 * 1024;
+
 /// 插件通用认证凭据存储与请求注入。
 pub mod auth;
 /// `ProxyMode::Auto` 探测阶段的多路径竞速（Happy Eyeballs 式错峰并行探测）。
@@ -39,6 +45,8 @@ pub mod bt_status;
 /// BT 任务的逐文件状态：优先级 / 重命名表的落库格式、改动校验与「文件」页的行。
 #[cfg(feature = "bt")]
 pub mod bt_task_files;
+#[cfg(feature = "bt")]
+pub mod bt_types;
 /// 已完成 BT 任务的完整性校验（按 piece 表重哈希落盘数据）。
 #[cfg(feature = "bt")]
 pub mod bt_verify;
@@ -50,6 +58,8 @@ pub mod category_route;
 pub mod cdn;
 pub(crate) mod client_cache;
 pub mod components;
+pub mod config_defaults;
+pub(crate) mod conn_policy;
 /// 请求凭据（Cookie / Authorization / Referer）对锚点 URL 的作用域判定（公共后缀表）。
 /// 离线节点（`fluxdown_offline_worker`）逐跳跟随重定向时复用同一套规则。
 pub mod credential_scope;
@@ -64,7 +74,11 @@ pub mod downloader;
 pub mod ed2k;
 /// 宿主自身外网请求（应用更新、组件、插件包、订阅列表）的统一出口：全局代理 + 插件改写。
 pub mod egress;
+pub mod egress_router;
+pub mod error;
+mod event_loop;
 pub mod events;
+pub(crate) mod exclusive_rename;
 /// 插件提供的 ffmpeg 参数校验（`flux.ffmpeg` 与 `remux` 阶段 `ffmpegArgs` 共用）。
 pub(crate) mod ffmpeg_args;
 pub mod file_exists;
@@ -76,15 +90,21 @@ pub mod ftp_downloader;
 #[cfg(feature = "bt")]
 pub mod geoip;
 pub mod hls_downloader;
+pub mod http_client;
+pub mod http_exchange;
 /// 下载请求发送：逐跳跟随重定向，每跳按凭据作用域重建请求头。
 pub(crate) mod http_request;
 mod http_resume;
 pub mod intercept;
+pub mod intercept_port;
+pub mod job;
+pub(crate) mod landed_output;
 pub mod logger;
 /// 下载来源标记（Windows Zone.Identifier / macOS quarantine）。
 pub mod mark_of_the_web;
 /// HLS / DASH 收尾的输出容器：设置 + 插件 `remux` 方案 → 封装步骤 → 执行。
 pub mod media_output;
+pub mod media_plan;
 /// 按本机有效内存（物理内存与 cgroup 限额取小）分档的缓冲预算。
 pub(crate) mod mem_budget;
 pub mod meta_prober;
@@ -97,8 +117,6 @@ pub mod naming;
 pub mod net_failure;
 /// 本机网卡事实：类型、链路速率、MTU、默认路由与 DNS 服务器（网络诊断用，不含地址）。
 pub mod net_iface;
-/// 按真实下载出口测量来源吞吐（网络诊断用，数据读入内存即丢弃）。
-pub mod net_probe;
 pub(crate) mod output;
 /// 系统 PAC：脚本获取与缓存、按下载链接决策、失败代理记忆。
 pub(crate) mod pac;
@@ -107,6 +125,7 @@ pub(crate) mod pac;
 pub(crate) mod pac_js;
 /// 任务起跑时按系统 PAC 修正出口（System / Auto 模式）。
 pub(crate) mod pac_route;
+pub mod path_guard;
 /// 多路径分段调度的纯判据（稳态速率采样、竞争集、均衡拆分、完成时间抢占）。
 pub(crate) mod path_scheduler;
 /// 插件系统（可选、可失败的下载中间层）。仅 `plugins` feature 下编译。
@@ -115,13 +134,15 @@ pub mod plugin;
 mod proc;
 pub mod protocol_proxy;
 pub mod proxy_config;
-/// 站点代理规则：规则模型、严格校验、逐请求匹配与「测试网址」解释。
-pub mod proxy_rules;
+pub(crate) mod publication;
 /// 排队顺序的增量发布（稳定排序键 + 差异计算）。
 pub mod queue_order;
 pub mod raster;
 mod recording;
+pub(crate) mod remux_scratch;
+pub mod request_spec;
 /// `ProxyMode::Auto` 各路径单连接速率的跨重启折扣先验。
+pub mod route;
 pub mod route_health;
 /// RSS 订阅自动下载（feed 轮询 → 规则过滤 → 建任务）。
 pub mod rss;
@@ -158,6 +179,7 @@ pub mod tracker_subscription;
 pub mod transfer_activity;
 /// 流式 MPEG-TS → MP4 重封装（HLS 收尾的 ffmpeg 兜底；内存占用与文件体积无关）。
 pub(crate) mod ts_remux;
+pub mod url_kind;
 /// 用户主目录下的系统标准目录（下载目录：Windows 已知文件夹 / XDG user-dirs）。
 pub mod user_dirs;
 
@@ -169,9 +191,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bt_config::BtConfig;
-use db::{Db, DbError};
+use db::Db;
 use download_manager::{DownloadManager, DownloadManagerConfig};
-use downloader::DownloadError;
+use error::DbError;
+use error::DownloadError;
+use event_loop::EventLoop;
+pub use event_loop::{FinishedRun, Handled, LoopOptions, STOP_BUDGET, StopReport, Wake};
 use events::{EngineEvent, EventSink};
 use model::{BtFileEntry, HlsQualityOption, TorrentMetaResult};
 use proxy_config::ProxyConfig;
@@ -247,7 +272,7 @@ pub enum EngineError {
 ///
 /// ```no_run
 /// use std::sync::Arc;
-/// use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
+/// use fluxdown_engine::{Engine, EngineConfig, LoopOptions, NoopSelection, NoopSink};
 /// use fluxdown_engine::bt_config::BtConfig;
 /// use fluxdown_engine::proxy_config::ProxyConfig;
 ///
@@ -265,7 +290,17 @@ pub enum EngineError {
 ///     database_url: None,
 /// };
 /// let mut engine = Engine::new(config, Arc::new(NoopSink), Arc::new(NoopSelection)).await?;
+/// engine.start(LoopOptions::SERVICE).await;
 /// engine.manager.load_and_send_all_tasks().await;
+/// loop {
+///     // `next` 可与宿主自己的命令通道一起放进 `select!`；`handle` 不可以。
+///     let wake = engine.next().await;
+///     if engine.handle(wake).await.finished.is_some() {
+///         break;
+///     }
+/// }
+/// let report = engine.stop().await;
+/// assert!(report.errors.is_empty());
 /// # Ok(())
 /// # }
 /// ```
@@ -276,7 +311,9 @@ pub struct Engine {
     pub db: Db,
     /// 任务生命周期管理器。
     pub manager: DownloadManager,
-    /// 与 manager 共用的源端活动代理；宿主的 progress_reporter 也必须用它。
+    /// 首次 [`Self::start`] / [`Self::next`] 时接管 manager 的内部通道。
+    events: Option<EventLoop>,
+    /// 与 manager 共用的源端活动代理。
     pub activity_sink: Arc<dyn EventSink>,
     activity_journal: Arc<task_activity::JournalSink>,
     /// 需要宿主介入决策的选择接口(HLS 画质/BT 文件选择),与传入
@@ -359,6 +396,8 @@ impl Engine {
         // 播种内置队列（main 主队列 / later 稍后下载，幂等）并迁移存量
         // 空 queue_id 任务——必须先于宿主的 `manager.load_queues()`。
         db.seed_builtin_queues().await?;
+        #[cfg(feature = "ed2k")]
+        ed2k::backfill_nodes_count(&db).await?;
         download_manager::recover_pending_file_clears(&db).await?;
         if let Err(error) = db.recover_deleted_remux_scratch().await {
             logger::report_warning("engine", "recover deleted remux scratch", &error);
@@ -427,17 +466,14 @@ impl Engine {
                     retry_tx,
                     data_dir_p.clone(),
                 )
-                .map_err(|e| EngineError::Plugin(e.to_string()))?,
+                .map_err(|e| EngineError::Plugin(e.to_string()))?
+                .with_activity_sink(plugin_sink.clone()),
             );
             let bridge: Arc<dyn plugin::PluginBridge> = Arc::new(
                 plugin::audit::AuditingBridge::new(engine_bridge.clone(), audit.clone()),
             );
-            let app_version = db
-                .get_config("app_version")
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            // 编译期产品版本：`minAppVersion` 门槛、市场选版与脚本的 `flux.info.appVersion` 都用它。
+            let app_version = env!("FLUXDOWN_APP_VERSION").to_owned();
             let plugins_root = data_dir_p.join("plugins");
             tokio::fs::create_dir_all(&plugins_root)
                 .await
@@ -478,11 +514,54 @@ impl Engine {
             db,
             write_guard: Arc::new(write_guard),
             manager,
+            events: None,
             selector,
             data_dir,
             activity_sink: sink,
             activity_journal,
         })
+    }
+
+    fn event_loop(&mut self) -> &mut EventLoop {
+        self.events
+            .get_or_insert_with(|| EventLoop::new(&mut self.manager, &self.activity_journal))
+    }
+
+    /// 装载队列并按 `options` 开启周期工作。在建任务之前调用一次。
+    pub async fn start(&mut self, options: LoopOptions) {
+        if !options.auto_retry {
+            self.manager.set_max_auto_retries(0);
+        }
+        self.manager.load_queues().await;
+        let events = self.event_loop();
+        if options.periodic {
+            events.enable_ticks();
+        }
+    }
+
+    /// 等待下一个内部事件。只等待、不改状态，可安全放进 `select!` 后取消。
+    ///
+    /// 宿主必须持续调用本方法并把结果交给 [`Self::handle`]，否则下载会停滞。
+    pub async fn next(&mut self) -> Wake {
+        self.event_loop();
+        match &mut self.events {
+            Some(events) => events.next(&mut self.manager).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// 处理 [`Self::next`] 收到的事件。会写数据库，不得放进 `select!` 的等待条件。
+    pub async fn handle(&mut self, wake: Wake) -> Handled {
+        event_loop::handle(&mut self.manager, wake).await
+    }
+
+    /// 停止全部下载并落盘，至多耗时 [`STOP_BUDGET`]。未完成的任务保持原状态，下次启动续传。
+    pub async fn stop(&mut self) -> StopReport {
+        self.event_loop();
+        match &mut self.events {
+            Some(events) => events.stop(&mut self.manager, &self.activity_journal).await,
+            None => StopReport::default(),
+        }
     }
 
     /// 唯一写入者租约的共享句柄；宿主心跳周期性调用其 `verify_lease()`，
@@ -503,7 +582,7 @@ impl Engine {
     /// 测试代理连通性,返回延迟(毫秒)。
     ///
     /// 封装原本被 `download_actor.rs` 绕过 `DownloadManager` 直接调用的
-    /// 自由函数 `proxy_config::test_proxy_connection`(逐字复用)。
+    /// 自由函数 `crate::http_client::test_proxy_connection`(逐字复用)。
     pub async fn test_proxy_connection(
         &self,
         proxy_type: &str,
@@ -512,7 +591,7 @@ impl Engine {
         proxy_username: &str,
         proxy_password: &str,
     ) -> Result<i64, DownloadError> {
-        proxy_config::test_proxy_connection(
+        crate::http_client::test_proxy_connection(
             proxy_type,
             proxy_host,
             proxy_port,
@@ -568,7 +647,7 @@ impl Engine {
     ///
     /// 日志的读路径是 [`webhook::WebhookDispatcher`] 的内存环形缓冲（启动时
     /// 从 `webhook_deliveries` 表回灌），宿主必须经此读取并转换为协议响应。
-    pub fn webhook_deliveries(&self) -> Vec<webhook::WebhookDelivery> {
+    pub fn webhook_deliveries(&self) -> Vec<crate::model::WebhookDelivery> {
         self.manager.webhook().deliveries()
     }
 
@@ -582,7 +661,7 @@ impl Engine {
     pub async fn test_webhook_endpoint(
         &self,
         spec: webhook::EndpointSpec,
-    ) -> webhook::WebhookDelivery {
+    ) -> crate::model::WebhookDelivery {
         self.manager.webhook().test_endpoint(spec).await
     }
 
@@ -689,3 +768,6 @@ impl HostSelection for NoopSelection {
     fn provide_bt_selection(&self, _task_id: &str, _selected_indices: Vec<i32>) {}
     fn provide_variant_selection(&self, _task_id: &str, _selected_index: i32) {}
 }
+
+#[cfg(feature = "plugins")]
+pub(crate) mod write_leases;

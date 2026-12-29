@@ -36,13 +36,13 @@ use fluxdown_link::{
 use fluxdown_protocol::{
     AgentEvent, ApplicationErrorCode, CreateTaskRequest, DaemonCreateTaskParams, ErrorReason,
     EventFrame, LinkAddressParams, LinkApproveParams, LinkAuth, LinkCodeResponse,
-    LinkControlCredentialDto, LinkDeviceInfo, LinkDeviceParams, LinkDiscoveredPeer,
-    LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult, LinkPairBeginParams,
-    LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairFinishParams,
-    LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest,
-    LinkPairRevealResponse, LinkPairingCodeDto, LinkPairingRequestDto, LinkPingInfo,
-    LinkRenameParams, LinkStopPairingParams, LinkTaskRequest, PathStyle, RpcErrorData,
-    ServiceEvent, method,
+    LinkControlCredentialDto, LinkControlCredentialParams, LinkDeviceInfo, LinkDeviceParams,
+    LinkDiscoveredPeer, LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult,
+    LinkPairBeginParams, LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest,
+    LinkPairFinishParams, LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse,
+    LinkPairRevealRequest, LinkPairRevealResponse, LinkPairingCodeDto, LinkPairingRequestDto,
+    LinkPingInfo, LinkRenameParams, LinkStopPairingParams, LinkTaskRequest, PathStyle,
+    RpcErrorData, ServiceEvent, method,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -638,12 +638,61 @@ pub struct LinkService {
     /// 名册里设备凭据相关的记录发生变化（配对 / 解除 / 被对端撤销）时递增：已建立的 `/rpc` 设备
     /// 会话据此重新校验自己的凭据，失效即断开（见 [`Self::subscribe_roster`]）。
     roster_epoch: tokio::sync::watch::Sender<u64>,
+    /// 宿主界面是否可见；不可见时停止周期探测（见 [`Self::set_host_visible`]）。
+    host_visible: tokio::sync::watch::Sender<bool>,
     /// 每台设备最近一次成功交换设备信息的时刻：决定「设备刚上线 / 久未交换」时是否要再交换。
     last_info_exchange: StdMutex<HashMap<String, Instant>>,
     /// 最近一次自动 mDNS 浏览的启动时刻（限频）。
     last_heal: StdMutex<Option<Instant>>,
     /// 自身的弱引用：`&self` 方法里需要 spawn 后台任务时升级成 `Arc`。
     weak: Weak<LinkService>,
+}
+
+/// 周期探测的节拍：宿主不可见期间不触发，恢复可见后立即触发一次再按原间隔继续。
+pub(super) struct ProbeGate {
+    tick: tokio::time::Interval,
+    visible: tokio::sync::watch::Receiver<bool>,
+    /// 不可见期间置位。放在字段里而非局部变量：`due` 会被外层 `select!` 取消后重新调用。
+    was_hidden: bool,
+}
+
+impl ProbeGate {
+    pub(super) fn new(period: Duration, visible: tokio::sync::watch::Receiver<bool>) -> Self {
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            tick,
+            visible,
+            was_hidden: false,
+        }
+    }
+
+    /// 等到下一轮探测该执行的时刻。可取消。
+    pub(super) async fn due(&mut self) {
+        loop {
+            let visible = *self.visible.borrow_and_update();
+            if visible {
+                if std::mem::take(&mut self.was_hidden) {
+                    self.tick.reset_immediately();
+                }
+                tokio::select! {
+                    _ = self.tick.tick() => return,
+                    changed = self.visible.changed() => {
+                        // 发送端已随服务释放：可见状态不会再变，按节拍走完这一轮。
+                        if changed.is_err() {
+                            self.tick.tick().await;
+                            return;
+                        }
+                    }
+                }
+            } else {
+                self.was_hidden = true;
+                if self.visible.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -671,10 +720,21 @@ impl LinkService {
             code_generation: AtomicU64::new(0),
             current_code: StdMutex::new(None),
             roster_epoch: tokio::sync::watch::Sender::new(0),
+            host_visible: tokio::sync::watch::Sender::new(true),
             last_info_exchange: StdMutex::new(HashMap::new()),
             last_heal: StdMutex::new(None),
             weak: weak.clone(),
         })
+    }
+
+    /// 宿主界面进入前台 / 退到后台。移动宿主在后台只为下载保活，没有人看在线状态，周期探测
+    /// 只会让 CPU 与无线电无法休眠；回到前台立即补一轮。桌面与 headless 宿主不调用，恒为可见。
+    pub fn set_host_visible(&self, visible: bool) {
+        self.host_visible.send_if_modified(|current| {
+            let changed = *current != visible;
+            *current = visible;
+            changed
+        });
     }
 
     /// 刷新已验证成功的网关监听端口；保留 IP、身份、配对与可达范围。
@@ -834,12 +894,11 @@ impl LinkService {
         let (mut events, _snapshot) = self.events.subscribe_and_snapshot();
         // 订阅之后补一次同步：覆盖订阅之前已经发生的登录 / 改名。
         self.sync_self_identity().await;
-        let mut tick = tokio::time::interval(ONLINE_POLL_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut gate = ProbeGate::new(ONLINE_POLL_INTERVAL, self.host_visible.subscribe());
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
-                _ = tick.tick() => {
+                () = gate.due() => {
                     if let Err(error) = self.probe_all(false).await {
                         tracing::debug!(error = %error, "linked device probe round failed");
                     }
@@ -974,17 +1033,37 @@ impl LinkService {
         self.roster_epoch.send_modify(|epoch| *epoch += 1);
     }
 
-    /// 校验 `/rpc` 设备控制凭据（被控主机侧）：通过返回设备指纹。互联服务未启动 → `None`。
-    pub async fn verify_control_credential(&self, token: &str) -> Option<String> {
-        self.manager.get()?.verify_control_credential(token).await
+    /// 校验 `/rpc` 设备控制凭据（被控主机侧）：通过返回设备指纹，不通过返回 `None`。
+    ///
+    /// # Errors
+    ///
+    /// 互联服务还没启动（网关先于 daemon 就绪与 legacy 迁移开始监听）时，形状正确的凭据返回
+    /// [`LinkError::Unavailable`]：此刻无从判断，调用方不能当作凭据失效——客户端收到 401 会认定
+    /// 控制权限已被撤销并停止重连。形状不对的照常不通过。
+    pub async fn verify_control_credential(&self, token: &str) -> LinkResult<Option<String>> {
+        match self.manager.get() {
+            Some(manager) => Ok(manager.verify_control_credential(token).await),
+            None if fluxdown_link::crypto::parse_control_credential(token).is_some() => {
+                Err(LinkError::Unavailable)
+            }
+            None => Ok(None),
+        }
     }
 
     /// `agent.link.controlCredential`：为「本机可控制」的已配对主机签发 `/rpc` 设备控制凭据。
+    /// 给出 `address` 时，那里的设备先要证明自己持有配对密钥。
     pub async fn control_credential(
         &self,
         fingerprint: &str,
+        address: Option<&str>,
     ) -> Result<LinkControlCredentialDto, LinkOpError> {
-        let token = self.manager()?.control_credential(fingerprint).await?;
+        let manager = self.manager()?;
+        let token = manager.control_credential(fingerprint).await?;
+        if let Some(address) = address {
+            manager
+                .verify_address(fingerprint, address, &self.local_peer_info())
+                .await?;
+        }
         Ok(LinkControlCredentialDto { token })
     }
 
@@ -1466,7 +1545,7 @@ impl LinkService {
                 return Err(LinkOpError::SaveDirUnavailable);
             }
         }
-        Ok(manager
+        let sent = manager
             .dispatch_with_delivery(
                 fingerprint,
                 url,
@@ -1475,7 +1554,20 @@ impl LinkService {
                 name_is_hint,
                 may_have_sent,
             )
-            .await?)
+            .await;
+        // 对端已不在原来的地址上：立刻标为离线，不等下一轮探测。界面据此改走账号下发，
+        // 否则用户每次重试都还是走连不上的直连。
+        if matches!(
+            sent,
+            Err(LinkError::Unreachable | LinkError::IdentityMismatch(_))
+        ) {
+            let was_online = lock(&self.online).insert(fingerprint.to_owned(), false);
+            if was_online == Some(true) {
+                self.publish_devices().await;
+            }
+            self.maybe_heal();
+        }
+        Ok(sent?)
     }
 
     /// `agent.link.*` RPC 分发：解析参数、调用对应操作、按稳定 `reason` 映射错误。
@@ -1551,10 +1643,16 @@ impl LinkService {
             }
             method::AGENT_LINK_REFRESH => rpc_value(self.refresh().await, ErrorContext::Local),
             method::AGENT_LINK_CONTROL_CREDENTIAL => {
-                let params: LinkDeviceParams = parse(params)?;
+                let params: LinkControlCredentialParams = parse(params)?;
+                // 用户选定的地址不对，与「设备离线」分开提示。
+                let context = match params.address {
+                    Some(_) => ErrorContext::Pairing,
+                    None => ErrorContext::Peer,
+                };
                 rpc_value(
-                    self.control_credential(&params.fingerprint).await,
-                    ErrorContext::Peer,
+                    self.control_credential(&params.fingerprint, params.address.as_deref())
+                        .await,
+                    context,
                 )
             }
             method::AGENT_LINK_DISPATCH => {
@@ -1701,8 +1799,12 @@ impl LinkService {
         }
         let explicit_name = task.file_name.trim();
         let (file_name, name_is_hint) = if explicit_name.is_empty() {
-            let hint = task.file_name_hint.as_deref().unwrap_or_default().trim();
-            (hint, !hint.is_empty())
+            // 建议名只供起名参考：不能用作文件名时按没有建议处理。
+            task.file_name_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| valid_file_name(name))
+                .map_or(("", false), |name| (name, true))
         } else {
             (explicit_name, false)
         };

@@ -3,7 +3,7 @@
 
 import { Download, EllipsisVertical, EyeOff, Image as ImageIcon } from 'lucide-react'
 import { memo } from 'react'
-import { useFileSizeUnits } from '../../lib/fileSizeUnits'
+import { useFileSizeUnits } from '../../lib/useFileSizeUnits'
 import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
 import type { RssItemDto } from '../../lib/rpc'

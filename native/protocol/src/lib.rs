@@ -23,6 +23,7 @@ pub mod handshake;
 pub mod local_service;
 pub mod method;
 pub mod net_diag;
+pub mod onboarding;
 pub mod plugin_i18n;
 pub mod plugin_view;
 pub mod proxy_rules;
@@ -38,6 +39,7 @@ pub mod task_edit;
 pub use task_edit::{EditTaskParams, TaskEditCapabilities, TaskEditSnapshot, TaskPropertiesDto};
 pub mod update_prompt;
 pub mod user_agent_presets;
+pub mod version;
 pub use assistant::{
     ASSISTANT_CLIENT_TOOL_PROTOCOL, ASSISTANT_MAX_RUNS, ASSISTANT_MAX_TITLE_CHARS,
     ASSISTANT_PREVIEW_MAX_ITEMS, AssistantAskParams, AssistantAskResult, AssistantAttachmentParams,
@@ -76,24 +78,25 @@ pub use agent::{
     GAME_MODE_MIN_CPU_THRESHOLD, GAME_MODE_MIN_MEMORY_THRESHOLD, GAME_MODE_UPLOAD_LIMIT_PREF,
     GameModeReason, GameModeSetManualParams, GameModeStatusDto, GatewayPatchParams,
     GatewayStatusDto, LinkAddressParams, LinkApproveParams, LinkControlCredentialDto,
-    LinkDeviceParams, LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult,
-    LinkPairBeginParams, LinkPairFinishParams, LinkPairingCodeDto, LinkPairingRequestDto,
-    LinkRenameParams, LinkStopPairingParams, LogExportParams, LogExportResult, LogPathsDto,
-    OriginIdCheckResult, PLATFORM_COPY_TASK_FILES_MAX, POWER_LOW_SPEED_WARNING_SECS, PathStyle,
-    PendingCaptureDto, PlatformCopyTaskFilesParams, PlatformFileIconDto, PlatformFileIconParams,
-    PlatformIntegrationDto, PlatformOpenPathParams, PlatformToggleParams,
-    PlatformUrlProtocolParams, PluginFavoriteResultDto, PluginFavoriteSetRequest,
-    PluginFavoritesDto, PowerAction, PowerArmParams, PowerLowSpeedCondition, PowerStatusDto,
-    PrivatePluginInstallRequest, PrivatePluginListDto, ProfileAvatarSetParams,
-    REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto, RemoteCommandAction, RemoteCommandFailure,
-    RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams, RemoteDispatchParams,
-    RemoteDispatchResult, RemoteTaskDto, RemoteTaskStatus, ShellStatusDto, SyncAcceptPendingParams,
-    SyncBulkChangeDto, SyncBulkParams, SyncBulkPlanDto, SyncCollectionPolicyDto,
-    SyncCollectionPolicyParams, SyncDeletes, SyncHistoryEntryDto, SyncHistoryRevertParams,
-    SyncIncoming, SyncLocalOnlyParams, SyncOutdatedDeviceDto, SyncPendingDto, SyncPendingIdParams,
-    SyncPendingKind, SyncPrefer, SyncScopeDto, SyncScopeGroupDto, SyncScopeItemDto,
-    SyncScopeItemKind, SyncScopeItemState, SyncStatusDto, TrayUnavailableReason, UpdateCheckParams,
-    UpdateFailure, UpdateInstallKind, UpdateManualReason, UpdatePhase, UpdateStatusDto,
+    LinkControlCredentialParams, LinkDeviceParams, LinkDiscoveryParams, LinkDispatchParams,
+    LinkDispatchResult, LinkPairBeginParams, LinkPairFinishParams, LinkPairingCodeDto,
+    LinkPairingRequestDto, LinkRenameParams, LinkStopPairingParams, LogExportParams,
+    LogExportResult, LogPathsDto, OriginIdCheckResult, PLATFORM_COPY_TASK_FILES_MAX,
+    POWER_LOW_SPEED_WARNING_SECS, PathStyle, PendingCaptureDto, PlatformCopyTaskFilesParams,
+    PlatformFileIconDto, PlatformFileIconParams, PlatformIntegrationDto, PlatformOpenPathParams,
+    PlatformToggleParams, PlatformUrlProtocolParams, PluginFavoriteResultDto,
+    PluginFavoriteSetRequest, PluginFavoritesDto, PowerAction, PowerArmParams,
+    PowerLowSpeedCondition, PowerStatusDto, PrivatePluginInstallRequest, PrivatePluginListDto,
+    ProfileAvatarSetParams, REMOTE_COMMAND_MANY_MAX, ReleaseNoteDto, RemoteCommandAction,
+    RemoteCommandFailure, RemoteCommandManyParams, RemoteCommandManyResult, RemoteCommandParams,
+    RemoteDispatchParams, RemoteDispatchResult, RemoteTaskDto, RemoteTaskStatus, ShellStatusDto,
+    SyncAcceptPendingParams, SyncBulkChangeDto, SyncBulkParams, SyncBulkPlanDto,
+    SyncCollectionPolicyDto, SyncCollectionPolicyParams, SyncDeletes, SyncHistoryEntryDto,
+    SyncHistoryRevertParams, SyncIncoming, SyncLocalOnlyParams, SyncOutdatedDeviceDto,
+    SyncPendingDto, SyncPendingIdParams, SyncPendingKind, SyncPrefer, SyncScopeDto,
+    SyncScopeGroupDto, SyncScopeItemDto, SyncScopeItemKind, SyncScopeItemState, SyncStatusDto,
+    TrayUnavailableReason, UpdateCheckParams, UpdateFailure, UpdateInstallKind, UpdateManualReason,
+    UpdatePhase, UpdateStatusDto,
 };
 pub use cloud_notify::{
     CLOUD_NOTIFY_EMAIL_MAX_ADDRESSES, CLOUD_NOTIFY_RECENT_DELIVERIES,
@@ -164,20 +167,20 @@ pub use daemon::{
     PluginAuditClearParams, PluginAuditEntryDto, PluginAuditListDto, PluginAuditListParams,
     PluginAuditRecordEntry, PluginAuditRecordParams, PluginAuthRequest, PluginAuthResponse,
     PluginCandidateDto, PluginCommandDeclDto, PluginConsentParams, PluginContributionsDto,
-    PluginDesktopEntryDto, PluginDto, PluginInstallPrivateParams, PluginPageScriptDeclDto,
-    PluginPageScriptDto, PluginPageScriptSourceDto, PluginPageScriptSourceParams,
-    PluginPageScriptsDto, PluginRevokePrivateParams, PluginSetSiteDefaultParams,
-    PluginSiteDefaultDto, PluginSniffRulesDto, PluginViewDeclDto, PreviewItemDto,
-    PreviewVariantDto, PrivateRevocationDto, ProxyRouteMatchDto, ProxyRouteRequest,
-    ProxyRouteResponse, ProxyRuleIssueDto, ProxyTestRequest, ProxyTestResponse, QueueDto,
-    QueueOrderEntryDto, QueuePositionDto, QueueScheduleRequest, RenameTaskRequest,
-    ReorderQueueRequest, RequestBody, ResolvePreviewRequest, ResolvePreviewResponse,
-    ResolveSourceResponse, ResolveSourceUnsupported, ResolveVariantOptionDto, ResultMessage,
-    RssItemActionRequest, RssItemDto, RssSourceDto, RssValidateRequest, RssValidateResponse,
-    SELECTION_NO_DEADLINE, SeedLocalResultDto, SegmentDetailDto, SelectionKind, SelectionOutcome,
-    SelectionRequestDto, SelectionResolutionDto, SetPluginEnabledRequest,
-    SetTaskPiecePickingParams, SetTaskProxyParams, SetTaskSegmentsParams, SettingFieldDto,
-    SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
+    PluginDto, PluginInstallPrivateParams, PluginPageScriptDeclDto, PluginPageScriptDto,
+    PluginPageScriptSourceDto, PluginPageScriptSourceParams, PluginPageScriptsDto,
+    PluginRevokePrivateParams, PluginSetSiteDefaultParams, PluginSiteDefaultDto,
+    PluginSniffRulesDto, PluginUiEntryDto, PluginUiFileDto, PluginUiPackageDto,
+    PluginUiPackageParams, PluginViewDeclDto, PreviewItemDto, PreviewVariantDto,
+    PrivateRevocationDto, ProxyRouteMatchDto, ProxyRouteRequest, ProxyRouteResponse,
+    ProxyRuleIssueDto, ProxyTestRequest, ProxyTestResponse, QueueDto, QueueOrderEntryDto,
+    QueuePositionDto, QueueScheduleRequest, RenameTaskRequest, ReorderQueueRequest, RequestBody,
+    ResolvePreviewRequest, ResolvePreviewResponse, ResolveSourceResponse, ResolveSourceUnsupported,
+    ResolveVariantOptionDto, ResultMessage, RssItemActionRequest, RssItemDto, RssSourceDto,
+    RssValidateRequest, RssValidateResponse, SELECTION_NO_DEADLINE, SeedLocalResultDto,
+    SegmentDetailDto, SelectionKind, SelectionOutcome, SelectionRequestDto, SelectionResolutionDto,
+    SetPluginEnabledRequest, SetTaskPiecePickingParams, SetTaskProxyParams, SetTaskSegmentsParams,
+    SettingFieldDto, SettingOptionDto, SetupRequest, SetupStatusResponse, SiteAuthCredentialDto,
     SiteAuthDeleteParams, SiteAuthEntryDto, SiteAuthGetParams, SiteAuthMatchParams,
     SiteAuthSaveRequest, StatsResponse, StorageProbeDto, StorageProbeFailure, StorageProbeRole,
     StorageProbeTarget, SystemProxyDto, TaskCreatePreflightParams, TaskCreatePreflightResult,
@@ -208,7 +211,7 @@ pub use event::{
 };
 pub use plugin_view::{
     NAV_BUILTIN_TARGETS, PluginCommandParams, PluginInvokeParams, PluginPageInvokeParams,
-    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewFrameDto,
+    PluginPageInvokeResultDto, PluginViewEventParams, PluginViewFrameDto, PluginViewImageParams,
     PluginViewKeepaliveParams, PluginViewLocaleParams, PluginViewOpenParams, PluginViewOpenedDto,
     PluginViewSessionParams, PluginViewSnapshotDto, VIEW_CLOSE_REASON_REQUESTED, VIEW_ERROR_PROP,
     VIEW_ROOT_ID, VIEW_SCHEMA_JSON, VIEW_TONES_JSON, ViewEffect, ViewError, ViewEventDto,

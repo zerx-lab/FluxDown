@@ -6,7 +6,7 @@ use fluxdown_protocol::{
 use fluxdown_ui_components::{BusyHold, ButtonVariant, button, loading_button};
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, ParentElement, SharedString, Styled,
-    Subscription, Window, div,
+    Subscription, Window,
 };
 use gpui_component::{
     h_flex,
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::SectionContext;
 use crate::{
     store::SettingsStore,
-    ui::{SettingsRow, body_text, meta_text},
+    ui::{SettingsRow, SettingsSection, SettingsTab, meta_text},
 };
 
 const RPC_ARIA2_OPTIONS: &str = method::DAEMON_CONFIG_ARIA2_OPTIONS;
@@ -35,7 +35,8 @@ struct Aria2Editor {
     input: Entity<TextareaState>,
     _input_subscription: Subscription,
     strings: Strings,
-    open: bool,
+    /// 本次连接已自动加载过；断开后复位，重连再试一次。
+    load_attempted: bool,
     loading: bool,
     applying: bool,
     revision: Option<u64>,
@@ -49,58 +50,51 @@ struct Aria2Editor {
 #[derive(Clone)]
 struct Strings {
     title: SharedString,
-    description: SharedString,
-    open: SharedString,
-    close: SharedString,
     apply: SharedString,
     defaults: SharedString,
     export: SharedString,
     reload: SharedString,
     saved: SharedString,
     loading: SharedString,
-    priority: SharedString,
-    restart: SharedString,
     disconnected: SharedString,
     conflict: SharedString,
     invalid: SharedString,
     failed: SharedString,
     copied: SharedString,
-    busy: SharedString,
-    open_hint: SharedString,
 }
 
 impl Strings {
     fn new(ctx: &SectionContext) -> Self {
         let t = |key| ctx.t(key);
         Self {
-            title: t("aria2AdvancedTitle"),
-            description: t("aria2AdvancedDescription"),
-            open: t("aria2AdvancedOpen"),
-            close: t("aria2AdvancedClose"),
-            apply: t("aria2AdvancedApply"),
-            defaults: t("aria2AdvancedDefaults"),
-            export: t("aria2AdvancedExport"),
-            reload: t("aria2AdvancedReload"),
-            saved: t("aria2AdvancedSaved"),
-            loading: t("aria2AdvancedLoading"),
-            priority: t("aria2AdvancedPriority"),
-            restart: t("aria2AdvancedRestart"),
+            title: t("setSubAria2"),
+            apply: t("setApply"),
+            defaults: t("setAria2Defaults"),
+            export: t("setAria2Copy"),
+            reload: t("setAria2Reload"),
+            saved: t("setAria2Saved"),
+            loading: t("setAria2Loading"),
             disconnected: t("localServiceDisconnected"),
             conflict: t("localServiceConflict"),
-            invalid: t("aria2AdvancedInvalid"),
+            invalid: t("setAria2Invalid"),
             failed: t("localServiceActionFailed"),
-            copied: t("aria2AdvancedExported"),
-            busy: t("aria2AdvancedBusy"),
-            open_hint: t("aria2AdvancedOpenHint"),
+            copied: t("setAria2Copied"),
         }
     }
 }
 
-pub(crate) fn row(ctx: &SectionContext) -> SettingsRow {
+pub(crate) fn tab(ctx: &SectionContext, id: &'static str) -> SettingsTab {
+    ctx.subtab(id, "Aria2").section(
+        SettingsSection::new()
+            .subtitle(ctx.t("setSubAria2Note"))
+            .row(row(ctx)),
+    )
+}
+
+fn row(ctx: &SectionContext) -> SettingsRow {
     let store = ctx.store();
     let strings = Strings::new(ctx);
-    let search_title = strings.title.clone();
-    SettingsRow::custom(move |_, row_key, window, cx| {
+    let row = SettingsRow::custom(move |_, row_key, window, cx| {
         let editor = window.use_keyed_state(
             SharedString::from(format!("{row_key}-aria2-options")),
             cx,
@@ -120,7 +114,7 @@ pub(crate) fn row(ctx: &SectionContext) -> SettingsRow {
                         input,
                         _input_subscription,
                         strings,
-                        open: false,
+                        load_attempted: false,
                         loading: false,
                         applying: false,
                         revision: None,
@@ -133,24 +127,24 @@ pub(crate) fn row(ctx: &SectionContext) -> SettingsRow {
                 }
             },
         );
+        let state = editor.read(cx);
+        let connected = state.connected(cx);
+        if connected != state.load_attempted {
+            editor.update(cx, |editor, cx| {
+                editor.load_attempted = connected;
+                if connected && editor.revision.is_none() {
+                    editor.load(true, window, cx);
+                }
+            });
+        }
         editor.read(cx).render(&editor, cx)
-    })
-    .keywords([search_title])
+    });
+    ctx.describe("Aria2AdvancedTitle", row)
 }
 
 impl Aria2Editor {
     fn connected(&self, cx: &App) -> bool {
         self.store.read(cx).daemon_connected()
-    }
-
-    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open = !self.open;
-        self.error = None;
-        self.status = None;
-        if self.open && self.revision.is_none() {
-            self.load(true, window, cx);
-        }
-        cx.notify();
     }
 
     fn load(&mut self, replace_draft: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -183,7 +177,6 @@ impl Aria2Editor {
                                     input.set_value(options.text, window, cx);
                                 });
                             }
-                            this.status = Some(this.strings.open_hint.to_string());
                         }
                     }
                     Err(error) => this.show_rpc_error(&error),
@@ -352,47 +345,17 @@ impl Aria2Editor {
         let connected = self.connected(cx);
         let busy = self.loading || self.applying || self.busy_hold.is_held();
         let strings = self.strings.clone();
-        let open_label = if self.open {
-            strings.close.clone()
-        } else {
-            strings.open.clone()
-        };
-        let mut content = v_flex().w_full().gap(tokens.spacing.md);
-        content = content.child(body_text(cx).child(strings.title.clone()));
-        content = content.child(body_text(cx).child(strings.description.clone()));
-        content = content.child(meta_text(cx).child(strings.priority.clone()));
-        content = content.child(meta_text(cx).child(strings.restart.clone()));
-        if !connected {
-            content = content.child(meta_text(cx).child(strings.disconnected.clone()));
-        } else if busy {
-            content = content.child(meta_text(cx).child(strings.busy.clone()));
-        }
-        content = content.child(
-            h_flex().gap(tokens.spacing.sm).child(
-                button(
-                    "aria2-options-toggle",
-                    open_label,
-                    ButtonVariant::Secondary,
-                    cx,
-                )
-                .disabled(busy || !connected)
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, window, cx| entity.update(cx, |this, cx| this.toggle(window, cx))
-                }),
-            ),
-        );
-        if self.open {
-            if self.loading {
-                content = content.child(meta_text(cx).child(strings.loading.clone()));
-            }
-            content = content.child(
+        let mut content = v_flex()
+            .w_full()
+            .py(tokens.spacing.xs)
+            .gap(tokens.spacing.md)
+            .child(
                 Textarea::new(&self.input)
                     .w_full()
                     .disabled(busy || !connected)
                     .aria_label(strings.title.clone()),
-            );
-            content = content.child(
+            )
+            .child(
                 h_flex()
                     .gap(tokens.spacing.sm)
                     .flex_wrap()
@@ -464,23 +427,21 @@ impl Aria2Editor {
                         }),
                     ),
             );
-            if let Some(error) = &self.error {
-                content = content.child(
-                    meta_text(cx)
-                        .text_color(
-                            fluxdown_ui_theme::active_theme(cx)
-                                .tokens()
-                                .colors
-                                .destructive,
-                        )
-                        .child(error.clone()),
-                );
-            }
-            if let Some(status) = &self.status {
-                content = content.child(meta_text(cx).child(status.clone()));
-            }
+        if let Some(error) = &self.error {
+            content = content.child(
+                meta_text(cx)
+                    .text_color(tokens.colors.destructive)
+                    .child(error.clone()),
+            );
         }
-        div().w_full().child(content)
+        let status = if !connected {
+            Some(strings.disconnected.clone())
+        } else if self.loading {
+            Some(strings.loading.clone())
+        } else {
+            self.status.clone().map(SharedString::from)
+        };
+        content.children(status.map(|status| meta_text(cx).child(status)))
     }
 }
 

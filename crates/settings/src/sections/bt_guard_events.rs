@@ -29,10 +29,10 @@ use crate::model::bt_guard::{
     reload_limit,
 };
 use crate::store::SettingsStore;
-use crate::ui::{
-    DROPDOWN_MIN_WIDTH, SettingsRow, SettingsSection, body_text, dropdown_button, empty_state,
-    meta_text,
-};
+use crate::ui::{SettingsRow, SettingsSection, body_text, dropdown_button, empty_state, meta_text};
+
+/// 筛选下拉的最小宽度（界面缩放前的 px）。
+const FILTER_DROPDOWN_WIDTH: f32 = 120.;
 
 // 列宽（界面缩放前的 px，经 `text_extent` 伸缩）。
 const COL_TIME: f32 = 132.;
@@ -46,19 +46,19 @@ const MIN_TABLE_WIDTH: f32 = 860.;
 pub(crate) fn section(ctx: &SectionContext) -> SettingsSection {
     let store = ctx.store();
     let translator = ctx.translator.clone();
-    SettingsSection::new().row(
-        SettingsRow::custom(move |_, key, window: &mut Window, cx: &mut App| {
-            let panel =
-                window.use_keyed_state(SharedString::from(format!("{key}-bt-guard-events")), cx, {
-                    let store = store.clone();
-                    let translator = translator.clone();
-                    move |_, cx| EventsPanel::new(store, translator, cx)
-                });
-            panel.update(cx, |panel, cx| panel.sync_translator(&translator, cx));
-            panel.into_any_element()
-        })
-        .keywords([ctx.t("btGuardTabEvents"), ctx.t("btGuardKeywords")]),
-    )
+    let mut row = SettingsRow::custom(move |_, key, window: &mut Window, cx: &mut App| {
+        let panel =
+            window.use_keyed_state(SharedString::from(format!("{key}-bt-guard-events")), cx, {
+                let store = store.clone();
+                let translator = translator.clone();
+                move |_, cx| EventsPanel::new(store, translator, cx)
+            });
+        panel.update(cx, |panel, cx| panel.sync_translator(&translator, cx));
+        panel.into_any_element()
+    })
+    .keywords([ctx.t("btGuardKeywords")]);
+    row.title = ctx.t("setSubBtEvents");
+    SettingsSection::new().row(row)
 }
 
 pub(crate) struct EventsPanel {
@@ -228,7 +228,7 @@ impl EventsPanel {
             &options,
             SharedString::from(current.unwrap_or_default()),
             false,
-            Some(active_theme(cx).text_extent(DROPDOWN_MIN_WIDTH)),
+            Some(active_theme(cx).text_extent(FILTER_DROPDOWN_WIDTH)),
             Rc::new(move |value: SharedString, cx: &mut App| {
                 view.update(cx, |this, cx| apply(this, &value, cx));
             }),

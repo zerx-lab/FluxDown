@@ -4,12 +4,19 @@ use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::download_manager::content_reuse::ReusePublication;
-use crate::downloader::{self, DownloadError, DownloadParams, ProgressUpdate, TEMP_EXT};
+use crate::downloader::{
+    self,
+    outcome::{AfterCommit, WorkerOutcome},
+};
+use crate::error::DownloadError;
 use crate::file_exists::OverwritePolicy;
-use crate::intercept::ProtocolKind;
+use crate::job::{DownloadParams, ProgressUpdate};
+use crate::model::TaskRuntime;
+use crate::path_guard::TEMP_EXT;
+use crate::publication::ReusePublication;
 use crate::recording::{Control, journal, store::Track};
-use crate::transfer_activity::{TaskRuntime, next_sample_sequence};
+use crate::transfer_activity::next_sample_sequence;
+use crate::url_kind::ProtocolKind;
 
 mod parser;
 mod stream;
@@ -56,40 +63,43 @@ async fn send(p: &DownloadParams, frame: ProgressUpdate) {
     }
 }
 
-pub(crate) async fn run(mut params: DownloadParams, control: &Control) {
+pub(crate) async fn run(mut params: DownloadParams, control: &Control) -> WorkerOutcome {
     let mut progress = Progress::default();
-    let result = run_inner(&mut params, control, &mut progress).await;
-    let mut frame = ProgressUpdate {
-        task_id: params.task_id.clone(),
-        downloaded_bytes: progress.written,
-        transfer_bytes: Some(progress.received),
-        ..Default::default()
-    };
-    match result {
+    match run_inner(&mut params, control, &mut progress).await {
         Ok(name) => {
-            frame.status = 3;
-            frame.file_name = name;
-            frame.total_bytes = progress.written;
+            let mut outcome =
+                WorkerOutcome::completed(params.task_id.clone(), progress.written, name);
+            if let WorkerOutcome::Completed(completion) = &mut outcome {
+                completion.frame.transfer_bytes = Some(progress.received);
+                let db = params.db.clone();
+                let task_id = params.task_id.clone();
+                completion.after_commit = Some(AfterCommit::recording(async move {
+                    if let Err(error) = journal::reconcile(&db, &task_id).await {
+                        crate::logger::report_warning(
+                            "flv-download",
+                            "retire delivery journal",
+                            &error,
+                        );
+                    }
+                }));
+            }
+            outcome
         }
-        Err(DownloadError::Cancelled) => return,
         Err(error) => {
             let error = match error {
                 DownloadError::Request(error) => DownloadError::Request(error.without_url()),
                 error => error,
             };
-            crate::logger::report_error("flv-download", "record stream", &error);
-            frame.status = 4;
-            frame.error_message = error.to_string();
-            if let Err(db_error) = params
-                .db
-                .update_task_status(&params.task_id, 4, &frame.error_message)
-                .await
-            {
-                crate::logger::report_error("flv-download", "persist failure", &db_error);
+            if !matches!(error, DownloadError::Cancelled) {
+                crate::logger::report_error("flv-download", "record stream", &error);
             }
+            let mut outcome = WorkerOutcome::from_transfer_error(&error);
+            if let WorkerOutcome::Failed(failure) = &mut outcome {
+                failure.transfer_bytes = Some(progress.received);
+            }
+            outcome
         }
     }
-    send(&params, frame).await;
 }
 
 async fn run_inner(
@@ -103,9 +113,10 @@ async fn run_inner(
             .ok_or(DownloadError::Cancelled)?;
     // The manager activates the row before spawning us. Never write status 1
     // here: pause can win while Track::open is awaiting durable storage.
-    if row.status != 1 {
+    if !matches!(row.status, 1 | 5) || p.cancel_token.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
+    downloader::enter_run_phase(&p.db, &p.task_id, 1).await?;
     progress.written = row.downloaded_bytes;
     if p.spec.method != reqwest::Method::GET
         || p.spec.body.is_some()
@@ -161,7 +172,7 @@ async fn run_inner(
     let avoid = crate::media_output::sibling_avoid(p).await;
     let lease = {
         let publication = ReusePublication::lock(&p.db).await;
-        let name = downloader::claim_output_name_locked(
+        let name = crate::output::claim_output_name_locked(
             &publication,
             &temp,
             dir,
@@ -190,7 +201,7 @@ async fn run_inner(
         },
     )
     .await;
-    let replacement = downloader::finalize_output(p, ProtocolKind::Http, Some(lease))
+    let replacement = crate::category_route::finalize_output(p, ProtocolKind::Http, Some(lease))
         .await
         .map_err(|error| match error {
             DownloadError::Cancelled => {
@@ -209,9 +220,5 @@ async fn run_inner(
     journal::landed(&p.db, &p.task_id, delivery, &path).await?;
     p.db.update_task_progress(&p.task_id, progress.written)
         .await?;
-    p.db.update_task_status(&p.task_id, 3, "").await?;
-    if let Err(error) = journal::reconcile(&p.db, &p.task_id).await {
-        crate::logger::report_warning("flv-download", "retire delivery journal", &error);
-    }
     Ok(row.file_name)
 }

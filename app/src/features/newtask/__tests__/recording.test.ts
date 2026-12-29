@@ -1,0 +1,60 @@
+import { expect, test } from "nsh/test";
+import { BridgeError } from "../../../bridge";
+import { METHOD } from "../../../shared/protocol";
+import { type Opened, openNewTask, openSheet, settle, sheetGone } from "./harness";
+
+const URL = "https://media.example/live[1-3].flv?sig=a%2Fb#stream";
+
+async function enterRecording(opened: Opened, text = URL): Promise<void> {
+  await openSheet(opened);
+  await opened.app.press("id:new-record-flv");
+  await opened.app.paste("id:new-input", { text });
+  await settle(opened);
+}
+
+function noOrdinaryDownload(opened: Opened): void {
+  expect(opened.fake.argsOf(METHOD.DAEMON_LINK_PROBE)).toEqual([]);
+  expect(opened.fake.argsOf(METHOD.DAEMON_TASK_PREFLIGHT_CREATE)).toEqual([]);
+  expect(opened.fake.argsOf(METHOD.DAEMON_TASK_CREATE)).toEqual([]);
+  expect(opened.fake.argsOf(METHOD.DAEMON_TASK_CREATE_MANY)).toEqual([]);
+}
+
+test("explicit recording preserves the literal URL and bypasses download preflights", async () => {
+  const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => ({ taskId: "live" })) });
+  await enterRecording(opened);
+  await opened.app.press("id:new-start-button");
+  await sheetGone(opened);
+  const args = opened.fake.argsOf(METHOD.DAEMON_TASK_RECORD_FLV);
+  expect(args.length).toBe(1);
+  expect(args[0]).toMatchObject({ request: { url: URL, segments: 1, checksum: "" } });
+  noOrdinaryDownload(opened);
+});
+
+test("an older service refuses recording without falling back to normal download", async () => {
+  const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => {
+    throw new BridgeError("unsupported", "not implemented");
+  }) });
+  await enterRecording(opened);
+  await opened.app.press("id:new-start-button");
+  await opened.until("此下载服务不支持 HTTP-FLV 录制，请升级。");
+  expect(opened.fake.argsOf(METHOD.DAEMON_TASK_RECORD_FLV).length).toBe(1);
+  noOrdinaryDownload(opened);
+});
+
+test("an ambiguous recording receipt closes the form and warns against repeating it", async () => {
+  const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => ({})) });
+  await enterRecording(opened);
+  await opened.app.press("id:new-start-button");
+  await sheetGone(opened);
+  await opened.until("录制可能已开始。请先检查任务列表，再决定是否重试。");
+  expect(opened.fake.argsOf(METHOD.DAEMON_TASK_RECORD_FLV).length).toBe(1);
+  noOrdinaryDownload(opened);
+});
+
+test("multiple or command-like recording URLs are not expanded or submitted", async () => {
+  const opened = await openNewTask();
+  await enterRecording(opened, `${URL}\nhttps://media.example/other.flv`);
+  await opened.until("仅支持单个 HTTP(S) 直播直链");
+  expect(opened.fake.argsOf(METHOD.DAEMON_TASK_RECORD_FLV)).toEqual([]);
+  noOrdinaryDownload(opened);
+});

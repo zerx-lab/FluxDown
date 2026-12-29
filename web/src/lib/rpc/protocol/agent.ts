@@ -344,6 +344,8 @@ export interface LinkDeviceInfo {
   /** 本机备注名；`name` 已是生效名（备注名优先）。 */
   customName?: string;
   appVersion?: string;
+  /** 首选地址（`ip:port` 或完整 URL）：配对时连上的，或之后经已认证链路确认的。 */
+  address?: string;
   /** 对端登录云账号时自报的云设备 id（用于与云设备合并）。 */
   cloudDeviceId?: string;
   /** 该对端可控制本机（本机批准过其「请求控制」配对）。 */
@@ -846,6 +848,8 @@ export interface UpdateStatusDto {
   downloadedBytes: number;
   /** 下载完成后立即安装（用户已点「更新并重启」，包仍在下载）。 */
   installPending: boolean;
+  /** 最近一次自动检查因网络按流量计费而没有自动下载；仅 `available` 阶段有意义。旧 agent 不带该字段。 */
+  autoDownloadPaused?: boolean;
   /** 手动升级用的资产直链；无可用资产时为空串。 */
   downloadUrl: string;
   releasePageUrl: string;

@@ -100,6 +100,10 @@ static LOGIN_SHELL_PATH: tokio::sync::OnceCell<Option<String>> = tokio::sync::On
 /// 一致），继承的 PATH 中其余目录在后，去重合并。
 #[cfg(not(windows))]
 pub(super) async fn apply_full_path_env(cmd: &mut Command) {
+    // 手机上没有登录 shell；组件需要的 PATH 已由 `components::tool_command` 设好。
+    if cfg!(target_os = "android") {
+        return;
+    }
     let Some(login) = LOGIN_SHELL_PATH.get_or_init(read_login_shell_path).await else {
         return;
     };

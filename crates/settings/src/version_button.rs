@@ -16,13 +16,14 @@ use fluxdown_protocol::{
     APP_VERSION, PROTOCOL_VERSION, UpdateFailure, UpdatePhase, UpdateStatusDto, update_prompt,
 };
 use fluxdown_ui_components::toast;
-use fluxdown_ui_components::{FluxIcon, tabular_numbers};
+use fluxdown_ui_components::{FluxIcon, tabular_numbers, tooltip_view};
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Context, Entity,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Window, div, ease_out_quint, prelude::FluentBuilder as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, ease_out_quint,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::{
     Icon, Sizable as _, Size, WindowExt as _,
@@ -35,12 +36,16 @@ use gpui_component::{
 
 use crate::store::SettingsStore;
 use crate::update_prompt::install_in_flight;
-use crate::update_view::{download_percent, failure_key, portable_recovery, status_line};
+use crate::update_view::{
+    download_percent, failure_key, paused_line, portable_recovery, status_line,
+};
 
 /// chrome 布局条目 id（与 Web `web/src/shell/chromeCatalog.ts` 一致）。
 pub const VERSION_WIDGET_ID: &str = "appVersion";
 /// 编辑布局时的占位 / 拖拽预览文案键。
 pub const VERSION_WIDGET_LABEL_KEY: &str = "chromeWidgetVersion";
+/// 计费网络暂停自动下载的短说明：状态栏提示与菜单只占一行。
+const PAUSED_SHORT_KEY: &str = "updatePausedMeteredShort";
 
 /// 宿主动作。
 pub type VersionHostAction = Rc<dyn Fn(&mut App)>;
@@ -64,6 +69,8 @@ pub enum UpdateBadge {
     Available {
         version: String,
         manual: bool,
+        /// 因计费网络没有自动下载：可能停留很久，点击会先下载，不能写成「重启以更新」。
+        paused: bool,
     },
     Downloading {
         version: String,
@@ -139,6 +146,7 @@ pub fn update_badge(
             }
             (skipped != Some(version.as_str())).then(|| UpdateBadge::Available {
                 manual: status.manual_reason.is_some(),
+                paused: status.auto_download_paused,
                 version,
             })
         }
@@ -289,18 +297,31 @@ impl VersionButton {
             return (leading, None, SharedString::from(tooltip));
         };
         let (icon, suffix, tooltip) = match badge {
-            UpdateBadge::Available { version, manual } => (
-                Some(if *manual {
+            UpdateBadge::Available {
+                version,
+                manual,
+                paused,
+            } => (
+                Some(if *manual || *paused {
                     FluxIcon::CircleArrowDown
                 } else {
                     FluxIcon::RotateCw
                 }),
                 text(if *manual {
                     "updateViewDetails"
+                } else if *paused {
+                    "updateTitleAvailable"
                 } else {
                     "updateTitleReady"
                 }),
-                with_version("newVersionFound", version),
+                match paused_line(status) {
+                    Some(_) => format!(
+                        "{}\n{}",
+                        with_version("newVersionFound", version),
+                        text(PAUSED_SHORT_KEY)
+                    ),
+                    None => with_version("newVersionFound", version),
+                },
             ),
             UpdateBadge::Downloading { version, percent } => {
                 let percent = percent.to_string();
@@ -437,6 +458,7 @@ fn version_menu(menu: PopupMenu, entity: &Entity<VersionButton>, cx: &App) -> Po
     }
     let title = SharedString::from(format!("FluxDown v{APP_VERSION}"));
     let subtitle = SharedString::from(subtitle);
+    let paused = paused_line(status).map(|_| text(PAUSED_SHORT_KEY));
     let mut menu = menu
         .max_w(active_theme(cx).density().status_control * 14.)
         .item(
@@ -456,6 +478,15 @@ fn version_menu(menu: PopupMenu, entity: &Entity<VersionButton>, cx: &App) -> Po
                             .text_color(theme.tokens().colors.muted_foreground)
                             .child(subtitle.clone()),
                     )
+                    .children(paused.clone().map(|line| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(caption.size)
+                            .line_height(caption.line_height)
+                            .text_color(theme.tokens().colors.muted_foreground)
+                            .child(line)
+                    }))
             })
             .disabled(true),
         )
@@ -467,6 +498,11 @@ fn version_menu(menu: PopupMenu, entity: &Entity<VersionButton>, cx: &App) -> Po
         && let Some(action) = badge.action()
     {
         let (label, icon) = match action {
+            UpdateBadgeAction::Install
+                if matches!(badge, UpdateBadge::Available { paused: true, .. }) =>
+            {
+                (text("updateNow"), FluxIcon::Download)
+            }
             UpdateBadgeAction::Install => (text("updateTitleReady"), FluxIcon::RotateCw),
             UpdateBadgeAction::OpenPrompt => (text("updateViewDetails"), FluxIcon::CircleArrowDown),
         };
@@ -594,7 +630,8 @@ impl Render for VersionButton {
             .with_size(Size::XSmall)
             .h(control_height)
             .px(tokens.spacing.xs)
-            .tooltip(tooltip)
+            // 按钮自带提示按单行定位，两行内容会伸出窗口右缘：提示移到外层，这里只留无障碍名称。
+            .accessibility_label(tooltip.clone())
             .child(content)
             .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
                 let mut state = view.read(cx).state.clone();
@@ -617,6 +654,7 @@ impl Render for VersionButton {
             .rounded(radius)
             .when(highlighted, |this| this.bg(color.opacity(0.12)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(move |window, cx| tooltip_view(tooltip.clone(), window, cx))
             .child(trigger)
     }
 }
@@ -727,6 +765,30 @@ mod tests {
         assert!(matches!(
             badge(&status(UpdatePhase::Checking)),
             Some(UpdateBadge::Available { .. })
+        ));
+    }
+
+    /// 暂停期间（含周期复查）不能提示「重启以更新」；下载完成后恢复。
+    #[test]
+    fn paused_download_is_marked_until_downloaded() {
+        for phase in [UpdatePhase::Available, UpdatePhase::Checking] {
+            for paused in [true, false] {
+                let mut current = status(phase);
+                current.auto_download_paused = paused;
+                assert_eq!(
+                    badge(&current),
+                    Some(UpdateBadge::Available {
+                        version: "2.0.0".to_owned(),
+                        manual: false,
+                        paused,
+                    }),
+                    "{phase:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            badge(&status(UpdatePhase::Ready)),
+            Some(UpdateBadge::Ready { .. })
         ));
     }
 

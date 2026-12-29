@@ -1,7 +1,7 @@
 import { GUARD_COLUMNS_MIN_WIDTH, peerGuardView } from '../../../lib/btGuard'
 import type { PeerGuardView } from '../../../lib/btGuard'
 import { normalizeCountry } from '../../../lib/flags/flags'
-import type { BtPeerDto, BtPeerTransport, BtStatusDto, BtTrackerDto, BtTrackerStatus } from '../../../lib/rpc'
+import type { BtPeerDto, BtPeerTransport, BtStatusDto, BtTrackerDto, BtTrackerStatus } from '../../../lib/rpc/protocol'
 import type { TaskState } from '../model/task'
 import type { Translate } from '../table/text'
 

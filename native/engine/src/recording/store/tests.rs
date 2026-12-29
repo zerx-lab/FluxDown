@@ -8,7 +8,7 @@ pub(crate) async fn insert_test_task(db: &Db, task_id: &str, path: &Path) {
     db.insert_task(
         task_id,
         "https://example.invalid/live",
-        output::file_name(path)
+        crate::path_guard::file_name(path)
             .unwrap()
             .strip_suffix(TEMP_EXT)
             .unwrap(),
@@ -467,7 +467,7 @@ async fn unclaimed_path_or_missing_proof_never_implies_resume_from_zero() {
             .http_partial_name
             .is_empty()
     );
-    f.db.record_http_partial(TASK, output::file_name(&f.path).unwrap())
+    f.db.record_http_partial(TASK, crate::path_guard::file_name(&f.path).unwrap())
         .await
         .unwrap();
     for bad in ["1:8:5", "1:8:5:live2|unknown|video", "1:-1:5:live1|x|video"] {
@@ -488,7 +488,7 @@ async fn unclaimed_audio_is_not_promoted_to_the_primary_track() {
     let open = || Track::open(&f.db, &f.control, &path, key, false, "audio");
     assert!(open().await.is_err());
     assert!(!path.exists());
-    f.db.record_audio_partial(TASK, output::file_name(&path).unwrap())
+    f.db.record_audio_partial(TASK, crate::path_guard::file_name(&path).unwrap())
         .await
         .unwrap();
     let video = f.open(true).await.unwrap();
@@ -569,7 +569,7 @@ async fn lost_initial_commit_acknowledgement_preserves_the_durable_file() {
     let checkpoint = f.checkpoint().await;
     // Run the error path as if COMMIT succeeded but its response was lost.
     track
-        .remove_unclaimed(output::file_name(&f.path).unwrap(), false)
+        .remove_unclaimed(crate::path_guard::file_name(&f.path).unwrap(), false)
         .await
         .unwrap();
     assert!(f.path.is_file());
@@ -600,7 +600,7 @@ async fn initial_cleanup_never_removes_or_adopts_an_empty_replacement() {
     std::fs::rename(&f.path, f.path.with_extension("original")).unwrap();
     std::fs::write(&f.path, b"").unwrap();
     track
-        .remove_unclaimed(output::file_name(&f.path).unwrap(), false)
+        .remove_unclaimed(crate::path_guard::file_name(&f.path).unwrap(), false)
         .await
         .unwrap();
     assert!(f.path.is_file());

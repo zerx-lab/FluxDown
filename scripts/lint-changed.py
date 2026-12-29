@@ -44,6 +44,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONF_DIR = Path("scripts/lint-changed")
+# macOS 上 gpui-component 依赖的 AppKit feature 由平台层开启，平台层只有组合根链接；
+# 单独编译别的 UI crate 会失败，所以选中 UI crate 时一并编译组合根。
+UI_ROOT_PACKAGE = "fluxdown_ui_app"
 
 BLOCKING = ["string_slice", "panic", "dbg_macro", "mem_forget"]
 ADVISORY = [
@@ -263,25 +266,38 @@ def main() -> None:
             print("lint-changed: 改动文件不属于任何 workspace package，跳过")
             sys.exit(0)
 
-    cmd = ["cargo", "clippy"]
-    for p in packages:
-        cmd += ["-p", p]
-    cmd += ["--all-targets", "--message-format=json", "--"]
-    for n in BLOCKING + ADVISORY:
-        cmd += ["-W", f"clippy::{n}"]
-    env = {**os.environ, "CLIPPY_CONF_DIR": str(ROOT / CONF_DIR)}
-    print(f"lint-changed: cargo clippy 包: {', '.join(packages)}", flush=True)
-    r = subprocess.run(
-        cmd, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"
-    )
+    ui_dir = ROOT / "crates"
+    ui_names = {n for n, d in pkgs_meta if d.is_relative_to(ui_dir)}
+    ui_packages = sorted({p for p in packages if p in ui_names})
+    if ui_packages:
+        ui_packages = sorted({*ui_packages, UI_ROOT_PACKAGE})
+    # 引擎给 quickjs-jit 开 `parallel`，桌面端的 NSH 在该 feature 下编译不过；
+    # 同一次 cargo 调用会合并 feature，因此两组分开跑（见 rule://workspace-patches）。
+    groups = [g for g in ([p for p in packages if p not in ui_names], ui_packages) if g]
 
-    if args.verbose:
-        sys.stdout.write(r.stdout)
-        sys.stderr.write(r.stderr)
+    env = {**os.environ, "CLIPPY_CONF_DIR": str(ROOT / CONF_DIR)}
+    output: list[str] = []
+    for group in groups:
+        cmd = ["cargo", "clippy"]
+        for p in group:
+            cmd += ["-p", p]
+        cmd += ["--all-targets", "--message-format=json", "--"]
+        for n in BLOCKING + ADVISORY:
+            cmd += ["-W", f"clippy::{n}"]
+        print(f"lint-changed: cargo clippy 包: {', '.join(group)}", flush=True)
+        r = subprocess.run(
+            cmd, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+        if args.verbose:
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+        if r.returncode != 0 and not r.stdout.strip():
+            die(f"cargo clippy 失败: {r.stderr.strip()}")
+        output += r.stdout.splitlines()
 
     hits: dict[tuple[str, int, int, str], str] = {}
     errors: list[str] = []
-    for raw in r.stdout.splitlines():
+    for raw in output:
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError:
@@ -320,8 +336,6 @@ def main() -> None:
         for e in errors:
             sys.stderr.write(e)
         sys.exit(2)
-    if r.returncode != 0 and not hits and not r.stdout.strip():
-        die(f"cargo clippy 失败: {r.stderr.strip()}")
 
     blocked = advisory = 0
     for (f, line, col, code), text in sorted(hits.items()):

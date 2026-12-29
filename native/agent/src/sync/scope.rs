@@ -73,6 +73,19 @@ impl SyncService {
         if !is_collection_scope(collection) {
             return Err(SyncError::UnknownKey(collection.to_owned()));
         }
+        // 清凭据要重置水位,不能被进行中的一轮收尾时覆盖;其余策略不必等那一轮。
+        let was_sharing = self
+            .state
+            .lock()
+            .await
+            .collection_policies
+            .get(collection)
+            .is_some_and(|current| current.sync_credentials);
+        let _gate = if was_sharing && !policy.sync_credentials {
+            Some(self.gate.lock().await)
+        } else {
+            None
+        };
         let epoch = self.cloud.request_epoch();
         let edited_at = self.cloud.server_now_ms();
         let status = {
@@ -92,6 +105,13 @@ impl SyncService {
             };
             if purge {
                 purge_credentials(&mut state, collection, edited_at);
+            } else if sync_credentials {
+                // 又打开了:还没清完的不再清。
+                state.sync_collections.purging.remove(collection);
+                state
+                    .sync_collections
+                    .purges
+                    .retain(|key, _| collection_scope_of(key) != Some(collection));
             }
             state.refresh_sync_projection();
             self.events

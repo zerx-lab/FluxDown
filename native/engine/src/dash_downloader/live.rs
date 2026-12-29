@@ -8,8 +8,8 @@ use super::{
     Control, DownloadError, DownloadParams, DownloadSpec, Rendered, TEMP_EXT, build_audio_path,
     dash_resume_key, journal, output, output_name, record_audio_output, render_tracks,
 };
-use crate::download_manager::content_reuse::ReusePublication;
 use crate::intercept::ctx::SegmentTrack;
+use crate::publication::ReusePublication;
 use crate::recording::store::{self, Track};
 use manifest::{Plan, TrackPlan};
 use network::Meter;
@@ -610,7 +610,7 @@ pub(super) async fn record(
     }
     let seal = control.seal(has_video)?;
     let _local_work = crate::transfer_activity::LocalWorkGuard::new(p.sink.clone());
-    p.db.update_task_status(&p.task_id, 5, "").await?;
+    // The manager owns terminal and pause status; do not reactivate a stopped row.
     run.meter.progress(p, false, Some(&name), true).await?;
     let recorded_audio = audio_temp.as_deref().filter(|_| has_audio);
     let delivery = journal::begin(
@@ -659,11 +659,11 @@ async fn publish(
                 _ => (video.to_owned(), target.to_owned()),
             };
             let publication = ReusePublication::lock(&p.db).await;
-            let chosen = crate::downloader::claim_output_name_locked(
+            let chosen = crate::output::claim_output_name_locked(
                 &publication,
                 &src,
                 dir,
-                output::file_name(&desired)?,
+                crate::path_guard::file_name(&desired)?,
                 &p.overwrite,
                 &avoid,
                 separate,
@@ -688,7 +688,7 @@ async fn publish(
             &p.task_id,
             audio,
             dir,
-            output::file_name(&desired)?,
+            crate::path_guard::file_name(&desired)?,
             &avoid,
         )
         .await?;
