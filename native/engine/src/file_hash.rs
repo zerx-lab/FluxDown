@@ -580,13 +580,28 @@ pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) ->
     }
 }
 
+/// 该文件系统的目录创建时间能否用来识别目录。参数是 `statfs` 的 `f_type`。
+///
+/// Linux 对两种文件系统都报告支持创建时间，但根目录的值不可用：vfat 恒为 0，换盘后
+/// 看不出区别；exFAT 取挂载时刻，同一只盘重新挂载就变。
+#[cfg(target_os = "linux")]
+fn birth_identifies_directory(filesystem: i128) -> bool {
+    const MSDOS_SUPER_MAGIC: i128 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: i128 = 0x2011_BAB0;
+    !matches!(filesystem, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
+}
+
 /// 从已经打开的目录读取创建时间。Linux 的 musl std 元数据可能缺少 created，
 /// 直接 statx 取 BTIME；没有创建时间的文件系统不得用随子目录更新的 ctime 替代。
+/// vfat / exFAT 和无法确定文件系统时返回 `None`，由调用方改用设备号。
 pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{AtFlags, StatxFlags, statx};
         use std::time::{Duration, SystemTime};
+        if !birth_identifies_directory(i128::from(rustix::fs::fstatfs(file).ok()?.f_type)) {
+            return None;
+        }
         if let Ok(stat) = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)
             && stat.stx_mask & StatxFlags::BTIME.bits() != 0
         {
@@ -687,6 +702,21 @@ pub(crate) async fn remove_staged_file(path: &Path, claimed: VerifiedFile) -> st
 #[cfg(test)]
 mod tests {
     use super::{FileHashError, HashAlgorithm, hash_file};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vfat_creation_time_never_identifies_a_directory() {
+        assert!(!super::birth_identifies_directory(0x4d44));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exfat_creation_time_never_identifies_a_directory() {
+        assert!(!super::birth_identifies_directory(0x2011_BAB0));
+        // ext4、btrfs 仍使用创建时间。
+        assert!(super::birth_identifies_directory(0xEF53));
+        assert!(super::birth_identifies_directory(0x9123_683E));
+    }
 
     /// 测试夹具目录：随返回值释放时删除。
     struct TempDir(std::path::PathBuf);
