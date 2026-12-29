@@ -129,7 +129,7 @@ function DiagnosisSection(): JSX.Element {
     <>
       <If when={failure()}>{(text) => <Banner tone="error" title={t("appDiagnosisFailed")} message={text()} />}</If>
       <Section
-        title={t("settingsCatDoctor")}
+        title={t("doctorTitle")}
         action={
           <If when={result() !== null}>
             <Button variant="ghost" size="sm" icon="copy" label={t("doctorCopyReport")} onPress={() => void copy()} testID="maintenance-copy" />
