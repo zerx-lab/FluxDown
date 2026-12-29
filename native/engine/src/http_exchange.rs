@@ -1676,10 +1676,23 @@ pub(crate) async fn adapt_probe_request(
                         if has_task_ua {
                             // 场景 A（Cloudflare 反爬）：浏览器 UA 与 rustls 指纹冲突，剥离 UA
                             if attempt == 0 {
-                                log_info!(
-                                    "[resolve] server rejection (403/429): stripping browser UA to avoid bot detection"
+                                let inferred = spec_with_inferred_referrer(spec, url);
+                                current_adapted = Some(
+                                    if spec.explicit_user_agent
+                                        && inferred.referrer != spec.referrer
+                                    {
+                                        // 先保留显式 UA，验证只缺 Referer 的防盗链；若仍被拒，再换中性 UA。
+                                        log_info!(
+                                            "[resolve] server rejection (403/429): keeping explicit UA with inferred origin Referer"
+                                        );
+                                        inferred
+                                    } else {
+                                        log_info!(
+                                            "[resolve] server rejection (403/429): stripping browser UA to avoid bot detection"
+                                        );
+                                        probe_ua_fallback(spec)
+                                    },
                                 );
-                                current_adapted = Some(probe_ua_fallback(spec));
                             } else if spec.referrer.is_empty() {
                                 // 若剥离 UA 依然被拒绝且无 Referer，尝试补全推导 Referer
                                 log_info!(

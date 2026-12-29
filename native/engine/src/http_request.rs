@@ -355,7 +355,7 @@ impl<'s> HttpRequest<'s> {
                     })
                 })
                 .unwrap_or(if applicable { captured } else { "" });
-            let value = cookies.header(url, base);
+            let value = cookies.header(url, base, anchor.is_some_and(|a| a.scheme() == "http"));
             if !value.is_empty() {
                 req = req.header(COOKIE, value.as_ref());
             }
@@ -1610,7 +1610,69 @@ mod tests {
                     .filter(|hop| hop.path == path)
                     .map(|hop| hop.header("user-agent"))
                     .collect::<Vec<_>>(),
-                [Some(DEFAULT_BROWSER_UA), Some(DEFAULT_UA), Some(DEFAULT_UA)],
+                [
+                    Some(DEFAULT_BROWSER_UA),
+                    Some(DEFAULT_BROWSER_UA),
+                    Some(DEFAULT_UA)
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_browser_identity_is_preserved_when_only_referrer_is_missing()
+    -> anyhow::Result<()> {
+        use crate::http_client::DEFAULT_BROWSER_UA;
+        fn route(seen: &Seen, port: u16) -> String {
+            if seen.header("user-agent") == Some(DEFAULT_BROWSER_UA)
+                && seen.header("referer") == Some(format!("http://probe.ua.test:{port}/").as_str())
+            {
+                return response(
+                    "200 OK",
+                    "Content-Type: application/octet-stream\r\n",
+                    "data",
+                );
+            }
+            response("403 Forbidden", "", "")
+        }
+        let (port, log) = serve(route).await;
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .user_agent(DEFAULT_BROWSER_UA)
+                .resolve("probe.ua.test", SocketAddr::from(([127, 0, 0, 1], port))),
+            false,
+        )
+        .build()?;
+        for (path, headers) in [
+            (
+                "/captured",
+                [("User-Agent".into(), DEFAULT_BROWSER_UA.into())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ("/client", HashMap::new()),
+        ] {
+            let spec = RequestSpec {
+                explicit_user_agent: true,
+                extra_headers: headers,
+                ..RequestSpec::empty_get()
+            };
+            let url = format!("http://probe.ua.test:{port}{path}");
+            let (info, adapted, _) =
+                crate::downloader::resolve_file_info_held(&client, &url, &spec).await?;
+            assert_eq!(info.total_bytes, 4);
+            let adapted = adapted.unwrap();
+            assert_eq!(adapted.extra_headers, spec.extra_headers);
+            assert!(!adapted.referrer.is_empty());
+            let seen = hops(&log);
+            assert_eq!(
+                seen.iter()
+                    .filter(|hop| hop.path == path)
+                    .map(|hop| hop.header("user-agent"))
+                    .collect::<Vec<_>>(),
+                [Some(DEFAULT_BROWSER_UA), Some(DEFAULT_BROWSER_UA)]
             );
         }
         Ok(())

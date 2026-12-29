@@ -144,15 +144,59 @@ impl SessionCookies {
         }
     }
 
-    pub(crate) fn header<'a>(&self, url: &Url, captured: &'a str) -> Cow<'a, str> {
-        let mut storage = self.lock();
-        let Some(jars) = self
-            .scoped_jars(url)
-            .or_else(|| storage.partition(url).as_deref())
-        else {
-            return Cow::Borrowed(captured);
+    pub(crate) fn header<'a>(
+        &self,
+        url: &Url,
+        captured: &'a str,
+        captured_over_http: bool,
+    ) -> Cow<'a, str> {
+        let storage = self.lock();
+        if let Some(jars) = self.scoped_jars(url) {
+            // 精确来源凭据不参与跨源的 HTTP → HTTPS 合并。
+            return jars.merge(url, captured, false);
+        }
+        let Some(insecure) = storage.http.as_deref() else {
+            return storage
+                .https
+                .as_deref()
+                .filter(|_| url.scheme() == "https")
+                .map_or(Cow::Borrowed(captured), |jars| {
+                    jars.merge(url, captured, false)
+                });
         };
-        let live = jars.live.cookies(url);
+        if url.scheme() != "https" {
+            return insecure.merge(url, captured, false);
+        }
+
+        // HTTP 学得的 Cookie 可以升级发送，但不能替换 HTTPS 捕获值；
+        // HTTPS 已轮换或删除的名称（含墓碑）始终优先于 HTTP jar。
+        let mut http_url = url.clone();
+        // 不让明文响应伪造 Secure 属性：仅使用它在 HTTP 下本可发送的 Cookie。
+        let fallback = if http_url.set_scheme("http").is_ok() {
+            insecure.merge(&http_url, captured, !captured_over_http)
+        } else {
+            Cow::Borrowed(captured)
+        };
+        if let Some(secure) = storage.https.as_deref() {
+            Cow::Owned(secure.merge(url, fallback.as_ref(), false).into_owned())
+        } else {
+            fallback
+        }
+    }
+}
+
+fn has_cookie_name(pairs: &str, name: &str) -> bool {
+    pairs.split(';').any(|entry| {
+        entry
+            .trim()
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == name)
+    })
+}
+
+impl Jars {
+    fn merge<'a>(&self, url: &Url, captured: &'a str, protect_capture: bool) -> Cow<'a, str> {
+        let live = self.live.cookies(url);
         let fresh = live
             .as_ref()
             .and_then(|value| value.to_str().ok())
@@ -160,7 +204,22 @@ impl SessionCookies {
         if captured.is_empty() {
             return Cow::Owned(fresh.to_owned());
         }
-        let replaced = jars.replaced.cookies(url);
+        if protect_capture {
+            let mut merged = captured.to_owned();
+            for pair in fresh
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| !pair.is_empty())
+            {
+                let name = pair.split('=').next().unwrap_or_default().trim();
+                if !has_cookie_name(captured, name) {
+                    merged.push_str("; ");
+                    merged.push_str(pair);
+                }
+            }
+            return Cow::Owned(merged);
+        }
+        let replaced = self.replaced.cookies(url);
         let Some(names) = replaced.as_ref().and_then(|value| value.to_str().ok()) else {
             return crate::credential_scope::merge_cookies(captured, Some(fresh));
         };
@@ -171,12 +230,7 @@ impl SessionCookies {
             .filter(|pair| !pair.is_empty())
         {
             let name = pair.split('=').next().unwrap_or_default().trim();
-            if names.split(';').any(|entry| {
-                entry
-                    .trim()
-                    .split_once('=')
-                    .is_some_and(|(key, _)| key == name)
-            }) {
+            if has_cookie_name(names, name) {
                 continue;
             }
             if !merged.is_empty() {
@@ -199,6 +253,51 @@ mod tests {
     use super::{HeaderMap, SET_COOKIE, SessionCookies, Url};
 
     #[test]
+    fn upgrade_fallback_preserves_https_capture_and_tombstones() {
+        let session = SessionCookies::default();
+        let http = Url::parse("http://media.example.test/list").unwrap();
+        let https = Url::parse("https://media.example.test/segment").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, "sid=http; Path=/".parse().unwrap());
+        headers.append(SET_COOKIE, "extra=yes; Path=/".parse().unwrap());
+        headers.append(
+            SET_COOKIE,
+            "fake_secure=no; Secure; Path=/".parse().unwrap(),
+        );
+        session.store(&http, &headers);
+        let names = |value: &str| {
+            let mut pairs = value
+                .split(';')
+                .map(|x| x.trim().to_owned())
+                .collect::<Vec<_>>();
+            pairs.sort_unstable();
+            pairs
+        };
+        assert_eq!(
+            names(&session.header(&https, "sid=captured", false)),
+            ["extra=yes", "sid=captured"]
+        );
+        assert_eq!(
+            names(&session.header(&https, "sid=captured", true)),
+            ["extra=yes", "sid=http"]
+        );
+        headers.clear();
+        headers.insert(SET_COOKIE, "sid=https; Path=/".parse().unwrap());
+        session.store(&https, &headers);
+        assert_eq!(
+            names(&session.header(&https, "", false)),
+            ["extra=yes", "sid=https"]
+        );
+        headers.insert(SET_COOKIE, "sid=; Max-Age=0; Path=/".parse().unwrap());
+        session.store(&https, &headers);
+        assert_eq!(session.header(&https, "sid=old", true), "extra=yes");
+        assert_eq!(
+            names(&session.header(&http, "", false)),
+            ["extra=yes", "sid=http"]
+        );
+    }
+
+    #[test]
     fn insecure_segments_cannot_replace_or_expire_https_playlist_credentials() {
         let session = SessionCookies::default();
         let root = Url::parse("https://media.example.test/list.m3u8").unwrap();
@@ -212,15 +311,15 @@ mod tests {
             } else {
                 "sid=captured"
             };
-            assert_eq!(session.header(&segment, ""), "");
+            assert_eq!(session.header(&segment, "", false), "");
             headers.insert(SET_COOKIE, "sid=untrusted; Path=/".parse().unwrap());
             session.store(&segment, &headers);
-            assert_eq!(session.header(&segment, ""), "sid=untrusted");
-            assert_eq!(session.header(&root, "sid=captured"), expected);
+            assert_eq!(session.header(&segment, "", false), "sid=untrusted");
+            assert_eq!(session.header(&root, "sid=captured", false), expected);
             headers.insert(SET_COOKIE, "sid=; Max-Age=0; Path=/".parse().unwrap());
             session.store(&segment, &headers);
-            assert_eq!(session.header(&segment, ""), "");
-            assert_eq!(session.header(&root, "sid=captured"), expected);
+            assert_eq!(session.header(&segment, "", false), "");
+            assert_eq!(session.header(&root, "sid=captured", false), expected);
         }
     }
 }

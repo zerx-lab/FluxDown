@@ -100,6 +100,134 @@ impl Origin {
     }
 }
 
+// A real TLS hop keeps the scheme upgrade in the production redirect/request path.
+// These fixed self-signed fixture credentials are used only by the loopback test.
+async fn serve_tls_cookie(listener: &TcpListener, expected: &'static str) -> TestResult {
+    use base64::Engine as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+
+    const CERT: &str = "MIIBpzCCAU6gAwIBAgIUDAApjLfOAqtGJ8CFPMV2q7jwRvYwCgYIKoZIzj0EAwIwGzEZMBcGA1UEAwwQaGxzLXVwZ3JhZGUudGVzdDAeFw0yNjEyMjkwMzAwMzBaFw0zNjEyMjYwMzAwMzBaMBsxGTAXBgNVBAMMEGhscy11cGdyYWRlLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARGNd7sLKQxiQZxgpnz3LcbKBWAW75FGB0GkKv+GUR5YBmypQT9dA41yScwdlKL8Y4InIZqRABdndTdMw7R2pedo3AwbjAdBgNVHQ4EFgQUOeqY+yMatT3PE6ZCKRzpxgXTjFwwHwYDVR0jBBgwFoAUOeqY+yMatT3PE6ZCKRzpxgXTjFwwDwYDVR0TAQH/BAUwAwEB/zAbBgNVHREEFDASghBobHMtdXBncmFkZS50ZXN0MAoGCCqGSM49BAMCA0cAMEQCIFdvCKNUvuheBjWMLl1J2zqrwf5aYGixnBPOQXTE6ZkfAiBLyIXtK9ZTeIrNjtBJiTCpMWazwYmq/ahe7slT+UKDhg==";
+    const KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSTLvVS0rrtBLjSlpC4WurCGJxuprc1UIe1wDglFnntuhRANCAARGNd7sLKQxiQZxgpnz3LcbKBWAW75FGB0GkKv+GUR5YBmypQT9dA41yScwdlKL8Y4InIZqRABdndTdMw7R2ped";
+    let cert = CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(CERT)?);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        base64::engine::general_purpose::STANDARD.decode(KEY)?,
+    ));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)?;
+    let (socket, _) = listener.accept().await?;
+    let socket = socket.into_std()?;
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = rustls::ServerConnection::new(Arc::new(config)).map_err(|e| e.to_string())?;
+        let mut stream = rustls::StreamOwned::new(conn, socket);
+        let mut reader = std::io::BufReader::new(&mut stream);
+        let mut saw_cookie = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                return Err("unexpected EOF".to_owned());
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("cookie")
+            {
+                saw_cookie = value.trim() == expected;
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let status = if saw_cookie {
+            "200 OK"
+        } else {
+            "403 Forbidden"
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_redirect_and_manifest_cookies_reach_https_hls_resources() -> TestResult {
+    let http = Origin::bind("hls-upgrade.test").await?;
+    let tls = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let tls_addr = tls.local_addr()?;
+    // Resolve one host to loopback, retaining the URL ports so both listeners are reachable.
+    let client = configure_download_client(
+        reqwest::Client::builder()
+            .no_proxy()
+            .resolve(
+                "hls-upgrade.test",
+                (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            )
+            .danger_accept_invalid_certs(true),
+        true,
+    )
+    .build()?;
+    let https = format!("https://hls-upgrade.test:{}/segment.ts", tls_addr.port());
+    for (captured, redirect) in [("", true), ("sid=old", true), ("sid=old", false)] {
+        let spec = DownloadSpec::for_hls(RequestSpec {
+            cookies: captured.into(),
+            ..RequestSpec::empty_get()
+        });
+        let ctx = HlsRequestCtx {
+            spec: &spec,
+            header_origin_url: http.manifest.as_str(),
+        };
+        let identity = spec.current();
+        let send = async {
+            let response = ctx
+                .get(&client, http.manifest.as_str(), &identity)
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            if !redirect {
+                let response = ctx.get(&client, &https, &identity).send().await?;
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let serve = async {
+            let (mut socket, _) = http.listener.accept().await?;
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let head = if redirect {
+                format!("302 Found\r\nLocation: {https}")
+            } else {
+                "200 OK".to_owned()
+            };
+            let response = format!(
+                "HTTP/1.1 {head}\r\nSet-Cookie: sid=new; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await?;
+            serve_tls_cookie(&tls, "sid=new").await
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(send, serve)
+        })
+        .await??;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn manifest_and_redirect_rotate_captured_cookies_until_explicit_deletion() -> TestResult {
     let origin = Origin::bind("hls-rotation.test").await?;
