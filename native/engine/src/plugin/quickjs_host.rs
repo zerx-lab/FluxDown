@@ -23,8 +23,8 @@ use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Function, Object
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::quickjs::{
-    CpuBudget, FLUX_PRELUDE, QUICKJS_STACK_SIZE, Settled, info_json, inject_bridge,
-    set_json_global, settle, watch_promise,
+    CpuBudget, FLUX_PRELUDE, QUICKJS_STACK_SIZE, drive_until, info_json, inject_bridge, poll_jobs,
+    set_json_global,
 };
 use super::runtime::{
     HostCall, HostContext, HostEvents, HostFuture, HostReply, PluginBridge, PluginError,
@@ -167,12 +167,10 @@ const MAX_BACKGROUND_STRIKES: u32 = 3;
 
 /// 一次后台推进的结果。
 enum Background {
-    /// 用尽预算被打断。`drive` 不再执行排在它后面的任务，也不留唤醒，要重新推进。
+    /// 用尽预算被打断。排在它后面的任务还没执行，也不留唤醒，要重新推进。
     Interrupted,
     /// 被打断之后又在预算内跑完了。
     Recovered,
-    /// 运行时已释放，等同于退出。
-    Ended,
 }
 
 /// actor：串行处理调用，直到句柄 dispose / drop、出现致命错误，或后台任务失控（调一次 `runaway`）。
@@ -188,23 +186,12 @@ async fn actor_main(
     let mut strikes = 0;
     loop {
         let message = {
-            let mut background = std::pin::pin!(rt.drive());
             let background = std::future::poll_fn(|cx| {
                 budget.arm();
-                let mut polled = background.as_mut().poll(cx);
-                // 微任务抛错时 `drive` 提前返回，也不留唤醒；在同一份预算内接着执行排在后面的。
-                while polled.is_pending() && !budget.expired() {
-                    let job = std::pin::pin!(rt.execute_pending_job()).poll(cx);
-                    if !matches!(job, Poll::Ready(Ok(true) | Err(_))) {
-                        break;
-                    }
-                    polled = background.as_mut().poll(cx);
-                }
+                poll_jobs(&rt, &budget, 0, cx, |_| false);
                 let expired = budget.expired();
                 budget.disarm();
-                if polled.is_ready() {
-                    Poll::Ready(Background::Ended)
-                } else if expired {
+                if expired {
                     Poll::Ready(Background::Interrupted)
                 } else if strikes > 0 {
                     Poll::Ready(Background::Recovered)
@@ -218,7 +205,6 @@ async fn actor_main(
                 // 刚被打断过时先不接新调用：调用期间会把排队的死循环一直跑下去，退不出来。
                 message = rx.recv(), if strikes == 0 => message,
                 step = background => match step {
-                    Background::Ended => None,
                     Background::Recovered => {
                         strikes = 0;
                         continue;
@@ -356,7 +342,8 @@ async fn run_call(
     );
     *scope_lock(scope) = page_call.then(StartedTasks::default);
     budget.arm();
-    let entered = ctx.async_with(async move |ctx| -> Result<Settled, PluginError> {
+    let (reply, done) = oneshot::channel();
+    let start = ctx.async_with(async move |ctx| -> Result<(), PluginError> {
         // 后台任务被打断时异常留在上下文里没人取，不清掉会算到这次调用头上。
         ctx.catch();
         let host_obj: Object = ctx
@@ -370,15 +357,22 @@ async fn run_call(
             .call((kind, payload))
             .catch(&ctx)
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        watch_promise(&ctx, promise, |e| PluginError::Runtime(e.to_string()))
-            .catch(&ctx)
-            .map_err(|e| PluginError::Runtime(e.to_string()))
+        let settled = ctx.clone();
+        ctx.spawn(async move {
+            let out = promise
+                .into_future::<String>()
+                .await
+                .catch(&settled)
+                .map_err(|e| PluginError::Runtime(e.to_string()));
+            if reply.send(out).is_err() {
+                tracing::debug!("plugin call settled after it ended");
+            }
+        });
+        Ok(())
     });
     let exec = async {
-        settle(rt, budget, entered.await?, |e| {
-            PluginError::Runtime(e.to_string())
-        })
-        .await
+        start.await?;
+        drive_until(rt, budget, done).await?
     };
     let raced = tokio::time::timeout(HOST_WALL_TIMEOUT, exec).await;
     budget.disarm();
