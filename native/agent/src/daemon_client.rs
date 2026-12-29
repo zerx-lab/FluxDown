@@ -1491,9 +1491,7 @@ async fn drive_link(
                 }
                 let id = link.next_id;
                 link.next_id = link.next_id.saturating_add(1);
-                if method::is_cancellable_daemon_method(&command.method) {
-                    link.slow.insert(id);
-                }
+                let cancellable = method::is_cancellable_daemon_method(&command.method);
                 let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
                 let text = match serde_json::to_string(&request) {
                     Ok(text) => text,
@@ -1509,6 +1507,16 @@ async fn drive_link(
                         return Err(());
                     }
                 };
+                // A caller can abandon its queued request before the link ever sends it.
+                // Do not start a cancellable probe in that case. Once dispatched, the
+                // in-flight sweep still sends system.cancel; ordinary writes keep their
+                // existing delivery semantics even if their caller has stopped waiting.
+                if cancellable {
+                    if command.ack.is_closed() {
+                        continue;
+                    }
+                    link.slow.insert(id);
+                }
                 link.pending.insert(id, command.ack);
                 let send = socket.send(Message::Text(text.into()));
                 let result = if let Some(deadline) = command.deadline {
@@ -3030,6 +3038,7 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (listener, url) = loopback_listener().await;
+            let (dispatched, observed_dispatch) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -3058,6 +3067,7 @@ mod tests {
                 .await;
                 let measure = read_request(&mut ws).await;
                 assert_eq!(measure.method, method::DAEMON_NET_MEASURE_ROUTES);
+                dispatched.send(()).unwrap();
                 let cancel = read_request(&mut ws).await;
                 assert_eq!(cancel.method, method::SYSTEM_CANCEL);
                 let params: CancelRequestParams =
@@ -3095,6 +3105,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            observed_dispatch.await.unwrap();
             drop(response);
             server.await.unwrap();
             // 命令通道保持打开：链路只能因 daemon 断开而结束（关闭通道会让循环走正常收尾分支）。
@@ -3106,6 +3117,113 @@ mod tests {
         })
         .await
         .expect("abandoned call cancellation");
+    }
+
+    #[tokio::test]
+    async fn abandoned_queued_probe_is_not_sent_but_ordinary_write_still_is() {
+        use fluxdown_protocol::{ServiceHello, ServiceRole, Snapshot, SnapshotBody};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (listener, url) = loopback_listener().await;
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                daemon_handshake(&mut ws, TOKEN).await;
+                let hello = read_request(&mut ws).await;
+                let reply =
+                    ServiceHello::new(ServiceRole::Daemon, "daemon", "test", "instance", vec![]);
+                send_response(
+                    &mut ws,
+                    RpcResponse::success(hello.id, serde_json::to_value(reply).unwrap()),
+                )
+                .await;
+                let snapshot_request = read_request(&mut ws).await;
+                let snapshot = Snapshot {
+                    epoch: "e".into(),
+                    sequence: 1,
+                    body: SnapshotBody::Daemon(Box::default()),
+                };
+                send_response(
+                    &mut ws,
+                    RpcResponse::success(
+                        snapshot_request.id,
+                        serde_json::to_value(snapshot).unwrap(),
+                    ),
+                )
+                .await;
+                // The first frame must be the ordinary write, not the abandoned probe
+                // (nor a system.cancel for a probe which should never have been sent).
+                let write = read_request(&mut ws).await;
+                assert_eq!(write.method, method::DAEMON_PLUGIN_UPDATE_SETTINGS);
+                send_response(&mut ws, RpcResponse::success(write.id, Value::Null)).await;
+                let task = read_request(&mut ws).await;
+                assert_eq!(task.method, method::DAEMON_TASK_LIST);
+                send_response(&mut ws, RpcResponse::success(task.id, Value::Null)).await;
+            });
+
+            let config = super::DaemonClientConfig::new(url.clone(), TOKEN);
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &fixed(&url), true)
+                .await
+                .unwrap_or_else(|_| panic!("connect"));
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let (command_tx, mut commands) = tokio::sync::mpsc::channel(3);
+            for (method, params) in [
+                (
+                    method::DAEMON_DIAGNOSTICS_DIRECTORY,
+                    json!({ "action": "run", "key": "test-ticket" }),
+                ),
+                (
+                    method::DAEMON_PLUGIN_UPDATE_SETTINGS,
+                    json!({ "pluginId": "p", "entries": {} }),
+                ),
+            ] {
+                let (ack, response) = tokio::sync::oneshot::channel();
+                command_tx
+                    .send(super::ClientCommand {
+                        method: method.to_owned(),
+                        params: Some(params),
+                        ack,
+                        deadline: None,
+                    })
+                    .await
+                    .unwrap();
+                drop(response);
+            }
+            let (ack, response) = tokio::sync::oneshot::channel();
+            command_tx
+                .send(super::ClientCommand {
+                    method: method::DAEMON_TASK_LIST.to_owned(),
+                    params: None,
+                    ack,
+                    deadline: None,
+                })
+                .await
+                .unwrap();
+
+            // The receivers above are closed while the commands are still queued;
+            // starting the connection runner only now makes the race deterministic.
+            let runner = tokio::spawn(async move {
+                super::run_connected(
+                    socket,
+                    &mut commands,
+                    &tx,
+                    (snapshot.epoch, snapshot.sequence),
+                    buffered,
+                )
+                .await
+            });
+            assert!(response.await.unwrap().is_ok());
+            server.await.unwrap();
+            runner.await.unwrap().expect_err("daemon closed the link");
+            drop(command_tx);
+        })
+        .await
+        .expect("abandoned queued probe");
     }
 
     /// 快照随任务数增长且单帧发出；超过 tungstenite 默认 16 MiB 帧上限时连接仍须建立
