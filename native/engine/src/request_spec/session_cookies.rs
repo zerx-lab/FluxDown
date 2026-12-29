@@ -115,6 +115,10 @@ impl SessionCookies {
             for attribute in parts.map(str::trim) {
                 let (key, value) = attribute.split_once('=').unwrap_or((attribute, ""));
                 if key.trim().eq_ignore_ascii_case("domain") {
+                    // 空的 Domain 等同未声明：Cookie 仅限本主机。
+                    if value.trim().is_empty() {
+                        continue;
+                    }
                     // Jar 默认不带公共后缀表，不能允许 CDN 写入其它站点的 Cookie。
                     let mut domain = url.clone();
                     if domain
@@ -414,6 +418,18 @@ mod tests {
             pairs.sort_unstable();
             assert_eq!(pairs, expected, "{url}");
         }
+    }
+
+    #[test]
+    fn blank_domain_attribute_keeps_the_cookie_host_only() {
+        let session = SessionCookies::default();
+        let root = Url::parse("https://media.example.test/list.m3u8").unwrap();
+        let sibling = Url::parse("https://cdn.example.test/part").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, "sid=new; Domain=; Path=/".parse().unwrap());
+        session.store(&root, &headers);
+        assert_eq!(session.header(&root, "sid=old", false), "sid=new");
+        assert_eq!(session.header(&sibling, "", false), "");
     }
 
     #[test]
