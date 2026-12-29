@@ -276,6 +276,7 @@ async fn run(
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         auto_max_connections: 0,
         task_id,
         url,

@@ -23,7 +23,12 @@ async fn run_with_reports_the_bound_address_and_rejects_a_second_embedder() {
         root.join("engine"),
         Some(root.join("dl").display().to_string()),
     );
-    let first = tokio::spawn(run_with(config.clone(), cancel.clone(), Some(ready_tx)));
+    let first = tokio::spawn(run_with(
+        config.clone(),
+        cancel.clone(),
+        Some(ready_tx),
+        None,
+    ));
     let ready = tokio::time::timeout(STEP, ready_rx)
         .await
         .expect("daemon ready timeout")
@@ -36,7 +41,12 @@ async fn run_with_reports_the_bound_address_and_rejects_a_second_embedder() {
     let (second_tx, second_rx) = tokio::sync::oneshot::channel();
     let error = tokio::time::timeout(
         STEP,
-        run_with(config.clone(), CancellationToken::new(), Some(second_tx)),
+        run_with(
+            config.clone(),
+            CancellationToken::new(),
+            Some(second_tx),
+            None,
+        ),
     )
     .await
     .expect("second embedder must fail promptly")
@@ -51,7 +61,7 @@ async fn run_with_reports_the_bound_address_and_rejects_a_second_embedder() {
     );
 
     // 独立进程语义不变：没有 ready 时静默 `Ok(())`。
-    tokio::time::timeout(STEP, run_with(config, CancellationToken::new(), None))
+    tokio::time::timeout(STEP, run_with(config, CancellationToken::new(), None, None))
         .await
         .expect("standalone duplicate must return promptly")
         .expect("standalone duplicate keeps returning Ok");

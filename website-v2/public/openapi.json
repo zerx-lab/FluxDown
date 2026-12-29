@@ -7522,7 +7522,7 @@
           },
           "sourceBytes": {
             "$ref": "#/components/schemas/TaskSourceBytesDto",
-            "description": "加速来源累计字节（多 CDN / 智能代理 / 多网卡）；源站 = 已下载 − 三者之和。"
+            "description": "加速来源累计字节（多 CDN / 智能代理 / 多网卡 / 社区）；源站 = 已下载 − 各项之和。"
           },
           "status": {
             "type": "integer",
@@ -7589,7 +7589,7 @@
       },
       "TaskSourceBytesDto": {
         "type": "object",
-        "description": "任务按加速来源累计的已写入字节：跨运行累加，重下 / 清盘时随进度一并复位。\n\n只记录源站主链路之外的路径；源站字节 = `downloaded_bytes` − 三者之和\n（BT / ED2K 等 P2P 协议由客户端按协议整体归入 P2P）。",
+        "description": "任务按加速来源累计的已写入字节：跨运行累加，重下 / 清盘时随进度一并复位。\n\n只记录源站主链路之外的路径；源站字节 = `downloaded_bytes` − 各项之和\n（BT / ED2K 等 P2P 协议由客户端按协议整体归入 P2P）。",
         "properties": {
           "cdnBytes": {
             "type": "integer",
@@ -7600,6 +7600,11 @@
             "type": "integer",
             "format": "int64",
             "description": "多网卡聚合挂入的额外网卡链路。"
+          },
+          "peerBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "社区加速：其他用户的设备。"
           },
           "proxyBytes": {
             "type": "integer",

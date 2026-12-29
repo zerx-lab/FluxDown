@@ -7,7 +7,7 @@ use crate::error::format_error_chain;
 use crate::http_client::DEFAULT_BROWSER_UA;
 use crate::http_client::DEFAULT_UA;
 use crate::http_client::client_user_agent;
-use crate::http_request::RequestTrace;
+use crate::http_request::{RequestHop, RequestTrace};
 use crate::http_resume::detect_content_encoding;
 use crate::job::FileInfo;
 use crate::job::ProbeKind;
@@ -457,7 +457,7 @@ impl DownloadSpec {
         let build = identity_request(|target: &str, used: &RequestSpec| {
             build_request(client, target, reqwest::Method::GET, used).header("Range", "bytes=0-0")
         });
-        let (response, _) =
+        let (response, ..) =
             send_single_request(self, url, None, &build, db, task_id, cancel).await?;
         self.confirm_replacement_range(&response, Some((0, 0)), total)?;
         let mut stream = response.bytes_stream();
@@ -1096,7 +1096,8 @@ pub(crate) const CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 单流请求及身份重发：中性 UA 与插件凭据刷新各最多一次。保留的单 GET 探测
-/// 响应已经成功，可直接复用，不发出第二个请求。返回响应与取得它的身份。
+/// 响应已经成功，可直接复用，不发出第二个请求。返回响应、取得它的身份与经过的各跳，
+/// 跳转链未知时为空。
 pub(crate) async fn send_single_request(
     spec: &DownloadSpec,
     url: &str,
@@ -1105,7 +1106,14 @@ pub(crate) async fn send_single_request(
     db: &Db,
     task_id: &str,
     cancel_token: &CancellationToken,
-) -> Result<(reqwest::Response, std::sync::Arc<RequestSpec>), DownloadError> {
+) -> Result<
+    (
+        reqwest::Response,
+        std::sync::Arc<RequestSpec>,
+        Vec<RequestHop>,
+    ),
+    DownloadError,
+> {
     let mut held = held;
     let mut retried_ua = false;
     let mut refreshed = false;
@@ -1113,7 +1121,13 @@ pub(crate) async fn send_single_request(
         let (target, used) = spec.request_for(url);
         let mut trace = RequestTrace::default();
         let resp = match held.take() {
-            Some(held) => held,
+            Some(held) => {
+                // 探测没有留下跳转链；没有跳转时它就是全部。
+                if reqwest::Url::parse(url).is_ok_and(|start| start == *held.url()) {
+                    trace.hops.push((held.url().clone(), held.remote_addr()));
+                }
+                held
+            }
             None => {
                 let request = build(&target, &used).send_tracked(&mut trace);
                 send_cancellable(request, cancel_token).await?
@@ -1122,7 +1136,7 @@ pub(crate) async fn send_single_request(
         if resp.status().is_success() {
             spec.confirm(&used);
             spec.persist_confirmed_ua(&used, db, task_id).await;
-            return Ok((resp, used));
+            return Ok((resp, used, trace.hops));
         }
         if !retried_ua
             && spec
@@ -1134,11 +1148,11 @@ pub(crate) async fn send_single_request(
             continue;
         }
         if refreshed {
-            return Ok((resp, used));
+            return Ok((resp, used, trace.hops));
         }
         match spec.refresh_rejected(&used, resp).await? {
             Rejection::Resend => refreshed = true,
-            Rejection::Unhandled(resp) => return Ok((resp, used)),
+            Rejection::Unhandled(resp) => return Ok((resp, used, trace.hops)),
             Rejection::Refused(error) => return Err(error.into()),
         }
     }

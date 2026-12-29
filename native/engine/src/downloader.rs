@@ -63,6 +63,7 @@ use crate::job::ProbeKind;
 use crate::job::ProgressUpdate;
 use crate::output::claim_rename_checked;
 use crate::path_guard::TEMP_EXT;
+use crate::peer_source::PeerQuery;
 use crate::request_spec::RequestSpec;
 use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
@@ -1133,7 +1134,12 @@ async fn run_download_inner(
         // run.  If so, reuse that count — avoids a redundant bandwidth probe
         // and guarantees segment definitions stay consistent with what's on disk.
         if !existing_segment_rows.is_empty() {
-            let n = existing_segment_rows.len() as i32;
+            // 对端的分段不是 HTTP 连接，不能抬高续传时的连接数。
+            let n = existing_segment_rows
+                .iter()
+                .filter(|row| !row.from_peer)
+                .count()
+                .max(1) as i32;
             log_info!(
                 "[download] task {} resume: reusing {} existing segment(s) from DB",
                 p.task_id,
@@ -1261,6 +1267,9 @@ async fn run_download_inner(
             allow_hint_uncap,
             p.auto_proxy.clone(),
             p.multi_nic.clone(),
+            p.peer_source
+                .clone()
+                .filter(|_| !spec_ref.current().carries_credentials()),
         )
         .await;
 
@@ -1705,6 +1714,24 @@ async fn run_download_inner(
         staged_version = Some(version);
     }
 
+    if let Some(source) = &p.peer_source
+        && let Some(origin) = single_result.as_ref().and_then(|r| r.origin.as_ref())
+        && spec_ref.request_for(&p.url).0 == p.url
+        && let Ok(total_bytes) = u64::try_from(actual_total)
+    {
+        // 分段下载改为单连接之后，之前写入的对端字节也算在内。
+        let peer_bytes = p.db.load_task_source_bytes(&p.task_id).await?.peer;
+        let query = PeerQuery {
+            task_id: p.task_id.clone(),
+            url: p.url.clone(),
+            total_bytes,
+            etag: origin.etag.clone(),
+            last_modified: origin.last_modified.clone(),
+            route: origin.route.clone(),
+        };
+        source.completed(query, u64::try_from(peer_bytes).unwrap_or(0));
+    }
+
     // F034: rename 前对临时文件做 sync_all，确保内核页缓存已持久化到存储介质。
     //
     // 之前各下载路径只做 BufWriter::flush（把用户态缓冲刷到内核），从不
@@ -1978,6 +2005,7 @@ async fn download_multi_segment(
     allow_hint_uncap: bool,
     auto_proxy: Option<std::sync::Arc<crate::auto_proxy::AutoProxyCtx>>,
     multi_nic: Option<std::sync::Arc<crate::multi_nic::MultiNicInput>>,
+    peer_source: Option<std::sync::Arc<dyn crate::peer_source::PeerSource>>,
 ) -> Result<i64, DownloadError> {
     crate::path_guard::ensure_parent(dest).await?;
 
@@ -1994,14 +2022,14 @@ async fn download_multi_segment(
     //   • db_total >  probe_total  → file genuinely shrank, rebuild segments
 
     // Delegate to the IDM-style dynamic segment coordinator.
-    let outcome = crate::segment_coordinator::run_coordinated_download(
+    let mut outcome = crate::segment_coordinator::run_coordinated_download(
         task_id,
         url,
         dest,
         total_bytes,
         size_is_estimate,
         segment_count,
-        nodes,
+        nodes.clone(),
         db,
         progress_tx,
         cancel_token,
@@ -2013,10 +2041,48 @@ async fn download_multi_segment(
         crate::segment_coordinator::ReportScope::whole_task(),
         spawn_gen,
         allow_hint_uncap,
-        auto_proxy,
-        multi_nic,
+        auto_proxy.clone(),
+        multi_nic.clone(),
+        peer_source,
     )
     .await;
+    // 对端的分段已归零，其余进度有效：总大小与 Range 能力都已由刚才的传输证实。
+    if let Err(DownloadError::PeerContentRejected { total_bytes }) = outcome {
+        // 界面在没有来源归因时读任务事实，其中还是作废前的数值。
+        match db.load_task_by_id(task_id).await {
+            Ok(Some(task)) => sink.emit(crate::events::EngineEvent::TaskChanged(Box::new(task))),
+            Ok(None) => {}
+            Err(error) => crate::logger::report_warning(
+                "http-download",
+                "publish the task after rejecting peer content",
+                &error,
+            ),
+        }
+        outcome = crate::segment_coordinator::run_coordinated_download(
+            task_id,
+            url,
+            dest,
+            total_bytes,
+            false,
+            segment_count,
+            nodes,
+            db,
+            progress_tx,
+            cancel_token,
+            speed_limiter,
+            spec,
+            sink,
+            etag,
+            last_modified,
+            crate::segment_coordinator::ReportScope::whole_task(),
+            spawn_gen,
+            allow_hint_uncap,
+            auto_proxy,
+            multi_nic,
+            None,
+        )
+        .await;
+    }
     // A cancelled transfer or a failed replacement can retain bytes committed
     // by individual workers since the last task-level save. A finished transfer
     // can still be paused while its checksum is verified.
@@ -2064,6 +2130,7 @@ pub(crate) mod test_support {
             run_meta: crate::intercept_port::RunMeta::default(),
             auto_proxy: None,
             multi_nic: None,
+            peer_source: None,
             task_id: "t-refresh".to_string(),
             url: url.to_string(),
             save_dir: String::new(),
@@ -2551,6 +2618,64 @@ mod single_resume_tests {
         assert_eq!(tokio::fs::read(pictures.join(task.file_name)).await?, JPEG);
         assert!(!path.exists());
         tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Completions(std::sync::Mutex<Vec<crate::peer_source::PeerQuery>>);
+
+    #[async_trait::async_trait]
+    impl crate::peer_source::PeerSource for Completions {
+        async fn open(
+            &self,
+            _: crate::peer_source::PeerQuery,
+        ) -> Option<Arc<dyn crate::peer_source::PeerFile>> {
+            None
+        }
+
+        fn completed(&self, query: crate::peer_source::PeerQuery, peer_bytes: u64) {
+            assert_eq!(peer_bytes, 0);
+            self.0.lock().unwrap().push(query);
+        }
+
+        fn finished(&self, _: &str, _: &std::path::Path) {}
+    }
+
+    /// 源站不支持 Range 或用户限定单连接时不经过分段协调器，同样要让数据源知道。
+    #[tokio::test]
+    async fn a_download_over_one_connection_reports_its_origin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let body = Arc::new(vec![7_u8; 300_000]);
+        for (hint, cookies, reported) in [(0, "", true), (300_000, "", true), (0, "a=1", false)] {
+            let server = spawn_logging_server(body.clone(), false, "ETag: \"v1\"\r\n").await;
+            let root =
+                std::env::temp_dir().join(format!("fluxdown-origin-{}", uuid::Uuid::new_v4()));
+            let url = format!("http://127.0.0.1:{}/f.bin", server.port);
+            let mut params =
+                super::test_support::params_with_interceptor(&url, crate::intercept::noop())
+                    .await?;
+            params.save_dir = root.to_string_lossy().into_owned();
+            params.hint_file_size = hint;
+            params.segment_count = 1;
+            params.spec.cookies = cookies.into();
+            let source = Arc::new(Completions::default());
+            params.peer_source = Some(source.clone());
+            super::run_download_inner(&mut params, None, false, &mut None, None).await?;
+            let seen = std::mem::take(&mut *source.0.lock().unwrap());
+            let expected = crate::peer_source::PeerQuery {
+                task_id: params.task_id.clone(),
+                url: url.clone(),
+                total_bytes: 300_000,
+                etag: "\"v1\"".into(),
+                last_modified: String::new(),
+                route: vec![crate::peer_source::OriginHop {
+                    url,
+                    address: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+                }],
+            };
+            assert_eq!(seen, if reported { vec![expected] } else { Vec::new() });
+            tokio::fs::remove_dir_all(root).await?;
+        }
         Ok(())
     }
 

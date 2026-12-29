@@ -190,7 +190,7 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE tasks SET status = 0, file_missing = 4, downloaded_bytes = 0, total_bytes = 0,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0,
                  error_message = '', completed_at = '', file_hash = '', is_directory = 0,
                  exists_decision = CASE WHEN $2 = 1 THEN $3 ELSE '' END,
                  orig_etag = '', orig_last_modified = '', range_verified = 1,
@@ -549,7 +549,7 @@ impl Db {
     pub(crate) async fn record_http_partial(&self, task: &str, name: &str) -> Result<(), DbError> {
         sqlx::query(
             "UPDATE tasks SET http_partial_name = $1, downloaded_bytes = 0, http_single_resume_bytes = 0,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0 WHERE id = $2",
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0 WHERE id = $2",
         )
         .bind(name)
         .bind(task)
@@ -750,7 +750,7 @@ impl Db {
                  origin_url = CASE WHEN origin_url = '' THEN url ELSE origin_url END,
                  audio_url = '', request_method = '', file_missing = 0, exists_decision = '',
                  downloaded_bytes = 0, total_bytes = 0,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0,
                  source_changed = 0, http_resume_identity = '', http_single_resume_bytes = 0,
                  http_checksum_discard = '',
                  http_partial_name = '', audio_partial_name = '', audio_output_name = '',
@@ -795,7 +795,7 @@ impl Db {
         let result = sqlx::query(
             "UPDATE tasks SET source_changed = 0, http_resume_identity = '', downloaded_bytes = 0,
                  file_name = $2, total_bytes = $3, orig_etag = '', orig_last_modified = '',
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, http_single_resume_bytes = 0
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0, http_single_resume_bytes = 0
              WHERE id = $1 AND source_changed = 1
                  AND (html_only <> 0 OR http_single_resume_bytes = 0)
                  AND NOT EXISTS (
@@ -867,7 +867,7 @@ impl Db {
             "UPDATE tasks SET url = $1, audio_url = $2, offline_delivery = $3,
                  status = 0, file_missing = $5, downloaded_bytes = $6,
                  total_bytes = CASE WHEN $5 = 4 THEN 0 ELSE total_bytes END,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0,
                  offline_failure_audio = 0,
                  error_message = '', completed_at = '', file_hash = '', exists_decision = 'rename',
                  cookies = '', referrer = '', extra_headers = '', request_method = '',
@@ -956,7 +956,7 @@ impl Db {
                 .await?;
             sqlx::query(
                 "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0, total_bytes = $1,
-                     src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                     src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0,
                      source_changed = 0
                  WHERE id = $2",
             )
@@ -983,7 +983,7 @@ impl Db {
         let mut tx = self.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE tasks SET downloaded_bytes = 0, http_single_resume_bytes = 0, total_bytes = $1,
-                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0,
+                 src_cdn_bytes = 0, src_proxy_bytes = 0, src_nic_bytes = 0, src_peer_bytes = 0,
                  http_resume_identity = '', orig_etag = '', orig_last_modified = '',
                  hls_hint = 0, source_changed = 0
              WHERE id = $2 AND source_changed = 2",

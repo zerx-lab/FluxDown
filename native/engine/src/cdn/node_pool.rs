@@ -1325,7 +1325,7 @@ impl NodePool {
     /// 加速来源累计字节（任务「来源构成」）：已结束租约的回报 + `live` 给出的
     /// 在途进度，按槽位所属路径归类——代理路径 → `proxy`，网卡链路 → `nic`，
     /// 直连钉定 IP → `cdn`；SYS / 无钉定的直连槽位是源站主链路，不计入
-    /// （源站字节 = 已下载 − 三者之和）。整池一次加锁，无逐块开销。
+    /// （源站字节 = 已下载 − 各项之和；对端字节不在这里）。整池一次加锁，无逐块开销。
     pub fn source_bytes(&self, live: &[(usize, u64)]) -> SourceBytes {
         let Ok(inner) = self.inner.lock() else {
             return SourceBytes::default();
@@ -1863,7 +1863,8 @@ mod tests {
             SourceBytes {
                 cdn: 200,
                 proxy: 30,
-                nic: 4
+                nic: 4,
+                peer: 0,
             }
         );
 
@@ -1874,7 +1875,8 @@ mod tests {
             SourceBytes {
                 cdn: 215,
                 proxy: 35,
-                nic: 10
+                nic: 10,
+                peer: 0,
             }
         );
     }

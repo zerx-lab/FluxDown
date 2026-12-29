@@ -126,6 +126,8 @@ pub struct DaemonService {
     /// BT 防吸血宿主（`daemon.bt.guard.*`）；未接线时这些方法答 `unavailable`。
     #[cfg(feature = "bt")]
     bt_guard: Option<Arc<fluxdown_engine::bt_guard::BtGuardHost>>,
+    /// 社区加速的数据面；没有注入时 `daemon.community.*` 答 `unsupported`。
+    community: Option<crate::community::Community>,
     /// 各连接施加的纯内存临时限速租约（连接断开时自动清除）。
     throttle_overrides: Mutex<HashMap<String, ThrottleOverrideParams>>,
     directory_checks: crate::directory_check::Checks,
@@ -173,9 +175,26 @@ impl DaemonService {
             demo_url: None,
             #[cfg(feature = "bt")]
             bt_guard: None,
+            community: None,
             throttle_overrides: Mutex::new(HashMap::new()),
             directory_checks: Default::default(),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_community(mut self, community: Option<crate::community::Community>) -> Self {
+        self.community = community;
+        self
+    }
+
+    fn community(
+        &self,
+        is_local_agent: bool,
+    ) -> Result<&crate::community::Community, RpcErrorObject> {
+        require_local_agent(is_local_agent)?;
+        self.community
+            .as_ref()
+            .ok_or_else(|| unsupported_error("this daemon has no community data plane"))
     }
 
     /// 启用演示模式：任务 / 任务组创建只放行 `demo_url`（见 [`demo_allows`]）。
@@ -2143,6 +2162,28 @@ impl DaemonService {
                 })
                 .await
             }
+            method::DAEMON_COMMUNITY_CONFIGURE => {
+                let community = self.community(is_local_agent)?;
+                let params = parse_params::<fluxdown_protocol::CommunityConfigureParams>(params)?;
+                community.configure(params.session, params.forget).await?;
+                Ok(json!({ "ok": true }))
+            }
+            method::DAEMON_COMMUNITY_CALLS => {
+                let calls = self.community(is_local_agent)?.calls.take().await;
+                to_value(fluxdown_protocol::CommunityCallsDto { calls })
+            }
+            method::DAEMON_COMMUNITY_FILES => {
+                let community = self.community(is_local_agent)?;
+                let params = parse_params::<fluxdown_protocol::CommunityFilesParams>(params)?;
+                let files = community.received(&params.user_id).await?;
+                to_value(fluxdown_protocol::CommunityFilesDto { files })
+            }
+            method::DAEMON_COMMUNITY_ANSWER => {
+                let community = self.community(is_local_agent)?;
+                let params = parse_params::<fluxdown_protocol::CommunityAnswerParams>(params)?;
+                community.calls.answer(params.id, params.answer);
+                Ok(json!({ "ok": true }))
+            }
             method::DAEMON_EGRESS_PLAN => {
                 let params = parse_params::<fluxdown_protocol::EgressPlanParams>(params)?;
                 if params.url.trim().is_empty() {
@@ -3946,7 +3987,7 @@ fn not_found() -> RpcErrorObject {
     )
 }
 
-fn internal_error(message: String) -> RpcErrorObject {
+pub(crate) fn internal_error(message: String) -> RpcErrorObject {
     RpcErrorObject::application(
         message,
         RpcErrorData::new(ApplicationErrorCode::Internal, false),
@@ -4968,6 +5009,7 @@ mod tests {
 
     fn optional_feature_method(method_name: &str) -> bool {
         method_name == fluxdown_protocol::method::DAEMON_GROUP_RESOLVE_PREVIEW
+            || method_name.starts_with("daemon.community.")
             || method_name.starts_with("daemon.plugin.")
             || method_name.starts_with("daemon.component.")
             || (cfg!(not(feature = "bt"))

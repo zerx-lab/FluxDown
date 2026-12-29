@@ -5,15 +5,18 @@
 import { CircleUser } from 'lucide-react'
 import { useState } from 'react'
 import { useT } from '../../../../i18n'
-import { useAgent, useConnection } from '../../../../lib/rpc'
+import { useAgent, useConnection, useRpcSelector } from '../../../../lib/rpc'
 import { maxOnlineDevices } from '../../../../lib/cloud-presence'
 import type { CloudDevice, LinkDeviceInfo, SyncStatusDto } from '../../../../lib/rpc'
+import { CAPABILITY_AGENT_COMMUNITY } from '../../../../lib/rpc/protocol'
+import type { RpcState } from '../../../../lib/rpc/store'
 import { Button, Card } from '../../../../ui'
 import { SettingsPage, SettingsSection, SubpageRow, subpageTitle, usePrefBoolean } from '../../kit'
 import { ReferralPanel } from '../referral/ReferralSettings'
 import { SHOW_REFERRAL_PREF } from '../referral/pref'
 import { AddDeviceDialog } from './AddDeviceDialog'
 import { CloudFeaturesCard } from './CloudFeaturesCard'
+import { CommunityCard } from './CommunityCard'
 import { DevicesCard } from './DevicesCard'
 import { PairedDevicesCard } from './PairedDevicesCard'
 import { LoginDialog, RegisterDialog } from './AuthDialogs'
@@ -23,6 +26,8 @@ import { SecurityCard } from './SecurityCard'
 const NO_DEVICES: readonly CloudDevice[] = []
 const NO_LINKED: readonly LinkDeviceInfo[] = []
 const NO_SYNC: SyncStatusDto = { enabled: false, revision: 0, dirtyKeys: [], lastError: null }
+
+const selectCommunity = (state: RpcState) => state.hello?.capabilities.includes(CAPABILITY_AGENT_COMMUNITY) ?? false
 
 function HeroCard({ disabled }: { disabled: boolean }) {
   const t = useT()
@@ -56,6 +61,7 @@ export function AccountSettings() {
   const sync = useAgent((snapshot) => snapshot.sync, NO_SYNC)
   const cloudConnection = useAgent((snapshot) => snapshot.cloudConnection, undefined)
   const disabled = useConnection().phase !== 'ready'
+  const community = useRpcSelector(selectCommunity)
   // GPUI `build_pages`：「推介有奖」子页 = 已登录 && 设备本地偏好开启。
   const referral = usePrefBoolean(SHOW_REFERRAL_PREF, false) && Boolean(session)
   // 受信任设备卡片里的「添加设备」：对话框挂在页面上，配对途中登出也不会被卸载。
@@ -67,6 +73,7 @@ export function AccountSettings() {
       subpages={referral ? [{ id: 'referral', label: subpageTitle(t, 'Referral'), content: <ReferralPanel /> }] : []}
     >
       {session ? <ProfileCard session={session} disabled={disabled} /> : <HeroCard disabled={disabled} />}
+      {session && community ? <CommunityCard key={session.user.id} disabled={disabled} /> : null}
       {session ? <SecurityCard session={session} disabled={disabled} /> : null}
       {session ? <DevicesCard devices={devices} disabled={disabled} connection={cloudConnection} maxOnline={maxOnlineDevices(session.entitlements)} onAddDevice={() => setAddingDevice(true)} /> : null}
       <PairedDevicesCard devices={linked} disabled={disabled} />

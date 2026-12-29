@@ -1,4 +1,4 @@
-//! 任务详情「来源构成」：把已下载字节拆成源站 / CDN / 代理 / 多网卡 / P2P 几段。
+//! 任务详情「来源构成」：把已下载字节拆成源站 / CDN / 代理 / 多网卡 / 社区 / P2P 几段。
 //!
 //! 与 Web SPA 的同名算法逐条一致（同一组用例）：计数器只覆盖加速路径，
 //! 源站 = 已下载 − 加速路径之和；采样偏差导致加速之和超过已下载时按比例缩放。
@@ -12,6 +12,7 @@ pub(crate) enum SourceKind {
     Cdn,
     Proxy,
     Nic,
+    Community,
     P2p,
 }
 
@@ -23,6 +24,7 @@ impl SourceKind {
             Self::Cdn => "sourceCdn",
             Self::Proxy => "sourceProxy",
             Self::Nic => "sourceNic",
+            Self::Community => "sourceCommunity",
             Self::P2p => "sourceP2p",
         }
     }
@@ -74,6 +76,7 @@ pub(crate) fn compose(
     cdn: i64,
     proxy: i64,
     nic: i64,
+    community: i64,
 ) -> SourceComposition {
     let downloaded = clamp(downloaded);
     if matches!(protocol, TaskProtocol::Bt | TaskProtocol::Ed2k) {
@@ -87,8 +90,8 @@ pub(crate) fn compose(
             p2p: true,
         };
     }
-    let (cdn, proxy, nic) = (clamp(cdn), clamp(proxy), clamp(nic));
-    let accel = u128::from(cdn) + u128::from(proxy) + u128::from(nic);
+    let (cdn, proxy, nic, community) = (clamp(cdn), clamp(proxy), clamp(nic), clamp(community));
+    let accel = u128::from(cdn) + u128::from(proxy) + u128::from(nic) + u128::from(community);
     let scale = |bytes: u64| -> u64 {
         if accel > u128::from(downloaded) {
             // bytes ≤ accel，结果 ≤ downloaded，不会溢出 u64。
@@ -97,8 +100,8 @@ pub(crate) fn compose(
             bytes
         }
     };
-    let (cdn, proxy, nic) = (scale(cdn), scale(proxy), scale(nic));
-    let accelerated_bytes = cdn + proxy + nic;
+    let (cdn, proxy, nic, community) = (scale(cdn), scale(proxy), scale(nic), scale(community));
+    let accelerated_bytes = cdn + proxy + nic + community;
     let origin = downloaded - accelerated_bytes;
 
     let slices = [
@@ -106,6 +109,7 @@ pub(crate) fn compose(
         (SourceKind::Cdn, cdn),
         (SourceKind::Proxy, proxy),
         (SourceKind::Nic, nic),
+        (SourceKind::Community, community),
     ]
     .into_iter()
     .filter(|&(_, bytes)| bytes > 0)
@@ -148,14 +152,14 @@ mod tests {
 
     #[test]
     fn http_without_accel_is_all_origin() {
-        let c = compose(TaskProtocol::Http, 1000, 0, 0, 0);
+        let c = compose(TaskProtocol::Http, 1000, 0, 0, 0, 0);
         assert_eq!(rows(&c), [(SourceKind::Origin, 1000)]);
         assert_eq!(c.accelerated_share(), 0.);
     }
 
     #[test]
     fn accel_within_downloaded_subtracts_from_origin() {
-        let c = compose(TaskProtocol::Http, 1000, 250, 125, 0);
+        let c = compose(TaskProtocol::Http, 1000, 250, 125, 0, 0);
         assert_eq!(
             rows(&c),
             [
@@ -169,7 +173,7 @@ mod tests {
 
     #[test]
     fn overshoot_scales_down_and_sums_to_downloaded() {
-        let c = compose(TaskProtocol::Http, 1000, 900, 300, 0);
+        let c = compose(TaskProtocol::Http, 1000, 900, 300, 0, 0);
         assert_eq!(rows(&c), [(SourceKind::Cdn, 750), (SourceKind::Proxy, 250)]);
         assert_eq!(c.slices.iter().map(|s| s.bytes).sum::<u64>(), 1000);
     }
@@ -177,7 +181,7 @@ mod tests {
     #[test]
     fn p2p_protocols_are_a_single_p2p_slice() {
         for protocol in [TaskProtocol::Bt, TaskProtocol::Ed2k] {
-            let c = compose(protocol, 500, 10, 10, 10);
+            let c = compose(protocol, 500, 10, 10, 10, 0);
             assert_eq!(rows(&c), [(SourceKind::P2p, 500)]);
             assert!(c.p2p);
             assert_eq!(c.accelerated_share(), 0.);
@@ -186,9 +190,9 @@ mod tests {
 
     #[test]
     fn negative_inputs_clamp_to_zero() {
-        let c = compose(TaskProtocol::Http, -5, -1, -2, -3);
+        let c = compose(TaskProtocol::Http, -5, -1, -2, -3, 0);
         assert!(c.is_empty());
-        let c = compose(TaskProtocol::Http, 100, -50, 40, -1);
+        let c = compose(TaskProtocol::Http, 100, -50, 40, -1, 0);
         assert_eq!(
             rows(&c),
             [(SourceKind::Origin, 60), (SourceKind::Proxy, 40)]
@@ -197,19 +201,33 @@ mod tests {
 
     #[test]
     fn ftp_lists_only_origin_when_no_accel_bytes() {
-        let c = compose(TaskProtocol::Ftp, 100, 0, 0, 0);
+        let c = compose(TaskProtocol::Ftp, 100, 0, 0, 0, 0);
         assert_eq!(rows(&c), [(SourceKind::Origin, 100)]);
     }
 
     #[test]
     fn hls_lists_accel_rows_that_have_bytes() {
-        let c = compose(TaskProtocol::Hls, 100, 0, 0, 10);
+        let c = compose(TaskProtocol::Hls, 100, 0, 0, 10, 0);
         assert_eq!(rows(&c), [(SourceKind::Origin, 90), (SourceKind::Nic, 10)]);
     }
 
     #[test]
+    fn community_bytes_are_accelerated() {
+        let c = compose(TaskProtocol::Http, 1000, 100, 0, 0, 400);
+        assert_eq!(
+            rows(&c),
+            [
+                (SourceKind::Origin, 500),
+                (SourceKind::Cdn, 100),
+                (SourceKind::Community, 400),
+            ]
+        );
+        assert_eq!(format_percent(c.accelerated_share()), "50.0%");
+    }
+
+    #[test]
     fn zero_downloaded_is_empty() {
-        let c = compose(TaskProtocol::Http, 0, 5, 0, 0);
+        let c = compose(TaskProtocol::Http, 0, 5, 0, 0, 0);
         assert!(c.is_empty());
         assert_eq!(c.accelerated_share(), 0.);
     }

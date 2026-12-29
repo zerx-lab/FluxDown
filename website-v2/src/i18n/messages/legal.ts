@@ -21,11 +21,11 @@ export const legal = defineMessages("legal", {
       meta: {
         title: "Privacy Policy - FluxDown",
         description:
-          "FluxDown privacy policy. No ads, no tracking, account optional. Download data stays on your device; this page lists exactly what the apps and the optional FluxDown account send.",
+          "FluxDown privacy policy. No ads, no tracking, account optional. Your download list stays on your device; this page lists exactly what the apps, the optional FluxDown account and community acceleration send.",
       },
       eyebrow: "Legal · Privacy",
       title: "Privacy <em>Policy</em>",
-      updated: "December 5, 2026",
+      updated: "December 29, 2026",
       intro:
         'FluxDown ("we", "our", or "the software") is committed to protecting your privacy. This Privacy Policy explains what information we collect, what we do not collect, and how your data is handled when you use the FluxDown desktop application, the FluxDown mobile apps for iOS and Android, the browser extension, the optional FluxDown account, and this website.',
       sections: [
@@ -84,6 +84,21 @@ export const legal = defineMessages("legal", {
           ],
         },
         {
+          id: "community",
+          title: "Community Acceleration",
+          body: "When you are signed in and your account is eligible, FluxDown fetches parts of the same public file from other users' devices to speed up a download. It applies automatically as part of your account and stops when you sign out. When it is used, we process:",
+          items: [
+            "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads through a proxy are never sent.",
+            "<strong>Download results:</strong> when a download that used the community ends, the app reports its result to FluxDown's servers (FluxCloud): the download address, file size, file checksum, the bytes that came from the origin server and from the community, the start time, end time and duration, and the outcome of the file check. We use this to find wrong file records and to improve how downloads are scheduled.",
+            "<strong>Connection results:</strong> after each attempt to connect to another device, the app reports whether it connected, how it connected, the stage that failed, the network type (NAT) and the time each stage took. Our servers keep only aggregated counts, which are not linked to your account, device or address.",
+            "<strong>If community data does not match:</strong> when data from the community differs from the origin server, the app discards the community data and downloads from the origin server instead.",
+            "<strong>What other users can see:</strong> your public IP address, that device identifier, the app you use, your network type (NAT) and the file being exchanged; users behind the same public address can also see your local network addresses. The identifier does not change while you keep using the feature, so others can use it to link activity from the same device; it is replaced after 7 days without use. The two devices connect directly.",
+            "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder. This uses upload bandwidth and data, and your internet provider may slow your connection. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
+            "<strong>Upload limits:</strong> you set your upload speed and daily upload amount yourself. FluxCloud does not restrict them and does not raise them for you.",
+            "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
+          ],
+        },
+        {
           id: "ai-assistant",
           title: "AI Assistant",
           body: "The AI assistant (in the desktop app, the web management interface and on this website) <strong>only sends data when you ask it a question</strong>; if you do not ask, nothing is sent. A conversation you start yourself is content you hand to the assistant to get an answer, not anonymous telemetry. When you ask, we process:",
@@ -115,7 +130,7 @@ export const legal = defineMessages("legal", {
           title: "Information We Do NOT Collect",
           body: "FluxDown is designed with a local-first architecture. The FluxDown apps:",
           items: [
-            "Do NOT collect or store your download history on any remote server. Download tasks, file paths and progress are stored locally in a SQLite database on your device. Download links only leave your device when you explicitly send them to another of your devices, enable the notification options described above, create a cloud offline download task (see the Cloud Offline Download section above), or ask the AI assistant a question (see the AI Assistant section above). The CDN acceleration network sends only the server's domain name and node measurements, never the full link (see the CDN Acceleration Network section above).",
+            "Do NOT collect or store your download history on any remote server, apart from the records of community acceleration described in the Community Acceleration section above. Download tasks, file paths and progress are stored locally in a SQLite database on your device. Download addresses only leave your device when you send a download to another of your devices, enable the notification options described above, create a cloud offline download task (see the Cloud Offline Download section above), ask the AI assistant a question (see the AI Assistant section above), share a sniffing rule with sample addresses, or use community acceleration or help others with it (see the Community Acceleration section above). The CDN acceleration network sends only the server's domain name and node measurements, never the full address (see the CDN Acceleration Network section above).",
             "Do NOT include advertising, third-party trackers, or crash reporting.",
             "Do NOT require an account, login, or registration to download files.",
             "Do NOT sell or share your personal data with third parties for advertising or tracking.",
@@ -152,7 +167,7 @@ export const legal = defineMessages("legal", {
         {
           id: "storage",
           title: "Data Storage & Security",
-          body: "All download data (task records, file paths, progress) is stored locally on your device in a SQLite database managed by the FluxDown application. We have no access to this data. Account data is stored on our own servers and transmitted over HTTPS. Website feedback and subscription data is stored in GitHub Issues within our repository, subject to GitHub's privacy policy.",
+          body: "Your download list (task records, file paths, progress) is stored locally on your device in a SQLite database managed by the FluxDown application. We have no access to that database. When a download uses community acceleration, or you help others with it, the information described in the Community Acceleration section is also sent to our servers. Account data is stored on our own servers and transmitted over HTTPS. Website feedback and subscription data is stored in GitHub Issues within our repository, subject to GitHub's privacy policy.",
           items: [],
         },
         {
@@ -211,7 +226,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Terms",
       title: "Terms of <em>Service</em>",
-      updated: "November 2026",
+      updated: "December 29, 2026",
       intro:
         'Please read these Terms of Service ("Terms") carefully before using FluxDown software, browser extension, FluxCloud cloud services, and website (collectively, the "Service"). By using the Service, you agree to be bound by these Terms.',
       sections: [
@@ -240,6 +255,19 @@ export const legal = defineMessages("legal", {
             "Violate any applicable local, national, or international laws or regulations.",
             "Attempt to reverse-engineer, decompile, or disassemble the software, except as permitted by applicable law.",
             "Distribute modified versions of the software under the FluxDown name without explicit permission.",
+          ],
+        },
+        {
+          id: "community",
+          title: "Community Acceleration",
+          body: "When you are signed in and your account is eligible, FluxDown fetches parts of the same public file from other users' devices to speed up a download. It applies automatically as part of your account and stops when you sign out. By using it you accept the following:",
+          items: [
+            "<strong>Data sent to FluxDown:</strong> the address, size and version tag of public downloads, a device identifier used by this feature, your network addresses and transferred byte counts. When a download that used the community ends, the app also reports its result: the download address, file size, file checksum, bytes from the origin server and from the community, start time, end time and duration, and the outcome of the file check, which we use to find wrong file records and to improve scheduling. After each attempt to connect to another device it reports whether and how it connected, the stage that failed, the network type (NAT) and the time each stage took; only aggregated counts are kept, not linked to your account, device or address.",
+            "<strong>Visible to other users:</strong> your public IP address, that device identifier, the app you use, your network type (NAT) and the file being exchanged; users behind the same public address can also see your local network addresses. The two devices connect directly.",
+            "<strong>Mismatched data:</strong> when data from the community differs from the origin server, the app discards it and downloads from the origin server instead.",
+            "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, which uses upload bandwidth and data and may lead your internet provider to slow your connection.",
+            "<strong>Upload limits:</strong> you set your upload speed and daily upload amount yourself. FluxCloud does not restrict them and does not raise them for you.",
+            'How this data is handled and how long it is kept is described in the <a href="{privacy}#community">Privacy Policy</a>.',
           ],
         },
         {
@@ -390,11 +418,11 @@ export const legal = defineMessages("legal", {
     privacy: {
       meta: {
         title: "隐私政策 - FluxDown",
-        description: "FluxDown 隐私政策。无广告、无追踪，账户可选。下载数据保存在你的设备本地；本页逐项列出各应用与可选的 FluxDown 账户会发送哪些数据。",
+        description: "FluxDown 隐私政策。无广告、无追踪，账户可选。下载列表保存在你的设备本地；本页逐项列出各应用、可选的 FluxDown 账户与社区加速会发送哪些数据。",
       },
       eyebrow: "法律 · 隐私",
       title: "隐私<em>政策</em>",
-      updated: "2026 年 12 月 5 日",
+      updated: "2026 年 12 月 29 日",
       intro:
         "FluxDown（以下简称「我们」或「本软件」）致力于保护您的隐私。本隐私政策说明了当您使用 FluxDown 桌面应用、iOS 与 Android 移动应用、浏览器扩展、可选的 FluxDown 账户和本网站时，我们收集哪些信息、不收集哪些信息以及如何处理您的数据。",
       sections: [
@@ -453,6 +481,21 @@ export const legal = defineMessages("legal", {
           ],
         },
         {
+          id: "community",
+          title: "社区加速",
+          body: "登录且账号可以使用加速时，FluxDown 会从其他用户的设备取回同一个公开文件的一部分，让下载更快。此功能随账号权益自动生效，退出登录后停止。使用时，我们会处理：",
+          items: [
+            "<strong>发送给我们的内容：</strong>公开下载的地址、文件大小与版本标识（ETag），用来查找相同的文件；本功能使用的设备标识、本机网络地址与传输字节数，用来连接双方和统计贡献。不论有没有找到相同的文件，地址都会发送。我们会根据您的 IP 地址判断地区和运营商。私有地址、带凭据的地址以及经过代理的下载不会发送。",
+            "<strong>下载结果：</strong>用到社区的下载结束后，应用会向 FluxDown 服务器（FluxCloud）上报这次下载的结果：下载地址、文件大小、文件校验值、来自源站与来自社区的字节数、起止时间与用时、核对结果。用途是发现错误的文件记录并改进调度。",
+            "<strong>连接结果：</strong>每次尝试连接其他设备后，应用会上报连接是否成功、连接方式、失败的阶段、网络类型（NAT）与各阶段用时。云端只保留汇总计数，不与账号、设备或地址关联。",
+            "<strong>数据不一致时：</strong>社区数据与源站不一致时，软件会丢弃社区数据，改从源站下载。",
+            "<strong>其他用户能看到的内容：</strong>您的公网 IP 地址、上述设备标识、所用的应用、网络类型（NAT），以及正在交换的文件；与您使用同一公网出口的用户还能看到内网地址。该标识长期不变，对方可以用它把同一台设备的多次活动联系起来；连续 7 天不使用后会更换。连接直接在两台设备之间建立。",
+            "<strong>帮助其他用户：</strong>默认关闭，需要您在账户页打开。打开后，FluxDown 会上报并上传您下载过、仍在下载目录里的公开文件，占用上行带宽和流量，家庭宽带可能因此被运营商限速。文件名取自下载地址，不会发送本机文件名或路径。可随时关闭。",
+            "<strong>上传限制：</strong>上传速度与每日上传量由您自己设置，FluxCloud 不限制，也不会代您提高。",
+            "<strong>保存期限：</strong>传输记录默认保留 180 天。文件本身的信息（地址、大小、校验值与核对结果）不与账号关联，保留时间更长，用于再次找到相同的文件。注销账号后，部分传输记录仍会保留到期满，用于审计和处理滥用。",
+          ],
+        },
+        {
           id: "ai-assistant",
           title: "AI 助手",
           body: "AI 助手（桌面应用、网页管理界面与本网站内的对话）<strong>只在您主动提问时才会发送数据</strong>；不提问就不会发送任何内容。您主动发起的助手对话是您交给助手用来获得回答的内容，不属于匿名遥测。提问时，我们会处理：",
@@ -484,7 +527,7 @@ export const legal = defineMessages("legal", {
           title: "我们不收集的信息",
           body: "FluxDown 采用本地优先架构设计。FluxDown 各应用：",
           items: [
-            "不会在任何远程服务器上收集或保存您的下载历史。下载任务、文件路径与进度均存储在您设备上的本地 SQLite 数据库中。只有当您主动把链接发送到自己的其他设备、开启上文所述的推送选项、创建云端离线下载任务（见上文「云端离线下载」一节），或主动向 AI 助手提问（见上文「AI 助手」一节）时，相关内容才会离开您的设备。CDN 加速网络只发送服务器域名与节点测速数据，绝不发送完整链接（见上文「CDN 加速网络」一节）。",
+            "除上文「社区加速」一节所述的社区加速记录外，不会在任何远程服务器上收集或保存您的下载历史。下载任务、文件路径与进度均存储在您设备上的本地 SQLite 数据库中。只有当您主动把链接发送到自己的其他设备、开启上文所述的推送选项、创建云端离线下载任务（见上文「云端离线下载」一节）、主动向 AI 助手提问（见上文「AI 助手」一节）、分享带样例地址的嗅探规则，或使用社区加速、帮助其他用户（见上文「社区加速」一节）时，下载地址才会离开您的设备。CDN 加速网络只发送服务器域名与节点测速数据，绝不发送完整链接（见上文「CDN 加速网络」一节）。",
             "不包含广告、第三方追踪器或崩溃报告。",
             "下载文件不需要任何形式的账户、登录或注册。",
             "不会出于广告或追踪目的向第三方出售或共享您的个人数据。",
@@ -521,7 +564,7 @@ export const legal = defineMessages("legal", {
         {
           id: "storage",
           title: "数据存储与安全",
-          body: "所有下载数据（任务记录、文件路径、进度）均存储在您设备上由 FluxDown 应用管理的本地 SQLite 数据库中。我们无法访问这些数据。账户数据保存在我们自己的服务器上，并通过 HTTPS 传输。网站反馈和订阅数据存储在我们 GitHub 仓库的 Issue 中，受 GitHub 隐私政策约束。",
+          body: "下载列表（任务记录、文件路径、进度）存储在您设备上由 FluxDown 应用管理的本地 SQLite 数据库中，我们无法访问该数据库。下载用到社区加速，或您帮助其他用户时，「社区加速」一节所述的信息会同时发送到我们的服务器。账户数据保存在我们自己的服务器上，并通过 HTTPS 传输。网站反馈和订阅数据存储在我们 GitHub 仓库的 Issue 中，受 GitHub 隐私政策约束。",
           items: [],
         },
         {
@@ -580,7 +623,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 条款",
       title: "服务<em>条款</em>",
-      updated: "2026 年 11 月",
+      updated: "2026 年 12 月 29 日",
       intro:
         "请在使用 FluxDown 软件、浏览器扩展、FluxCloud 云端服务和网站（统称「服务」）前仔细阅读本服务条款（以下简称「条款」）。使用本服务即表示您同意受本条款约束。",
       sections: [
@@ -609,6 +652,19 @@ export const legal = defineMessages("legal", {
             "违反任何适用的地方、国家或国际法律法规。",
             "尝试对软件进行逆向工程、反编译或反汇编，除非适用法律允许。",
             "未经明确许可，以 FluxDown 名义分发修改版本的软件。",
+          ],
+        },
+        {
+          id: "community",
+          title: "社区加速",
+          body: "登录且账号可以使用加速时，FluxDown 会从其他用户的设备取回同一个公开文件的一部分，让下载更快。此功能随账号权益自动生效，退出登录后停止。使用即表示您接受以下事项：",
+          items: [
+            "<strong>发送给 FluxDown 的数据：</strong>公开下载的地址、文件大小与版本标识，本功能使用的设备标识、网络地址与传输字节数。用到社区的下载结束后，应用还会上报这次下载的结果：下载地址、文件大小、文件校验值、来自源站与来自社区的字节数、起止时间与用时、核对结果，用于发现错误的文件记录并改进调度。每次尝试连接其他设备后，会上报连接是否成功、连接方式、失败的阶段、网络类型（NAT）与各阶段用时；云端只保留汇总计数，不与账号、设备或地址关联。",
+            "<strong>其他用户能看到的内容：</strong>您的公网 IP 地址、上述设备标识、所用的应用、网络类型（NAT），以及正在交换的文件；与您使用同一公网出口的用户还能看到内网地址。连接直接在两台设备之间建立。",
+            "<strong>数据不一致：</strong>社区数据与源站不一致时，软件会丢弃社区数据，改从源站下载。",
+            "<strong>帮助其他用户：</strong>默认关闭，需要您在账户页打开，并可随时关闭。打开后，FluxDown 会上报并上传您下载过、仍在下载目录里的公开文件，占用上行带宽和流量，运营商可能因此对您的网络限速。",
+            "<strong>上传限制：</strong>上传速度与每日上传量由您自己设置，FluxCloud 不限制，也不会代您提高。",
+            '这些数据的处理方式与保存期限见<a href="{privacy}#community">隐私政策</a>。',
           ],
         },
         {

@@ -20,6 +20,7 @@ use crate::http_exchange::response_content_type;
 use crate::http_exchange::response_stream;
 use crate::http_exchange::send_single_request;
 use crate::http_exchange::validator_mismatch_is_fatal;
+use crate::http_request::RequestHop;
 use crate::http_resume::detect_content_encoding;
 use crate::http_resume::parse_content_range_start;
 use crate::http_resume::parse_content_range_total;
@@ -32,6 +33,7 @@ use crate::logger::log_info;
 use crate::logger::log_warn;
 use crate::model::TaskRuntime;
 use crate::model::TaskSegment;
+use crate::peer_source::OriginHop;
 use crate::request_spec::RequestSpec;
 use crate::speed_limiter::SpeedLimiter;
 use crate::temp_file_guard::TempFileGuard;
@@ -119,6 +121,35 @@ pub(super) struct SingleDownloadResult {
     /// 真 206 本次请求的起点；声明了 `maxRangeBytes` 时，从 0 起的 206 窗口也算（起点 0）。
     /// 调用方用它确认本轮确实推进，并在已知总大小尚未写满时继续发出下一个有界 Range。
     resumed_range_start: Option<u64>,
+    /// 整个文件由一个响应从 byte 0 给出时，它的来源；跳转链未知、带凭据或只是一段时为 `None`。
+    pub(super) origin: Option<SingleOrigin>,
+}
+
+pub(super) struct SingleOrigin {
+    pub(super) etag: String,
+    pub(super) last_modified: String,
+    pub(super) route: Vec<OriginHop>,
+}
+
+impl SingleOrigin {
+    fn of(resp: &reqwest::Response, hops: Vec<RequestHop>) -> Option<Self> {
+        let header = |name| {
+            let value = resp
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok());
+            value.unwrap_or_default().to_owned()
+        };
+        let route = hops.into_iter().map(|(url, address)| OriginHop {
+            url: url.into(),
+            address: address.map(|address| address.ip()),
+        });
+        (route.len() > 0).then(|| Self {
+            etag: header(reqwest::header::ETAG),
+            last_modified: header(reqwest::header::LAST_MODIFIED),
+            route: route.collect(),
+        })
+    }
 }
 
 pub(super) fn single_runtime(
@@ -460,6 +491,7 @@ pub(super) async fn download_single_once(
             decompressed: false,
             latched_last_modified: None,
             resumed_range_start: None,
+            origin: None,
         });
     }
 
@@ -529,7 +561,7 @@ pub(super) async fn download_single_once(
     });
     let mut refetched_full = false;
     let held = use_held.then(|| spec.take_held_response()).flatten();
-    let (mut resp, mut used) =
+    let (mut resp, mut used, mut hops) =
         send_single_request(spec, url, held, &build, db, task_id, cancel_token).await?;
     spec.confirm_replacement_range(
         &resp,
@@ -549,7 +581,7 @@ pub(super) async fn download_single_once(
             existing_len
         );
         drop(resp);
-        (resp, used) =
+        (resp, used, hops) =
             send_single_request(spec, url, None, &build_full, db, task_id, cancel_token).await?;
         refetched_full = true;
     }
@@ -612,7 +644,7 @@ pub(super) async fn download_single_once(
                     existing_len
                 );
                 drop(resp);
-                (resp, used) =
+                (resp, used, hops) =
                     send_single_request(spec, url, None, &build_full, db, task_id, cancel_token)
                         .await?;
                 resp = resp.error_for_status()?;
@@ -683,7 +715,7 @@ pub(super) async fn download_single_once(
                 existing_len
             );
             drop(resp);
-            (resp, used) =
+            (resp, used, hops) =
                 send_single_request(spec, url, None, &build_full, db, task_id, cancel_token)
                     .await?;
             resp = resp.error_for_status()?;
@@ -787,6 +819,8 @@ pub(super) async fn download_single_once(
     // A synced legacy append still cannot establish proof for its old prefix.
     // Encoded bodies also can't supply offsets in the wire representation.
     let keeps_prefix = actual_resume && existing_len > 0;
+    let whole = get_like && !partial && encoding.is_none() && !used.carries_credentials();
+    let origin = whole.then(|| SingleOrigin::of(&resp, hops)).flatten();
     let can_checkpoint =
         get_like && encoding.is_none() && (!keeps_prefix || synced_len >= existing_len);
     // 有界窗口模式下，从 0 起的 206 窗口（全新下载首窗，或文件被替换 / 416 后重下的首窗）
@@ -1208,5 +1242,6 @@ pub(super) async fn download_single_once(
         } else {
             None
         },
+        origin,
     })
 }

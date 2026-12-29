@@ -2,6 +2,7 @@
 //! 服务器地址（仅调试构建）。
 
 pub(crate) mod cloud_features;
+pub(crate) mod community;
 pub(crate) mod devices;
 pub(crate) mod hero;
 pub(crate) mod profile;

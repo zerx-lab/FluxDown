@@ -186,6 +186,7 @@ async fn track_pair_reports_midway_progress_with_real_total() {
         run_meta: fluxdown_engine::intercept_port::RunMeta::default(),
         auto_proxy: None,
         multi_nic: None,
+        peer_source: None,
         task_id: "tp".to_string(),
         url: format!("{base}/video"),
         save_dir: work_dir.to_string_lossy().to_string(),

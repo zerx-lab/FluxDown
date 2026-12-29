@@ -88,7 +88,7 @@ pub(super) fn sampled_http_runtime(
 
 /// 多路径池下本次运行的加速来源累计 + 已落库基数（供 `TaskRuntime.source_bytes`）。
 ///
-/// 非多节点池（单直连）返回 `None`：该路径不做来源归因。`peak` 保持本次运行
+/// `peer_bytes` 是本次运行中由对端提供的字节。单直连且没有对端数据时返回 `None`：不做来源归因。`peak` 保持本次运行
 /// 累计单调不减——在途租约进度可能因段拆分 / 租约归还的瞬间口径差短暂回落，
 /// 单调化后 UI 与落库增量都不会抖动或重复计数。整池一次加锁，仅随既有周期 tick
 /// 调用，不进入逐块热路径。
@@ -96,14 +96,19 @@ pub(super) fn sample_run_source_bytes(
     nodes: &NodePool,
     segments: &mut BTreeMap<i32, LiveSegment>,
     seg_states: &Arc<StdMutex<Vec<SegmentProgressInfo>>>,
+    peer_bytes: i64,
     base: SourceBytes,
     peak: &mut SourceBytes,
 ) -> Option<SourceBytes> {
-    if !nodes.is_multi() {
+    let mut run = if nodes.is_multi() {
+        sync_downloaded_from_shared(segments, seg_states);
+        nodes.source_bytes(&multipath::in_flight(nodes, segments))
+    } else if peer_bytes > 0 || base.peer > 0 {
+        SourceBytes::default()
+    } else {
         return None;
-    }
-    sync_downloaded_from_shared(segments, seg_states);
-    let run = nodes.source_bytes(&multipath::in_flight(nodes, segments));
+    };
+    run.peer = peer_bytes;
     *peak = peak.max(run);
     Some(base.saturating_add(*peak))
 }
@@ -134,6 +139,8 @@ pub(super) struct SegmentByteCounts {
     // Bytes that can be retained across a failed response. Normal ranges
     // checkpoint incrementally; replacement ranges only add to this on commit.
     pub(super) retained: AtomicI64,
+    /// 其中由对端提供的部分；不计入 HTTP 吞吐，否则会误导连接数的扩缩判断。
+    pub(super) peer: AtomicI64,
     pub(super) replacement: Option<ReplacementByteCounts>,
 }
 
@@ -158,7 +165,7 @@ pub(super) fn sync_downloaded_from_shared(
     };
     for info in &snapshot {
         if let Some(seg) = segments.get_mut(&info.index)
-            && seg.state == SegState::Active
+            && matches!(seg.state, SegState::Active | SegState::External)
         {
             seg.downloaded_bytes = info.downloaded_bytes;
         }
@@ -237,6 +244,7 @@ impl SegmentByteCounts {
     pub(super) fn new(baseline: i64, verifies_replacement: bool) -> Self {
         Self {
             retained: AtomicI64::new(baseline),
+            peer: AtomicI64::new(0),
             replacement: verifies_replacement.then(|| ReplacementByteCounts {
                 displayed: AtomicI64::new(baseline),
                 received: AtomicI64::new(0),
@@ -246,6 +254,15 @@ impl SegmentByteCounts {
 
     pub(super) fn retained(&self) -> i64 {
         self.retained.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn peer_bytes(&self) -> i64 {
+        self.peer.load(Ordering::Relaxed)
+    }
+
+    /// 源站提供的部分：判断源站是否给过数据时不能算上对端。
+    pub(super) fn origin_bytes(&self) -> i64 {
+        self.retained() - self.peer_bytes()
     }
 
     pub(super) fn displayed(&self) -> i64 {
@@ -261,6 +278,6 @@ impl SegmentByteCounts {
     }
 
     pub(super) fn throughput_count(&self) -> i64 {
-        self.received().unwrap_or_else(|| self.retained())
+        self.received().unwrap_or_else(|| self.origin_bytes())
     }
 }

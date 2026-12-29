@@ -281,6 +281,16 @@ impl DownloadManager {
                 &user_agent,
             )
         };
+        // 对端连接不经代理：可能走代理的任务整个不用（站点规则还会让重定向后的某一跳
+        // 走代理），否则会暴露用户要隐藏的地址。插件解析出的地址带有账号或时效信息，
+        // 同样不用。关闭了证书校验的下载无法确认源站身份，也不用。
+        let peer_source = self.peer_source.clone().filter(|_| {
+            route_subject.is_none()
+                && !plan.ignore_tls_errors
+                && auto_ctx.is_none()
+                && !proxy.is_active()
+                && spec.egress.is_none()
+        });
         let unattended = self.db.is_task_unattended(task_id).await.unwrap_or(false);
         let interceptor = if plan.html_only {
             crate::intercept::noop()
@@ -331,6 +341,7 @@ impl DownloadManager {
             cdn,
             auto_proxy: auto_ctx,
             multi_nic,
+            peer_source,
             unattended,
             preprobed: None,
             interceptor,
