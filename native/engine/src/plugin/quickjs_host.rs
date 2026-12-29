@@ -193,10 +193,12 @@ async fn actor_main(
     let mut resuming: Option<Instant> = None;
     loop {
         let yielded = resuming.is_some();
-        let run_started = resuming.unwrap_or_else(Instant::now);
+        let mut run_started = resuming.unwrap_or_else(Instant::now);
         let message = {
             let background = std::future::poll_fn(|cx| {
                 if resuming.take().is_none() {
+                    // 挂起等宿主之后也从这里重新开始：空闲时间不算连续执行。
+                    run_started = Instant::now();
                     budget.arm();
                 }
                 let jobs = poll_jobs(&rt, &budget, 0, &mut JobProgress::default(), cx, |_| false);
@@ -1338,5 +1340,67 @@ const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} 
             .unwrap();
         actor.await.unwrap();
         drop(host);
+    }
+
+    /// 宿主空闲超过 [`MAX_BACKGROUND_RUN`] 之后才开始的后台计算：空闲时间不算连续执行，用尽两次
+    /// 预算后跑完，宿主照常接新调用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_time_does_not_count_against_later_background_work() {
+        let rt = AsyncRuntime::new().unwrap();
+        let ctx = AsyncContext::full(&rt).await.unwrap();
+        let budget = Arc::new(CpuBudget::new(HOST_CPU_BUDGET));
+        rt.set_interrupt_handler(Some(budget.handler())).await;
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        ctx.with(|ctx| {
+            let idle = Function::new(
+                ctx.clone(),
+                Async(|| tokio::time::sleep(MAX_BACKGROUND_RUN + Duration::from_millis(500))),
+            )?;
+            ctx.globals().set("idle", idle)?;
+            let started = Function::new(ctx.clone(), move || started_tx.send(()).unwrap())?;
+            ctx.globals().set("started", started)?;
+            // 各段互不依赖：某一段被打断不影响其余的。总共约 5 秒，介于两次与三次预算之间。
+            ctx.eval::<(), _>(
+                r#"
+const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };
+let finished = false;
+globalThis.__fluxHost = { dispatch: async () => JSON.stringify({ ok: true, v: finished }) };
+idle().then(() => {
+  started();
+  for (let i = 0; i < 100; i++) Promise.resolve().then(() => busy(50));
+  Promise.resolve().then(() => { finished = true; });
+});
+"#,
+            )
+        })
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let host = QuickJsHost { tx, shutdown };
+        let scope: StartScope = Arc::default();
+        let actor = tokio::spawn(actor_main(rt, ctx, budget, scope, rx, shutdown_rx, || {}));
+        // 计算开始之前不发调用：调用会重新开始计时，掩盖空闲阶段。
+        tokio::time::timeout(Duration::from_secs(20), started.recv())
+            .await
+            .expect("the idle phase ends")
+            .unwrap();
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            host.call(HostCall::Invoke {
+                name: "finished".to_owned(),
+                args: json!({}),
+                page_url: None,
+            }),
+        )
+        .await
+        .expect("the host answers")
+        .expect("the host is still running");
+        host.dispose();
+        actor.await.unwrap();
+        match reply {
+            HostReply::Value { value, .. } => assert_eq!(value, json!(true)),
+            other => panic!("unexpected reply {other:?}"),
+        }
     }
 }
