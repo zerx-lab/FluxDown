@@ -36,6 +36,7 @@ pub(crate) fn action_label_key(action: &str) -> Option<&'static str> {
         "installComponent" => "assistantPreviewActionInstallComponent",
         "setPluginEnabled" => "assistantPreviewActionSetPluginEnabled",
         "repair" => "assistantPreviewActionRepair",
+        "measureRoutes" => "assistantPreviewActionMeasureRoutes",
         _ => return None,
     })
 }
@@ -205,6 +206,7 @@ mod tests {
         "installComponent",
         "setPluginEnabled",
         "repair",
+        "measureRoutes",
     ];
 
     #[test]
@@ -223,14 +225,7 @@ mod tests {
 
     #[test]
     fn unknown_or_miscased_action_has_no_key() {
-        for action in [
-            "",
-            "Delete",
-            "delete ",
-            "format",
-            "update_settings",
-            "measureRoutes",
-        ] {
+        for action in ["", "Delete", "delete ", "format", "update_settings"] {
             assert_eq!(action_label_key(action), None, "{action:?}");
         }
     }

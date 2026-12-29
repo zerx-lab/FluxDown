@@ -289,6 +289,18 @@ impl GatewayService {
         .await
     }
 
+    /// Only the assistant's confirmed measurement tool calls this typed internal
+    /// route. All gateway RPC sessions (including dispatch_local) still refuse
+    /// direct measurement requests.
+    pub(crate) async fn measure_routes_for_assistant(
+        &self,
+        params: fluxdown_protocol::NetMeasureParams,
+    ) -> Result<fluxdown_protocol::NetMeasureResultDto, RpcErrorData> {
+        self.daemon
+            .call(method::DAEMON_NET_MEASURE_ROUTES, Some(params))
+            .await
+    }
+
     pub(crate) fn notify_system_open_batch_issues(&self, not_added: u64, unknown: bool) {
         let locale = self
             .events
