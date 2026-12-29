@@ -3,6 +3,8 @@
 use super::DownloadManager;
 use super::create::NewTaskSpec;
 use crate::logger::log_info;
+use crate::model::MAIN_QUEUE_ID;
+use crate::protocol_proxy::DownloadProtocol;
 
 /// [`DownloadManager::torrent_url_fetch_future`] 的参数；空串字段跟随全局设置。
 #[derive(Debug, Clone, Default)]
@@ -17,7 +19,7 @@ pub struct TorrentUrlFetch {
     pub user_agent: String,
     /// 单次代理。
     pub proxy_url: String,
-    /// 目标队列，用于取队列级 User-Agent。
+    /// 目标队列，用于取队列级 User-Agent；空 = 内置主队列。
     pub queue_id: String,
 }
 
@@ -64,11 +66,21 @@ impl DownloadManager {
             false,
         )
         .await;
-        let user_agent = self.resolved_task_ua(&request.user_agent, &request.queue_id);
+        let queue_id = if request.queue_id.is_empty() {
+            MAIN_QUEUE_ID
+        } else {
+            &request.queue_id
+        };
+        let user_agent = self.resolved_task_ua(&request.user_agent, queue_id);
+        let fixed_proxy = self
+            .protocol_proxies
+            .route(DownloadProtocol::Http)
+            .map_err(|error| error.to_string());
         crate::rss::torrent_fetch_future(
             request.url,
             user_agent,
             &request.proxy_url,
+            fixed_proxy,
             spec,
             &self.proxy_config,
         )

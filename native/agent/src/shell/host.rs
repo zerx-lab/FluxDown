@@ -198,7 +198,7 @@ where
                     availability == TrayAvailability::Unavailable(TrayUnavailableReason::NoHost);
                 #[cfg(target_os = "linux")]
                 if awaiting_host {
-                    host_watch = Some(linux::HostWatch::start(proxy.clone()));
+                    host_watch = linux::HostWatch::start(proxy.clone());
                 }
                 // 等待宿主期间也交出端口：托盘建成前的展示状态会被丢弃，建成后可见性变化触发重发。
                 let port = (availability == TrayAvailability::Available || awaiting_host)
@@ -894,35 +894,56 @@ mod linux {
 
     /// 监听 StatusNotifier 宿主出现，释放时停止监听。
     ///
-    /// 名字在开始监听前已被占用时 GIO 也会回调，因此探测与监听之间没有空窗。
-    /// `gio` 没有公开 `bus_watch_name` 的 id 类型，只能把取消监听存成闭包。
-    pub struct HostWatch(Option<Box<dyn FnOnce()>>);
+    /// 不用 `gio::bus_watch_name`：会话总线连不上或断开时 GIO 以空连接回调「名字消失」，
+    /// gio 0.18 对它 `unwrap`，在 C 回调里 panic 会中止整个进程。
+    pub struct HostWatch(Option<(gio::DBusConnection, gio::SignalSubscriptionId)>);
 
     impl HostWatch {
-        pub fn start(proxy: EventLoopProxy<HostEvent>) -> Self {
-            let proxy = std::sync::Mutex::new(proxy);
-            let id = gio::bus_watch_name(
-                gio::BusType::Session,
-                WATCHER_NAME,
-                gio::BusNameWatcherFlags::NONE,
-                move |_, _, _| {
-                    let proxy = proxy
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if proxy.send_event(HostEvent::TrayHostAppeared).is_err() {
-                        tracing::debug!("tray event loop closed before the tray host appeared");
+        /// 会话总线连不上时返回 `None`：没有总线就不会有宿主。
+        pub fn start(proxy: EventLoopProxy<HostEvent>) -> Option<Self> {
+            let connection = match gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+            {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::info!(%error, "no session bus; not waiting for a tray host");
+                    return None;
+                }
+            };
+            let on_change = proxy.clone();
+            let id = connection.signal_subscribe(
+                Some("org.freedesktop.DBus"),
+                Some("org.freedesktop.DBus"),
+                Some("NameOwnerChanged"),
+                Some("/org/freedesktop/DBus"),
+                Some(WATCHER_NAME),
+                gio::DBusSignalFlags::NONE,
+                move |_, _, _, _, _, parameters| {
+                    if parameters
+                        .get::<(String, String, String)>()
+                        .is_some_and(|(_, _, new_owner)| !new_owner.is_empty())
+                    {
+                        notify(&on_change);
                     }
                 },
-                |_, _| {},
             );
-            Self(Some(Box::new(move || gio::bus_unwatch_name(id))))
+            // 宿主可能在上次探测之后、订阅生效之前出现，此时不会再有信号。
+            if status_notifier_host_present() {
+                notify(&proxy);
+            }
+            Some(Self(Some((connection, id))))
+        }
+    }
+
+    fn notify(proxy: &EventLoopProxy<HostEvent>) {
+        if proxy.send_event(HostEvent::TrayHostAppeared).is_err() {
+            tracing::debug!("tray event loop closed before the tray host appeared");
         }
     }
 
     impl Drop for HostWatch {
         fn drop(&mut self) {
-            if let Some(unwatch) = self.0.take() {
-                unwatch();
+            if let Some((connection, id)) = self.0.take() {
+                connection.signal_unsubscribe(id);
             }
         }
     }

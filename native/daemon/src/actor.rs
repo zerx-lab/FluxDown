@@ -1278,7 +1278,17 @@ async fn dispatch_operation(
             });
         }
         #[cfg(feature = "bt")]
-        ActorOperation::FetchTorrentUrl(request) => {
+        ActorOperation::FetchTorrentUrl(mut request) => {
+            // 与随后的建任务同一套默认队列解析，队列级 User-Agent 才对得上。
+            request.queue_id = match resolve_queue_id(&engine.db, request.queue_id).await {
+                Ok(queue_id) => queue_id,
+                Err(error) => {
+                    if ack.send(Err(error)).is_err() {
+                        tracing::debug!("torrent fetch caller disconnected before result");
+                    }
+                    return;
+                }
+            };
             let future = engine.manager.torrent_url_fetch_future(request).await;
             tokio::spawn(async move {
                 let result = ActorResult::TorrentBytes(future.await);
