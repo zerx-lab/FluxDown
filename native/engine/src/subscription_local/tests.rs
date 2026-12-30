@@ -131,7 +131,11 @@ async fn host_subscription_folder_survives_restart_and_can_be_revoked_offline() 
     let id = db
         .administer_subscription_folders(&data, &grant(&output))
         .await?;
-    let (current, legacy) = crate::subscription_folder::identities(&input, &output, &data)?;
+    let tokens = crate::subscription_folder::identities(&input, &output, &data)?;
+    let current = tokens.current;
+    let legacy = tokens
+        .legacy
+        .ok_or("ordinary directory without a legacy identity")?;
     sqlx::query("UPDATE subscription_folders SET identity=$1 WHERE id=$2")
         .bind(&legacy)
         .bind(&id)
@@ -231,6 +235,125 @@ async fn folder_is_private_until_saved_and_revocation_stops_reads() -> Result {
     assert!(db.revoke_subscription(&grant.id, &session).await?);
     assert!(db.preview_folder(&url, "{}", &session, None).await.is_err());
     assert!(input.join("links.txt").exists());
+    db.close().await;
+    Ok(())
+}
+
+/// 换盘后设备号、inode 都相同时，只有接入编号不同。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn remounted_removable_disk_imports_nothing_until_confirmed() -> Result {
+    use crate::subscription_folder::TEST_MEDIA;
+    let attach = |input: &std::path::Path, token: &str| -> Result {
+        TEST_MEDIA
+            .lock()
+            .map_err(|_| "media lock")?
+            .insert(input.to_owned(), token.to_owned());
+        Ok(())
+    };
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    let [data, input, output] = ["data", "input", "output"].map(|name| base.join(name));
+    for path in [&data, &input, &output] {
+        std::fs::create_dir(path)?;
+    }
+    std::fs::write(input.join("links.txt"), "https://example.org/first.zip\n")?;
+    attach(&input, "disk:1")?;
+    let db = Db::open(&data).await?;
+    let admin = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    let id = db
+        .administer_subscription_folders(
+            &data,
+            &admin(&[
+                "authorize",
+                &input.display().to_string(),
+                &output.display().to_string(),
+            ]),
+        )
+        .await?;
+    let source = RssSourceInfo {
+        source_id: "folder".into(),
+        provider_id: FOLDER.into(),
+        provider_config: r#"{"watch":true}"#.into(),
+        url: format!("folder://{id}"),
+        save_dir: output.display().to_string(),
+        enabled: true,
+        ..Default::default()
+    };
+    db.insert_rss_source(&source).await?;
+    let fetch = async || super::scan::materialize(&db, &source).await;
+    let first = fetch().await?;
+    assert_eq!(first.len(), 1);
+
+    attach(&input, "disk:2")?;
+    std::fs::write(
+        input.join("links.txt"),
+        "https://example.org/other-disk.zip\n",
+    )?;
+    // Neither a refresh, a restart nor the watcher may accept the disk by itself.
+    for _ in 0..2 {
+        assert_eq!(fetch().await.err().as_deref(), Some(super::REMOUNTED));
+    }
+    assert!(db.subscription_folders().await?.is_empty());
+    let (roots, unavailable) = db.subscription_watch_roots().await?;
+    assert!(roots.is_empty() && unavailable.contains("folder"));
+
+    assert_eq!(
+        db.administer_subscription_folders(&data, &admin(&["confirm", &id]))
+            .await?,
+        id
+    );
+    let confirmed = fetch().await?;
+    assert_eq!(confirmed.len(), 1);
+    assert!(confirmed.keys().all(|guid| !first.contains_key(guid)));
+    assert_eq!(db.subscription_watch_roots().await?.0.len(), 1);
+    // The confirmation covers this attachment only.
+    attach(&input, "disk:3")?;
+    assert_eq!(fetch().await.err().as_deref(), Some(super::REMOUNTED));
+
+    TEST_MEDIA.lock().map_err(|_| "media lock")?.remove(&input);
+    assert!(
+        db.administer_subscription_folders(&data, &admin(&["confirm", &id]))
+            .await
+            .is_err(),
+        "a directory that can prove its identity needs a new grant instead"
+    );
+    db.close().await;
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[tokio::test]
+async fn bad_entries_in_a_folder_do_not_hide_good_ones() -> Result {
+    let root = tempfile::tempdir()?;
+    let base = root.path().canonicalize()?;
+    let [data, input, output] = ["data", "input", "output"].map(|name| base.join(name));
+    for path in [&data, &input, &output] {
+        std::fs::create_dir(path)?;
+    }
+    std::fs::write(
+        input.join("a.txt"),
+        "# comment\nftp://example.org/a\nhttps://example.org/space.zip \nhttps://example.org/good.zip\n",
+    )?;
+    std::fs::write(input.join("b.torrent"), b"not a torrent")?;
+    std::fs::write(input.join("c.txt"), b"\xff\xfe")?;
+    std::fs::write(input.join("d.txt"), "https://example.org/also-good.zip\n")?;
+    let db = Db::open(&data).await?;
+    db.subscriptions.initialize(&data);
+    let session = uuid::Uuid::new_v4().to_string();
+    let grant = db
+        .authorize_subscription(
+            input.display().to_string(),
+            output.display().to_string(),
+            &session,
+        )
+        .await?;
+    let url = format!("folder://{}", grant.id);
+    let feed = db
+        .preview_folder(&url, r#"{"allowBt":true}"#, &session, None)
+        .await?;
+    let titles: Vec<_> = feed.items.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(titles, ["good.zip", "also-good.zip"]);
     db.close().await;
     Ok(())
 }

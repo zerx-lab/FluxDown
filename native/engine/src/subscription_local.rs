@@ -26,7 +26,11 @@ pub(crate) mod remote;
 mod scan;
 #[cfg(test)]
 mod tests;
-pub(crate) use scan::materialize;
+pub(crate) use scan::{materialize, unsettled};
+
+/// FAT、exFAT 等认不出换盘的磁盘重新接入后，在用户确认之前停止导入。
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+const REMOUNTED: &str = "folderRemounted";
 
 pub(crate) fn directory_child(directory: &str, file: &str, recursive: bool) -> bool {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -45,26 +49,37 @@ pub struct Folder {
     identity: String,
 }
 impl Folder {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    async fn inspect(&self, db: &Db) -> Result<crate::subscription_folder::GrantTokens, String> {
+        let data = db.subscriptions.data()?.to_owned();
+        let folder = self.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::subscription_folder::identities(
+                Path::new(&folder.path),
+                Path::new(&folder.save_dir),
+                &data,
+            )
+        })
+        .await
+        .map_err(|_| DENIED)?
+    }
+
     async fn check(&self, db: &Db) -> Result<String, String> {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
-            let data = db.subscriptions.data()?.to_owned();
-            let folder = self.clone();
-            let (current, legacy) = tokio::task::spawn_blocking(move || {
-                crate::subscription_folder::identities(
-                    Path::new(&folder.path),
-                    Path::new(&folder.save_dir),
-                    &data,
-                )
-            })
-            .await
-            .map_err(|_| DENIED)??;
+            let tokens = self.inspect(db).await?;
+            let current = tokens.current;
             if self.identity.is_empty() || self.identity == current {
                 return Ok(current);
             }
-            if self.identity != legacy {
-                return Err(DENIED.into());
+            if tokens.removable {
+                // Possibly the same disk, possibly another one: only the user can
+                // tell, so nothing is read until `confirm` (see `REMOUNTED`).
+                return Err(REMOUNTED.into());
             }
+            let Some(legacy) = tokens.legacy.filter(|legacy| self.identity == *legacy) else {
+                return Err(DENIED.into());
+            };
             // Old grants cannot authorize a different device merely by using
             // the same path. Upgrade only when the full old digest still
             // matches, and only while that persisted grant still exists.
@@ -165,6 +180,7 @@ impl Db {
                 ).fetch_all(self.pool()).await.map_err(|_| STORAGE)?;
                 serde_json::to_string(&rows).map_err(|_| STORAGE.into())
             }
+            [action, id] if action == "confirm" => self.confirm_remounted_folder(id).await,
             [action, id] if action == "revoke" => {
                 let id = Uuid::parse_str(id).map_err(|_| DENIED)?.to_string();
                 let result =
@@ -179,10 +195,38 @@ impl Db {
                 Ok(id)
             }
             _ => Err(
-                "usage: fluxdownd subscription-folder authorize INPUT OUTPUT | list | revoke UUID"
+                "usage: fluxdownd subscription-folder authorize INPUT OUTPUT | list | confirm UUID | revoke UUID"
                     .into(),
             ),
         }
+    }
+
+    /// The user has looked at the remounted disk and wants imports to continue.
+    /// Keeps the grant ID, so the subscription and its history stay as they are.
+    #[cfg(target_os = "linux")]
+    async fn confirm_remounted_folder(&self, id: &str) -> Result<String, String> {
+        let id = Uuid::parse_str(id).map_err(|_| DENIED)?.to_string();
+        let folder = self.stored_folder(&id, "").await?;
+        let tokens = folder.inspect(self).await?;
+        // Other filesystems prove their identity themselves: a mismatch there
+        // means a different directory, which needs a new grant.
+        if !tokens.removable {
+            return Err(DENIED.into());
+        }
+        let updated = sqlx::query(
+            "UPDATE subscription_folders SET identity=$1 WHERE id=$2 AND identity=$3 AND owner=''",
+        )
+        .bind(&tokens.current)
+        .bind(&id)
+        .bind(&folder.identity)
+        .execute(self.pool())
+        .await
+        .map_err(|_| STORAGE)?;
+        if updated.rows_affected() != 1 {
+            return Err(DENIED.into());
+        }
+        self.subscriptions.changes.notify_one();
+        Ok(id)
     }
 
     pub async fn authorize_subscription(

@@ -1024,7 +1024,10 @@ impl RssView {
             #[cfg(target_os = "macos")]
             parts.push(self.source_guidance(source, false, cx));
             #[cfg(not(target_os = "macos"))]
-            parts.push(if directory_provider(provider) && provider != FOLDER {
+            parts.push(if provider == FOLDER {
+                self.t(editor::folder_error_key(&source.last_error), cx)
+                    .to_string()
+            } else if directory_provider(provider) {
                 self.t(editor::remote_error_key(&source.last_error), cx)
                     .to_string()
             } else {
@@ -2638,7 +2641,7 @@ impl Render for RssView {
                             self.t("rssEmptyError", cx),
                             Some(self.t(
                                 if source.provider_id == FOLDER {
-                                    "rssDirectoryFailed"
+                                    editor::folder_error_key(&source.last_error)
                                 } else if directory_provider(&source.provider_id) {
                                     editor::remote_error_key(&source.last_error)
                                 } else {

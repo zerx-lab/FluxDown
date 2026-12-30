@@ -3110,6 +3110,8 @@
   "remoteErrorChanged": "远程文件已变更，请刷新目录后重试。",
   "remoteErrorRestartRequired": "无法安全续传远程文件，请从头重新下载。",
   "remoteErrorCancelled": "远程操作已取消。",
+  "remoteErrorFolderRemounted": "磁盘重新接入过，已停止导入。请先核对磁盘内容，再在主机上停止服务，执行 fluxdownd subscription-folder confirm 和授权编号，然后重新启动。",
+  "remoteErrorFolderVolume": "无法判断这块磁盘是否更换过，不能用作自动导入目录。请改用其他磁盘上的目录。",
   "remoteErrorUnsafe": "无法安全访问远程路径，已停止操作。请检查目录和服务器设置。",
   "remoteErrorExpired": "凭据已失效，请重新输入用户名和密码。",
   "remoteErrorChallengeExpired": "指纹确认已过期，请重新测试连接。",

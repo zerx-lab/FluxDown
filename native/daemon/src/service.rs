@@ -3751,7 +3751,11 @@ fn subscription_error(message: String) -> RpcErrorObject {
         | "remoteChanged"
         | "remoteUnsafe"
         | "remoteLimit"
-        | "remoteTimeout" => invalid_argument(&format!("subscription.{message}"), &message),
+        | "remoteTimeout"
+        | "folderRemounted"
+        | "folderVolumeUnsupported" => {
+            invalid_argument(&format!("subscription.{message}"), &message)
+        }
         _ => invalid_argument("subscription", &message),
     }
 }

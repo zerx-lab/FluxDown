@@ -194,7 +194,7 @@ export function ItemPane({
           className="flex-1 [&_svg]:text-destructive"
           icon={CircleAlert}
           title={t('rssEmptyError')}
-          description={unhealthy && isRemoteProvider(providerId) ? sourceError(t, source) : t(directory ? 'rssDirectoryFailed' : 'rssEmptyErrorHint')}
+          description={unhealthy && directory ? sourceError(t, source) : t(directory ? 'rssDirectoryFailed' : 'rssEmptyErrorHint')}
           action={
             <div className="flex flex-wrap justify-center gap-2 pt-1">
               <Button variant="outline" disabled={stale || refreshBusy} onClick={() => void (state.loadError ? state.reload() : state.refresh())}>

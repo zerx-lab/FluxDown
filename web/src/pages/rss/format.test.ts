@@ -37,6 +37,8 @@ test('only controlled evidence can select a feed recovery step; remote and plugi
   expect(summarize('remoteAuth', 'plugin.private')).toBe('rssEmptyError')
   expect(summarize('rss-health:network:dns', 'fluxdown.sftp')).toBe('remoteErrorUnknown')
   expect(summarize('rss-health:http:503', 'fluxdown.folder')).toBe('rssDirectoryFailed')
+  expect(sourceError(t, { providerId: 'fluxdown.folder', lastError: 'folderRemounted' })).toBe('remoteErrorFolderRemounted')
+  expect(sourceError(t, { providerId: 'fluxdown.folder', lastError: 'folderVolumeUnsupported' })).toBe('remoteErrorFolderVolume')
   expect(sourceError(t, { providerId: 'fluxdown.ftp', lastError: 'remoteAuth' }, true)).toBe('remoteErrorAuth')
 })
 

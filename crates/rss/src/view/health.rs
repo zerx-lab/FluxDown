@@ -56,7 +56,7 @@ impl RssView {
         let provider = normalize_provider_id(&source.provider_id);
         if directory_provider(provider) {
             let key = if provider == FOLDER {
-                "rssDirectoryFailed"
+                editor::folder_error_key(&source.last_error)
             } else {
                 editor::remote_error_key(&source.last_error)
             };

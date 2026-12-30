@@ -53,7 +53,7 @@ type SourceFailure = Pick<RssSourceDto, 'providerId' | 'lastError' | 'healthCode
 export function sourceError(t: TFunction, source: SourceFailure, guidance = false) {
   const provider = normalizeProviderId(source.providerId)
   if (isRemoteProvider(provider)) return t(remoteErrorKey(source.lastError) ?? 'remoteErrorUnknown')
-  if (provider === FOLDER_PROVIDER_ID) return t('rssDirectoryFailed')
+  if (provider === FOLDER_PROVIDER_ID) return t(remoteErrorKey(source.lastError) ?? 'rssDirectoryFailed')
   if (!guidance || provider !== BUILTIN_PROVIDER_ID) return t('rssEmptyError')
   const { code, value, guide } = previewGuidance(subscriptionFinding(source.healthCode ?? ''))
   const reason = code === 'feedUnknown' ? t('rssEmptyError')

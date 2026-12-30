@@ -8,7 +8,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use fluxdown_engine::drop_input::{DropLine, parse};
-use fluxdown_engine::file_hash::{directory_birth, directory_grant_token, sha256_hex};
+use fluxdown_engine::file_hash::{
+    DirectoryMedia, directory_birth, directory_grant_token, directory_media, sha256_hex,
+};
 use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, open, openat, statat};
 use rustix::io::Errno;
 
@@ -117,7 +119,14 @@ impl Paths {
             AtFlags::EACCESS,
         )
         .map_err(|_| "permission")?;
-        let identity = sha256_hex(
+        // A swapped FAT or exFAT disk can look identical to the authorized one, so its
+        // grant covers a single attachment and must be renewed by the user afterwards.
+        let attached = match directory_media(&input.file) {
+            DirectoryMedia::Persistent => None,
+            DirectoryMedia::Attached(token) => Some(token),
+            DirectoryMedia::Unverifiable => return Err("identity"),
+        };
+        let mut identity = sha256_hex(
             format!(
                 "{:?}:{}:{:?}:{}",
                 self.input,
@@ -128,13 +137,17 @@ impl Paths {
             .as_bytes(),
         );
         // Exact historical digest: do not drop the device for old grants.
-        let legacy_identity = sha256_hex(
+        let mut legacy_identity = sha256_hex(
             format!(
                 "{:?}:{:?}:{:?}:{:?}",
                 self.input, input.id, self.output, output.id
             )
             .as_bytes(),
         );
+        if let Some(token) = attached {
+            identity = sha256_hex(format!("{identity}:{token}").as_bytes());
+            legacy_identity.clone_from(&identity);
+        }
         let target = sha256_hex(
             self.output
                 .canonicalize()

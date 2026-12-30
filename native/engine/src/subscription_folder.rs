@@ -8,6 +8,8 @@ use std::time::{Duration, SystemTime};
 use cap_std::fs::{Dir, Metadata};
 use sha2::{Digest, Sha256};
 
+use crate::file_hash::DirectoryMedia;
+
 #[cfg(unix)]
 #[path = "subscription_folder/unix.rs"]
 mod platform;
@@ -24,6 +26,9 @@ const MAX_FILES: usize = 128;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LINKS: usize = 4096;
 const QUIET: Duration = Duration::from_secs(1);
+
+/// 盘换过也看不出来，不能授权自动导入。
+const UNVERIFIABLE_VOLUME: &str = "folderVolumeUnsupported";
 
 type Checked<T> = Result<T, &'static str>;
 
@@ -126,9 +131,34 @@ fn root(path: &Path, output: bool) -> Checked<Root> {
     Ok(Root { dir, id, ancestors })
 }
 
-struct GrantTokens {
-    current: String,
-    legacy: String,
+pub(crate) struct GrantTokens {
+    pub current: String,
+    /// `None` when an old grant must never upgrade without the user.
+    pub legacy: Option<String>,
+    /// The input is on a disk whose replacement only shows in its attachment
+    /// number: after a remount the user has to confirm the grant again.
+    pub removable: bool,
+}
+
+/// Simulated attachment numbers by input path; tests cannot mount a FAT disk.
+#[cfg(test)]
+pub(crate) static TEST_MEDIA: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn media(path: &Path, dir: &Dir) -> Checked<Option<String>> {
+    #[cfg(test)]
+    if let Ok(media) = TEST_MEDIA.lock()
+        && let Some(token) = media.get(path)
+    {
+        return Ok(Some(token.clone()));
+    }
+    let _path = path;
+    let file = dir.try_clone().map_err(|_| "permission")?.into_std_file();
+    match crate::file_hash::directory_media(&file) {
+        DirectoryMedia::Persistent => Ok(None),
+        DirectoryMedia::Attached(token) => Ok(Some(token)),
+        DirectoryMedia::Unverifiable => Err(UNVERIFIABLE_VOLUME),
+    }
 }
 
 fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantTokens)> {
@@ -142,6 +172,9 @@ fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantToke
             return Err("identity");
         }
     }
+    // Only the input decides what gets imported; the other roots keep the
+    // ordinary identity so that a remounted download disk needs no confirmation.
+    let attached = media(input, &source.dir)?;
     let mut digest = Sha256::new();
     let mut legacy = Sha256::new();
     for (path, root) in [(input, &source), (output, &target), (data, &state)] {
@@ -162,6 +195,9 @@ fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantToke
         legacy.update(old.token());
         legacy.update([0]);
     }
+    if let Some(token) = &attached {
+        digest.update(token);
+    }
     // A same-device alias below the grant must not lead back to a protected
     // root or to one of its ancestors.
     source.ancestors.extend(target.ancestors);
@@ -170,23 +206,19 @@ fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantToke
         source,
         GrantTokens {
             current: hex::encode(digest.finalize()),
-            legacy: hex::encode(legacy.finalize()),
+            legacy: attached.is_none().then(|| hex::encode(legacy.finalize())),
+            removable: attached.is_some(),
         },
     ))
 }
 
-pub(crate) fn identities(
-    input: &Path,
-    output: &Path,
-    data: &Path,
-) -> Result<(String, String), String> {
-    let (_, tokens) = inspect(input, output, data)?;
-    Ok((tokens.current, tokens.legacy))
+pub(crate) fn identities(input: &Path, output: &Path, data: &Path) -> Result<GrantTokens, String> {
+    Ok(inspect(input, output, data)?.1)
 }
 
 #[cfg(test)]
 pub(crate) fn identity(input: &Path, output: &Path, data: &Path) -> Result<String, String> {
-    Ok(identities(input, output, data)?.0)
+    Ok(identities(input, output, data)?.current)
 }
 
 #[derive(Eq, PartialEq)]

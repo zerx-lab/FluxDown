@@ -1307,7 +1307,17 @@ pub(super) fn remote_error_key(code: &str) -> &'static str {
         "remoteTimeout" => "remoteErrorTimeout",
         "remoteRestartRequired" => "remoteErrorRestartRequired",
         "remoteCancelled" => "remoteErrorCancelled",
+        "folderRemounted" => "remoteErrorFolderRemounted",
+        "folderVolumeUnsupported" => "remoteErrorFolderVolume",
         _ => "remoteErrorUnknown",
+    }
+}
+
+/// 本机目录订阅的失败说明：只有需要用户处理磁盘的两种有专门文案，其余是内部说明。
+pub(super) fn folder_error_key(code: &str) -> &'static str {
+    match code {
+        "folderRemounted" | "folderVolumeUnsupported" => remote_error_key(code),
+        _ => "rssDirectoryFailed",
     }
 }
 

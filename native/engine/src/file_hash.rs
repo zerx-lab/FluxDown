@@ -607,28 +607,52 @@ fn birth_identifies_directory_on(filesystem: &[std::ffi::c_char]) -> bool {
     !is(b"msdos") && !is(b"exfat")
 }
 
+/// 直接 statx 取 BTIME；文件系统不提供时返回 `None`。
+#[cfg(target_os = "linux")]
+fn linux_birth(
+    base: impl rustix::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::AtFlags,
+) -> Option<std::time::SystemTime> {
+    use rustix::fs::{StatxFlags, statx};
+    use std::time::{Duration, SystemTime};
+    let stat = statx(base, path, flags, StatxFlags::BTIME).ok()?;
+    if stat.stx_mask & StatxFlags::BTIME.bits() == 0 {
+        return None;
+    }
+    let birth = stat.stx_btime;
+    let seconds = Duration::from_secs(birth.tv_sec.unsigned_abs());
+    let base = if birth.tv_sec < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(seconds)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(seconds)
+    };
+    base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)))
+}
+
+/// 普通文件的创建时间，不跟随符号链接；`meta` 是同一路径刚读到的元数据。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn file_birth(path: &Path, meta: &fs::Metadata) -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    if let Some(birth) = linux_birth(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        return Some(birth);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    meta.created().ok()
+}
+
 /// 从已经打开的目录读取创建时间。Linux 的 musl std 元数据可能缺少 created，
 /// 直接 statx 取 BTIME；没有创建时间的文件系统不得用随子目录更新的 ctime 替代。
 /// FAT / exFAT 和无法确定文件系统时（Linux、macOS）返回 `None`，由调用方改用设备号。
 pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{AtFlags, StatxFlags, statx};
-        use std::time::{Duration, SystemTime};
         if !birth_identifies_directory(i128::from(rustix::fs::fstatfs(file).ok()?.f_type)) {
             return None;
         }
-        if let Ok(stat) = statx(file, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)
-            && stat.stx_mask & StatxFlags::BTIME.bits() != 0
-        {
-            let birth = stat.stx_btime;
-            let seconds = Duration::from_secs(birth.tv_sec.unsigned_abs());
-            let base = if birth.tv_sec < 0 {
-                SystemTime::UNIX_EPOCH.checked_sub(seconds)
-            } else {
-                SystemTime::UNIX_EPOCH.checked_add(seconds)
-            };
-            return base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)));
+        if let Some(birth) = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
+            return Some(birth);
         }
     }
     #[cfg(target_os = "macos")]
@@ -636,6 +660,84 @@ pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
         return None;
     }
     file.metadata().ok()?.created().ok()
+}
+
+/// 目录所在的盘换过之后，目录自身的身份能不能看出来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryMedia {
+    /// 目录的编号与创建时间足以识别，见 [`directory_grant_token`]。
+    Persistent,
+    /// 认不出换盘的文件系统（FAT、exFAT 等）：另附本次接入的编号，拔插、换盘或重启后都会变。
+    Attached(String),
+    /// 既认不出换盘，也取不到接入编号：不能用于无人确认的自动导入。
+    Unverifiable,
+}
+
+/// 判断换盘后能否看出来，并为看不出来的盘取得本次接入的编号。
+///
+/// Linux 用块设备的 `diskseq`（内核 5.15 起，每次接入或换介质递增，重启后重新计数，所以
+/// 与启动编号合用）。它属于磁盘而不是挂载，容器和其他挂载命名空间里读到的相同。exFAT 根目录
+/// 的创建时间就是挂载时刻，一并计入。macOS 没有不用 unsafe 就能取得的同类编号。
+/// Windows 的卷序列号在格式化时生成，已经随目录身份核对。
+pub fn directory_media(file: &fs::File) -> DirectoryMedia {
+    #[cfg(target_os = "linux")]
+    {
+        linux_directory_media(file)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match rustix::fs::fstatfs(file) {
+            Ok(stat) if birth_identifies_directory_on(&stat.f_fstypename) => {
+                DirectoryMedia::Persistent
+            }
+            _ => DirectoryMedia::Unverifiable,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _file = file;
+        DirectoryMedia::Persistent
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_directory_media(file: &fs::File) -> DirectoryMedia {
+    use std::os::unix::fs::MetadataExt as _;
+    // fuseblk（ntfs-3g、fuse-exfat）与网络类 FUSE 的类型相同，只有前者带真实块设备号。
+    const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+    let (Ok(stat), Ok(meta)) = (rustix::fs::fstatfs(file), file.metadata()) else {
+        return DirectoryMedia::Unverifiable;
+    };
+    let kind = i128::from(stat.f_type);
+    let (major, minor) = (rustix::fs::major(meta.dev()), rustix::fs::minor(meta.dev()));
+    if birth_identifies_directory(kind) && !(kind == FUSE_SUPER_MAGIC && major != 0) {
+        return DirectoryMedia::Persistent;
+    }
+    let attached = || {
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let device = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+        // Partitions have no diskseq of their own; their parent is the disk.
+        let sequence = [Some(device.as_path()), device.parent()]
+            .into_iter()
+            .flatten()
+            .find_map(|dir| fs::read_to_string(dir.join("diskseq")).ok())?;
+        attachment_token(&boot, &sequence, meta.created().ok())
+    };
+    attached().map_or(DirectoryMedia::Unverifiable, DirectoryMedia::Attached)
+}
+
+#[cfg(target_os = "linux")]
+fn attachment_token(
+    boot: &str,
+    sequence: &str,
+    mounted: Option<std::time::SystemTime>,
+) -> Option<String> {
+    let sequence = sequence.trim().parse::<u64>().ok()?;
+    let boot = boot.trim();
+    let mounted = mounted
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    (!boot.is_empty()).then(|| format!("boot:{boot}:disk:{sequence}:mount:{mounted}"))
 }
 
 /// 持久目录授权只认同一路径下的编号和创建时间。设备号可在重启/重新挂载后变化，
@@ -722,6 +824,27 @@ pub(crate) async fn remove_staged_file(path: &Path, claimed: VerifiedFile) -> st
 #[cfg(test)]
 mod tests {
     use super::{FileHashError, HashAlgorithm, hash_file};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attachment_token_changes_with_the_disk_the_mount_and_the_boot() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let token = super::attachment_token;
+        let original = token("boot-a\n", "7\n", Some(UNIX_EPOCH));
+        assert!(original.is_some());
+        assert_eq!(original, token("boot-a", "7", None));
+        for other in [
+            token("boot-a", "8", Some(UNIX_EPOCH)),
+            token("boot-b", "7", Some(UNIX_EPOCH)),
+            token("boot-a", "7", Some(UNIX_EPOCH + Duration::from_secs(9))),
+        ] {
+            assert!(other.is_some());
+            assert_ne!(original, other);
+        }
+        // Without evidence the caller must refuse, not fall back to a device number.
+        assert_eq!(token("boot-a", "", None), None);
+        assert_eq!(token("", "7", None), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

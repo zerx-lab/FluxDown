@@ -3110,6 +3110,8 @@
   "remoteErrorChanged": "The remote file has changed. Refresh the folder before retrying.",
   "remoteErrorRestartRequired": "The remote file cannot be resumed safely. Download it again from the beginning.",
   "remoteErrorCancelled": "The remote operation was cancelled.",
+  "remoteErrorFolderRemounted": "The drive was reconnected, so importing has stopped. Check what is on it, stop the service on the host, run fluxdownd subscription-folder confirm with the grant ID, then start it again.",
+  "remoteErrorFolderVolume": "FluxDown cannot tell whether this drive has been swapped, so it cannot be used for automatic imports. Choose a folder on another drive.",
   "remoteErrorUnsafe": "FluxDown stopped because it could not safely access the remote path. Check the folder and server settings.",
   "remoteErrorExpired": "Credentials have expired. Enter your username and password again.",
   "remoteErrorChallengeExpired": "The fingerprint check has expired. Test the connection again.",

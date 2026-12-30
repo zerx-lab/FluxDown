@@ -12,6 +12,8 @@ const remoteCodes: Record<string, string> = {
   remoteTimeout: 'remoteErrorTimeout',
   remoteRestartRequired: 'remoteErrorRestartRequired',
   remoteCancelled: 'remoteErrorCancelled',
+  folderRemounted: 'remoteErrorFolderRemounted',
+  folderVolumeUnsupported: 'remoteErrorFolderVolume',
 }
 
 export function remoteErrorKey(code?: string) {
