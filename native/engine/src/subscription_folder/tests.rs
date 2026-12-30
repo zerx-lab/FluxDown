@@ -133,6 +133,32 @@ fn replacing_any_root_invalidates_grant_before_listing() -> TestResult {
     Ok(())
 }
 
+/// FAT 盘重新挂载后目录的编号会变；重建目录可以得到同样的效果。
+#[test]
+fn remounted_download_disk_needs_no_confirmation() -> TestResult {
+    let f = Fixture::new()?;
+    let on_fat = |path: &PathBuf, fat: bool| -> TestResult {
+        let mut media = super::TEST_MEDIA.lock().map_err(|_| "media lock")?;
+        if fat {
+            media.insert(path.clone(), "disk:1".to_owned());
+        } else {
+            media.remove(path);
+        }
+        Ok(())
+    };
+    for path in [&f.output, &f.data] {
+        on_fat(path, true)?;
+        let token = f.token()?;
+        fs::rename(path, path.with_extension("previous"))?;
+        fs::create_dir(path)?;
+        assert_eq!(f.token()?, token);
+        // The drive is missing: what shows below its mount point is another filesystem.
+        on_fat(path, false)?;
+        assert_ne!(f.token()?, token);
+    }
+    Ok(())
+}
+
 #[test]
 fn read_only_snapshot_ignores_unsafe_unrelated_and_oversized_entries() -> TestResult {
     let f = Fixture::new()?;

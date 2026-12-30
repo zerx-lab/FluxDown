@@ -140,7 +140,7 @@ pub(crate) struct GrantTokens {
     pub removable: bool,
 }
 
-/// Simulated attachment numbers by input path; tests cannot mount a FAT disk.
+/// Simulated attachment numbers by path; tests cannot mount a FAT disk.
 #[cfg(test)]
 pub(crate) static TEST_MEDIA: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -161,6 +161,20 @@ fn media(path: &Path, dir: &Dir) -> Checked<Option<String>> {
     }
 }
 
+/// Stands in for the numbers of a directory on a disk that does not keep them.
+fn volume(path: &Path, dir: &Dir) -> Checked<Option<String>> {
+    #[cfg(test)]
+    if TEST_MEDIA
+        .lock()
+        .is_ok_and(|media| media.contains_key(path))
+    {
+        return Ok(Some("filesystem:test".to_owned()));
+    }
+    let _path = path;
+    let file = dir.try_clone().map_err(|_| "permission")?.into_std_file();
+    Ok(crate::file_hash::directory_volume_token(&file))
+}
+
 fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantTokens)> {
     let mut source = root(input, false)?;
     let target = root(output, true)?;
@@ -172,15 +186,16 @@ fn inspect(input: &Path, output: &Path, data: &Path) -> Checked<(Root, GrantToke
             return Err("identity");
         }
     }
-    // Only the input decides what gets imported; the other roots keep the
-    // ordinary identity so that a remounted download disk needs no confirmation.
+    // Only the input decides what gets imported. Where numbers do not survive a
+    // remount, every root is matched by path and filesystem instead, so that a
+    // remounted download disk needs no confirmation.
     let attached = media(input, &source.dir)?;
     let mut digest = Sha256::new();
     let mut legacy = Sha256::new();
     for (path, root) in [(input, &source), (output, &target), (data, &state)] {
         digest.update(path.as_os_str().as_encoded_bytes());
         digest.update([0]);
-        digest.update(root.id.grant_token());
+        digest.update(volume(path, &root.dir)?.unwrap_or_else(|| root.id.grant_token()));
         digest.update([0]);
 
         // Match the previous digest exactly, including its original metadata

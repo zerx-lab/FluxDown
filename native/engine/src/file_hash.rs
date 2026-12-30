@@ -703,14 +703,12 @@ pub fn directory_media(file: &fs::File) -> DirectoryMedia {
 #[cfg(target_os = "linux")]
 fn linux_directory_media(file: &fs::File) -> DirectoryMedia {
     use std::os::unix::fs::MetadataExt as _;
-    // fuseblk（ntfs-3g、fuse-exfat）与网络类 FUSE 的类型相同，只有前者带真实块设备号。
-    const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
     let (Ok(stat), Ok(meta)) = (rustix::fs::fstatfs(file), file.metadata()) else {
         return DirectoryMedia::Unverifiable;
     };
     let kind = i128::from(stat.f_type);
     let (major, minor) = (rustix::fs::major(meta.dev()), rustix::fs::minor(meta.dev()));
-    if birth_identifies_directory(kind) && !(kind == FUSE_SUPER_MAGIC && major != 0) {
+    if !volatile_directory_ids(kind, major) {
         return DirectoryMedia::Persistent;
     }
     let attached = || {
@@ -721,7 +719,9 @@ fn linux_directory_media(file: &fs::File) -> DirectoryMedia {
             .into_iter()
             .flatten()
             .find_map(|dir| fs::read_to_string(dir.join("diskseq")).ok())?;
-        attachment_token(&boot, &sequence, meta.created().ok())
+        // Not `meta.created()`: std lacks it on musl, which the server release uses.
+        let mounted = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH);
+        attachment_token(&boot, &sequence, mounted)
     };
     attached().map_or(DirectoryMedia::Unverifiable, DirectoryMedia::Attached)
 }
@@ -738,6 +738,39 @@ fn attachment_token(
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |elapsed| elapsed.as_nanos());
     (!boot.is_empty()).then(|| format!("boot:{boot}:disk:{sequence}:mount:{mounted}"))
+}
+
+/// 该目录的 inode 或设备号会不会随重新挂载变化，不能写进持久授权。
+///
+/// FAT / exFAT 没有磁盘上的 inode；fuseblk（ntfs-3g、fuse-exfat）与网络类 FUSE 的类型相同，
+/// 只有前者带真实块设备号。
+#[cfg(target_os = "linux")]
+fn volatile_directory_ids(filesystem: i128, major: u32) -> bool {
+    const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+    !birth_identifies_directory(filesystem) || filesystem == FUSE_SUPER_MAGIC && major != 0
+}
+
+/// 编号不稳定的盘（见 [`directory_media`]）返回文件系统类型，持久授权用它代替编号：同一路径
+/// 重新挂载后仍然匹配；盘没挂上时露出的下层目录类型不同，不会匹配。其他盘返回 `None`。
+/// 它认不出换盘，来源目录还要核对 [`directory_media`]。
+pub fn directory_volume_token(file: &fs::File) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let kind = i128::from(rustix::fs::fstatfs(file).ok()?.f_type);
+        let major = rustix::fs::major(file.metadata().ok()?.dev());
+        volatile_directory_ids(kind, major).then(|| format!("filesystem:{kind:x}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name = rustix::fs::fstatfs(file).ok()?.f_fstypename;
+        (!birth_identifies_directory_on(&name)).then(|| "filesystem:fat".to_owned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _file = file;
+        None
+    }
 }
 
 /// 持久目录授权只认同一路径下的编号和创建时间。设备号可在重启/重新挂载后变化，
@@ -859,6 +892,18 @@ mod tests {
         // ext4、btrfs 仍使用创建时间。
         assert!(super::birth_identifies_directory(0xEF53));
         assert!(super::birth_identifies_directory(0x9123_683E));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_disks_without_stable_numbers_are_matched_by_filesystem() {
+        const FUSE: i128 = 0x6573_5546;
+        assert!(super::volatile_directory_ids(0x4d44, 8));
+        assert!(super::volatile_directory_ids(0x2011_BAB0, 8));
+        // ntfs-3g has a real block device; network FUSE mounts do not.
+        assert!(super::volatile_directory_ids(FUSE, 8));
+        assert!(!super::volatile_directory_ids(FUSE, 0));
+        assert!(!super::volatile_directory_ids(0xEF53, 8));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use std::path::{Component, Path, PathBuf};
 
 use fluxdown_engine::drop_input::{DropLine, parse};
 use fluxdown_engine::file_hash::{
-    DirectoryMedia, directory_birth, directory_grant_token, directory_media, sha256_hex,
+    DirectoryMedia, directory_birth, directory_grant_token, directory_media,
+    directory_volume_token, sha256_hex,
 };
 use rustix::fs::{Access, AtFlags, Dir, FileType, Mode, OFlags, accessat, open, openat, statat};
 use rustix::io::Errno;
@@ -126,13 +127,19 @@ impl Paths {
             DirectoryMedia::Attached(token) => Some(token),
             DirectoryMedia::Unverifiable => return Err("identity"),
         };
+        // Numbers that change with a remount would make this grant unusable.
+        let token = |root: &Root| {
+            directory_volume_token(&root.file).unwrap_or_else(|| {
+                directory_grant_token(root.id.0, root.id.1, directory_birth(&root.file))
+            })
+        };
         let mut identity = sha256_hex(
             format!(
                 "{:?}:{}:{:?}:{}",
                 self.input,
-                directory_grant_token(input.id.0, input.id.1, directory_birth(&input.file)),
+                token(&input),
                 self.output,
-                directory_grant_token(output.id.0, output.id.1, directory_birth(&output.file))
+                token(&output)
             )
             .as_bytes(),
         );
