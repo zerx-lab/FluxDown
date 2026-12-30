@@ -986,9 +986,8 @@ impl DownloadManager {
         };
         let client = crate::http_client::build_client(&proxy_config, &user_agent)?;
         let (tx, rx) = mpsc::channel(8192);
-        // TaskDone 很小且每个下载 spawn 只发一次；actor 在批量删除/关停时同步
-        // 等 JoinHandle，不会消费该通道，容量必须覆盖同时结束的活跃任务数
-        // （BT 不受并发上限约束），否则 send 阻塞使 handle 永远不完成。
+        // TaskDone 很小。等待 worker 退出的路径都要持续接收（`Receipts::collect_while`、
+        // `EventLoop::stop`），否则通道占满时会互等；容量只用来吸收突发。
         let (done_tx, done_rx) = mpsc::channel(8192);
         let (missing_cleanup_tx, missing_cleanup_rx) = mpsc::channel(8);
         let (retention_purge_tx, retention_purge_rx) = mpsc::channel(8);
