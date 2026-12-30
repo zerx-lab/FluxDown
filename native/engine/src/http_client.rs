@@ -12,7 +12,7 @@ use crate::proxy_config::is_proxy_tls_handshake_failure;
 use crate::tls::HttpVersion;
 use reqwest::Client;
 use reqwest::ClientBuilder;
-use reqwest::cookie::Jar;
+use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::HeaderValue;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -56,7 +56,7 @@ pub(crate) const DEFAULT_UA: &str = if cfg!(debug_assertions) {
 /// - `ProxyMode::System`  → auto-detect from Windows registry / environment
 /// - `ProxyMode::Manual`  → user-specified proxy URL (HTTP/HTTPS/SOCKS4/SOCKS5)
 ///
-/// When `user_agent` is non-empty, it overrides the built-in Chrome UA.
+/// A nonblank `user_agent` overrides the built-in download manager UA.
 pub fn build_client(
     proxy_config: &crate::proxy_config::ProxyConfig,
     user_agent: &str,
@@ -229,7 +229,7 @@ pub(crate) fn build_client_builder(
 }
 
 pub(crate) fn client_user_agent(configured: &str) -> &str {
-    if configured.is_empty() {
+    if configured.trim().is_empty() {
         DEFAULT_UA
     } else {
         configured
@@ -394,11 +394,42 @@ pub const DEFAULT_BROWSER_UA: &str = if cfg!(target_os = "macos") {
 /// 篡改的连接与已校验连接之间不互通 Cookie。jar 只由 reqwest 在请求未带手动 Cookie 头时
 /// 自动附加，[`HttpRequest`] 自己从不读它：jar 跨任务、跨进程生命周期，读出的旧值会盖掉
 /// 用户新捕获或插件刷新后的 Cookie。
-pub(crate) static VERIFIED_COOKIE_JAR: LazyLock<Arc<Jar>> =
-    LazyLock::new(|| Arc::new(Jar::default()));
+pub(crate) static VERIFIED_COOKIE_JAR: LazyLock<Arc<DownloadJar>> = LazyLock::new(Default::default);
+static INSECURE_COOKIE_JAR: LazyLock<Arc<DownloadJar>> = LazyLock::new(Default::default);
 
-pub(crate) static INSECURE_COOKIE_JAR: LazyLock<Arc<Jar>> =
-    LazyLock::new(|| Arc::new(Jar::default()));
+tokio::task_local! {
+    // HLS 在 HttpRequest 内按任务及凭据代际管理 Cookie，不能再读写进程共享 jar。
+    pub(crate) static LOCAL_COOKIES: ();
+}
+
+#[derive(Default)]
+pub(crate) struct DownloadJar(Jar);
+
+#[cfg(test)]
+impl DownloadJar {
+    pub(crate) fn add_cookie_str(&self, cookie: &str, url: &url::Url) {
+        self.0.add_cookie_str(cookie, url);
+    }
+}
+
+impl CookieStore for DownloadJar {
+    fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
+        if LOCAL_COOKIES.try_with(|_| ()).is_ok() {
+            return None;
+        }
+        self.0.cookies(url)
+    }
+
+    fn set_cookies(
+        &self,
+        headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
+        url: &url::Url,
+    ) {
+        if LOCAL_COOKIES.try_with(|_| ()).is_err() {
+            self.0.set_cookies(headers, url);
+        }
+    }
+}
 
 /// 给下载 client 装上逐跳重定向所需的配置：关闭 reqwest 自动跟随、按证书策略挂 jar。
 pub(crate) fn configure_download_client(

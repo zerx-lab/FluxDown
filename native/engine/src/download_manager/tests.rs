@@ -80,6 +80,7 @@ mod resolve_apply {
             torrent_file_bytes: Vec::new(),
             proxy_url: String::new(),
             user_agent: String::new(),
+            initial_captured_user_agent: false,
             queue_id: String::new(),
             checksum: String::new(),
             ignore_tls_errors: false,
@@ -2292,6 +2293,120 @@ async fn redownload_test_server(
         }
     });
     (base, server)
+}
+
+#[tokio::test]
+async fn first_captured_ua_rejection_uses_configured_global_and_queue_ua() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    const CAPTURED: &str = crate::http_client::DEFAULT_BROWSER_UA;
+    const GLOBAL: &str = "Global-UA/1.0";
+    const QUEUE: &str = "Queue-UA/1.0";
+    for expected in [GLOBAL, QUEUE] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let head = line.starts_with("HEAD ");
+                let mut ua = String::new();
+                loop {
+                    line.clear();
+                    let n = stream.read_line(&mut line).await.unwrap();
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("user-agent")
+                    {
+                        ua = value.trim().to_owned();
+                    }
+                }
+                let accepted = ua == expected;
+                log.lock().unwrap().push(ua);
+                let response = if accepted {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}",
+                        if head { "" } else { "data" }
+                    )
+                } else {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                if let Err(error) = stream.get_mut().write_all(response.as_bytes()).await {
+                    tracing::debug!(%error, "UA test probe closed");
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.seed_builtin_queues().await.unwrap();
+        let mut manager = sched_manager(&db, 1);
+        manager.load_queues().await;
+        manager.set_user_agent(GLOBAL.to_owned()).unwrap();
+        if expected == QUEUE {
+            manager
+                .update_queue(
+                    MAIN_QUEUE_ID.to_owned(),
+                    "main".into(),
+                    0,
+                    0,
+                    1,
+                    String::new(),
+                    1,
+                    QUEUE.to_owned(),
+                )
+                .await;
+        }
+        assert_eq!(manager.resolved_task_ua("", MAIN_QUEUE_ID), expected);
+        let id = manager
+            .create_task(NewTaskSpec {
+                url: format!("http://{addr}/file.bin"),
+                file_name: "file.bin".into(),
+                save_dir: dir.path().to_string_lossy().into_owned(),
+                segments: 1,
+                extra_headers: [("User-Agent".into(), CAPTURED.into())].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut done_rx = manager.take_done_rx().unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(15), done_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.task_id, id);
+        manager.on_task_done(done).await;
+        let task = db.load_task_by_id(&id).await.unwrap().unwrap();
+        assert_eq!(
+            task.status,
+            3,
+            "{}; UA requests: {:?}",
+            task.error_message,
+            seen.lock().unwrap()
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(&task.file_name)).unwrap(),
+            b"data"
+        );
+        let (_, _, persisted) = db.load_task_request_context(&id).await.unwrap().unwrap();
+        let headers: std::collections::HashMap<String, String> =
+            serde_json::from_str(&persisted).unwrap();
+        assert!(crate::http_request::selected_user_agent(&headers).is_none());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.first().map(String::as_str), Some(CAPTURED));
+        assert!(seen.iter().any(|ua| ua == expected), "{seen:?}");
+        assert!(
+            seen.iter().all(|ua| ua == CAPTURED || ua == expected),
+            "{seen:?}"
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]

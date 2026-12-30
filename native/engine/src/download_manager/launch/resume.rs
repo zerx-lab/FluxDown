@@ -765,13 +765,9 @@ impl DownloadManager {
         };
 
         // 恢复时优先沿用任务快照里的显式 User-Agent；否则重新解析队列/全局默认值。
-        let user_agent = extra_headers
-            .iter()
-            .find_map(|(name, value)| {
-                name.eq_ignore_ascii_case("user-agent")
-                    .then(|| value.clone())
-            })
-            .unwrap_or_default();
+        let user_agent = crate::http_request::selected_user_agent(&extra_headers)
+            .unwrap_or_default()
+            .to_owned();
         // 请求体不落库：非 GET 任务只有在内存仍有请求事务（`replay`）时走到这里，其余已在
         // 体首以 POST_ONLY_RESUME_MESSAGE 失败。重放的事务从 0 重下（截断临时文件、不复用
         // 上一次响应的大小与 validator），理由见 [`ReplayableRequest`]。
@@ -792,6 +788,7 @@ impl DownloadManager {
             referrer,
             extra_headers,
             user_agent,
+            initial_captured_user_agent: false,
             proxy_url: task.proxy_url,
             ignore_tls_errors: task.ignore_tls_errors,
             claim: ClaimPlan {

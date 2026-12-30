@@ -92,12 +92,13 @@ pub(super) async fn attempt(
     identity: &str,
     req: ResolveRequest,
     plan: Result<EgressPlan, PluginError>,
+    policy: Option<Arc<crate::plugin::call_egress::ResolveUserAgent>>,
 ) -> (Result<Option<ResolveResult>, PluginError>, EgressOutcome) {
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => return (Err(error), EgressOutcome::default()),
     };
-    match std::panic::AssertUnwindSafe(manager.resolve_planned(identity, req, Some(plan)))
+    match std::panic::AssertUnwindSafe(manager.resolve_scoped(identity, req, Some(plan), policy))
         .catch_unwind()
         .await
     {

@@ -22,7 +22,9 @@ use crate::subscription::{
     SubscriptionFetchFuture, SubscriptionFetchRequest, SubscriptionProvider,
 };
 
-use super::call_egress::{CallEgress, EgressOutcome, EgressPlan, PlanTask, plan_call, route_name};
+use super::call_egress::{
+    CallEgress, EgressOutcome, EgressPlan, PlanTask, ResolveUserAgent, plan_call, route_name,
+};
 use super::manifest::{
     PERMISSION_AUTH, PERMISSION_FFMPEG, PERMISSION_YTDLP, PluginManifest, is_safe_relative_path,
     is_valid_identity,
@@ -1010,8 +1012,21 @@ impl PluginManager {
     pub async fn resolve_planned(
         &self,
         identity: &str,
+        req: ResolveRequest,
+        plan: Option<EgressPlan>,
+    ) -> (Result<Option<ResolveResult>, PluginError>, EgressOutcome) {
+        let explicit =
+            crate::http_request::selected_user_agent(&req.extra_headers).unwrap_or(&req.user_agent);
+        let policy = ResolveUserAgent::new(&req.url, explicit, "", None, None).scoped();
+        self.resolve_scoped(identity, req, plan, policy).await
+    }
+
+    pub(crate) async fn resolve_scoped(
+        &self,
+        identity: &str,
         mut req: ResolveRequest,
         plan: Option<EgressPlan>,
+        policy: Option<Arc<ResolveUserAgent>>,
     ) -> (Result<Option<ResolveResult>, PluginError>, EgressOutcome) {
         let prepared = match self.prepare_resolve(identity, &mut req).await {
             Ok(prepared) => prepared,
@@ -1026,7 +1041,7 @@ impl PluginManager {
             second_stage,
         } = prepared;
         let (result, outcome) = self
-            .run_planned(plan, identity, true, |egress| {
+            .run_planned(plan, identity, true, policy, |egress| {
                 let req = req.clone();
                 let settings_json = settings_json.clone();
                 let host = HostContext {
@@ -1195,7 +1210,7 @@ impl PluginManager {
 
     /// 非任务调用的出口计划：以 `subject_url` 为源链接、`proxy_url` 为调用自带代理（订阅级
     /// 代理；空串跟随全局）。未注入出口来源时 `None`（单次调用、bridge 全局出口）。
-    async fn plan_for(&self, subject_url: &str, proxy_url: &str) -> Option<EgressPlan> {
+    pub(crate) async fn plan_for(&self, subject_url: &str, proxy_url: &str) -> Option<EgressPlan> {
         let bridge = self
             .egress_source
             .read()
@@ -1236,6 +1251,7 @@ impl PluginManager {
         plan: Option<EgressPlan>,
         identity: &str,
         retry_timeouts: bool,
+        policy: Option<Arc<ResolveUserAgent>>,
         mut call: F,
     ) -> (Result<T, PluginError>, EgressOutcome)
     where
@@ -1243,7 +1259,10 @@ impl PluginManager {
         Fut: Future<Output = Result<T, PluginError>>,
     {
         let Some(EgressPlan { steps, rules, host }) = plan else {
-            return (call(None).await, EgressOutcome::default());
+            return (
+                call(CallEgress::unplanned(policy)).await,
+                EgressOutcome::default(),
+            );
         };
         let mut outcome = EgressOutcome {
             host,
@@ -1251,11 +1270,9 @@ impl PluginManager {
         };
         let mut steps = steps.into_iter().peekable();
         while let Some(step) = steps.next() {
-            let egress = Arc::new(CallEgress::new(
-                step.proxy.clone(),
-                step.explicit,
-                rules.clone(),
-            ));
+            let mut call_egress = CallEgress::new(step.proxy.clone(), step.explicit, rules.clone());
+            call_egress.user_agent = policy.clone();
+            let egress = Arc::new(call_egress);
             let error = match call(Some(Arc::clone(&egress))).await {
                 Ok(value) => {
                     outcome.used = Some(step);
@@ -1284,7 +1301,7 @@ impl PluginManager {
                 None => return (Err(with_tried_routes(error, &outcome.failed)), outcome),
             }
         }
-        (call(None).await, outcome)
+        (call(CallEgress::unplanned(policy)).await, outcome)
     }
 
     /// 执行插件平台登录入口。登录状态由插件通过 `flux.auth.save` 写入宿主，
@@ -1385,7 +1402,7 @@ impl PluginManager {
         let budget = self.auth_budget_for(&manifest);
         let script = &script;
         let (invocation, _) = self
-            .run_planned(plan, identity, false, |egress| {
+            .run_planned(plan, identity, false, None, |egress| {
                 let req = req.clone();
                 let settings_json = settings_json.clone();
                 async move {
@@ -1512,7 +1529,7 @@ impl PluginManager {
         };
         let (script, streak, identity_ref) = (&script, &streak, identity.as_str());
         let (result, _) = self
-            .run_planned(plan, identity_ref, true, |egress| {
+            .run_planned(plan, identity_ref, true, None, |egress| {
                 let subscription = subscription.clone();
                 let settings_json = settings_json.clone();
                 let host = HostContext {

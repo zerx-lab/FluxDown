@@ -62,6 +62,7 @@ impl QueuedTask {
             torrent_file_bytes: Vec::new(),
             proxy_url: task.proxy_url,
             user_agent: String::new(),
+            initial_captured_user_agent: false,
             queue_id: task.queue_id,
             checksum: task.checksum,
             ignore_tls_errors: false,
