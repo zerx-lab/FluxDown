@@ -88,8 +88,8 @@ export function takeSubmission(form: NewTaskForm, how: How): Submission | null {
     if (destination.kind === "host" && defaults === null) return null;
     const links = form.links();
     const [only] = links;
-    // 限速与计划时间只对单个链接有效。
-    const { startAt, limitBps } = only !== undefined && links.length === 1 ? form.optionsOf(only.url) : { startAt: 0, limitBps: 0 };
+    // 限速与计划时间只对单个链接有效；录制中的任务不能修改，也没有这两项。
+    const { startAt, limitBps } = only !== undefined && links.length === 1 && !form.recordFlv() ? form.optionsOf(only.url) : { startAt: 0, limitBps: 0 };
     const timing: Timing = { later: how.later, startAt, limitBps, held: !how.later && startAt * 1000 > Date.now() };
     return {
       how,

@@ -54,7 +54,7 @@ export function OptionsSection(props: { form: NewTaskForm; open: Signal<boolean>
         <If when={direct() && !props.form.recordFlv()}>
           <ThreadsRow form={props.form} custom={customThreads} />
         </If>
-        <If when={single()}>
+        <If when={single() && !props.form.recordFlv()}>
           <StartRow form={props.form} />
         </If>
         <ProxyRow form={props.form} error={errors().proxy} />
@@ -100,7 +100,7 @@ export function OptionsSection(props: { form: NewTaskForm; open: Signal<boolean>
           testID="new-user-agent-text"
         />
       </If>
-      <If when={single()}>
+      <If when={single() && !props.form.recordFlv()}>
         <NumberField
           label={t("speedLimitTitle")}
           value={options().limitBps === 0 ? null : options().limitBps}

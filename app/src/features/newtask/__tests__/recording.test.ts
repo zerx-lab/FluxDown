@@ -58,3 +58,26 @@ test("multiple or command-like recording URLs are not expanded or submitted", as
   expect(opened.fake.argsOf(METHOD.DAEMON_TASK_RECORD_FLV)).toEqual([]);
   noOrdinaryDownload(opened);
 });
+
+test("recording clears and hides the start time and speed limit it cannot honour", async () => {
+  const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => ({ taskId: "live" })) });
+  const { app, fake } = opened;
+  await openSheet(opened);
+  await app.press("id:new-options");
+  await app.type("id:new-limit", "512");
+  await app.press("id:new-start");
+  await app.waitFor("id:task-schedule-sheet");
+  await app.press("id:task-schedule-sheet >> text:1 小时后");
+  await app.waitFor("id:task-schedule-sheet", { state: "gone" });
+  await app.press("id:new-record-flv");
+  await app.waitFor("id:new-limit", { state: "gone" });
+  await app.waitFor("id:new-start", { state: "gone" });
+  await app.paste("id:new-input", { text: URL });
+  await settle(opened);
+  await app.press("id:new-start-button");
+  await sheetGone(opened);
+  const args = fake.argsOf<{ request: { startPaused?: boolean } }>(METHOD.DAEMON_TASK_RECORD_FLV);
+  expect(args.length).toBe(1);
+  expect(args[0]!.request.startPaused ?? false).toBe(false);
+  expect(fake.argsOf(METHOD.DAEMON_TASK_EDIT)).toEqual([]);
+});

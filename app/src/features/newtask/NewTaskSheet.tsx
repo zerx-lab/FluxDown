@@ -813,7 +813,11 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
         <If when={capture === null && (form.recordFlv() || (form.isEmpty() && form.destination().kind === "host"))}>
           <Row title={t("recordHttpFlv")} description={t("recordHttpFlvHint")} disabled={form.busy() || !form.isEmpty()} testID="new-record-flv" toggle={{
             checked: form.recordFlv(),
-            onChange: (on) => form.recordFlv.set(on),
+            onChange: (on) => {
+              form.recordFlv.set(on);
+              // 录制建好即开始，之后不接受修改：先填的计划时间与限速不能留下。
+              if (on) form.setOptions({ startAt: 0, limitBps: 0 });
+            },
           }} />
         </If>
         <If when={typing()}>{notes()}</If>
