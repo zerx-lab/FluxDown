@@ -133,7 +133,7 @@ pub(super) fn handle_activation(args: &[String]) -> Option<Result<(), String>> {
             open_file_label: String::new(),
             open_folder_label: String::new(),
         }
-        .try_activate(activation.action)
+        .try_activate(activation.action, Some(activation.data_dir))
     })
 }
 

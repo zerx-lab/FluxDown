@@ -3114,6 +3114,34 @@ async fn internal_daemon_methods_are_denied_to_every_session_kind() {
     }
 }
 
+/// 文件管理器命令是会在本机启动的程序：只有桌面宿主的本机会话能写，写入后不带状态的入口从磁盘
+/// 读到同一值。server 模式下即使连接获准打开 / 定位任务产物也不能写。
+#[tokio::test]
+async fn only_local_desktop_sessions_may_set_the_file_manager_command() {
+    use super::session_auth::RpcCredential;
+
+    let key = crate::platform::file_manager::REVEAL_FILE_CMD_PREF;
+    for (server_mode, local, allowed) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+    ] {
+        let harness = TestGateway::new_mode("file_manager_command", server_mode).await;
+        let session = super::SessionContext::new(local, RpcCredential::AccessKey("key".to_owned()));
+        let request = RpcRequest::new(
+            RequestId::Integer(1),
+            fluxdown_protocol::method::AGENT_PREFERENCES_PATCH,
+            Some(serde_json::json!({ "values": { key: "fm {path}" }, "sync": false })),
+        );
+        let response = harness.service.call_with(&session, request).await;
+        assert_eq!(matches!(response, RpcResponse::Success(_)), allowed);
+        let saved = crate::state::persisted_text_preference(harness.store.data_dir(), key);
+        assert_eq!(saved.as_deref(), allowed.then_some("fm {path}"));
+        harness.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn server_mode_rejects_host_diagnostics_and_keeps_web_repairs() {
     let harness = TestGateway::new_mode("server_diagnostics", true).await;
