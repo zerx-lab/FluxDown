@@ -107,6 +107,49 @@ fn is_fake_ip(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
+fn is_teredo(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if matches!(ip.segments(), [0x2001, 0, ..]))
+}
+
+fn is_lan(ip: IpAddr) -> bool {
+    match ip {
+        // 100.64.0.0/10 is what overlay networks such as Tailscale hand out.
+        IpAddr::V4(ip) => ip.is_private() || matches!(ip.octets(), [100, 64..=127, ..]),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
+/// The address is on this machine or its private network.
+pub(super) fn is_inside(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback() || is_lan(ip)
+}
+
+/// A private service may redirect to another one. Another machine may not point
+/// back at this one, and link-local (cloud metadata) stays out of reach.
+fn inside_redirect(from: IpAddr, to: IpAddr) -> bool {
+    let (from, to) = (from.to_canonical(), to.to_canonical());
+    is_inside(from) && is_lan(to) || from.is_loopback() && to.is_loopback()
+}
+
+/// Literal counterpart of [`vet_untrusted`], checked before following.
+pub(super) fn ensure_redirect_host(url: &Url, inside: Option<IpAddr>) -> anyhow::Result<()> {
+    if let (Some(from), Some(to)) = (inside, literal_ip(url))
+        && inside_redirect(from, to)
+    {
+        return Ok(());
+    }
+    ensure_public_host(url)
+}
+
+pub(super) fn literal_ip(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        Host::Domain(_) => None,
+        Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
+    }
+}
+
 /// Call before routing; a forbidden literal is not a proxy error.
 pub(super) fn ensure_public_host(url: &Url) -> anyhow::Result<()> {
     let public = match url.host() {
@@ -119,18 +162,23 @@ pub(super) fn ensure_public_host(url: &Url) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Addresses a subscription found in a page, or a redirect to another domain, may
+/// Addresses a subscription found in a page, or a redirect of a typed one, may
 /// reach. TUN fake-ip answers do not name the real destination, so they are allowed
-/// through; a private address never is. `strict` also refuses a mixed answer, for
-/// routes where the proxy, not this process, picks the address.
+/// through; a private address only is when the redirect came from one (`inside`).
+/// `strict` also refuses a mixed answer, for routes where the proxy, not this process,
+/// picks the address; the Teredo answers of poisoned DNS lead nowhere and do not count.
 pub(super) fn vet_untrusted(
     resolved: Vec<SocketAddr>,
     strict: bool,
+    inside: Option<IpAddr>,
 ) -> anyhow::Result<Vec<SocketAddr>> {
-    let count = resolved.len();
+    let count = resolved.iter().filter(|to| !is_teredo(to.ip())).count();
     let allowed: Vec<_> = resolved
         .into_iter()
-        .filter(|address| public_ip(address.ip()) || is_fake_ip(address.ip()))
+        .filter(|address| {
+            let ip = address.ip();
+            public_ip(ip) || is_fake_ip(ip) || inside.is_some_and(|from| inside_redirect(from, ip))
+        })
         .collect();
     anyhow::ensure!(
         !allowed.is_empty() && !(strict && allowed.len() != count),
@@ -159,7 +207,7 @@ async fn pin_public_host(
     Ok(builder)
 }
 
-fn public_ip(ip: IpAddr) -> bool {
+pub(super) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
