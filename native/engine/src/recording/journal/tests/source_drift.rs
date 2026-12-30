@@ -1,43 +1,9 @@
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::time::{Duration, Instant, SystemTime};
+use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 
 use super::*;
+use crate::recording::fixtures::{birthtime, change_ctime};
 use crate::recording::store::committed_version;
-
-fn birthtime(metadata: &fs::Metadata) -> io::Result<Option<SystemTime>> {
-    match metadata.created() {
-        Ok(time) => Ok(Some(time)),
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-// Some filesystems coalesce several chmod calls into one timestamp tick. Observe
-// the change itself rather than guessing the clock resolution with a sleep.
-fn change_ctime(path: &Path) -> io::Result<()> {
-    let file = fs::File::open(path)?;
-    let before = file.metadata()?;
-    let start = Instant::now();
-    loop {
-        file.set_permissions(fs::Permissions::from_mode(before.mode() ^ 0o100))?;
-        file.set_permissions(before.permissions())?;
-        let after = file.metadata()?;
-        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
-            assert_eq!(after.mode(), before.mode());
-            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
-            assert_eq!(after.len(), before.len());
-            assert_eq!(after.modified()?, before.modified()?);
-            assert_eq!(birthtime(&after)?, birthtime(&before)?);
-            assert_eq!(after.nlink(), 1);
-            return Ok(());
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "ctime never changed"
-        );
-    }
-}
 
 async fn drift(f: &Fixture, path: &Path, key: &str) -> Result<(String, FileProof), DownloadError> {
     let raw =
@@ -143,6 +109,12 @@ async fn check_retirement(
     assert!(matches!(record.phase, Phase::Landed(_)));
     assert_eq!(record.operation, operation);
     f.db.update_task_status(ID, 3, "").await?;
+    // An indexer may touch the published file or a leftover input before retirement.
+    for path in [f.target.as_path(), f.video.as_path(), audio] {
+        if path.try_exists()? {
+            change_ctime(path)?;
+        }
+    }
     for pass in 0..2 {
         f.restart().await?;
         if pass == 0 {
@@ -262,5 +234,25 @@ async fn hard_linked_source_cannot_begin() -> Result<(), DownloadError> {
     reject(&f, raw, b"media").await?;
     assert_eq!(fs::metadata(&alias)?.nlink(), 2);
     assert_eq!(fs::read(alias)?, b"media");
+    Ok(())
+}
+
+#[tokio::test]
+async fn edited_output_with_restored_mtime_stays_isolated() -> Result<(), DownloadError> {
+    let f = Fixture::new().await?;
+    f.publish().await?;
+    f.db.update_task_status(ID, 3, "").await?;
+    let pending = f.pending().await?;
+    let before = fs::metadata(&f.target)?;
+    change_ctime(&f.target)?;
+    let mut file = fs::OpenOptions::new().write(true).open(&f.target)?;
+    file.write_all(b"mediX")?;
+    file.set_modified(before.modified()?)?;
+    drop(file);
+    assert_eq!(fs::metadata(&f.target)?.ino(), before.ino());
+    assert!(reconcile(&f.db, ID).await.is_err());
+    assert_eq!(f.pending().await?, pending);
+    assert_eq!(fs::read(&f.target)?, b"mediX");
+    f.db.close().await;
     Ok(())
 }

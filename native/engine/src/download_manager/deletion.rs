@@ -319,8 +319,7 @@ impl RecordingPartial {
             Self::Unverified => Ok(false),
             Self::Verified(version) => Ok(crate::file_hash::PersistentFileVersion::capture(path)
                 .await?
-                .as_ref()
-                == Some(version.as_ref())),
+                .is_some_and(|current| version.same_media(&current))),
         }
     }
 }

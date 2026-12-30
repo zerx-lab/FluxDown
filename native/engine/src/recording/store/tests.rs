@@ -679,3 +679,49 @@ async fn legacy_migration_requires_the_exact_task_checkpoint_and_length() {
     assert_eq!(f.open(true).await.unwrap().next(), Some(9));
     assert_eq!(std::fs::read(&f.path).unwrap(), b"legacy");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attribute_changes_never_interrupt_a_recording() -> Result<(), DownloadError> {
+    use crate::recording::fixtures::change_ctime;
+
+    let f = Fixture::new().await;
+    let mut track = f.open(false).await?;
+    // iOS assigns a document id shortly after creation, before the first segment.
+    change_ctime(&f.path)?;
+    track.append(1, b"init", b"one").await?;
+    change_ctime(&f.path)?;
+    track.append(2, b"", b"two").await?;
+    change_ctime(&f.path)?;
+    track.skip(4).await?;
+    drop(track);
+    change_ctime(&f.path)?;
+    let mut track = f.open(true).await?;
+    track.append(5, b"", b"three").await?;
+    drop(track);
+    assert_eq!(std::fs::read(&f.path)?, b"initonetwothree");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rewritten_or_replaced_track_still_stops_the_recording() -> Result<(), DownloadError> {
+    for replace in [false, true] {
+        let f = Fixture::new().await;
+        let mut track = f.open(false).await?;
+        track.append(1, b"", b"one").await?;
+        let modified = std::fs::metadata(&f.path)?.modified()?;
+        if replace {
+            std::fs::rename(&f.path, f.path.with_extension("original"))?;
+        }
+        std::fs::write(&f.path, b"bad")?;
+        let changed = modified + std::time::Duration::from_secs(u64::from(!replace));
+        std::fs::File::options()
+            .write(true)
+            .open(&f.path)?
+            .set_modified(changed)?;
+        assert!(track.append(2, b"", b"two").await.is_err());
+        assert_eq!(std::fs::read(&f.path)?, b"bad");
+    }
+    Ok(())
+}

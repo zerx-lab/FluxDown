@@ -135,6 +135,7 @@ fn encode(pos: Position, proof: &Proof, identity: &str) -> Result<String, Downlo
 // Keep the verified file locked until the intent and both watermarks commit.
 pub(super) struct Refresh {
     _file: std::fs::File,
+    version: Version,
     previous: String,
     next: String,
 }
@@ -142,6 +143,11 @@ pub(super) struct Refresh {
 impl Refresh {
     pub(super) fn values(&self) -> (&str, &str) {
         (&self.previous, &self.next)
+    }
+
+    /// The version now stored in the refreshed watermark.
+    pub(super) fn version(&self) -> &Version {
+        &self.version
     }
 }
 
@@ -181,6 +187,7 @@ pub(super) async fn verify_source(
     let next = encode(pos, &proof, identity)?;
     Ok(Some(Refresh {
         _file: file,
+        version: proof.version,
         previous: raw,
         next,
     }))
@@ -401,13 +408,13 @@ impl Track {
             track.check_file().await?;
             track.file.set_len(pos.bytes as u64).await?;
         }
-        track.file.sync_data().await?;
+        crate::output::flush_data(&track.file).await?;
         track.commit(pos).await?;
         Ok(track)
     }
 
     async fn initialize(&self, name: &str, audio: bool) -> Result<(), DownloadError> {
-        self.file.sync_data().await?;
+        crate::output::flush_data(&self.file).await?;
         journal::sync_parents(&self.path).await?;
         let (_, raw) = self.watermark(self.pos).await?;
         if !self
@@ -428,7 +435,9 @@ impl Track {
                 .db
                 .recording_track_unclaimed(self.control.id(), name, audio, &self.key)
                 .await?
-            && Version::capture(&self.path).await?.as_ref() == Some(&self.version)
+            && Version::capture(&self.path)
+                .await?
+                .is_some_and(|current| self.version.same_media(&current))
             && let Err(error) = tokio::fs::remove_file(&self.path).await
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -459,10 +468,13 @@ impl Track {
         Ok(())
     }
 
-    async fn check_file(&self) -> Result<(), DownloadError> {
-        if Version::capture(&self.path).await?.as_ref() != Some(&self.version) {
-            return Err(conflict());
-        }
+    // This writer holds the file open and locked, so an attribute-only change
+    // (iOS document ids, NAS indexers) leaves the committed prefix intact.
+    async fn check_file(&mut self) -> Result<(), DownloadError> {
+        self.version = Version::capture(&self.path)
+            .await?
+            .filter(|current| self.version.same_media(current))
+            .ok_or_else(conflict)?;
         Ok(())
     }
 
@@ -470,7 +482,7 @@ impl Track {
         let version = Version::capture(&self.path).await?.ok_or_else(conflict)?;
         if !same_object(&version, &self.version)
             || version.len() != pos.bytes as u64
-            || (version.len() == self.version.len() && version != self.version)
+            || (version.len() == self.version.len() && !self.version.same_media(&version))
         {
             return Err(conflict());
         }
@@ -537,7 +549,7 @@ impl Track {
         self.file.flush().await?;
         #[cfg(test)]
         self.interrupt_at(tests::Cut::Flushed)?;
-        self.file.sync_data().await?;
+        crate::output::flush_data(&self.file).await?;
         #[cfg(test)]
         self.interrupt_at(tests::Cut::Synced)?;
         self.hash.update(init);
@@ -579,7 +591,7 @@ fn open_prefix(
     };
     let version = Version::of(&file)?;
     if !metadata.is_file()
-        || initial.is_some_and(|expected| version != expected)
+        || initial.is_some_and(|expected| !expected.same_media(&version))
         || version.len() < bytes
     {
         return Err(conflict());
@@ -599,9 +611,13 @@ fn open_prefix(
     let mut hash = Sha256::new();
     if io::copy(&mut (&mut file).take(bytes), &mut hash)? != bytes
         || proof.is_some_and(|saved| saved.prefix != <[u8; 32]>::from(hash.clone().finalize()))
-        || Version::of(&file)? != version
     {
         return Err(conflict());
     }
-    Ok((file, created, version, hash))
+    // Hashing a long recording leaves plenty of time for an indexer to touch it.
+    let current = Version::of(&file)?;
+    if !version.same_media(&current) {
+        return Err(conflict());
+    }
+    Ok((file, created, current, hash))
 }

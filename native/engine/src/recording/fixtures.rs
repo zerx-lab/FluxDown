@@ -24,6 +24,47 @@ impl Drop for Directory {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn birthtime(
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<Option<std::time::SystemTime>> {
+    match metadata.created() {
+        Ok(time) => Ok(Some(time)),
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// Some filesystems coalesce several chmod calls into one timestamp tick. Observe
+// the change itself rather than guessing the clock resolution with a sleep.
+#[cfg(unix)]
+pub(crate) fn change_ctime(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::time::{Duration, Instant};
+
+    let file = std::fs::File::open(path)?;
+    let before = file.metadata()?;
+    let start = Instant::now();
+    loop {
+        file.set_permissions(std::fs::Permissions::from_mode(before.mode() ^ 0o100))?;
+        file.set_permissions(before.permissions())?;
+        let after = file.metadata()?;
+        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+            assert_eq!(after.mode(), before.mode());
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified()?, before.modified()?);
+            assert_eq!(birthtime(&after)?, birthtime(&before)?);
+            assert_eq!(after.nlink(), 1);
+            return Ok(());
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "ctime never changed"
+        );
+    }
+}
+
 // A failed assertion must not strand a journal or watermark in PG_TEST_URL.
 // Only the UUID generated here is interpolated into SQL, never the supplied URL.
 pub(crate) async fn with_pg<T>(test: impl AsyncFnOnce(String) -> T) -> T {

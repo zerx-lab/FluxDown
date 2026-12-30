@@ -101,7 +101,19 @@ async fn synced_file(path: &Path) -> Result<FileProof, DownloadError> {
 // verification, or explicit test fixtures.
 async fn inspect_file(path: &Path, hash_content: bool) -> Result<FileProof, DownloadError> {
     let path = std::path::absolute(path)?;
-    let version = PersistentFileVersion::capture(&path)
+    for _ in 0..crate::file_hash::MAX_REREADS {
+        if let Some(proof) = inspect_once(&path, hash_content).await? {
+            return Ok(proof);
+        }
+    }
+    inspect_once(&path, hash_content)
+        .await?
+        .ok_or_else(|| isolated("media attributes keep changing"))
+}
+
+// `None`: only attributes changed while inspecting, so the caller reads again.
+async fn inspect_once(path: &Path, hash_content: bool) -> Result<Option<FileProof>, DownloadError> {
+    let version = PersistentFileVersion::capture(path)
         .await?
         .filter(|version| {
             version.len() > 0
@@ -113,18 +125,27 @@ async fn inspect_file(path: &Path, hash_content: bool) -> Result<FileProof, Down
                 }
         })
         .ok_or_else(|| isolated("missing, empty or non-regular media file"))?;
-    let opened_path = path.clone();
+    let unchanged = |expected: &PersistentFileVersion, current: &PersistentFileVersion| {
+        if expected == current {
+            Ok(true)
+        } else if expected.same_media(current) {
+            Ok(false)
+        } else {
+            Err(isolated("media changed during sync"))
+        }
+    };
+    let opened_path = path.to_owned();
     let expected = version.clone();
-    let (created, digest) = tokio::task::spawn_blocking(move || {
+    let inspected = tokio::task::spawn_blocking(move || {
         use sha2::{Digest as _, Sha256};
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(cfg!(windows))
             .open(opened_path)?;
-        if PersistentFileVersion::of(&file)? != expected {
-            return Err(isolated("media changed before sync"));
+        if !unchanged(&expected, &PersistentFileVersion::of(&file)?)? {
+            return Ok(None);
         }
-        file.sync_all()?;
+        crate::output::flush_all_blocking(&file)?;
         let created = match file.metadata()?.created() {
             Ok(time) => Some(time),
             Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
@@ -145,22 +166,28 @@ async fn inspect_file(path: &Path, hash_content: bool) -> Result<FileProof, Down
         } else {
             None
         };
-        if PersistentFileVersion::of(&file)? != expected {
-            return Err(isolated("media changed during sync"));
+        if !unchanged(&expected, &PersistentFileVersion::of(&file)?)? {
+            return Ok(None);
         }
-        Ok::<_, DownloadError>((created, digest))
+        Ok::<_, DownloadError>(Some((created, digest)))
     })
     .await
     .map_err(std::io::Error::other)??;
-    if PersistentFileVersion::capture(&path).await?.as_ref() != Some(&version) {
-        return Err(isolated("media changed during sync"));
+    let Some((created, digest)) = inspected else {
+        return Ok(None);
+    };
+    let current = PersistentFileVersion::capture(path)
+        .await?
+        .ok_or_else(|| isolated("media changed during sync"))?;
+    if !unchanged(&version, &current)? {
+        return Ok(None);
     }
-    Ok(FileProof {
-        path,
+    Ok(Some(FileProof {
+        path: path.to_owned(),
         version,
         created,
         digest,
-    })
+    }))
 }
 
 async fn source(
@@ -179,6 +206,10 @@ async fn source(
     // no evidence. Carry its committed prefix digest into a rename receipt.
     let digest = super::store::committed_digest(id, key, &raw);
     let refresh = super::store::verify_source(id, key, raw, &proof.path, &proof.version).await?;
+    if let Some(refresh) = &refresh {
+        // Retirement matches the intent against the refreshed watermark.
+        proof.version = refresh.version().clone();
+    }
     if matches!(proof.version, PersistentFileVersion::Unix { .. }) && proof.created.is_some() {
         proof.digest = digest;
     }
@@ -268,16 +299,18 @@ async fn verify_receipt(
         {
             continue;
         }
-        // A matching device is not a remount; changed identity must not be
-        // accepted merely because contents happen to match.
-        if !prior.version.remount_candidate(&actual.version)
+        // Only an attribute change or a remount of the same object may be
+        // confirmed by content; another object never is, even if bytes match.
+        let touched = prior.version.same_media(&actual.version);
+        if !(touched || prior.version.remount_candidate(&actual.version))
             || prior.created.is_none()
             || prior.created != actual.created
-            || prior.digest.is_none()
+            || (prior.digest.is_none() && !touched)
         {
             return Ok(false);
         }
-        if !prior.verifies(&inspect_file(path, true).await?) {
+        // Outputs created by a muxer have no digest to compare with.
+        if prior.digest.is_some() && !prior.verifies(&inspect_file(path, true).await?) {
             return Ok(false);
         }
     }
@@ -308,7 +341,9 @@ impl Delivery {
         path: &Path,
     ) -> Result<(), DownloadError> {
         if let Some(expected) = self.empty_audio.as_deref()
-            && PersistentFileVersion::capture(path).await?.as_ref() == Some(expected)
+            && PersistentFileVersion::capture(path)
+                .await?
+                .is_some_and(|current| expected.same_media(&current))
         {
             return crate::output::remove_muxed_audio(db, &self.task, path, true).await;
         }
@@ -353,7 +388,10 @@ pub(crate) async fn begin(
         // Hashing either track can take time. Recheck both names, not just
         // the locked descriptors, before claiming the sources.
         for input in std::iter::once(&video).chain(audio.iter()) {
-            if PersistentFileVersion::capture(&input.path).await?.as_ref() != Some(&input.version) {
+            if !PersistentFileVersion::capture(&input.path)
+                .await?
+                .is_some_and(|current| input.version.same_media(&current))
+            {
                 return Err(isolated("track changed during verification"));
             }
         }
@@ -457,7 +495,9 @@ pub(crate) async fn reconcile(db: &Db, id: &str) -> Result<(), DownloadError> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| name.ends_with(crate::path_guard::TEMP_EXT))
-            || PersistentFileVersion::capture(&input.path).await?.as_ref() != Some(&input.version)
+            || !PersistentFileVersion::capture(&input.path)
+                .await?
+                .is_some_and(|current| input.version.same_media(&current))
         {
             continue;
         }

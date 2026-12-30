@@ -485,6 +485,43 @@ async fn isolated_recording_allows_only_record_deletion() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// 停录后只改过属性的临时文件仍归本任务，删除时要清掉；换成别的文件则保留。
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_recording_ignores_attribute_changes_but_not_replacement()
+-> Result<(), Box<dyn std::error::Error>> {
+    for replaced in [false, true] {
+        let (selector, _answers) = FakeSelector::new(false);
+        let mut fx = fixture("recording_ctime", 1, selector, FileExistsBehavior::Rename).await;
+        let mut spec = fx.spec("live.flv");
+        spec.record_flv = true;
+        spec.start_paused = true;
+        let id = fx.mgr.create_task(spec).await.ok_or("create")?;
+        let partial = fx.dir.join("live.flv.fdownloading");
+        let mut track = crate::recording::store::Track::open(
+            &fx.db,
+            &crate::recording::Control::new(&id),
+            &partial,
+            &format!("hls_resume_{id}"),
+            false,
+            "flv",
+        )
+        .await?;
+        track.append(1, b"", b"media").await?;
+        drop(track);
+        if replaced {
+            std::fs::rename(&partial, fx.dir.join("original"))?;
+            std::fs::write(&partial, b"other")?;
+        } else {
+            crate::recording::fixtures::change_ctime(&partial)?;
+        }
+        fx.mgr.delete_task(&id, true).await?;
+        assert_eq!(partial.try_exists()?, replaced);
+        cleanup_flv_fixture(fx).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn recording_flv_failure_cannot_auto_seal_or_retry() -> Result<(), Box<dyn std::error::Error>>
 {

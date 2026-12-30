@@ -117,7 +117,7 @@ pub(crate) struct VerifiedFile {
 }
 
 /// 只有属性变了时最多重读几遍。
-const MAX_REREADS: u32 = 2;
+pub(crate) const MAX_REREADS: u32 = 2;
 
 pub(crate) fn hash_verified_file(
     path: &Path,
@@ -367,6 +367,16 @@ impl PersistentFileVersion {
             ) => (identity, len, modified) == (other_identity, other_len, other_modified),
             _ => false,
         }
+    }
+
+    /// 同一个对象，长度与修改时间都没变，最多改过属性：iOS 会给刚建的文件补文档编号，NAS 索引与
+    /// 备份软件会写扩展属性，都只动状态变更时间。内容是否没变由调用方另行保证。
+    pub(crate) fn same_media(&self, other: &Self) -> bool {
+        let identified = match self {
+            Self::Unix { inode, .. } => *inode != 0,
+            Self::Windows { identity, .. } => identity.1 != 0 || identity.2 != 0,
+        };
+        self == other || (identified && self.same_after_rename(other))
     }
 
     /// A remount may change the device number, never the inode or length.
