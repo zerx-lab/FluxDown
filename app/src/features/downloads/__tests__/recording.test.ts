@@ -22,3 +22,13 @@ test("a completed FLV recording cannot be replayed as an ordinary download", asy
   const menu = await openMenu(screen, "id:row-l:n-0");
   expect(menu).not.toContain("重新下载");
 });
+
+for (const recordFlv of [true, false]) {
+  test(recordFlv ? "an unfinished recording offers no limit or rename" : "an ordinary download keeps limit and rename", async () => {
+    const screen = await openDownloads({ before: (core) => setTasks(core, [
+      numbered(0, { status: TASK_STATUS.downloading, completedAt: "", totalBytes: 0, recordFlv }),
+    ]) });
+    const menu = await openMenu(screen, "id:transfer-n-0");
+    expect([menu.includes("下载限速"), menu.includes("重命名")]).toEqual([!recordFlv, !recordFlv]);
+  });
+}

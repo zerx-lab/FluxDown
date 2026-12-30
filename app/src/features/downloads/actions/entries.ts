@@ -14,6 +14,7 @@ import {
 import { session, taskView } from "../../../store";
 import type { IconName } from "../../../ui";
 import { awaitsRetry } from "../../task/model";
+import { isOpenRecording } from "../../task/rules";
 import { pauseTasks, redownloadTasks, resumeTasks, toggleBoost } from "./commands";
 import {
   copyLinks,
@@ -264,7 +265,7 @@ const limit: TaskActionEntry = {
   places: { list: "menu", detail: "menu" },
   icon: () => "gauge",
   label: () => t("speedLimitTitle"),
-  state: single((task) => onHost(readyIf(unfinished(task)))),
+  state: single((task) => onHost(readyIf(unfinished(task) && !isOpenRecording(task)))),
   run: (tasks) => present({ name: "taskLimit", taskId: tasks[0]!.taskId }),
 };
 
@@ -278,7 +279,7 @@ const rename: TaskActionEntry = {
   icon: () => "pencil",
   label: () => t("renameTask"),
   state: single((task) => {
-    if (task.fileName === "" || task.fileMissing || isBtUrl(task.url)) return "hidden";
+    if (task.fileName === "" || task.fileMissing || isBtUrl(task.url) || isOpenRecording(task)) return "hidden";
     const view = taskView(task.taskId);
     return onHost(view !== undefined && canRename(view) ? "ready" : { reason: t("appRenamePauseFirst") });
   }),
