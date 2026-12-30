@@ -39,6 +39,10 @@ import type {
   DaemonPreflightCreateParams,
   DaemonPreflightCreateResult,
   DaemonRuntimeStatsDto,
+  DropFolderConfigure,
+  DropFolderQuery,
+  DropFolderRetry,
+  DropFolderStatus,
   Ed2kServerSubRefreshResponse,
   FsDefaultFileExistsParams,
   FsListParams,
@@ -96,11 +100,15 @@ import type {
   ResolvePreviewRequest,
   ResolvePreviewResponse,
   RssCreateResult,
+  RssDownloadResult,
   RssItemActionParams,
   RssItemDto,
   RssSourceDto,
   RssSourceIdParams,
   RssSourceInput,
+  RssExportResult,
+  RssTransferParams,
+  RssTransferResult,
   RssValidateRequest,
   RssValidateResponse,
   SelectionResolutionDto,
@@ -294,6 +302,13 @@ const group = (call: RpcCall) => ({
   delete: (params: GroupDeleteParams) => call<OkResult>(METHOD.DAEMON_GROUP_DELETE, params),
 });
 
+const dropFolder = (call: RpcCall) => ({
+  status: (params: DropFolderQuery = {}) => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_STATUS, params),
+  configure: (params: DropFolderConfigure) => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_CONFIGURE, params),
+  rescan: () => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_RESCAN, {}),
+  retry: (params: DropFolderRetry) => call<DropFolderStatus>(METHOD.DAEMON_DROP_FOLDER_RETRY, params),
+});
+
 const config = (call: RpcCall) => ({
   get: () => call<DaemonConfigSnapshot>(METHOD.DAEMON_CONFIG_GET),
   /** 乐观并发：`expectedRevision` 落后时 conflict，`error.data.revision` 为当前版本。 */
@@ -344,22 +359,29 @@ const fs = (call: RpcCall) => ({
 });
 
 const rss = (call: RpcCall) => ({
+  exportSources: () => call<RssExportResult>(METHOD.DAEMON_RSS_TRANSFER, { action: 'export' }),
+  transfer: (params: RssTransferParams) => call<RssTransferResult>(METHOD.DAEMON_RSS_TRANSFER, params),
   listSources: () => call<RssSourceDto[]>(METHOD.DAEMON_RSS_LIST_SOURCES),
-  getItems: (params: RssSourceIdParams) =>
+  getItems: (params: RssSourceIdParams & { offset: number }) =>
     call<RssItemDto[]>(METHOD.DAEMON_RSS_GET_ITEMS, params),
   createSource: (params: RssSourceInput) =>
     call<RssCreateResult>(METHOD.DAEMON_RSS_CREATE_SOURCE, params),
   /** 必须带非空 `sourceId`。 */
   updateSource: (params: RssSourceInput & { sourceId: string }) =>
     call<OkResult>(METHOD.DAEMON_RSS_UPDATE_SOURCE, params),
+  disableSource: ({ sourceId }: RssSourceIdParams) =>
+    call<OkResult>(METHOD.DAEMON_RSS_DISABLE_SOURCE, { sourceId }),
   deleteSource: (params: RssSourceIdParams) =>
     call<OkResult>(METHOD.DAEMON_RSS_DELETE_SOURCE, params),
   refreshSource: (params: RssSourceIdParams) =>
     call<OkResult>(METHOD.DAEMON_RSS_REFRESH_SOURCE, params),
   itemAction: (params: RssItemActionParams) =>
-    call<OkResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params),
-  validate: (params: RssValidateRequest) =>
-    call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params),
+    call<OkResult | RssDownloadResult>(METHOD.DAEMON_RSS_ITEM_ACTION, params,
+      // A queued torrent write remains in progress until the host confirms it.
+      params.action === 'download' ? { timeoutMs: 0 } : undefined),
+  /** Remote directories require two 60-second scans plus a 2-second stability interval. */
+  validate: (params: RssValidateRequest, remoteDirectory = false) =>
+    call<RssValidateResponse>(METHOD.DAEMON_RSS_VALIDATE, params, remoteDirectory ? { timeoutMs: 135_000 } : undefined),
 });
 
 const plugin = (call: RpcCall) => ({
@@ -512,6 +534,7 @@ export const createDaemonMethods = (call: RpcCall) => ({
   queue: queue(call),
   group: group(call),
   config: config(call),
+  dropFolder: dropFolder(call),
   siteAuth: siteAuth(call),
   runtime: runtime(call),
   fs: fs(call),

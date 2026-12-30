@@ -9,7 +9,7 @@ import { useT } from '../../i18n'
 import { cn } from '../../lib/cn'
 import { useConnection } from '../../lib/rpc'
 import { TitleBarSlot } from '../../shell'
-import { Button, Icon, Spinner, useIsMobile } from '../../ui'
+import { Button, Icon, Input, Spinner, useIsMobile } from '../../ui'
 import { MOVED_CATEGORIES, SETTINGS_CATEGORIES, findSettingsCategory } from './categories'
 
 function CategoryList({ activeId }: { activeId: string | null }) {
@@ -17,6 +17,12 @@ function CategoryList({ activeId }: { activeId: string | null }) {
   const list = useRef<HTMLUListElement>(null)
   // 选中底块随选中项滑动（GPUI `SlidingHighlight`）；移动端列表没有选中项。
   const [highlight, setHighlight] = useState<{ top: number; height: number } | null>(null)
+  const [search, setSearch] = useState('')
+  const query = search.trim().toLowerCase()
+  const visible = query
+    ? SETTINGS_CATEGORIES.filter((category) =>
+        [category.labelKey, `${category.labelKey}Keywords`, ...(category.searchKeys ?? [])].some((key) => t(key).toLowerCase().includes(query)))
+    : SETTINGS_CATEGORIES
   useLayoutEffect(() => {
     const element = list.current
     if (!element) return
@@ -28,7 +34,7 @@ function CategoryList({ activeId }: { activeId: string | null }) {
     const observer = new ResizeObserver(measure)
     observer.observe(element)
     return () => observer.disconnect()
-  }, [activeId])
+  }, [activeId, query])
   return (
     <ul ref={list} className="relative flex flex-col gap-0.5">
       {highlight ? (
@@ -38,9 +44,13 @@ function CategoryList({ activeId }: { activeId: string | null }) {
           style={{ translate: `0 ${highlight.top}px`, height: highlight.height }}
         />
       ) : null}
-      {SETTINGS_CATEGORIES.map((category, index) => {
+      <li className="pb-1">
+        <Input type="search" aria-label={t('settingsSearchHint')} placeholder={t('settingsSearchHint')} value={search} onChange={(event) => setSearch(event.target.value)} />
+      </li>
+      {visible.length === 0 ? <li className="p-2 text-sm text-muted-foreground">{t('settingsSearchNoResults')}</li> : null}
+      {visible.map((category, index) => {
         const active = category.id === activeId
-        const heading = category.groupKey !== SETTINGS_CATEGORIES[index - 1]?.groupKey ? category.groupKey : undefined
+        const heading = category.groupKey !== visible[index - 1]?.groupKey ? category.groupKey : undefined
         return (
           <Fragment key={category.id}>
             {heading ? <li className="flex h-[34px] shrink-0 items-end px-2 pb-1 text-caption font-medium text-text-tertiary mobile:px-3">{t(heading)}</li> : null}

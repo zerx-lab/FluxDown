@@ -1016,10 +1016,16 @@ pub(super) async fn measure_routes(ctx: &ToolContext, args: Value) -> Result<Val
             "measuring FluxDown's own servers is not allowed".to_owned(),
         ));
     }
-    let request = to_json("net measure params", &params)?;
-    let result: NetMeasureResultDto = ctx
-        .call_as(method::DAEMON_NET_MEASURE_ROUTES, request)
-        .await?;
+    let result = ctx
+        .gateway
+        .measure_routes_for_assistant(params)
+        .await
+        .map_err(|data| {
+            ToolError::Rpc(super::rpc_error_message(
+                method::DAEMON_NET_MEASURE_ROUTES,
+                &data,
+            ))
+        })?;
     Ok(measure_report(&result))
 }
 

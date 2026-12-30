@@ -319,7 +319,12 @@ impl EventLoop {
 
     /// 可安全取消：只等待通道与节拍，不修改引擎状态。
     pub(crate) async fn next(&mut self, manager: &mut DownloadManager) -> Wake {
-        let rss_dispatch = manager.rss.next_dispatch();
+        // 宿主尚未下发分类路由时不派发；否则到期项会让循环空转。
+        let rss_dispatch = manager
+            .rss_categories
+            .is_some()
+            .then(|| manager.rss.next_dispatch())
+            .flatten();
         Wake(tokio::select! {
             done = manager.receipts.next() => Signal::Done(done),
             task_id = receive(self.retry.as_mut()) => Signal::Retry(task_id),

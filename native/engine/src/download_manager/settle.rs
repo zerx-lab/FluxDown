@@ -115,6 +115,10 @@ impl DownloadManager {
                     .await;
                 candidate.respond(committed);
             }
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtRuleDecision(decision) => {
+                self.commit_bt_rule(task_id, generation, &decision).await;
+            }
             TaskDonePhase::RetryCommit => self.retry_commit(task_id, generation).await,
             TaskDonePhase::Finished(outcome) => self.settle(task_id, generation, outcome).await,
         }
@@ -144,7 +148,15 @@ impl DownloadManager {
             _ => None,
         };
         if current {
-            self.limits.release_task(task_id);
+            self.release_limiter(task_id);
+            #[cfg(feature = "bt")]
+            if self
+                .bt_selection_ready
+                .get(task_id)
+                .is_some_and(|(owner, _)| *owner == generation)
+            {
+                self.bt_selection_ready.remove(task_id);
+            }
             if let Some(run) = &stopping {
                 self.commit_stopped(task_id, run, outcome).await;
             } else {
@@ -1148,6 +1160,7 @@ impl DownloadManager {
         let task_id = task.task_id.as_str();
         // Completed transactions must not retain request bodies that may carry credentials.
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.retry.forget(task_id);
         self.report_retry_pending();
         // 来源标记：插件 onDone 可能移动/改写文件，须在通知前打上。后台执行，

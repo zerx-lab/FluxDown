@@ -1752,6 +1752,10 @@ async fn run_connected(
                                     dispatch_rpc_error(failure.error)
                                 } else if command.record_flv {
                                     recording_rpc_error(failure.error)
+                                } else if failure.error.code
+                                    == fluxdown_protocol::METHOD_NOT_FOUND_CODE
+                                {
+                                    RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
                                 } else {
                                     failure.error.data.unwrap_or_else(internal_error)
                                 };

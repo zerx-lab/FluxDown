@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -161,6 +162,7 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL DEFAULT 'rss',
     provider_config TEXT NOT NULL DEFAULT '',
+    include_existing INTEGER NOT NULL DEFAULT 0,
     url TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -272,6 +274,49 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS drop_folder_settings (
+    singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, generation BIGINT NOT NULL,
+    enabled INTEGER NOT NULL, bt_enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_folders (
+    id TEXT PRIMARY KEY, path TEXT NOT NULL, save_dir TEXT NOT NULL,
+    identity TEXT NOT NULL, owner TEXT NOT NULL, expires BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_scopes (source_id TEXT PRIMARY KEY, recursive_enabled INTEGER NOT NULL, generation BIGINT NOT NULL, baseline_pending INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_members (source_id TEXT NOT NULL, guid TEXT NOT NULL, nested INTEGER NOT NULL, PRIMARY KEY(source_id,guid));
+CREATE TABLE IF NOT EXISTS subscription_logins (id TEXT PRIMARY KEY, sealed TEXT NOT NULL, expires BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_trust_drafts (
+    lineage TEXT PRIMARY KEY, committed TEXT NOT NULL, expires BIGINT NOT NULL,
+    source_id TEXT NOT NULL, binding TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_host_keys (
+    credential_ref TEXT PRIMARY KEY REFERENCES subscription_logins(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL, expected TEXT NOT NULL, fingerprint TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_bindings (source_id TEXT PRIMARY KEY, credential_ref TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    credential_ref TEXT NOT NULL,
+    original_url TEXT NOT NULL,
+    directory_url TEXT NOT NULL,
+    version_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drop_folder_receipts (
+    seq BIGINT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    item TEXT NOT NULL, created_at BIGINT NOT NULL, bt INTEGER NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '', source_line BIGINT NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, UNIQUE(target, item)
+);
+CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
+CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS previous_import_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, bt INTEGER NOT NULL,
+    receipt BIGINT NOT NULL REFERENCES drop_folder_receipts(seq)
+);
+CREATE TABLE IF NOT EXISTS drop_folder_keys (
+    target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
+    PRIMARY KEY(target, item)
+);
 -- BT 防吸血（bt_guard）：过滤条目 / strike / 账本 / 事件环（语义见 bt_guard 模块）。
 -- 新表一律 CREATE IF NOT EXISTS：旧库升级即建，无需列迁移。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
@@ -351,6 +396,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     checksum TEXT NOT NULL DEFAULT '',
     ignore_tls_errors INTEGER NOT NULL DEFAULT 0,
     bt_selected_files TEXT NOT NULL DEFAULT '',
+    bt_rule_state TEXT NOT NULL DEFAULT '',
     bt_custom_name TEXT NOT NULL DEFAULT '',
     orig_etag TEXT NOT NULL DEFAULT '',
     orig_last_modified TEXT NOT NULL DEFAULT '',
@@ -481,6 +527,7 @@ CREATE TABLE IF NOT EXISTS rss_sources (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL DEFAULT 'rss',
     provider_config TEXT NOT NULL DEFAULT '',
+    include_existing INTEGER NOT NULL DEFAULT 0,
     url TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -591,6 +638,49 @@ CREATE TABLE IF NOT EXISTS task_create_batches (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_create_batches_created ON task_create_batches(created_at);
+CREATE TABLE IF NOT EXISTS drop_folder_settings (
+    singleton INTEGER PRIMARY KEY, identity TEXT NOT NULL, generation BIGINT NOT NULL,
+    enabled INTEGER NOT NULL, bt_enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_folders (
+    id TEXT PRIMARY KEY, path TEXT NOT NULL, save_dir TEXT NOT NULL,
+    identity TEXT NOT NULL, owner TEXT NOT NULL, expires BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_scopes (source_id TEXT PRIMARY KEY, recursive_enabled INTEGER NOT NULL, generation BIGINT NOT NULL, baseline_pending INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_members (source_id TEXT NOT NULL, guid TEXT NOT NULL, nested INTEGER NOT NULL, PRIMARY KEY(source_id,guid));
+CREATE TABLE IF NOT EXISTS subscription_logins (id TEXT PRIMARY KEY, sealed TEXT NOT NULL, expires BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_trust_drafts (
+    lineage TEXT PRIMARY KEY, committed TEXT NOT NULL, expires BIGINT NOT NULL,
+    source_id TEXT NOT NULL, binding TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_host_keys (
+    credential_ref TEXT PRIMARY KEY REFERENCES subscription_logins(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL, expected TEXT NOT NULL, fingerprint TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscription_bindings (source_id TEXT PRIMARY KEY, credential_ref TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    credential_ref TEXT NOT NULL,
+    original_url TEXT NOT NULL,
+    directory_url TEXT NOT NULL,
+    version_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drop_folder_receipts (
+    seq BIGINT PRIMARY KEY, task_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL,
+    item TEXT NOT NULL, created_at BIGINT NOT NULL, bt INTEGER NOT NULL,
+    source_label TEXT NOT NULL DEFAULT '', source_line BIGINT NOT NULL DEFAULT 0,
+    verified INTEGER NOT NULL DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0, UNIQUE(target, item)
+);
+CREATE INDEX IF NOT EXISTS idx_drop_folder_refused ON drop_folder_receipts(target, seq) WHERE conflict <> 0;
+CREATE INDEX IF NOT EXISTS idx_drop_folder_active ON tasks(id) WHERE status IN (0,1,2,5);
+CREATE TABLE IF NOT EXISTS previous_import_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, bt INTEGER NOT NULL,
+    receipt BIGINT NOT NULL REFERENCES drop_folder_receipts(seq)
+);
+CREATE TABLE IF NOT EXISTS drop_folder_keys (
+    target TEXT NOT NULL, item TEXT NOT NULL, receipt BIGINT NOT NULL,
+    PRIMARY KEY(target, item)
+);
 -- BT 防吸血（语义见 SQLITE_SCHEMA；字节列 BYTEA）。
 CREATE TABLE IF NOT EXISTS bt_guard_entries (
     id BIGINT PRIMARY KEY,
@@ -677,6 +767,12 @@ impl Db {
         // 订阅 provider 扩展：旧 RSS 源默认归入内置 `rss` provider。
         self.add_column_if_missing("rss_sources", "provider_id", "TEXT NOT NULL DEFAULT 'rss'")
             .await?;
+        self.add_column_if_missing(
+            "rss_sources",
+            "include_existing",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
         self.add_column_if_missing("rss_sources", "provider_config", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("rss_sources", "updated_at", "BIGINT NOT NULL DEFAULT 0")
@@ -709,6 +805,20 @@ impl Db {
             .await?;
         self.add_column_if_missing("tasks", "bt_selected_files", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        self.add_column_if_missing("tasks", "bt_rule_state", "TEXT NOT NULL DEFAULT ''")
+            .await?;
+        self.add_column_if_missing(
+            "drop_folder_receipts",
+            "source_label",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
+        self.add_column_if_missing(
+            "drop_folder_receipts",
+            "source_line",
+            "BIGINT NOT NULL DEFAULT 0",
+        )
+        .await?;
         self.add_column_if_missing("tasks", "bt_custom_name", "TEXT NOT NULL DEFAULT ''")
             .await?;
         self.add_column_if_missing("tasks", "orig_etag", "TEXT NOT NULL DEFAULT ''")

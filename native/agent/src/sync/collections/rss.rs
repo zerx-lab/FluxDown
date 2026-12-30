@@ -66,6 +66,43 @@ fn provider_of(map: &Map<String, Value>) -> &str {
     }
 }
 
+// 目录授权仅属本机。所有接收端都要识别这些 id，即使本平台不支持对应协议。
+fn device_only(provider: &str, url: &str, config: &str) -> bool {
+    if matches!(
+        provider.trim(),
+        "fluxdown.folder" | "fluxdown.ftp" | "fluxdown.dav" | "fluxdown.sftp" | "fluxdown.ftps"
+    ) {
+        return true;
+    }
+    let Some((scheme, _)) = url.trim().split_once("://") else {
+        return false;
+    };
+    // 插件也能使用 FTP 地址；只有携带目录授权引用时才隔离这种插件记录。
+    scheme.eq_ignore_ascii_case("folder")
+        || (["ftp", "dav", "davs", "sftp", "ftps"]
+            .iter()
+            .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
+            && !config.is_empty()
+            && serde_json::from_str::<Value>(config)
+                .is_ok_and(|value| value.get("credentialRef").is_some()))
+}
+
+fn device_source(source: &Map<String, Value>) -> bool {
+    device_only(
+        provider_of(source),
+        text(source, "url"),
+        text(source, "providerConfig"),
+    )
+}
+
+fn device_wire(wire: &Map<String, Value>) -> bool {
+    device_only(
+        text(wire, "provider_id"),
+        text(wire, "url"),
+        text(wire, "provider_config"),
+    )
+}
+
 fn position(source: &Map<String, Value>) -> Option<i32> {
     i32::try_from(source.get("position")?.as_u64()?).ok()
 }
@@ -131,6 +168,17 @@ fn local_member(ctx: &Ctx<'_>, source: &Map<String, Value>) -> Option<LocalMembe
     if id.is_empty() {
         return None;
     }
+    if device_source(source) {
+        // 仅占住 id；直接忽略会把同 id 的旧影子视为删除，或允许云端重建同名成员。
+        return Some(LocalMember {
+            id: id.to_owned(),
+            label: String::new(),
+            shared: Map::new(),
+            status: MemberStatus::Unobservable,
+            has_local_fields: true,
+            consent_pending: false,
+        });
+    }
     let key = member_key(RSS_SOURCES_SCOPE, id);
     let url = text(source, "url");
     let share_credentials = ctx.policy.sync_credentials;
@@ -190,7 +238,8 @@ impl Collection for Rss {
     }
 
     fn member_id(&self, wire: &Map<String, Value>) -> Option<String> {
-        Some(text(wire, "source_id").to_owned()).filter(|id| !id.is_empty())
+        let id = text(wire, "source_id");
+        (!id.is_empty() && !device_wire(wire)).then(|| id.to_owned())
     }
 
     fn wire_label(&self, wire: &Map<String, Value>) -> String {
@@ -226,6 +275,9 @@ impl Collection for Rss {
     }
 
     fn classify_new(&self, wire: &Map<String, Value>, obs: &Observation) -> NewMember {
+        if device_wire(wire) {
+            return NewMember::Skip;
+        }
         let provider = match text(wire, "provider_id") {
             "" => BUILTIN_PROVIDER,
             provider => provider,
@@ -272,19 +324,46 @@ impl Collection for Rss {
     }
 }
 
-/// 把云端共享字段写进已有订阅;设备字段保持本机值。凭据只在云端带了非空值时写入。
-async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
-    let sources = match list_sources(ctx).await {
-        Ok(sources) => sources,
-        Err(CollectionError::Unsupported) => return Outcome::Unsupported("featureMissing"),
-        Err(CollectionError::Unavailable(reason)) => return Outcome::Failed(reason),
+/// 仅 HTTP(S) 的 scheme / host / 有效端口均相同时才允许沿用来源凭据。
+fn same_http_origin(left: &str, right: &str) -> bool {
+    let (Ok(left), Ok(right)) = (reqwest::Url::parse(left), reqwest::Url::parse(right)) else {
+        return false;
     };
-    let Some(mut local) = sources
+    matches!(left.scheme(), "http" | "https")
+        && matches!(right.scheme(), "http" | "https")
+        && left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+/// 规划与执行之间可能已经换源。最终写入仍由 daemon 在同一串行操作中检查 syncOnly。
+async fn current_source(ctx: &Ctx<'_>, id: &str) -> Result<Option<Map<String, Value>>, Outcome> {
+    let sources = list_sources(ctx).await.map_err(|error| match error {
+        CollectionError::Unsupported => Outcome::Unsupported("featureMissing"),
+        CollectionError::Unavailable(reason) => Outcome::Failed(reason),
+    })?;
+    let local = sources
         .into_iter()
-        .find(|source| text(source, "sourceId") == id)
-    else {
+        .find(|source| text(source, "sourceId") == id);
+    if local.as_ref().is_some_and(device_source) {
+        return Err(Outcome::Deferred);
+    }
+    Ok(local)
+}
+
+/// 把云端共享字段写进已有订阅;设备字段保持本机值。同来源凭据只在云端带了非空值时写入。
+async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
+    if device_wire(wire) || wire.get("source_id").is_some_and(|value| value != id) {
         return Outcome::Deferred;
+    }
+    let mut local = match current_source(ctx, id).await {
+        Ok(Some(source)) => source,
+        Ok(None) => return Outcome::Deferred,
+        Err(outcome) => return outcome,
     };
+    let old_url = text(&local, "url").to_owned();
+    let old_provider = provider_of(&local).to_owned();
+    let old_config = text(&local, "providerConfig").to_owned();
     let mut fields: Vec<(&str, &str)> = SHARED.to_vec();
     // 本机把「自动下载」变为设备字段时不写入;云端不带 `url`(含凭据)时本机地址保持不变,
     // `overlay` 只覆盖线上值里存在的字段。
@@ -300,6 +379,36 @@ async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
     {
         fields.retain(|(wire_name, _)| *wire_name != "url");
     }
+    // 比较实际会应用的值:被本机凭据保护或类型校验挡住的 URL 不会改变来源。
+    let next_url = wire
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|_| fields.iter().any(|(name, _)| *name == "url"))
+        .filter(|_| local.get("url").is_none_or(Value::is_string))
+        .unwrap_or(local_url);
+    let next_provider = wire
+        .get("provider_id")
+        .and_then(Value::as_str)
+        .filter(|_| local.get("providerId").is_none_or(Value::is_string))
+        .map_or(provider_of(&local), |provider| {
+            if provider.is_empty() {
+                BUILTIN_PROVIDER
+            } else {
+                provider
+            }
+        });
+    let reset_credentials = provider_of(&local) != next_provider
+        || (local_url != next_url && !same_http_origin(local_url, next_url));
+    let mut credentials_changed = false;
+    if reset_credentials {
+        // 不能把接收设备上旧来源的 Cookie / 插件配置带到新来源。代理是设备出口,不清除。
+        for name in ["cookies", "providerConfig"] {
+            if local.get(name).is_none_or(|value| value != "") {
+                local.insert(name.to_owned(), Value::String(String::new()));
+                credentials_changed = true;
+            }
+        }
+    }
     fields.extend(
         CREDENTIALS
             .iter()
@@ -307,12 +416,24 @@ async fn update(ctx: &Ctx<'_>, id: &str, wire: &Map<String, Value>) -> Outcome {
             .copied(),
     );
     let order_changed = position(wire).filter(|remote| position(&local) != Some(*remote));
-    let fields_changed = overlay(&mut local, &fields, wire);
+    let mut fields_changed = overlay(&mut local, &fields, wire) || credentials_changed;
+    if device_source(&local) {
+        return Outcome::Deferred;
+    }
+    let feed_changed = old_url != text(&local, "url")
+        || old_provider != provider_of(&local)
+        || old_config != text(&local, "providerConfig");
+    if feed_changed && local.get("includeExisting") != Some(&Value::Bool(false)) {
+        // 与引擎 runtime_reset_on_update 的来源身份一致:旧源的历史下载授权不能转给新源。
+        local.insert("includeExisting".to_owned(), Value::Bool(false));
+        fields_changed = true;
+    }
     if let Some(position) = order_changed {
         local.insert("syncedPosition".to_owned(), Value::from(position));
     } else if !fields_changed {
         return Outcome::Applied { changed: false };
     }
+    local.insert("syncOnly".to_owned(), Value::Bool(true));
     match ctx
         .daemon
         .rpc(method::DAEMON_RSS_UPDATE_SOURCE, Some(Value::Object(local)))
@@ -331,6 +452,9 @@ async fn create(
     wire: &Map<String, Value>,
     credentials: &Map<String, Value>,
 ) -> Outcome {
+    if device_wire(wire) {
+        return Outcome::Deferred;
+    }
     let mut source = Map::new();
     for (wire_name, local_name) in SHARED {
         if let Some(value) = wire.get(*wire_name) {
@@ -349,9 +473,15 @@ async fn create(
     if let Some(position) = position(wire) {
         source.insert("syncedPosition".to_owned(), Value::from(position));
     }
-    if text(&source, "url").is_empty() {
+    if text(&source, "url").is_empty() || device_source(&source) {
         return Outcome::Deferred;
     }
+    match current_source(ctx, id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Outcome::Deferred,
+        Err(outcome) => return outcome,
+    }
+    source.insert("syncOnly".to_owned(), Value::Bool(true));
     if !ctx.policy.rss_auto_download {
         source.insert("autoDownload".to_owned(), Value::Bool(false));
     }
@@ -369,11 +499,16 @@ async fn create(
 }
 
 async fn remove(ctx: &Ctx<'_>, id: &str) -> Outcome {
+    match current_source(ctx, id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return Outcome::Applied { changed: false },
+        Err(outcome) => return outcome,
+    }
     match ctx
         .daemon
         .rpc(
             method::DAEMON_RSS_DELETE_SOURCE,
-            Some(json!({ "sourceId": id })),
+            Some(json!({ "sourceId": id, "syncOnly": true })),
         )
         .await
     {
@@ -389,7 +524,7 @@ async fn remove(ctx: &Ctx<'_>, id: &str) -> Outcome {
 mod tests {
     use fluxdown_protocol::SyncCollectionPolicyDto;
 
-    use super::super::test_support::{ScriptedDaemon, ctx, synced_state};
+    use super::super::test_support::{ScriptedDaemon, cloud_entry, ctx, synced_state};
     use super::super::{Mode, PlanInput, plan_scope};
     use super::*;
     use crate::state::AgentState;
@@ -420,6 +555,151 @@ mod tests {
             mode: Mode::Normal,
         };
         plan_scope(state, &input);
+    }
+
+    const DIRECTORIES: [(&str, &str); 5] = [
+        ("fluxdown.folder", "folder://local-grant"),
+        ("fluxdown.ftp", "ftp://private.example/inbox"),
+        ("fluxdown.dav", "davs://private.example/inbox"),
+        ("fluxdown.sftp", "sftp://private.example/inbox"),
+        ("fluxdown.ftps", "ftps://private.example/inbox"),
+    ];
+
+    fn directory(provider: &str, url: &str) -> Value {
+        json!({
+            "sourceId": "s1", "name": "Private", "providerId": provider, "url": url,
+            "providerConfig": "{\"credentialRef\":\"local-secret\",\"recursive\":true}",
+            "cookies": "sid=private"
+        })
+    }
+
+    #[tokio::test]
+    async fn directory_ids_are_reserved_even_when_sharing_credentials_or_restoring_cloud() {
+        let key = member_key(RSS_SOURCES_SCOPE, "s1");
+        let url_safe = BTreeSet::from([key.clone()]);
+        for (provider, url) in DIRECTORIES {
+            let daemon = ScriptedDaemon::default();
+            daemon
+                .sources
+                .lock()
+                .expect("sources")
+                .push(directory(provider, url));
+            let ctx = sharing_ctx(&daemon, &url_safe);
+            let obs = Rss.observe(&ctx).await.expect("observe");
+            assert!(obs.members[0].shared.is_empty());
+            assert!(obs.members[0].label.is_empty());
+            for mode in [Mode::Normal, Mode::OverwriteCloud, Mode::RestoreFromCloud] {
+                let input = PlanInput {
+                    scope: RSS_SOURCES_SCOPE,
+                    col: &Rss,
+                    obs: &obs,
+                    policy: sharing_ctx(&daemon, &url_safe).policy,
+                    edited_at: 2,
+                    mode,
+                };
+                let mut fresh = synced_state();
+                assert!(plan_scope(&mut fresh, &input).ops.is_empty());
+                assert!(fresh.sync_entries.is_empty());
+                for deleted in [false, true] {
+                    let mut state = synced_state();
+                    let ordinary = json!({
+                        "v": 1, "source_id": "s1", "provider_id": "rss",
+                        "url": "https://other.example/feed", "name": "Cloud"
+                    });
+                    state.sync_collections.members.insert(
+                        key.clone(),
+                        SyncMemberRecord {
+                            shadow: ordinary.clone(),
+                            adopt_next: false,
+                            applied_version: 1,
+                        },
+                    );
+                    let mut entry = cloud_entry(ordinary, 2);
+                    entry.deleted = deleted;
+                    state.sync_entries.insert(key.clone(), entry);
+                    let plan = plan_scope(&mut state, &input);
+                    assert!(plan.ops.is_empty(), "{provider} / {mode:?} / {deleted}");
+                    assert!(!state.sync_entries[&key].dirty);
+                    assert_eq!(state.sync_entries[&key].deleted, deleted);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_cloud_operations_cannot_mutate_a_directory_using_an_ordinary_feed_id() {
+        let url_safe = BTreeSet::new();
+        let wire = json!({
+            "source_id": "s1", "provider_id": "rss", "url": "https://other.example/feed"
+        });
+        let wire = wire.as_object().expect("wire");
+        for (provider, url) in DIRECTORIES {
+            let daemon = ScriptedDaemon::default();
+            daemon
+                .sources
+                .lock()
+                .expect("sources")
+                .push(directory(provider, url));
+            let ctx = ctx(&daemon, &url_safe);
+            assert_eq!(
+                create(&ctx, "s1", wire, &Map::new()).await,
+                Outcome::Deferred
+            );
+            assert_eq!(update(&ctx, "s1", wire).await, Outcome::Deferred);
+            assert_eq!(remove(&ctx, "s1").await, Outcome::Deferred);
+            assert!(daemon.called(method::DAEMON_RSS_CREATE_SOURCE).is_empty());
+            assert!(daemon.called(method::DAEMON_RSS_UPDATE_SOURCE).is_empty());
+            assert!(daemon.called(method::DAEMON_RSS_DELETE_SOURCE).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_cloud_providers_and_disguised_grants_cannot_create_or_replace_feeds() {
+        let daemon = ScriptedDaemon::default();
+        let url_safe = BTreeSet::new();
+        let ctx = ctx(&daemon, &url_safe);
+        for (provider, url) in DIRECTORIES {
+            let available = Observation {
+                providers: BTreeSet::from([provider.to_owned(), BUILTIN_PROVIDER.to_owned()]),
+                ..Observation::default()
+            };
+            for wire in [
+                json!({"source_id":"s1", "provider_id": provider, "url":"https://other.example"}),
+                json!({"source_id":"s1", "provider_id":"rss", "url":url,
+                    "provider_config":"{\"credentialRef\":\"local-secret\"}"}),
+            ] {
+                let wire = wire.as_object().expect("wire");
+                assert!(Rss.member_id(wire).is_none());
+                assert_eq!(Rss.classify_new(wire, &available), NewMember::Skip);
+                assert_eq!(
+                    create(&ctx, "s1", wire, &Map::new()).await,
+                    Outcome::Deferred
+                );
+                daemon
+                    .sources
+                    .lock()
+                    .expect("sources")
+                    .push(credentialed_source());
+                assert_eq!(update(&ctx, "s1", wire).await, Outcome::Deferred);
+                daemon.sources.lock().expect("sources").clear();
+            }
+        }
+        assert!(daemon.called(method::DAEMON_RSS_CREATE_SOURCE).is_empty());
+        assert!(daemon.called(method::DAEMON_RSS_UPDATE_SOURCE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn credential_completion_cannot_supply_a_local_grant_to_a_cloud_draft() {
+        let daemon = ScriptedDaemon::default();
+        let url_safe = BTreeSet::new();
+        let ctx = ctx(&daemon, &url_safe);
+        let wire = json!({"source_id":"s1", "provider_id":"rss", "needs":["url"]});
+        let credentials = Map::from_iter([("url".to_owned(), json!("folder://local-grant"))]);
+        assert_eq!(
+            create(&ctx, "s1", wire.as_object().expect("wire"), &credentials).await,
+            Outcome::Deferred
+        );
+        assert!(daemon.called(method::DAEMON_RSS_CREATE_SOURCE).is_empty());
     }
 
     #[tokio::test]
@@ -552,6 +832,212 @@ mod tests {
             updated[0]["proxyUrl"],
             json!("socks5://user:pass@proxy.example:1080")
         );
+    }
+
+    #[tokio::test]
+    async fn two_devices_do_not_reuse_credentials_after_origin_or_provider_changes() {
+        for (url, provider, reset) in [
+            ("https://other.example/feed", "acme", true),
+            ("http://x.example/feed", "acme", true),
+            ("https://x.example:8443/feed", "acme", true),
+            ("https://x.example/feed", "other-provider", true),
+            ("https://x.example/feed", "rss", true),
+            ("https://x.example:443/other?category=new", "acme", false),
+            ("https://X.EXAMPLE/other", "acme", false),
+            ("https://x.example/feed", "acme", false),
+            ("https://x.example./feed", "acme", true),
+            ("ftp://x.example/feed", "acme", true),
+        ] {
+            let sender = ScriptedDaemon::default();
+            let mut remote_source = credentialed_source();
+            remote_source["url"] = json!(url);
+            remote_source["providerId"] = json!(provider);
+            remote_source["cookies"] = json!("");
+            remote_source["providerConfig"] = json!("");
+            sender
+                .sources
+                .lock()
+                .expect("sender sources")
+                .push(remote_source);
+            let url_safe = BTreeSet::new();
+            let observed = Rss
+                .observe(&ctx(&sender, &url_safe))
+                .await
+                .expect("observe sender");
+
+            let receiver = ScriptedDaemon::default();
+            let mut old_source = credentialed_source();
+            old_source["url"] = json!("https://x.example/feed");
+            receiver
+                .sources
+                .lock()
+                .expect("receiver sources")
+                .push(old_source.clone());
+            let changed = url != "https://x.example/feed" || provider != "acme";
+            assert_eq!(
+                update(
+                    &ctx(&receiver, &url_safe),
+                    "s1",
+                    &observed.members[0].shared
+                )
+                .await,
+                Outcome::Applied { changed },
+                "{url} / {provider}"
+            );
+            let calls = receiver.called(method::DAEMON_RSS_UPDATE_SOURCE);
+            let updated = if changed { &calls[0] } else { &old_source };
+            assert_eq!(updated["url"], json!(url));
+            assert_eq!(updated["providerId"], json!(provider));
+            assert_eq!(
+                updated["cookies"],
+                json!(if reset { "" } else { "sid=secret-cookie" }),
+                "{url} / {provider}"
+            );
+            assert_eq!(
+                updated["providerConfig"],
+                json!(if reset {
+                    ""
+                } else {
+                    "{\"apiKey\":\"secret-key\"}"
+                }),
+                "{url} / {provider}"
+            );
+            assert_eq!(
+                updated["proxyUrl"],
+                json!("socks5://user:pass@proxy.example:1080")
+            );
+            assert_eq!(updated["saveDir"], json!("/downloads/private-dir"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_origin_applies_only_explicitly_shared_replacement_credentials() {
+        for (cookies, config) in [("", ""), ("sid=new-cookie", "{\"apiKey\":\"new-key\"}")] {
+            let daemon = ScriptedDaemon::default();
+            daemon
+                .sources
+                .lock()
+                .expect("sources lock")
+                .push(credentialed_source());
+            let wire = json!({
+                "source_id": "s1",
+                "url": "https://other.example/feed?token=fedcba9876543210",
+                "provider_id": "new-provider",
+                "cookies": cookies,
+                "provider_config": config
+            });
+            let url_safe = BTreeSet::new();
+            assert_eq!(
+                update(
+                    &ctx(&daemon, &url_safe),
+                    "s1",
+                    wire.as_object().expect("wire object"),
+                )
+                .await,
+                Outcome::Applied { changed: true }
+            );
+            let calls = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+            assert_eq!(calls[0]["url"], wire["url"]);
+            assert_eq!(calls[0]["cookies"], json!(cookies));
+            assert_eq!(calls[0]["providerConfig"], json!(config));
+            assert_eq!(
+                calls[0]["proxyUrl"],
+                json!("socks5://user:pass@proxy.example:1080")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_change_clears_credentials_even_when_the_local_url_is_protected() {
+        let daemon = ScriptedDaemon::default();
+        daemon
+            .sources
+            .lock()
+            .expect("sources lock")
+            .push(credentialed_source());
+        let wire = json!({
+            "source_id": "s1", "provider_id": "rss",
+            "url": "https://other.example/feed"
+        });
+        let url_safe = BTreeSet::new();
+        assert_eq!(
+            update(
+                &ctx(&daemon, &url_safe),
+                "s1",
+                wire.as_object().expect("wire object"),
+            )
+            .await,
+            Outcome::Applied { changed: true }
+        );
+        let calls = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+        assert_eq!(calls[0]["url"], credentialed_source()["url"]);
+        assert_eq!(calls[0]["cookies"], json!(""));
+        assert_eq!(calls[0]["providerConfig"], json!(""));
+    }
+
+    #[tokio::test]
+    async fn source_identity_changes_do_not_reuse_existing_item_download_consent() {
+        for (provider, wire, include_existing) in [
+            (
+                "acme",
+                json!({"url": "https://x.example/another-feed"}),
+                false,
+            ),
+            ("acme", json!({"provider_id": "rss"}), false),
+            (
+                "acme",
+                json!({"provider_config": "{\"apiKey\":\"replacement\"}"}),
+                false,
+            ),
+            (
+                "rss",
+                json!({"provider_config": "{\"category\":\"changed\"}"}),
+                false,
+            ),
+            ("acme", json!({"cookies": "sid=replacement"}), true),
+        ] {
+            let daemon = ScriptedDaemon::default();
+            let mut source = credentialed_source();
+            source["url"] = json!("https://x.example/feed");
+            source["providerId"] = json!(provider);
+            source["includeExisting"] = json!(true);
+            daemon.sources.lock().expect("sources lock").push(source);
+            let mut wire = wire.as_object().expect("wire object").clone();
+            wire.insert("name".to_owned(), json!("Renamed"));
+            let url_safe = BTreeSet::new();
+            assert_eq!(
+                update(&ctx(&daemon, &url_safe), "s1", &wire).await,
+                Outcome::Applied { changed: true }
+            );
+            let calls = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+            assert_eq!(
+                calls[0]["includeExisting"],
+                json!(include_existing),
+                "{provider} / {wire:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_url_does_not_reset_existing_item_download_consent() {
+        let daemon = ScriptedDaemon::default();
+        let mut source = credentialed_source();
+        source["includeExisting"] = json!(true);
+        daemon.sources.lock().expect("sources lock").push(source);
+        let wire = json!({"name": "Renamed", "url": "https://other.example/feed"});
+        let url_safe = BTreeSet::new();
+        assert_eq!(
+            update(
+                &ctx(&daemon, &url_safe),
+                "s1",
+                wire.as_object().expect("wire object"),
+            )
+            .await,
+            Outcome::Applied { changed: true }
+        );
+        let calls = daemon.called(method::DAEMON_RSS_UPDATE_SOURCE);
+        assert_eq!(calls[0]["url"], credentialed_source()["url"]);
+        assert_eq!(calls[0]["includeExisting"], json!(true));
     }
 
     #[tokio::test]

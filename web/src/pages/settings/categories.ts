@@ -45,6 +45,8 @@ export interface SettingsCategory {
   icon: LucideIcon
   /** 分类内容组件。 */
   Component: ComponentType
+  /** 设置搜索的补充词条键；分类标题及其 `…Keywords` 键总是参与匹配。 */
+  searchKeys?: readonly string[]
 }
 
 export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
@@ -53,7 +55,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   { id: 'appearance', labelKey: 'setPageAppearance', groupKey: 'settingsNavApp', icon: Palette, Component: AppearanceSettings },
   { id: 'capture', labelKey: 'setPageCapture', groupKey: 'settingsNavDownload', icon: AppWindow, Component: CaptureSettings },
   { id: 'tasks', labelKey: 'setPageTasks', groupKey: 'settingsNavDownload', icon: Download, Component: TasksSettings },
-  { id: 'files', labelKey: 'setPageFiles', groupKey: 'settingsNavDownload', icon: Folder, Component: FilesSettings },
+  { id: 'files', labelKey: 'setPageFiles', groupKey: 'settingsNavDownload', icon: Folder, Component: FilesSettings, searchKeys: ['dropFolderTitle', 'dropRuleTitle'] },
   { id: 'speed', labelKey: 'setPageSpeed', groupKey: 'settingsNavDownload', icon: Gauge, Component: SpeedSettings },
   { id: 'proxy', labelKey: 'setPageNetwork', groupKey: 'settingsNavNetwork', icon: Network, Component: ProxySettings },
   { id: 'sites', labelKey: 'setPageSites', groupKey: 'settingsNavNetwork', icon: Globe, Component: SitesSettings },
@@ -61,7 +63,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   { id: 'ed2k', labelKey: 'setPageEd2k', groupKey: 'settingsNavNetwork', icon: Link, Component: Ed2kSettings },
   { id: 'extensions', labelKey: 'setPagePlugins', groupKey: 'settingsNavSystem', icon: Package, Component: ExtensionsSettings },
   { id: 'api', labelKey: 'setPageApi', groupKey: 'settingsNavSystem', icon: Code, Component: ApiSettings },
-  { id: 'doctor', labelKey: 'setPageDoctor', groupKey: 'settingsNavSystem', icon: ClipboardList, Component: DoctorSettings },
+  { id: 'doctor', labelKey: 'setPageDoctor', groupKey: 'settingsNavSystem', icon: ClipboardList, Component: DoctorSettings, searchKeys: ['downloadDiagTitle', 'webDiagDescription', 'doctorTitle', 'webDiagAliases'] },
   { id: 'about', labelKey: 'setPageAbout', groupKey: 'settingsNavSystem', icon: Info, Component: AboutSettings },
 ]
 

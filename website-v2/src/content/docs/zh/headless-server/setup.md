@@ -3,7 +3,7 @@ title: 服务器部署
 description: 从源码构建并运行 headless FluxDown 服务器(fluxdown-agent --server + fluxdownd),了解全部环境变量并安全地对外暴露。
 section: headless-server
 order: 1
-sourceHash: "e8c35c308157"
+sourceHash: "f966189d65bd"
 ---
 
 headless 服务器 = `fluxdown-agent --server` 加上同级的 `fluxdownd` 下载守护进程:没有桌面界面、托盘或文件关联。它把同一套 Rust 引擎(HTTP/HTTPS、FTP、BitTorrent、HLS、DASH)通过编译进 `fluxdown-agent` 的 Web 界面和 JSON-RPC 端点(`/rpc`,与桌面客户端同一协议)暴露出来,因此你可以把它跑在 NAS、家庭服务器或 VPS 上,在浏览器里远程管理下载。发行版是**同一目录下的两个二进制**——`fluxdown-agent`(内嵌 Web 界面)与 `fluxdownd`。请把它们放在同一目录:agent 会把 `fluxdownd` 作为子进程拉起,并在收到 `SIGTERM`/`SIGINT` 时一并关停它。
@@ -57,6 +57,8 @@ cargo build --release -p fluxdown_agent --features web-ui   # 把 web/dist 嵌�
 | `FLUXDOWN_BIND` | `[::]:17800` | HTTP/WebSocket 服务监听的 TCP 地址。`[::]` 同时接收 IPv4 与 IPv6（IPv6 DDNS、飞牛 FN Connect 需要），系统不支持 IPv6 时自动退回 `0.0.0.0`；显式写 `0.0.0.0:<端口>` 则只监听 IPv4。 |
 | `FLUXDOWN_DATA_DIR` | 平台自动探测(见下表) | 数据根目录。daemon/引擎数据(数据库、日志)直接放在其中,agent 自己的状态放在 `<根目录>/agent`。 |
 | `FLUXDOWN_SAVE_DIR` | 未设置——平台下载目录 | 首次启动时播种的默认保存目录(仅在尚无 `default_save_dir` 时由 daemon 写入)。之后在设置页选过的目录永远优先。群晖套件用它指向安装向导里选定的共享文件夹。 |
+| `FLUXDOWN_DROP_FOLDER` | 未设置 | macOS 或 Linux 上专用的只读投递目录。须同时配置 `FLUXDOWN_DROP_OUTPUT`。 |
+| `FLUXDOWN_DROP_OUTPUT` | 未设置 | 通过投递目录创建的下载任务使用的固定可写目录。 |
 | `FLUXDOWN_DATABASE_URL` | 未设置——使用数据目录下的 SQLite 文件 | 显式连接串:`sqlite:/path/to/file.db` 或 `postgres://user:pass@host/db`。 |
 | `FLUXDOWN_WEBROOT` | 未设置——托管内嵌的 Web 界面 | 可选覆盖:改从该目录托管 SPA,而不用内嵌那份(自定义前端,或热替换 `bun run build` 产物)。**不再**隐式探测可执行文件同级的 `./web`。 |
 | `FLUXDOWN_TOKEN` | 未设置——走 Web 首次运行向导 | 可选的预置管理访问密钥(即 Web 界面与 API 使用的 gateway 用户密钥)。仅当尚未设置密钥时采纳(会 trim 首尾空白;须满足下文密钥规则,否则忽略并打警告)。用于 docker-compose / k8s / CI 等无人值守部署跳过向导。若要覆盖已存在的密钥,见下方 `FLUXDOWN_TOKEN_FORCE`。 |
@@ -89,6 +91,39 @@ FLUXDOWN_BIND=0.0.0.0:8080 \
 FLUXDOWN_DATA_DIR=/srv/fluxdown/data \
 ./fluxdown-agent --server
 ```
+
+## 授权 Linux 目录订阅
+
+先停止服务，以服务账号、相同的数据目录和数据库配置执行以下命令。容器部署使用容器内路径。输入、保存和数据目录必须已存在、互不嵌套且不经过符号链接。
+
+```sh
+fluxdownd subscription-folder authorize /srv/inbox /srv/downloads
+fluxdownd subscription-folder list
+```
+
+重启后在 Web 订阅中选择已授权的目录。撤销前先停服，执行 `fluxdownd subscription-folder revoke UUID`，其中 UUID 为授权时返回的编号。目录已失效时也可列出和撤销授权。 重启或重新挂载后，路径、inode 和创建时间均未变化的原目录仍获授权；不提供创建时间的文件系统还要求设备号不变。FAT、exFAT 和 ntfs-3g 盘无法证明自己还是原来那块盘：拔插或主机重启后会停止导入，等你确认。请先核对盘里的内容，停服后执行 `fluxdownd subscription-folder confirm UUID`，再重新启动；授权编号、订阅和历史记录都不变。确认时也会接受当前的下载目录和数据目录，请一并核对。这项检查需要 Linux 5.15 或更高版本，并且能读取 `/sys`；不满足时，这类盘不能授权为来源目录。只有下载目录或数据目录在这类盘上时，重新接入后不需要确认。其他盘的 inode 改变或无法核实身份时须重新授权，仅把其他磁盘挂在旧路径不会获得授权。旧版本授权仅在旧身份（含设备号）完全一致时才升级；设备号已变化时须重新授权。
+
+## 通过共享目录投递下载
+
+**只允许可信人员写入**：写入者能让主机发起网络请求，包括访问内网。不要投递密钥或私密链接。升级前请备份；旧引擎不能执行待定的 BT 选片规则，降级须停机恢复备份。
+
+1. 将以上两个变量设置为已存在、不含符号链接的绝对路径。投递、输出、数据目录不能互相嵌套，须保护其父目录。使用只读挂载或单独的投递账号，守护进程须可读、不可写投递目录及文件。输出目录专用于下载，内部不要挂载其他目录的别名。投递目录在 FAT、exFAT 或 ntfs-3g 盘上时，拔插或主机重启后会停止导入；请核对盘里的内容，再关闭并重新开启自动导入以确认。这类盘用作投递目录需要 Linux 5.15 或更高版本，macOS 上不能使用。输出目录在这类盘上时，重新接入后可以继续使用。
+2. 重启服务，在 Web 或桌面客户端进入**设置 → 下载 → 共享目录投递**，开启自动导入。有控制权限的会话可查看路径、切换开关及复扫，不能授权其他目录。
+3. 如需投递种子或磁力链接，请先开启 BitTorrent。在 **BT 文件选择规则**旁点击**编辑**，启用规则，填写不带点的扩展名（例如 `mkv, mp4`）和最小文件大小（MiB）。包含列表留空表示不限类型，此时若排除列表也为空、最小大小为 `0`，就会全选。保留字幕可忽略包含列表和最小大小，但排除列表始终优先。点击**保存规则**，再开启**允许投递种子和磁力链接**并确认。规则在此主机生效，启用后可能恢复已授权的投递。
+4. 在投递目录内写完并关闭临时文件，再原子改名为 `links.txt`（UTF-8，每行一条 HTTP(S) GET 地址或磁力链接）或 `.torrent` 文件。用同样方式发布 `links.txt.ready` 或 `name.torrent.ready`，内容为文件的 SHA-256 摘要（64 个十六进制字符，末尾可换行）。例如投递者在 macOS 上运行：
+
+```sh
+printf '%s\n' 'https://example.org/file.zip' > links.tmp
+mv links.tmp links.txt
+shasum -a 256 links.txt | cut -d ' ' -f 1 > ready.tmp
+mv ready.tmp links.txt.ready
+```
+
+导入统计只表示建单结果，下载进度请看下载列表。可按投递编号和文本原始行号对照 BT 拒绝记录与扫描结果。编号取自文件名而非内容（`printf %s links.txt | shasum -a 256 | cut -c1-12`）。如果重复使用同一文件名，请核对任务 ID 再重试。
+
+**没有文件命中？** 规则在选定文件前发生变化或零命中时，任务会在下载文件内容前停止。点击**刷新状态**，核对被拒绝的任务 ID，重新**编辑**规则（例如在只含 `mkv` 的包含列表中加上 `mp4`）。点击**保存规则**后，在原任务旁点击**重试**。仅保存不会自动重试被拒绝的任务。
+
+刷新查看结果。已授权目录暂时不可用（包括先启动主机服务、后挂载磁盘）时，监听器自动重试，间隔从 30 秒逐步延长到 10 分钟，手动复扫投递目录可立即重试；原目录恢复后自动继续。已启用目录监听的订阅按同样的间隔重试；手动刷新订阅只获取一次内容，不会让监听提前恢复。监听正常时不轮询，订阅原有定时刷新不受影响。网络挂载未通知变化时，请手动复扫。inode 改变或身份无法核实时，需先关闭原投递授权，再明确授权目标目录；不会仅因路径相同把旧授权转移给其他目录；旧版本投递授权仅在原设备号和 inode 完全匹配时才升级。原件不会删除，请自行归档旧文件：目录最多 2048 项、128 对已发布文件、合计 32 MiB；文本最多 256 KiB、256 条链接、每行 8 KiB，种子最多 4 MiB。超过 1024 条请分批投递。BT 投递有 4 个在途名额，用完后等任务结束再复扫。系统按输出目录与完整链接或种子哈希永久记录成功建单，删任务也不会再次导入。如需重新下载，请手动新建任务。
 
 ## 首次运行:在 Web 界面设置访问密钥
 

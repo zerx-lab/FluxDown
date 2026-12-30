@@ -1526,3 +1526,26 @@ async fn seeding_progress_waits_for_in_flight_snapshot() {
     emit_seeding_progress(&db, &dyn_sink, "seed", SEEDING_STATUS_ACTIVE, "").await;
     assert_eq!(progress_statuses(&sink), [3]);
 }
+
+#[cfg(feature = "bt")]
+#[tokio::test]
+async fn future_reseed_receipt_survives_repeated_startup_cleanup() {
+    let db = Db::connect("sqlite::memory:").await.expect("db");
+    let save_dir = std::env::temp_dir().to_string_lossy().into_owned();
+    insert_task_at_status(&db, "future", &save_dir, "seed.bin", 3).await;
+    sqlx::query("UPDATE tasks SET url='torrent-file://local',bt_rule_state='{\"formatVersion\":999}' WHERE id='future'")
+        .execute(db.pool()).await.expect("future receipt");
+    db.update_task_seeding_status("future", SEEDING_STATUS_ACTIVE, "")
+        .await
+        .expect("seeding");
+    db.set_config("bt_auto_reseed", "true")
+        .await
+        .expect("config");
+    for _ in 0..2 {
+        let mut manager = retention_test_manager(db.clone(), &save_dir);
+        manager.set_completed_record_retention_days(-1);
+        manager.load_and_send_all_tasks().await;
+        manager.purge_expired_completed_records(true).await;
+        assert!(db.load_task_by_id("future").await.expect("load").is_some());
+    }
+}

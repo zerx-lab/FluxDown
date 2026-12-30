@@ -39,6 +39,9 @@ pub fn open(cx: &mut App, task_id: String) {
     WindowRegistry::open_or_focus(cx, key, options, move |window, cx| {
         let downloads_port = Arc::new(AgentDownloadsPort::new(client.clone()));
         let host = DownloadHostActions {
+            open_download_diagnostics: Some(Rc::new(|task_id, _, cx| {
+                crate::windows::settings::reveal_download_diagnostics(cx, task_id);
+            })),
             open_group_window: Some(Rc::new(|group_id, _window, cx| {
                 crate::windows::group_detail::open(cx, group_id);
             })),

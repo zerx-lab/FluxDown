@@ -9,8 +9,8 @@
 //! daemon 查询共享），每 [`SAVE_INTERVAL`] 及离开下载态时落库到
 //! `task_speed_history`；只在任务下载期间写库，不破坏空闲静默。
 
-use crate::model::LiveEntry;
-use crate::model::SpeedHistory;
+use crate::model::{LiveEntry, SpeedHistory, WindowRegistration};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sqlx::Row as _;
@@ -58,17 +58,36 @@ impl Db {
 
 /// 进度报告器每处理一帧调用一次：下载态逐秒累计（首帧只起表），
 /// 离开下载态时落库并移出内存。错误只上报，不中断进度链路。
-pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64, now: Instant) {
-    let mut entries = db.speed_history_live().entries.lock().await;
+pub(crate) async fn observe(
+    db: &Db,
+    task_id: &str,
+    downloading: bool,
+    bps: i64,
+    now: Instant,
+) -> u64 {
+    let live = db.speed_history_live();
+    let mut entries = live.entries.lock().await;
     if !downloading {
-        if let Some(entry) = entries.remove(task_id)
-            && let Err(error) = save(db, task_id, &entry.history).await
+        if let Some(history) = entries.remove(task_id).map(|entry| entry.history)
+            && let Err(error) = save(db, task_id, &history).await
         {
             crate::logger::report_error("speed-history", "persist on stop", &error);
         }
-        return;
+        return 0;
     }
     let Some(entry) = entries.get_mut(task_id) else {
+        let registration = WindowRegistration {
+            epochs: Arc::clone(&live.epochs),
+            id: Arc::from(task_id),
+        };
+        let generation = {
+            let mut epochs = live.epochs();
+            let generation = epochs.next_generation();
+            epochs
+                .active
+                .insert(Arc::clone(&registration.id), generation);
+            generation
+        };
         // 读失败（含损坏数据）时从空历史起步并上报；后续落库覆盖不可读的旧行。
         let history = match load(db, task_id).await {
             Ok(history) => history.unwrap_or_default(),
@@ -78,18 +97,20 @@ pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64,
             }
         };
         entries.insert(
-            task_id.to_owned(),
+            Arc::clone(&registration.id),
             LiveEntry {
+                _registration: registration,
                 history,
                 last_tick: now,
                 last_saved: now,
             },
         );
-        return;
+        return generation;
     };
+    let generation = live.epochs().active[task_id];
     let elapsed = now.saturating_duration_since(entry.last_tick).as_secs();
     if elapsed == 0 {
-        return;
+        return generation;
     }
     entry.last_tick += Duration::from_secs(elapsed);
     for _ in 0..elapsed.min(MAX_GAP_SECS) {
@@ -101,13 +122,14 @@ pub(crate) async fn observe(db: &Db, task_id: &str, downloading: bool, bps: i64,
             crate::logger::report_error("speed-history", "persist", &error);
         }
     }
+    generation
 }
 
 /// 任务删除后丢弃内存历史（库行随任务级联删除）。
 pub(crate) async fn forget(db: &Db, task_ids: &[String]) {
     let mut entries = db.speed_history_live().entries.lock().await;
     for task_id in task_ids {
-        entries.remove(task_id);
+        entries.remove(task_id.as_str());
     }
 }
 
@@ -200,6 +222,73 @@ mod tests {
         history.push_second(0);
         assert_eq!(history.samples.last(), Some(&500));
         assert_eq!(history.pending_secs, 0);
+    }
+
+    #[tokio::test]
+    async fn live_route_switch_discards_completed_windows_for_only_that_task() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let mut windows = crate::diagnostic_windows::DiagnosticWindows::default();
+        let start = Instant::now();
+        let other = observe(&db, "other", true, 10, start).await;
+        for i in 0..=3 {
+            let now = start + Duration::from_secs(i * 10);
+            let epoch = observe(&db, "task", true, 10, now).await;
+            windows.observe(now, Some(100 * i as i64), 0, epoch, i == 0);
+        }
+        let now = start + Duration::from_secs(31);
+        assert!(windows.snapshot(now).is_some());
+        db.set_task_auto_route("task", crate::route::DIRECT)
+            .await
+            .expect("switch");
+        let epoch = observe(&db, "task", true, 10, now).await;
+        windows.observe(now, Some(310), 0, epoch, false);
+        assert!(windows.snapshot(now).is_none());
+        assert_eq!(observe(&db, "other", true, 10, now).await, other);
+    }
+
+    #[tokio::test]
+    async fn policy_change_rejects_only_affected_windows_and_preserves_history() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let live = db.speed_history_live();
+        let start = Instant::now();
+        let first = observe(&db, "first", true, 10, start).await;
+        let other = observe(&db, "other", true, 20, start).await;
+        live.policy_changed(|id| id == "first");
+        live.publish_window("first", first, |current, _| assert!(!current))
+            .await;
+        live.publish_window("other", other, |current, _| assert!(current))
+            .await;
+
+        let now = start + Duration::from_secs(1);
+        let next = observe(&db, "first", true, 30, now).await;
+        assert_ne!(first, next);
+        assert_eq!(other, observe(&db, "other", true, 20, now).await);
+        let history = db
+            .task_speed_history("first")
+            .await
+            .expect("query")
+            .expect("live");
+        assert_eq!(history.points(), vec![30]);
+
+        live.policy_changed(|_| true);
+        live.publish_window("first", next, |current, _| assert!(!current))
+            .await;
+        live.publish_window("other", other, |current, _| assert!(!current))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reset_rejects_old_windows_even_after_new_samples_arrive() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let now = Instant::now();
+        let old = observe(&db, "task", true, 10, now).await;
+        db.reset_task_speed_history("task").await.expect("reset");
+        let new = observe(&db, "task", true, 20, now).await;
+        let live = db.speed_history_live();
+        live.publish_window("task", old, |current, _| assert!(!current))
+            .await;
+        live.publish_window("task", new, |current, _| assert!(current))
+            .await;
     }
 
     #[tokio::test]

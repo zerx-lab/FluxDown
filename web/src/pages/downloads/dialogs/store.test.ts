@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 import { rpcStore, type AgentSnapshot } from '../../../lib/rpc'
 import {
-  canEditTaskNow, closeAddWebSeed, closeChangeSegments, closeChangeUrl, closeRename, closeTaskEdit,
-  getDialogsState, openAddWebSeed, openChangeSegments, openChangeUrl, openRename, openTaskEdit,
+  canEditTaskNow, clearSelectionFocus, closeAddWebSeed, closeChangeSegments, closeChangeUrl, closeRename, closeTaskEdit,
+  focusSelection, getDialogsState, openAddWebSeed, openChangeSegments, openChangeUrl, openRename, openTaskEdit,
 } from './store'
 
 test('edit actions recheck the task after a stale menu or already-open form', () => {
@@ -39,6 +39,36 @@ test('edit actions recheck the task after a stale menu or already-open form', ()
     rpcStore.reset()
   }
 })
+
+function focusConflict(requestId: string) {
+  focusSelection({
+    request: {
+      requestId, taskId: `task-${requestId}`, deadlineUnixMs: 1000,
+      kind: { type: 'fileExists', fileName: 'a.bin', saveDir: '/dl', renamePreview: 'a (1).bin', actions: ['rename'] },
+      defaultChoice: { kind: 'fileExists', action: 'rename' },
+    },
+    current: () => true,
+  })
+  return getDialogsState().focusedSelection!
+}
+
+for (const nextId of ['B', 'A']) {
+  test(`a late conflict A receipt cannot close a new focus on ${nextId}`, async () => {
+    const original = focusConflict('A')
+    try {
+      const receipt = Promise.resolve().then(() => clearSelectionFocus(original.request.requestId, original.nonce))
+      const next = focusConflict(nextId)
+      expect(await receipt).toBe(false)
+      expect(getDialogsState().focusedSelection).toBe(next)
+      expect(clearSelectionFocus('unrelated', next.nonce)).toBe(false)
+      expect(getDialogsState().focusedSelection).toBe(next)
+      expect(clearSelectionFocus(nextId, next.nonce)).toBe(true)
+      expect(getDialogsState().focusedSelection).toBeNull()
+    } finally {
+      focusSelection(null)
+    }
+  })
+}
 
 test('a late success cannot close a reopened dialog for the same torrent', async () => {
   const taskId = 'torrent-stale-close'

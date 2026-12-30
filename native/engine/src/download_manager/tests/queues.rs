@@ -486,6 +486,7 @@ async fn queued_task_with_uninstalled_resolver_starts_direct_download() {
         torrent_file_bytes: Vec::new(),
         proxy_url: String::new(),
         user_agent: String::new(),
+        initial_captured_user_agent: false,
         queue_id: String::new(),
         checksum: String::new(),
         ignore_tls_errors: false,

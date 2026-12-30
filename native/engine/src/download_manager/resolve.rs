@@ -50,6 +50,8 @@ use crate::naming;
 #[cfg(feature = "plugins")]
 use crate::net_failure::requires_manual_resume;
 #[cfg(feature = "plugins")]
+use crate::plugin::call_egress::ResolveUserAgent;
+#[cfg(feature = "plugins")]
 use crate::protocol_proxy::ProtocolProxies;
 #[cfg(feature = "plugins")]
 use crate::selection::HostSelection;
@@ -609,7 +611,7 @@ impl DownloadManager {
             }
             return rx;
         };
-        let user_agent = self.plugin_resolve_user_agent(
+        let (user_agent, policy) = self.plugin_resolve_user_agent(
             &url,
             &user_agent,
             &extra_headers,
@@ -635,7 +637,10 @@ impl DownloadManager {
                 extra_headers,
                 resolver_item: String::new(),
             };
-            let fut = std::panic::AssertUnwindSafe(pm.resolve(&identity, req));
+            let fut = std::panic::AssertUnwindSafe(async {
+                let plan = pm.plan_for(&req.url, "").await;
+                pm.resolve_scoped(&identity, req, plan, policy).await.0
+            });
             let result = match fut.catch_unwind().await {
                 Ok(r) => r,
                 Err(panic) => Err(crate::plugin::PluginError::Runtime(panic_message(&panic))),
@@ -720,6 +725,7 @@ impl DownloadManager {
         task_id: String,
         identity: String,
         req: crate::plugin::ResolveRequest,
+        policy: Option<Arc<ResolveUserAgent>>,
         routing: (
             Result<crate::plugin::call_egress::EgressPlan, crate::plugin::PluginError>,
             resolve_route::ResolverRoutes,
@@ -809,7 +815,7 @@ impl DownloadManager {
             // 窗口内暂停 / 取消 / 删除照常丢弃整个 future。选择框只在成功后出现，重跑不重复询问。
             let retry_request = routes.may_retry().then(|| req.clone());
             let (mut result, mut egress) = tokio::select! {
-                r = resolve_route::attempt(&pm, &identity, req, plan) => r,
+                r = resolve_route::attempt(&pm, &identity, req, plan, policy.clone()) => r,
                 _ = cancel.cancelled() => return,
             };
             // 多变体收敛：在 off-actor worker 内 await 用户选择（不阻塞 actor），
@@ -857,7 +863,7 @@ impl DownloadManager {
                 let (replacement, replacement_egress) = tokio::select! {
                     r = async {
                         let plan = routes.retry_plan(&subject_url, protocol).await;
-                        resolve_route::attempt(&pm, &identity, req, plan).await
+                        resolve_route::attempt(&pm, &identity, req, plan, policy).await
                     } => r,
                     _ = cancel.cancelled() => return,
                 };
@@ -1435,19 +1441,20 @@ impl DownloadManager {
         else {
             return;
         };
+        let (user_agent, policy) = self.plugin_resolve_user_agent(
+            &queued.url,
+            &queued.user_agent,
+            &queued.extra_headers,
+            &queued.queue_id,
+            &site_user_agent_rules,
+        );
         let req = crate::plugin::ResolveRequest {
             task_id: task_id.clone(),
             url: queued.url.clone(),
             auth_ref: String::new(),
             cookies: queued.cookies.clone(),
             referrer: queued.referrer.clone(),
-            user_agent: self.plugin_resolve_user_agent(
-                &queued.url,
-                &queued.user_agent,
-                &queued.extra_headers,
-                &queued.queue_id,
-                &site_user_agent_rules,
-            ),
+            user_agent,
             extra_headers: queued.extra_headers.clone(),
             resolver_item: queued.resolver_item.clone(),
         };
@@ -1468,6 +1475,7 @@ impl DownloadManager {
             task_id,
             identity,
             req,
+            policy,
             plan,
             ResolveKind::Start,
             spawn_gen,
@@ -1518,8 +1526,8 @@ impl DownloadManager {
         }
     }
 
-    /// Expose the same request default to the resolver, without inserting a site default
-    /// into the task's explicit request headers.
+    /// Resolve the source context separately from the host-only per-target fetch policy.
+    /// Exact-origin request headers are private and must not be copied into JavaScript.
     #[cfg(feature = "plugins")]
     fn plugin_resolve_user_agent(
         &self,
@@ -1528,23 +1536,27 @@ impl DownloadManager {
         extra_headers: &HashMap<String, String>,
         queue_id: &str,
         rules: &SiteUserAgentRules,
-    ) -> String {
-        extra_headers
-            .iter()
-            .find_map(|(name, value)| {
-                name.eq_ignore_ascii_case("user-agent")
-                    .then(|| value.clone())
-            })
-            .or_else(|| {
-                if !explicit.is_empty() {
-                    return None;
-                }
-                let rules = rules.as_ref()?;
-                let url = reqwest::Url::parse(url).ok()?;
-                let ua = rules.for_url(&url)?;
-                std::str::from_utf8(ua.as_bytes()).ok().map(str::to_owned)
-            })
-            .unwrap_or_else(|| self.resolved_task_ua(explicit, queue_id).to_string())
+    ) -> (String, Option<Arc<ResolveUserAgent>>) {
+        let explicit = crate::http_request::selected_user_agent(extra_headers).unwrap_or(explicit);
+        let fallback = self.resolved_task_ua("", queue_id);
+        let policy = ResolveUserAgent::new(
+            url,
+            explicit,
+            fallback,
+            rules.clone(),
+            self.site_request_headers.clone(),
+        );
+        // 与 flux.fetch 使用同一来源选择逻辑，只把选中的 UA 交给脚本。
+        let context = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|source| policy.for_url(&source))
+            .and_then(|ua| std::str::from_utf8(ua.as_bytes()).ok())
+            .unwrap_or(if explicit.trim().is_empty() {
+                fallback
+            } else {
+                explicit
+            });
+        (context.to_owned(), policy.scoped())
     }
 
     /// resolve 开始：落库并广播「准备中」(5)，插件解析（yt-dlp 可能要数秒）期间各端
@@ -1646,19 +1658,20 @@ impl DownloadManager {
         else {
             return;
         };
+        let (user_agent, policy) = self.plugin_resolve_user_agent(
+            &task.url,
+            "",
+            &extra_headers,
+            &task.queue_id,
+            &site_user_agent_rules,
+        );
         let req = crate::plugin::ResolveRequest {
             task_id: task_id.to_string(),
             url: task.url.clone(),
             auth_ref: String::new(),
             cookies,
             referrer,
-            user_agent: self.plugin_resolve_user_agent(
-                &task.url,
-                "",
-                &extra_headers,
-                &task.queue_id,
-                &site_user_agent_rules,
-            ),
+            user_agent,
             extra_headers,
             resolver_item,
         };
@@ -1676,6 +1689,7 @@ impl DownloadManager {
             task_id.to_string(),
             identity,
             req,
+            policy,
             plan,
             ResolveKind::Resume,
             spawn_gen,
@@ -1701,12 +1715,14 @@ impl DownloadManager {
             .get(queue_id)
             .map(|q| q.default_user_agent.as_str())
             .unwrap_or("");
-        if !user_agent.is_empty() {
+        if !user_agent.trim().is_empty() {
             user_agent
-        } else if !queue_ua.is_empty() {
+        } else if !queue_ua.trim().is_empty() {
             queue_ua
-        } else {
+        } else if !self.global_user_agent.trim().is_empty() {
             self.global_user_agent.as_str()
+        } else {
+            ""
         }
     }
 
@@ -1719,6 +1735,20 @@ impl DownloadManager {
     ) -> Arc<dyn crate::intercept_port::TaskInterceptor> {
         #[cfg(feature = "plugins")]
         if let Some(pm) = &self.plugin_manager {
+            if !task_id.is_empty() {
+                match self.db.is_folder_import(task_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return crate::intercept::noop(),
+                    Err(error) => {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "check import origin",
+                            &error,
+                        );
+                        return crate::intercept::noop();
+                    }
+                }
+            }
             return pm.task_interceptor(task_id, source_url, current_url).await;
         }
         #[cfg(not(feature = "plugins"))]

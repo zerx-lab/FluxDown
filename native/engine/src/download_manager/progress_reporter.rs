@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 /// byte delta, which naturally aggregates multi-segment updates and
 /// eliminates noise from interleaved worker reports.
 pub(super) struct TaskSpeedState {
+    diagnostics: crate::diagnostic_windows::DiagnosticWindows,
     /// 已见到的最新一轮运行；只有无世代的帧时为 0。
     generation: u64,
     /// EMA-smoothed speed in bytes/sec.
@@ -164,6 +165,7 @@ pub async fn progress_reporter(
         // Latch file_name: once we get a non-empty name, remember it.
         let state = states.entry(update.task_id.clone()).or_insert_with(|| {
             TaskSpeedState {
+                diagnostics: Default::default(),
                 generation: generation.unwrap_or(0),
                 ema_speed: 0.0,
                 sample_bytes: speed_counter,
@@ -395,7 +397,7 @@ pub async fn progress_reporter(
 
         let smoothed_speed = state.ema_speed as i64;
         // 任务速度曲线：下载态逐秒累计平滑速度（与界面显示同源），离开下载态落库。
-        crate::speed_history::observe(
+        let generation = crate::speed_history::observe(
             &db,
             &update.task_id,
             update.status == 1,
@@ -403,6 +405,20 @@ pub async fn progress_reporter(
             now,
         )
         .await;
+        if update.status == 1
+            && let Some(runtime) = &state.cached_runtime
+        {
+            state.diagnostics.observe_progress(
+                now,
+                runtime,
+                update.transfer_bytes,
+                update.downloaded_bytes,
+                generation,
+                update.download_baseline.is_some(),
+            );
+        } else {
+            state.diagnostics.reset();
+        }
         let resolved_name = state.file_name.clone();
 
         // For terminal states (completed / error / paused) always send immediately.
@@ -513,7 +529,25 @@ pub async fn progress_reporter(
                         }
                     }
                 }
-                sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                if let Some(sample) = state.diagnostics.snapshot(now) {
+                    db.speed_history_live()
+                        .publish_window(&update.task_id, generation, |current, bound| {
+                            runtime.diagnostic_limiter_queue_id = bound.map(str::to_owned);
+                            if current {
+                                runtime.diagnostic_rates = Some(sample.rates_bps);
+                                runtime.diagnostic_received = sample.received;
+                                runtime.diagnostic_no_progress = sample.no_progress;
+                                runtime.diagnostic_write_stalled = sample.written_stalled;
+                                runtime.diagnostic_near_limit_bps = sample.max_near_limit_bps;
+                            }
+                            sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                        })
+                        .await;
+                } else {
+                    runtime.diagnostic_limiter_queue_id =
+                        db.speed_history_live().limiter_queue_id(&update.task_id);
+                    sink.emit(EngineEvent::TaskRuntimeChanged(runtime));
+                }
             }
 
             // Send segment-level progress for IDM-style visualization.

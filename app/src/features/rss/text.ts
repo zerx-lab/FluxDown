@@ -3,7 +3,9 @@ import { untracked } from "nsh";
 import { fmt, t, translate } from "../../i18n";
 import type { RssItemDto, RssSourceDto } from "../../shared/protocol";
 import { RSS_ITEM_STATUS } from "../../shared/protocol";
-import { commonStatusKey, encodeTaskState, rejectReasonKey, sourceDisplayName, TASK_STATE_UNKNOWN } from "../../shared/rss";
+import {
+  commonStatusKey, encodeTaskState, isDirectoryProvider, rejectReasonKey, sourceDisplayName, sourceError, TASK_STATE_UNKNOWN,
+} from "../../shared/rss";
 import { lostRequestText, type PageHost, reasonOf } from "../../shell";
 import { session, task } from "../../store";
 import type { IconName, TextTone } from "../../ui";
@@ -33,9 +35,18 @@ export function episodeText(key: string): string | null {
   return parts && t("appRssEpisode", parts);
 }
 
+/** 订阅源失败的说明。目录订阅的 `lastError` 是错误码或内部说明，换成文字；网页订阅照原样给出，后面接 `help`。 */
+export function failureText(source: RssSourceDto, help?: string): string {
+  if (isDirectoryProvider(source.providerId)) return sourceError(translate, source);
+  return help === undefined ? source.lastError : `${source.lastError}\n${help}`;
+}
+
 /** 主机的原因码换成文字；没有可说明的为 `null`。 */
-function reasonText(code: string): string | null {
-  if (code === "torrent_fetch_failed") return t("appRssFetchFailed");
+function reasonText(code: string, source: RssSourceDto | undefined): string | null {
+  // 目录订阅的同一个原因码指建任务失败。
+  if (code === "torrent_fetch_failed") {
+    return t(isDirectoryProvider(source?.providerId ?? "") ? "rssDirectoryTaskFailed" : "appRssFetchFailed");
+  }
   const key = rejectReasonKey(code);
   return key && translate(key);
 }
@@ -72,7 +83,7 @@ export const hasTask = (item: RssItemDto): boolean =>
 
 /** 等用户挑选的新条目没有状态，行内的「下载」已经说明。 */
 export function statusOf(item: RssItemDto, source: RssSourceDto | undefined): ItemStatus | null {
-  const reason = reasonText(item.reason);
+  const reason = reasonText(item.reason, source);
   switch (item.status) {
     case RSS_ITEM_STATUS.new:
       if (reason !== null) return { text: reason, icon: "triangle-alert", tone: "warning" };

@@ -28,7 +28,7 @@ struct CoreSignalMappingTests {
         func signal(_ fragments: HlsFragmentProgressDto?) -> CoreSignal? {
             let runtime = TaskRuntimeDto(
                 taskId: "t", sampleSequence: 1, activeTransfers: 4, connectedPeers: nil, totalBytes: 100, segments: [],
-                recording: nil, hlsFragments: fragments
+                recording: nil, hlsFragments: fragments, diagnosticLimiterQueueId: nil
             )
             return CoreSignal(.event(event: .taskRuntimeChanged(runtime: runtime)))
         }

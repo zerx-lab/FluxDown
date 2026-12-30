@@ -22,6 +22,7 @@ pub mod bt_config;
 #[cfg(feature = "bt")]
 pub mod bt_downloader;
 pub(crate) mod bt_durability;
+pub mod bt_file_rule;
 /// BT 防吸血（peer 行为检测 / 封禁账本 / 云名单应用）。与 `bt` feature 同门控。
 #[cfg(feature = "bt")]
 pub mod bt_guard;
@@ -66,9 +67,11 @@ pub mod credential_scope;
 pub mod dash_downloader;
 pub mod data_dir;
 pub mod db;
+mod diagnostic_windows;
 pub mod disk_space;
 pub mod download_manager;
 pub mod downloader;
+pub mod drop_input;
 /// eD2K / Kad 协议栈。仅 `ed2k` feature 下编译。
 #[cfg(feature = "ed2k")]
 pub mod ed2k;
@@ -166,6 +169,9 @@ pub mod speed_limiter;
 pub(crate) mod speed_meter;
 /// 通用订阅 provider 接口（RSS 与插件订阅共用）。
 pub mod subscription;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod subscription_folder;
+pub mod subscription_local;
 pub mod task_activity;
 /// Unified task editing and write-only credential references.
 pub mod task_edit;

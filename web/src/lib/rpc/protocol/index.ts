@@ -8,6 +8,7 @@ export * from './cloudTheme';
 export * from './common';
 export * from './community';
 export * from './config';
+export * from './dropFolder';
 export * from './error';
 export * from './event';
 export * from './method';

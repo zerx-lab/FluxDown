@@ -44,6 +44,8 @@ export function DiagnosticsPage(): JSX.Element {
         <SharedLogs />
       </If>
       <Section>
+        <Row title={t("webDiagDiagnose")} description={t("webDiagDescription")} icon="activity"
+          onPress={() => router.push({ name: "downloadDiagnostics", hostId: session.hostId() })} testID="settings-download-diagnostics" />
         <SubpageRow page="maintenance" description={t("appDiagHost", { host: hosts.name(session.hostId()) })} />
       </Section>
       <If when={collected.value()}>{(got) => <Facts facts={got().device} />}</If>

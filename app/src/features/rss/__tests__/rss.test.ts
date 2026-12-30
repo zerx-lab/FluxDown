@@ -228,7 +228,7 @@ describe("条目流", () => {
     await app.waitFor("id:rss-download:1");
     await app.press("id:rss-download:1");
     await app.waitUntil(() => !app.shows("id:rss-download:1"));
-    expect(fake.argsOf<RssItemActionParams>(METHOD.DAEMON_RSS_ITEM_ACTION)).toEqual([{ sourceId: "a", guid: "1", action: "download" }]);
+    expect(fake.argsOf<RssItemActionParams>(METHOD.DAEMON_RSS_ITEM_ACTION)).toEqual([{ sourceId: "a", guids: ["1"], action: "download" }]);
     fake.core().respond(METHOD.DAEMON_RSS_ITEM_ACTION, () => {
       throw new Error("x");
     });
@@ -265,6 +265,14 @@ describe("条目流", () => {
     await app.press("id:rss-chip:b");
     await app.waitUntil(() => !app.shows("id:rss-item:1"));
     expect(says("HTTP 403")).toBe(true);
+  });
+
+  test("超过一页的条目分页取全", async () => {
+    // 第二页唯一的一条发布得最新，取到了就排在最前。
+    const items = Array.from({ length: 501 }, (_, index) => item("a", `${index}`, { pubDate: index === 500 ? NOW : NOW - 600 - index, status: seeded }));
+    const { app } = await openRss({ sources: [source("a")], items });
+    await app.press("打开订阅页");
+    await app.waitFor("id:rss-item:500");
   });
 
   test("上千条目只创建看得见的行", async () => {

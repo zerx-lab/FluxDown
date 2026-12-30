@@ -28,12 +28,16 @@ const REJECT_KEYS: Record<RssRejectReason, string> = {
 
 /** 过滤原因 → i18n 键；其他原因码返回 null。移动端的商店版不提种子，用这一个。 */
 export function rejectReasonKey(code: string): string | null {
-  return (REJECT_KEYS as Record<string, string | undefined>)[code] ?? null
+  return Object.hasOwn(REJECT_KEYS, code) ? REJECT_KEYS[code as RssRejectReason] : null
 }
 
-/** 过滤原因或引擎写入的种子抓取失败码 → i18n 键；空码 / 未知码 / `seed_skipped` 返回 null（不显示原因行）。 */
-export function reasonKey(code: string): string | null {
-  return code === 'torrent_fetch_failed' ? 'rssReasonTorrentFetchFailed' : rejectReasonKey(code)
+/**
+ * 过滤原因或引擎写入的种子抓取失败码 → i18n 键；空码 / 未知码 / `seed_skipped` 返回 null（不显示原因行）。
+ * `directory`：目录订阅源的同一失败码指建任务失败，不提种子。
+ */
+export function reasonKey(code: string, directory = false): string | null {
+  if (code !== 'torrent_fetch_failed') return rejectReasonKey(code)
+  return directory ? 'rssDirectoryTaskFailed' : 'rssReasonTorrentFetchFailed'
 }
 
 // ---------------------------------------------------------------------------

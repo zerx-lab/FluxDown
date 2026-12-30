@@ -20,16 +20,49 @@ use super::{
 #[cfg(feature = "bt")]
 use super::{send_task_done, worker_panicked};
 #[cfg(feature = "bt")]
-use crate::bt_downloader::{self, BtDownloadParams, SharedBtSession, TorrentSource};
+use crate::bt_downloader::{BtDownloadParams, SharedBtSession, TorrentSource};
 use crate::downloader::outcome::WorkerOutcome;
 use crate::file_exists::OverwritePolicy;
 use crate::job::DownloadParams;
 use crate::job::FrameSource;
 use crate::protocol_proxy::DownloadProtocol;
+use crate::request_spec::{RequestSpec, SessionCookies};
 use crate::speed_limiter::SpeedLimiter;
 
 mod resume;
 mod start;
+
+/// 未完成任务的 HLS 会话，以及它所依附的捕获 Cookie。
+pub(super) struct RetainedSession {
+    captured: String,
+    cookies: SessionCookies,
+}
+
+impl DownloadManager {
+    /// 取本任务的 HLS 会话。捕获的 Cookie 换过（用户修改、插件重新解析）就从空会话开始，
+    /// 旧账号的服务器 Cookie 不能盖住新凭据。
+    fn retained_session(&mut self, task_id: &str, spec: &RequestSpec) -> SessionCookies {
+        let captured = spec
+            .extra_headers
+            .iter()
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("cookie").then_some(value))
+            .unwrap_or(&spec.cookies);
+        if let Some(kept) = self.hls_sessions.get(task_id)
+            && kept.captured == *captured
+        {
+            return kept.cookies.clone();
+        }
+        let cookies = SessionCookies::default();
+        self.hls_sessions.insert(
+            task_id.to_owned(),
+            RetainedSession {
+                captured: captured.clone(),
+                cookies: cookies.clone(),
+            },
+        );
+        cookies
+    }
+}
 
 /// 一轮已登记、已认领（库里为「准备中」）的运行。
 struct RunSlot {
@@ -63,6 +96,7 @@ struct HttpPlan {
     extra_headers: std::collections::HashMap<String, String>,
     /// 任务级显式 UA；空 = 用队列 / 全局默认值。
     user_agent: String,
+    initial_captured_user_agent: bool,
     proxy_url: String,
     ignore_tls_errors: bool,
     checksum: String,
@@ -97,8 +131,8 @@ struct BtPlan {
     torrent_source: TorrentSource,
     save_dir: String,
     existing_handle: Option<crate::bt_types::BtHandle>,
-    pre_selected_indices: Vec<i32>,
-    skip_file_selection: bool,
+    /// 已确认的文件选择，或仍待规则决定的回执。
+    admission: super::bt_rules::Admission,
     custom_name: String,
     upload_limit_bps: u64,
 }
@@ -255,8 +289,14 @@ impl DownloadManager {
             plan.body,
         );
         spec.egress = router;
+        spec.retained_session = Some(self.retained_session(task_id, &spec));
         spec.site_request_headers = self.site_request_headers.clone();
         spec.explicit_user_agent = !plan.user_agent.trim().is_empty();
+        spec.initial_captured_user_agent = plan.initial_captured_user_agent;
+        if spec.initial_captured_user_agent {
+            spec.initial_capture_fallback_ua =
+                Some(self.resolved_task_ua("", &slot.queue_id).to_owned());
+        }
         if !spec.explicit_user_agent {
             spec.site_user_agent_rules = site_user_agent_rules;
         }
@@ -465,28 +505,9 @@ impl DownloadManager {
         })
     }
 
-    /// 已持久化的文件选择 → (预选文件, 是否跳过选择框)：
-    /// - 从未确认过 → 弹选择框；
-    /// - 空列表 = 已确认「全部文件」（RSS 等无人值守入口建任务时即写入）→ 跳过；
-    /// - 子集 → 直接应用。
-    #[cfg(feature = "bt")]
-    async fn persisted_bt_selection(&self, task_id: &str) -> (Vec<i32>, bool) {
-        match self
-            .db
-            .load_bt_selected_files(task_id)
-            .await
-            .unwrap_or(None)
-        {
-            None => (Vec::new(), false),
-            Some(indices) => {
-                let all = indices.is_empty();
-                (indices, all)
-            }
-        }
-    }
-
     #[cfg(feature = "bt")]
     fn spawn_bt(&mut self, slot: &RunSlot, plan: BtPlan) -> JoinHandle<()> {
+        let mut admission = plan.admission;
         let params = BtDownloadParams {
             task_id: slot.task_id.clone(),
             torrent_source: plan.torrent_source,
@@ -498,14 +519,17 @@ impl DownloadManager {
             bt_runtime: plan.session.runtime_handle(),
             shared_bt: plan.session,
             existing_handle: plan.existing_handle,
-            pre_selected_indices: plan.pre_selected_indices,
-            skip_file_selection: plan.skip_file_selection,
+            pre_selected_indices: std::mem::take(&mut admission.indices),
+            skip_file_selection: admission.all,
             custom_name: plan.custom_name,
             selector: self.selector.clone(),
             sink: self.sink.clone(),
             upload_limit_bps: plan.upload_limit_bps,
         };
         let (task_id, generation) = (slot.task_id.clone(), slot.generation);
+        let selection_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.bt_selection_ready
+            .insert(task_id.clone(), (generation, Arc::clone(&selection_ready)));
         let done_tx = self.done_tx.clone();
         // 上一次完成的清理会删 staging，不能与新一轮重叠。登记留着：这一轮可能没等到就被取消，
         // 下一轮仍要等。
@@ -534,7 +558,13 @@ impl DownloadManager {
                         .await;
                     return;
                 }
-                let run = std::panic::AssertUnwindSafe(bt_downloader::run_bt_download(params));
+                let run = std::panic::AssertUnwindSafe(super::bt_rules::run(
+                    params,
+                    admission,
+                    &done_tx,
+                    generation,
+                    selection_ready,
+                ));
                 let outcome = match run.catch_unwind().await {
                     Ok(Ok(done)) => WorkerOutcome::Completed(done),
                     Ok(Err(error)) => {

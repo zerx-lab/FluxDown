@@ -391,6 +391,11 @@ impl DownloadManager {
                         spec.egress = egress.router;
                         spec.site_request_headers = self.site_request_headers.clone();
                         spec.explicit_user_agent = !queued.user_agent.trim().is_empty();
+                        spec.initial_captured_user_agent = queued.initial_captured_user_agent;
+                        if spec.initial_captured_user_agent {
+                            spec.initial_capture_fallback_ua =
+                                Some(self.resolved_task_ua("", &queued.queue_id).to_owned());
+                        }
                         if !spec.explicit_user_agent {
                             spec.site_user_agent_rules = self.site_user_agent_rules.clone();
                         }
@@ -617,6 +622,14 @@ impl DownloadManager {
         }
         // Sync in-memory cache.
         if let Some(q) = self.queue.settings.get_mut(&queue_id) {
+            if q.speed_limit_kbps.max(0) != speed_limit_kbps.max(0) {
+                self.db
+                    .speed_history_live()
+                    .limiter_policy_changed(|id, bound| {
+                        bound.or_else(|| self.runs.active(id).map(|run| run.queue_id.as_str()))
+                            == Some(queue_id.as_str())
+                    });
+            }
             q.name = name;
             q.speed_limit_kbps = speed_limit_kbps;
             q.upload_limit_kbps = upload_limit_kbps;
@@ -656,6 +669,7 @@ impl DownloadManager {
             .move_task_to_queue(&task_id, &queue_id)
             .await
             .map_err(|error| format!("db: {error:#}"))?;
+        self.db.speed_history_live().route_changed(&task_id).await;
         // If the task is currently active, update its tracked queue.
         // Note: the existing speed limiter runs to completion; the new
         // queue limiter takes effect on next resume.

@@ -2637,7 +2637,9 @@ pub(crate) async fn api_rss_item_action(
 /// 验证订阅地址
 ///
 /// 获取并验证 RSS 内容，不创建订阅。
-/// 抓取失败时仍返回 HTTP 200，具体原因通过响应中的 `error` 字段提供。
+/// 支持发现的主机设置 `discover=true` 时可从网页查找订阅地址。返回非空 `candidates` 时，
+/// 选择一项作为 `url`，以原网页为 `discoveryPage` 再次验证，成功后保存响应中的 `url`。
+/// 抓取失败仍返回 HTTP 200，`error` 非空，`finding` 可提供脱敏诊断。
 #[utoipa::path(post, path = "/api/v1/rss/validate", tag = "rss",
     request_body = RssValidateRequest,
     responses(

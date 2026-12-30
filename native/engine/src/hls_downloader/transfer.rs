@@ -35,8 +35,8 @@ pub(super) fn hls_runtime(
         total_bytes: 0,
         segments: Vec::new(),
         hls_fragments: fragments,
-        source_bytes: None,
         recording: fragments.is_none().then_some("hls"),
+        ..Default::default()
     }
 }
 

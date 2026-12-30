@@ -11,6 +11,30 @@ import type { CaptureNameHints, CreateTaskRequest } from './task';
 
 export type CloudConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
+export interface DownloadDiagnosticFinding {
+  code: string;
+  level: 'error' | 'warning' | 'info' | 'ok' | 'unknown';
+  layer: 'device' | 'network' | 'policy' | 'task' | 'protocol';
+  value?: number;
+  action?: 'queue' | 'settings' | 'retry' | 'selection' | 'environment';
+}
+
+export type DownloadDiagnosticCheck = 'directory' | 'current' | 'direct';
+
+export interface DownloadDiagnosticReport {
+  reportId: string;
+  taskId?: string;
+  findings: DownloadDiagnosticFinding[];
+  checks: DownloadDiagnosticCheck[];
+  summary: string;
+}
+
+export interface DownloadDiagnosticPlan {
+  ticket: string;
+  target: string;
+  checks: DownloadDiagnosticCheck[];
+}
+
 /** 任务 SSE + 在线租约 + 最新设备名册均成功才 connected；独立于配置同步连接。 */
 export interface CloudConnectionDto {
   state: CloudConnectionState;

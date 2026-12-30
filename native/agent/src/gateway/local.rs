@@ -146,6 +146,9 @@ impl LocalConnection {
     /// 显式关闭本机会话：等待请求通道结束并通知 UI 断开。
     pub async fn close(mut self) {
         let lanes = self.lanes.take();
+        if let Some(lanes) = &lanes {
+            lanes.diagnostics.close();
+        }
         let ui_client = self.ui_client;
         self.ui_client = false;
         if ui_client {
@@ -160,6 +163,9 @@ impl LocalConnection {
 impl Drop for LocalConnection {
     fn drop(&mut self) {
         let lanes = self.lanes.take();
+        if let Some(lanes) = &lanes {
+            lanes.diagnostics.close();
+        }
         let ui_client = self.ui_client;
         if lanes.is_none() && !ui_client {
             return;

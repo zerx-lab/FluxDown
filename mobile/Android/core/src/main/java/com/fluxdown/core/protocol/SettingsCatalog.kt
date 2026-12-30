@@ -173,6 +173,7 @@ object SettingsCatalog {
         daemon("bt_guard_ipv6_prefix", int(48, 128), "64"),
         daemon("bt_guard_filter_urls", text, ""),
         daemon("bt_guard_client_rules", text, ""),
+        daemon("bt_file_rule_policy", text, ""),
         daemon("bt_guard_cloud_enabled", bool, "true"),
         daemon("bt_guard_report_enabled", bool, "false"),
         // ED2K
@@ -455,6 +456,11 @@ object SettingsCatalog {
                 key == "global_user_agent" -> {
                     val trimmed = value.trim()
                     if (trimmed.any { (it.code < 32 && it != '\t') || it.code == 127 }) fail("must not contain control characters")
+                    else Normalized.Ok(trimmed)
+                }
+                key == "bt_file_rule_policy" -> {
+                    val trimmed = AccountRules.trimmed(value)
+                    if (value.isNotEmpty() && trimmed.isEmpty()) fail("expected a BT file rule object or an empty string")
                     else Normalized.Ok(trimmed)
                 }
                 else -> Normalized.Ok(value.trim())

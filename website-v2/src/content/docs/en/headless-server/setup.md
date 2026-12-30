@@ -56,6 +56,8 @@ Deployment options are read from environment variables at startup. The host's sa
 | `FLUXDOWN_BIND` | `[::]:17800` | TCP address the HTTP/WebSocket server listens on. `[::]` accepts both IPv4 and IPv6 (needed for IPv6 DDNS and fnOS FN Connect) and falls back to `0.0.0.0` when the system has no IPv6; an explicit `0.0.0.0:<port>` listens on IPv4 only. |
 | `FLUXDOWN_DATA_DIR` | Platform auto-detected (see below) | Root data directory. The daemon/engine data (database, logs) live directly in it; the agent's own state lives in `<root>/agent`. |
 | `FLUXDOWN_SAVE_DIR` | unset — platform download directory | Initial default save directory, applied only on first start (seeded, by the daemon, when no `default_save_dir` is stored yet). A directory later chosen in Settings always wins. The Synology package uses it to point at the shared folder picked in the install wizard. |
+| `FLUXDOWN_DROP_FOLDER` | unset | Dedicated, read-only inbox on macOS or Linux. Requires `FLUXDOWN_DROP_OUTPUT`. |
+| `FLUXDOWN_DROP_OUTPUT` | unset | Fixed writable directory for downloads submitted through the inbox. |
 | `FLUXDOWN_DATABASE_URL` | unset — uses a SQLite file inside the data dir | Explicit connection string: `sqlite:/path/to/file.db` or `postgres://user:pass@host/db`. |
 | `FLUXDOWN_WEBROOT` | unset — serves the embedded Web UI | Optional override: serve the SPA from this directory instead of the embedded copy (custom front end, or a hot-swapped `bun run build` output). There is **no** implicit `./web` lookup next to the executable. |
 | `FLUXDOWN_TOKEN` | unset — first-run Web setup wizard | Optional pre-set management access key (this is the gateway user token the Web UI and API authenticate with). Applied only when no key is stored yet (value is trimmed; must satisfy the key rules below, otherwise ignored with a warning). Use for unattended docker-compose / k8s / CI deploys that skip the wizard. See `FLUXDOWN_TOKEN_FORCE` below to override an existing key instead. |
@@ -88,6 +90,39 @@ FLUXDOWN_BIND=0.0.0.0:8080 \
 FLUXDOWN_DATA_DIR=/srv/fluxdown/data \
 ./fluxdown-agent --server
 ```
+
+## Authorize Linux folder subscriptions
+
+Stop the service and run these commands as its user with the same data directory and database configuration. Use paths inside the container for container deployments. Input, output and data directories must exist, must not overlap and must not traverse symlinks.
+
+```sh
+fluxdownd subscription-folder authorize /srv/inbox /srv/downloads
+fluxdownd subscription-folder list
+```
+
+Restart the service and select the authorized folder in Web subscriptions. To revoke access, stop the service and run `fluxdownd subscription-folder revoke UUID` with the ID returned by `authorize`. You can list and revoke grants even if a folder is no longer available. The original directory remains authorized after a reboot or remount when its path, inode and creation time remain unchanged. A filesystem without creation times also requires the original device number. FAT, exFAT and ntfs-3g drives cannot prove that they are still the same drive. After one is unplugged and reconnected, or the host reboots, importing stops until you confirm it: check what is on the drive, stop the service, run `fluxdownd subscription-folder confirm UUID`, then start the service again. The grant ID, subscription and history stay the same. Confirming also accepts the current download and data directories, so check those paths too. This check needs Linux 5.15 or later and a readable `/sys`; otherwise such drives cannot be authorized as an input folder. If only the download or data directory is on such a drive, reconnecting it needs no confirmation. Elsewhere, re-authorize if the inode changes or the identity cannot be verified; merely mounting a different disk at the old path does not grant access. Grants from an older build are upgraded only after an exact match to their old identity (including device number); if the device number has already changed, explicitly authorize again.
+
+## Submit downloads through a shared folder
+
+Give **only trusted writers** access: they can trigger requests from this host, including to intranet addresses. Do not submit secrets or private URLs. Back up your data before upgrading. To downgrade, stop the services and restore the backup; older engines do not enforce pending BT decisions.
+
+1. Set both variables above to existing, absolute paths without symlinks. Keep the inbox, output and data directories separate, not nested. Protect their parents. Use a read-only mount or a separate publishing account: the daemon must be able to read but not write the inbox or its files. Reserve the output tree for downloads and do not mount aliases inside it. If the inbox is on a FAT, exFAT or ntfs-3g drive, reconnecting it or rebooting the host stops importing; check the drive, then turn automatic import off and on again to approve it. An inbox on such a drive needs Linux 5.15 or later and does not work on macOS. An output directory on such a drive keeps working after it is reconnected.
+2. Restart the service and open **Settings → Downloads → Shared drop folder** in the Web or desktop client. Enable **Import downloads automatically**. Sessions with control access can see the paths, change the switches and rescan, but cannot grant another directory.
+3. For torrents and magnets, enable BitTorrent first. Next to **BT file selection rules**, select **Edit**, enable the rules, and enter extensions without dots (for example, `mkv, mp4`) and a minimum size in MiB. An empty include list allows all types. With no exclusions and a minimum of `0`, that selects every file. Keeping subtitles bypasses the include list and minimum size, but never the exclusion list. Select **Save rules**, then turn on **Allow torrents and magnet links** and confirm. Rules apply on this host; enabling them can resume previously authorized imports.
+4. In the inbox, write and close a temporary file, then rename it atomically to `links.txt` (UTF-8, one HTTP(S) GET URL or magnet per line) or a `.torrent` file. Publish its SHA-256 digest the same way as `links.txt.ready` or `name.torrent.ready` (64 hexadecimal digits, optional final newline). For example, run this as the writer on macOS:
+
+```sh
+printf '%s\n' 'https://example.org/file.zip' > links.tmp
+mv links.tmp links.txt
+shasum -a 256 links.txt | cut -d ' ' -f 1 > ready.tmp
+mv ready.tmp links.txt.ready
+```
+
+Import counts describe task creation, not completed downloads. Check Downloads for progress. To match a BT refusal to a scan, compare the source number and, for text lists, the original line number. The source number is based on the filename, not the contents (`printf %s links.txt | shasum -a 256 | cut -c1-12`). If you reused a filename, check the task ID before retrying.
+
+**No files matched?** If no files match or the rules change before selection, the task stops before payload download. Use **Refresh status**, check the rejected task ID, then **Edit** the rules (for example, add `mp4` to an `mkv`-only list). **Save rules** and select **Retry** on the original task. Saving alone does not retry rejected tasks.
+
+Refresh to see results. If an approved directory is temporarily unavailable (including when the host starts before its mount), the watcher retries, waiting from 30 seconds up to 10 minutes between attempts, and recovers automatically once the original directory returns; rescan the drop folder manually to retry at once. Enabled directory-subscription watches retry on the same schedule; refreshing a subscription manually fetches its content once but does not restore the watch any sooner. Healthy watchers do not poll; scheduled subscription refreshes remain independent. If a network mount misses a change, rescan manually. After an inode change or an unverifiable identity, turn off the old drop-folder authorization and explicitly approve the intended directory again; an old authorization is never transferred merely because the path matches. An older drop-folder grant is upgraded only while its original device and inode information still matches. Originals stay in place. Archive old pairs yourself: the inbox allows 2,048 entries, 128 published pairs and 32 MiB total; a list allows 256 KiB, 256 links and 8 KiB per line, a torrent 4 MiB. Split batches above 1,024 candidates. Rescan when one of four in-flight BT imports finishes. A successful submission is remembered per output and complete URL or infohash even after task deletion. To download it again, create a regular task.
 
 ## First run: set the access key in the Web UI
 

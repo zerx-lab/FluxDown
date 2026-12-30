@@ -71,6 +71,8 @@ export class Projection {
   private reload: TableReload | null = null;
   private readonly tables: boolean;
   private readonly pluginListeners = new Set<(event: PluginEvent) => void>();
+  /** 审查票据必须看到每一帧，不能只观察合批后的最终状态（A→B→A）。 */
+  private readonly diagnosticListeners = new Set<(event: AgentEvent | null) => void>();
 
   private readonly agentFields = new KeyedSignal<keyof AgentSnapshot, unknown>((key) => this.state?.[key]);
   private readonly daemonFields = new KeyedSignal<keyof DaemonSnapshot, unknown>((key) => this.state?.daemon[key]);
@@ -165,7 +167,19 @@ export class Projection {
       this.publish(before, this.reduce(events), resynced);
       this.journal.deliver(this.journalOf(events), resynced);
       this.deliverPluginEvents(events, resynced);
+      if (this.diagnosticListeners.size > 0) {
+        for (const listener of [...this.diagnosticListeners]) {
+          if (resynced) listener(null);
+          for (const event of events) listener(event);
+        }
+      }
     });
+  }
+
+  /** 每条归一化后的代理事件（整份快照替换为 null），供下载诊断撤销旧审查。 */
+  onDiagnosticEvent(listener: (event: AgentEvent | null) => void): () => void {
+    this.diagnosticListeners.add(listener);
+    return () => this.diagnosticListeners.delete(listener);
   }
 
   /** 插件界面的帧、会话结束与提示，按到达顺序；返回停止函数。 */

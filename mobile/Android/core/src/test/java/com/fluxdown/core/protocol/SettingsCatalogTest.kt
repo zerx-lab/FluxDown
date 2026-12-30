@@ -181,6 +181,16 @@ class SettingsCatalogTest {
     }
 
     @Test
+    fun onlyEmptyStringClearsBtFileRulePolicy() {
+        val key = "bt_file_rule_policy"
+        assertEquals("", ok(key, ""))
+        assertTrue(rejected(key, " \t\n"))
+        assertTrue(rejected(key, "\u0085"))
+        assertEquals("{}", ok(key, "\u0085 {} \t"))
+        assertEquals("\uFEFF", ok(key, "\uFEFF"))
+    }
+
+    @Test
     fun userAgentRejectsControlCharactersButAllowsTab() {
         assertEquals("UA\tx", ok("global_user_agent", "  UA\tx "))
         assertTrue(rejected("global_user_agent", "UA\nx"))

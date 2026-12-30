@@ -9,6 +9,7 @@ import { daemonField, session } from "../../store";
 import { Banner, type BannerProps, Button, Chip, EmptyState, type EmptyStateProps, PAGE_COLUMN, PAGE_MARGIN, SearchField, SectionHeader, Skeleton, usePageScroll } from "../../ui";
 import { isRefreshing, refreshSources } from "./actions";
 import { retryItems, rssSource, rssSources, sourceItems, unreadOf } from "./feed";
+import { failureText } from "./text";
 import { ItemRow } from "./ItemRow";
 import { type Day, type FeedEntry, isUnread, itemKey } from "./model";
 
@@ -93,7 +94,7 @@ function FeedTop(props: FeedListProps): JSX.Element {
       return {
         tone: "error",
         title: t("rssEmptyError"),
-        message: source.lastError,
+        message: failureText(source),
         actions: [
           { label: t("rssEmptyRetry"), busy: isRefreshing(source), disabled: session.readonly(), onPress: () => void refreshSources(host, [source]) },
           { label: t("appRssSourceSettings"), onPress: () => router.open({ name: "rssSource", sourceId: source.sourceId }) },

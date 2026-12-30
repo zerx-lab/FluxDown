@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// 内置「主队列」的固定 ID。所有未显式指定队列的新任务归入此队列；
@@ -681,6 +682,8 @@ pub struct RssSourceInfo {
     pub provider_id: String,
     /// provider 专属配置（JSON 字符串；空值表示无额外配置）。
     pub provider_config: String,
+    /// Apply download rules to existing entries on the initial successful poll.
+    pub include_existing: bool,
     /// feed 地址（可含 token 的私有 feed）。
     pub url: String,
     /// 显示名（空 = 用 feed 标题；创建时由验证结果回填）。
@@ -749,6 +752,7 @@ impl Default for RssSourceInfo {
             source_id: String::new(),
             provider_id: RSS_PROVIDER_ID.to_string(),
             provider_config: String::new(),
+            include_existing: false,
             url: String::new(),
             name: String::new(),
             enabled: true,
@@ -779,6 +783,35 @@ impl Default for RssSourceInfo {
             unread_count: 0,
         }
     }
+}
+
+/// 首轮抓取的历史条目所带的原因码。
+pub const REASON_SEED_SKIPPED: &str = "seed_skipped";
+
+/// 一个 feed 条目的引擎投影。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedItem {
+    /// True for entries discovered below a subscribed directory's root.
+    pub nested: bool,
+    /// 去重主键，见 [`crate::rss::parser`] 的回退链说明。
+    pub guid: String,
+    /// 条目标题（空 = feed 未提供）。
+    pub title: String,
+    /// 条目页面链接。
+    pub link: String,
+    /// enclosure 直链（`.torrent`/媒体直链；空 = 无 enclosure）。
+    pub enclosure_url: String,
+    /// 下载目标声明的 MIME 类型（小写、不含参数；空 = 未声明）。来源优先级同
+    /// enclosure 直链：enclosure / media:content，其次是回退链接的 `type`。
+    pub enclosure_type: String,
+    /// 可选二段解析标识；非空时由核心把条目 link 交给对应 resolver。
+    pub resolver_item: String,
+    /// enclosure 声明大小（字节，0 = 未知）。
+    pub enclosure_length: i64,
+    /// 发布时间（Unix 秒，0 = 未知）。
+    pub pub_date: i64,
+    /// Normalized external image URLs in display order.
+    pub image_urls: Vec<String>,
 }
 
 /// 内置 RSS/Atom/JSON Feed provider 的稳定 ID。
@@ -991,14 +1024,130 @@ impl SpeedHistory {
 /// 都在同一把锁内完成，过期的落库不会让已清空的历史复活。
 #[derive(Default)]
 pub struct SpeedHistoryLive {
-    pub(crate) entries: tokio::sync::Mutex<HashMap<String, LiveEntry>>,
+    // Synchronous limiter changes must not wait for SQLite. Share task keys with
+    // entries and always take entries first when both locks are needed.
+    pub(crate) epochs: Arc<Mutex<WindowEpochs>>,
+    pub(crate) entries: tokio::sync::Mutex<HashMap<Arc<str>, LiveEntry>>,
+}
+
+#[derive(Default)]
+pub(crate) struct WindowEpochs {
+    last: u64,
+    pub(crate) active: HashMap<Arc<str>, u64>,
+    // The worker keeps its bucket across queue moves, until the next spawn.
+    limiters: HashMap<Arc<str>, String>,
+}
+
+impl WindowEpochs {
+    // Never reuse a stopped task's generation on restart.
+    pub(crate) fn next_generation(&mut self) -> u64 {
+        self.last = self.last.wrapping_add(1);
+        self.last
+    }
+}
+
+// Register before the first database read: a policy change while it is pending
+// must invalidate that frame too. Cancellation and every removal unregister it.
+pub(crate) struct WindowRegistration {
+    pub(crate) epochs: Arc<Mutex<WindowEpochs>>,
+    pub(crate) id: Arc<str>,
+}
+
+impl Drop for WindowRegistration {
+    fn drop(&mut self) {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active
+            .remove(&self.id);
+    }
 }
 
 pub(crate) struct LiveEntry {
+    pub(crate) _registration: WindowRegistration,
     pub(crate) history: SpeedHistory,
     /// 已计入历史的最后一秒边界。
     pub(crate) last_tick: Instant,
     pub(crate) last_saved: Instant,
+}
+
+impl SpeedHistoryLive {
+    pub(crate) fn epochs(&self) -> MutexGuard<'_, WindowEpochs> {
+        self.epochs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn bind_limiter(&self, id: Arc<str>, queue: &str) {
+        let mut epochs = self.epochs();
+        let generation = epochs.next_generation();
+        if let Some(epoch) = epochs.active.get_mut(&id) {
+            *epoch = generation;
+        }
+        epochs.limiters.insert(id, queue.to_owned());
+    }
+
+    pub(crate) fn limiter_queue_id(&self, id: &str) -> Option<String> {
+        self.epochs().limiters.get(id).cloned()
+    }
+
+    pub(crate) fn unbind_limiter(&self, id: &str) {
+        let mut epochs = self.epochs();
+        if epochs.limiters.remove(id).is_some() {
+            let generation = epochs.next_generation();
+            if let Some(epoch) = epochs.active.get_mut(id) {
+                *epoch = generation;
+            }
+        }
+    }
+
+    pub(crate) fn policy_changed(&self, affected: impl Fn(&str) -> bool) {
+        self.limiter_policy_changed(|id, _| affected(id));
+    }
+
+    pub(crate) fn limiter_policy_changed(&self, affected: impl Fn(&str, Option<&str>) -> bool) {
+        let mut epochs = self.epochs();
+        let generation = epochs.next_generation();
+        let WindowEpochs {
+            active, limiters, ..
+        } = &mut *epochs;
+        for (id, epoch) in active {
+            if affected(id, limiters.get(id).map(String::as_str)) {
+                *epoch = generation;
+            }
+        }
+    }
+
+    pub(crate) async fn route_changed(&self, id: &str) {
+        self.contexts_changed(std::iter::once(id)).await;
+    }
+
+    pub(crate) async fn contexts_changed<'a>(&self, ids: impl Iterator<Item = &'a str>) {
+        let _entries = self.entries.lock().await;
+        let mut epochs = self.epochs();
+        let generation = epochs.next_generation();
+        for id in ids {
+            if let Some(epoch) = epochs.active.get_mut(id) {
+                *epoch = generation;
+            }
+        }
+    }
+
+    // Keep the generation check and synchronous event publication ordered with
+    // queue migration. A sample already read by the reporter cannot cross that boundary.
+    pub(crate) async fn publish_window(
+        &self,
+        id: &str,
+        generation: u64,
+        publish: impl FnOnce(bool, Option<&str>),
+    ) {
+        let _entries = self.entries.lock().await;
+        let epochs = self.epochs();
+        publish(
+            epochs.active.get(id) == Some(&generation),
+            epochs.limiters.get(id).map(String::as_str),
+        );
+    }
 }
 
 /// 源端任务活动；持久化前 ID 为 0，提交后获得数据库分配的递增 ID。
@@ -1479,9 +1628,22 @@ pub struct TaskRuntime {
     pub recording: Option<&'static str>,
     /// HLS 点播已写入的媒体分片数与总数（含独立音轨）；直播不提供。
     pub hls_fragments: Option<(u64, u64)>,
+    /// Display progress may include provisional bytes and is not a write counter.
+    pub display_only_progress: bool,
     /// Live cumulative accelerated-source bytes (persisted base + this run,
     /// including in-flight); `None` = this protocol/path has no attribution.
     pub source_bytes: Option<crate::model::SourceBytes>,
+    /// Bytes per second, oldest window first; absent until three complete windows exist.
+    pub diagnostic_rates: Option<[u64; 3]>,
+    /// The sampled counter measures received bytes rather than written bytes.
+    pub diagnostic_received: bool,
+    pub diagnostic_write_stalled: bool,
+    /// Computed from byte deltas, not the rounded display rates.
+    pub diagnostic_no_progress: bool,
+    /// Largest limit for which every window reached at least 90% of the limit.
+    pub diagnostic_near_limit_bps: u64,
+    /// Actual queue bucket of this generation; the empty ID denotes the global limiter.
+    pub diagnostic_limiter_queue_id: Option<String>,
 }
 
 /// v1 事件集。wire 名一经发布即为契约，不可改。

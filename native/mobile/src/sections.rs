@@ -41,6 +41,8 @@ pub const AGENT_SHELL: &str = "agent.shell";
 pub const AGENT_POWER: &str = "agent.power";
 /// `CloudNotifyStateDto`：云端推送状态（原生移动端暂不展示，仅作通用通道完整性）。
 pub const AGENT_CLOUD_NOTIFY: &str = "agent.cloudNotify";
+/// Effective game-mode download cap in bytes/s; zero when inactive.
+pub const AGENT_GAME_MODE: &str = "agent.gameMode";
 /// `BTreeMap<String, u64>`：sourceId → RSS 条目流修订号（变化即应重新 `daemon.rss.getItems`）。
 pub const DAEMON_RSS_ITEM_REVISIONS: &str = "daemon.rssItemRevisions";
 /// `Vec<PluginDto>`。
@@ -92,6 +94,7 @@ pub(crate) enum Section {
     AgentShell,
     AgentPower,
     AgentCloudNotify,
+    AgentGameMode,
     DaemonRssItemRevisions,
     DaemonPlugins,
     DaemonComponents,
@@ -99,7 +102,7 @@ pub(crate) enum Section {
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::AgentSession,
         Self::AgentSync,
         Self::AgentCloudConnection,
@@ -112,6 +115,7 @@ impl Section {
         Self::AgentShell,
         Self::AgentPower,
         Self::AgentCloudNotify,
+        Self::AgentGameMode,
         Self::DaemonRssItemRevisions,
         Self::DaemonPlugins,
         Self::DaemonComponents,
@@ -136,6 +140,7 @@ impl Section {
             Self::AgentShell => AGENT_SHELL,
             Self::AgentPower => AGENT_POWER,
             Self::AgentCloudNotify => AGENT_CLOUD_NOTIFY,
+            Self::AgentGameMode => AGENT_GAME_MODE,
             Self::DaemonRssItemRevisions => DAEMON_RSS_ITEM_REVISIONS,
             Self::DaemonPlugins => DAEMON_PLUGINS,
             Self::DaemonComponents => DAEMON_COMPONENTS,
@@ -158,6 +163,16 @@ impl Section {
             Self::AgentShell => to_json(self.key(), &snapshot.shell),
             Self::AgentPower => to_json(self.key(), &snapshot.power),
             Self::AgentCloudNotify => to_json(self.key(), &snapshot.cloud_notify),
+            Self::AgentGameMode => {
+                if snapshot.game_mode.active {
+                    snapshot
+                        .game_mode
+                        .effective_download_limit_bytes
+                        .to_string()
+                } else {
+                    "0".to_owned()
+                }
+            }
             Self::DaemonRssItemRevisions => {
                 to_json(self.key(), &snapshot.daemon.rss_item_revisions)
             }
@@ -248,6 +263,7 @@ pub(crate) fn affected(event: &AgentEvent) -> &'static [Section] {
         AgentEvent::ShellChanged(_) => &[Section::AgentShell],
         AgentEvent::PowerChanged(_) => &[Section::AgentPower],
         AgentEvent::CloudNotifyChanged(_) => &[Section::AgentCloudNotify],
+        AgentEvent::GameModeChanged(_) => &[Section::AgentGameMode],
         AgentEvent::DaemonSnapshotReplaced(_)
         | AgentEvent::DaemonConnectionChanged(_)
         | AgentEvent::CloudDevicesChanged(_)
@@ -260,8 +276,6 @@ pub(crate) fn affected(event: &AgentEvent) -> &'static [Section] {
         | AgentEvent::UpdateChanged(_)
         // AI 助手只在桌面 / Web 界面提供，移动端不暴露分区。
         | AgentEvent::AssistantChanged(_)
-        // 游戏模式仅桌面独立宿主支持，移动端不暴露分区。
-        | AgentEvent::GameModeChanged(_)
         | AgentEvent::SessionRevoked(_) => &[],
     }
 }

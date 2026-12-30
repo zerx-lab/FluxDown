@@ -1,4 +1,4 @@
-//! 按真实下载出口测量来源吞吐（`daemon.net.measureRoutes`，AI 助手 `fd_measure_routes`）。
+//! 按真实下载出口测量来源吞吐（内部方法 `daemon.net.measureRoutes`，AI 助手逐次确认后经 agent 调用）。
 //!
 //! 每条路线用与真实下载相同的 HTTP client、请求头 / Cookie / 站点凭据与出口选择，多连接 Range
 //! 拉取同一来源，数据读进内存即丢弃：不建任务、不写下载目录与数据库、不改设置。路线依次执行，
@@ -302,11 +302,9 @@ impl DownloadManager {
                     .load_offline_delivery(task_id)
                     .await
                     .map_err(|error| MeasureError::Failed(format!("{error:#}")))?;
-                let persisted_ua = headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_else(|| task.properties.user_agent.clone());
+                let persisted_ua = crate::http_request::selected_user_agent(&headers)
+                    .unwrap_or(&task.properties.user_agent)
+                    .to_owned();
                 let task_connections = u32::try_from(task.segments)
                     .ok()
                     .filter(|segments| *segments > 0)

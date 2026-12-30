@@ -70,6 +70,19 @@ impl Refresher {
         &self.origin_url
     }
 
+    // 拒绝缓存与插件看到同一地址，保留查询串，去掉用户信息与片段。
+    pub(crate) fn resource_url(&self, rejected_url: Option<&reqwest::Url>) -> Option<String> {
+        if !matches!(self.kind, ProtocolKind::Hls | ProtocolKind::Dash) {
+            return None;
+        }
+        let rejected = rejected_url?;
+        Some(format!(
+            "{}://{}",
+            rejected.scheme(),
+            &rejected[url::Position::BeforeHost..url::Position::AfterQuery]
+        ))
+    }
+
     /// 依次询问声明了 `refresh` 的插件；返回是否有凭据被改写。`url` / `spec`
     /// 为当前请求身份的副本，改写结果写回其中。
     pub(crate) async fn refresh(

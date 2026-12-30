@@ -987,22 +987,31 @@ impl DownloadManager {
             }
             return Vec::new();
         }
-        if let Err(e) = self.ensure_bt_session().await {
-            log_info!("[manager] auto reseed: BT session init failed: {}", e);
-            return self.mark_pending_reseed(&ids).await;
-        }
-        let Some(bt) = self.bt_session.clone() else {
-            return self.mark_pending_reseed(&ids).await;
-        };
         let stopped = crate::bt_seeding::SeedingStopReason::UserStopped;
         let mut unmarked = Vec::new();
-        for t in candidates {
-            let id = t.task_id.clone();
-            let mut task = t;
+        let mut unavailable = false;
+        for mut task in candidates {
+            let id = task.task_id.clone();
+            let Some(admission) = self.reseed_admission(&id).await else {
+                // Retain the future receipt across subsequent cleanup and restarts.
+                unmarked.extend(self.mark_pending_reseed(std::slice::from_ref(&id)).await);
+                continue;
+            };
+            if !unavailable
+                && self.bt_session.is_none()
+                && let Err(error) = self.ensure_bt_session().await
+            {
+                log_info!("[manager] auto reseed: BT session init failed: {error}");
+                unavailable = true;
+            }
+            let Some(bt) = self.bt_session.clone() else {
+                unmarked.extend(self.mark_pending_reseed(std::slice::from_ref(&id)).await);
+                continue;
+            };
             task.seeding_status = stopped.as_i32();
             task.seeding_message = stopped.message().to_string();
             if matches!(
-                self.spawn_reseed_from_disk(bt.clone(), &task).await,
+                self.spawn_admitted_reseed(bt, &task, admission).await,
                 ReseedStart::Unmarked
             ) {
                 unmarked.push(id);
@@ -1044,6 +1053,11 @@ impl DownloadManager {
         }
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.as_str();
+        let Some(admission) = self.reseed_admission(task_id).await else {
+            self.emit_progress_from_db(task_id, 3, stopped_status, stopped_message, 0)
+                .await;
+            return true;
+        };
         if [
             SeedingStopReason::RatioReached,
             SeedingStopReason::TimeReached,
@@ -1093,7 +1107,7 @@ impl DownloadManager {
         let Some(handle) = bt.cached_handle(task_id).await else {
             // 重启后句柄丢失：从磁盘已有数据重新挂载（初检可能耗时数分钟，
             // 不能阻塞 actor），期间以排队做种态提示校验中。
-            self.spawn_reseed_from_disk(bt, task).await;
+            self.spawn_admitted_reseed(bt, task, admission).await;
             return true;
         };
         let seed_time_base = self.db.get_task_seeding_time(task_id).await.unwrap_or(0);
@@ -1322,6 +1336,19 @@ impl DownloadManager {
         bt: Arc<SharedBtSession>,
         task: &TaskInfo,
     ) -> ReseedStart {
+        let Some(admission) = self.reseed_admission(&task.task_id).await else {
+            return ReseedStart::Unmarked;
+        };
+        self.spawn_admitted_reseed(bt, task, admission).await
+    }
+
+    #[cfg(feature = "bt")]
+    async fn spawn_admitted_reseed(
+        &self,
+        bt: Arc<SharedBtSession>,
+        task: &TaskInfo,
+        mut admission: super::bt_rules::Admission,
+    ) -> ReseedStart {
         let stopped_status = task.seeding_status;
         let stopped_message = task.seeding_message.clone();
         let task_id = task.task_id.clone();
@@ -1359,19 +1386,14 @@ impl DownloadManager {
             TorrentSource::TorrentFileBytes(bytes)
         };
         // 文件选择：completed 任务必然确认过；子集烘焙进 add options。
-        let only_files = match self
-            .db
-            .load_bt_selected_files(&task_id)
-            .await
-            .unwrap_or(None)
-        {
-            Some(list) if !list.is_empty() => Some(
-                list.into_iter()
-                    .map(|i| i.max(0) as usize)
-                    .collect::<Vec<usize>>(),
-            ),
-            _ => None,
-        };
+        let source = admission.source(source);
+        let only_files = (!admission.indices.is_empty()).then(|| {
+            admission
+                .indices
+                .into_iter()
+                .map(|i| i.max(0) as usize)
+                .collect::<Vec<_>>()
+        });
         // parts 边车（完成时写下）：优先用它做种——选中文件按记录的最终
         // 路径打开、未选文件路由到边车 blob，不在 save_dir 重建任何占位
         // 文件，扁平化/重命名布局也能通过校验。缺失/损坏时回退到种子原路径（下面的 output_folder 推断仅在回退路径生效）。

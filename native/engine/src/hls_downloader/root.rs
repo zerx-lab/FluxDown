@@ -10,7 +10,7 @@ use crate::logger::log_info;
 
 // 只保留当前任务的根清单和请求身份。子清单、密钥及直播刷新不参与命名。
 pub(crate) struct PreparedRoot {
-    pub(super) playlist: FetchedPlaylist,
+    pub(super) playlist: Result<FetchedPlaylist, DownloadError>,
     pub(super) spec: Arc<DownloadSpec>,
     name: Option<String>,
 }
@@ -20,7 +20,7 @@ pub(crate) enum RootRequest<'a> {
     Fetch(Option<&'a Arc<ActiveRequestIdentity>>),
     Prepared {
         elapsed: Duration,
-        result: Result<Box<PreparedRoot>, DownloadError>,
+        root: Box<PreparedRoot>,
         replacing: bool,
     },
 }
@@ -32,13 +32,14 @@ impl RootRequest<'_> {
         identity: Option<&Arc<ActiveRequestIdentity>>,
     ) -> Result<Option<Self>, DownloadError> {
         let started = Instant::now();
-        let (spec, response) = request_root(p, identity, inspect_replacement).await?;
-        match response {
+        let (spec, response) = request_root(p, identity, inspect_replacement).await;
+        match response? {
             Replacement::Playlist(response) => {
-                let root = prepared(p, spec, response).map_err(super::reject_not_hls)?;
+                let mut root = prepared(p, spec, response);
+                root.playlist = Ok(root.playlist.map_err(super::reject_not_hls)?);
                 Ok(Some(Self::Prepared {
                     elapsed: started.elapsed(),
-                    result: Ok(root),
+                    root,
                     replacing: true,
                 }))
             }
@@ -67,17 +68,15 @@ impl RootRequest<'_> {
     pub(crate) async fn prepare_name(&mut self, p: &mut DownloadParams) -> Option<&str> {
         if let Self::Fetch(identity) = self {
             let started = Instant::now();
-            let result = prepare_root(p, *identity).await;
+            let root = prepare_root(p, *identity).await;
             *self = Self::Prepared {
                 elapsed: started.elapsed(),
-                result,
+                root,
                 replacing: false,
             };
         }
         match self {
-            Self::Prepared {
-                result: Ok(root), ..
-            } => root.name.as_deref(),
+            Self::Prepared { root, .. } => root.name.as_deref(),
             _ => None,
         }
     }
@@ -92,16 +91,11 @@ impl RootRequest<'_> {
         )
     }
 
-    pub(super) async fn resolve(
-        self,
-        p: &mut DownloadParams,
-    ) -> (Duration, Result<Box<PreparedRoot>, DownloadError>) {
+    pub(super) async fn resolve(self, p: &mut DownloadParams) -> (Duration, Box<PreparedRoot>) {
         // 只累加提前获取根清单的耗时，排除冲突询问和检查 ffmpeg 的等待时间。
         match self {
             Self::Fetch(identity) => (Duration::ZERO, prepare_root(p, identity).await),
-            Self::Prepared {
-                elapsed, result, ..
-            } => (elapsed, result),
+            Self::Prepared { elapsed, root, .. } => (elapsed, root),
         }
     }
 }
@@ -109,20 +103,30 @@ impl RootRequest<'_> {
 async fn prepare_root(
     p: &mut DownloadParams,
     active_identity: Option<&Arc<ActiveRequestIdentity>>,
-) -> Result<Box<PreparedRoot>, DownloadError> {
-    let (spec, response) = request_root(p, active_identity, super::read_small).await?;
-    prepared(p, spec, response)
+) -> Box<PreparedRoot> {
+    let (spec, response) = request_root(p, active_identity, super::read_small).await;
+    match response {
+        Ok(response) => prepared(p, spec, response),
+        Err(error) => Box::new(PreparedRoot {
+            spec,
+            playlist: Err(error),
+            name: None,
+        }),
+    }
 }
 
 async fn request_root<T, F>(
     p: &mut DownloadParams,
     active_identity: Option<&Arc<ActiveRequestIdentity>>,
     read: fn(reqwest::Response) -> F,
-) -> Result<(Arc<DownloadSpec>, T), DownloadError>
+) -> (Arc<DownloadSpec>, Result<T, DownloadError>)
 where
     F: Future<Output = Result<T, DownloadError>>,
 {
-    match fetch_root(p, active_identity, read).await {
+    let mut spec = DownloadSpec::for_hls(p.spec.clone())
+        .with_refresher(Refresher::for_params(p, ProtocolKind::Hls))
+        .with_active_identity(active_identity);
+    let result = match fetch_root(p, &spec, read).await {
         Err(error) if root_playlist_forbidden(&error, &p.url) => {
             log_info!(
                 "[hls-download] task {} root playlist 403 over HTTP/1.1, retrying with HTTP/2",
@@ -130,52 +134,47 @@ where
             );
             if let Err(build_error) = use_http2_transport(p).await {
                 crate::logger::report_error("hls-download", "build HTTP/2 client", &build_error);
-                return Err(error);
+                return (Arc::new(spec), Err(error));
             }
-            fetch_root(p, active_identity, read).await
+            spec.update_transport(&p.spec);
+            fetch_root(p, &spec, read).await
         }
         outcome => outcome,
-    }
+    };
+    (Arc::new(spec), result)
 }
 
 async fn fetch_root<T, F>(
     p: &DownloadParams,
-    active_identity: Option<&Arc<ActiveRequestIdentity>>,
+    spec: &DownloadSpec,
     read: fn(reqwest::Response) -> F,
-) -> Result<(Arc<DownloadSpec>, T), DownloadError>
+) -> Result<T, DownloadError>
 where
     F: Future<Output = Result<T, DownloadError>>,
 {
-    let spec = Arc::new(
-        DownloadSpec::new(p.spec.clone())
-            .with_refresher(Refresher::for_params(p, ProtocolKind::Hls))
-            .with_active_identity(active_identity),
-    );
     let ctx = HlsRequestCtx {
-        spec: &spec,
+        spec,
         header_origin_url: &p.url,
     };
-    let response = ctx
-        .fetch(&p.client, &p.url, &p.cancel_token, read)
+    ctx.fetch(&p.client, &p.url, &p.cancel_token, read)
         .await
-        .map_err(RequestFailure::into_error)?;
-    Ok((spec, response))
+        .map_err(RequestFailure::into_error)
 }
 
 fn prepared(
     p: &DownloadParams,
     spec: Arc<DownloadSpec>,
     response: super::SmallResponse,
-) -> Result<Box<PreparedRoot>, DownloadError> {
-    let playlist = response.playlist()?;
-    let name = p.file_name.is_empty().then(|| {
+) -> Box<PreparedRoot> {
+    let playlist = response.playlist();
+    let name = (playlist.is_ok() && p.file_name.is_empty()).then(|| {
         crate::naming::extract_filename(&response.headers, &p.url, &response.final_url).name
     });
-    Ok(Box::new(PreparedRoot {
+    Box::new(PreparedRoot {
         playlist,
         spec,
         name,
-    }))
+    })
 }
 
 enum Replacement {

@@ -153,10 +153,10 @@ nonisolated enum MobileChecks {
         let free = Format.bytes(unsigned: freeBytes).description
         let detail = L("mobileDiagStorageWritableFree", ["free": free])
         if freeBytes < lowStorageError {
-            return MobileCheck(id: .storage, level: .error, detail: detail, hint: L("mobileDiagStorageLowHint"))
+            return MobileCheck(id: .storage, level: .error, detail: detail, hint: L("mobileDownloadDiagStorageLow"))
         }
         if freeBytes < lowStorageWarning {
-            return MobileCheck(id: .storage, level: .warn, detail: detail, hint: L("mobileDiagStorageLowHint"))
+            return MobileCheck(id: .storage, level: .warn, detail: detail, hint: L("mobileDownloadDiagStorageLow"))
         }
         return MobileCheck(id: .storage, level: .ok, detail: detail)
     }
@@ -294,22 +294,24 @@ nonisolated enum MobileChecks {
 nonisolated enum MobileProbes {
     private static let log = Logger(subsystem: "com.fluxdown.app", category: "diagnostics")
 
-    /// 真实写入探测：在目录里建一个临时文件再删除。
+    nonisolated enum WriteResult: Sendable { case writable, failed, cleanupFailed }
+
+    /// 只由已确认的环境检查调用。独占创建，不覆盖已有文件；清理失败不能显示正常。
     @concurrent
-    static func isWritable(_ directory: URL) async -> Bool {
+    static func probeWrite(_ directory: URL) async -> WriteResult {
+        guard !Task.isCancelled else { return .failed }
         let probe = directory.appendingPathComponent(".fluxdown-probe-\(UUID().uuidString)")
         do {
-            try Data("ok".utf8).write(to: probe, options: .atomic)
+            try Data("ok".utf8).write(to: probe, options: .withoutOverwriting)
         } catch {
-            log.notice("write probe failed: \(error.localizedDescription, privacy: .public)")
-            return false
+            return .failed
         }
         do {
             try FileManager.default.removeItem(at: probe)
         } catch {
-            log.notice("write probe cleanup failed: \(error.localizedDescription, privacy: .public)")
+            return .cleanupFailed
         }
-        return true
+        return .writable
     }
 
     /// 设备卷可用空间（含系统可清理的缓存，同「设置 › 储存空间」）。
@@ -319,7 +321,7 @@ nonisolated enum MobileProbes {
             let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             return values.volumeAvailableCapacityForImportantUsage.flatMap { $0 >= 0 ? UInt64($0) : nil }
         } catch {
-            log.notice("free space query failed: \(error.localizedDescription, privacy: .public)")
+            log.notice("free space query failed")
             return nil
         }
     }
@@ -383,7 +385,8 @@ enum MobileCheckRunner {
         let service = NotificationService.shared
         await service.refreshAuthorization()
 
-        async let writable = MobileProbes.isWritable(LocalPaths.documents)
+        guard !Task.isCancelled else { return [] }
+        async let writable = MobileProbes.probeWrite(LocalPaths.documents)
         async let deviceFree = MobileProbes.deviceFreeBytes(at: LocalPaths.documents)
         async let path = MobileProbes.networkSnapshot()
 
@@ -392,6 +395,10 @@ enum MobileCheckRunner {
         let engineFree = container.isLocalHost ? state.stats.diskFreeBytes : nil
         let measuredFree = await deviceFree
         let free = engineFree ?? measuredFree
+        let write = await writable
+        let storage = write == .cleanupFailed
+            ? MobileCheck(id: .storage, level: .error, detail: L("downloadDiag_directoryCleanup"))
+            : MobileChecks.storage(writable: write == .writable, freeBytes: free)
 
         var checks: [MobileCheck] = [
             MobileChecks.notifications(service.authorization),
@@ -400,7 +407,7 @@ enum MobileCheckRunner {
                 lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
                 continueInBackground: DeviceSettings.shared.continueInBackground
             ),
-            MobileChecks.storage(writable: await writable, freeBytes: free),
+            storage,
         ]
         #if FULL_FLAVOR
         let info = Bundle.main.infoDictionary ?? [:]
@@ -417,7 +424,7 @@ enum MobileCheckRunner {
         #endif
 
         var failureText: String?
-        if case let .failed(error) = state.connection { failureText = ErrorText.describe(error) }
+        if case let .failed(error) = state.connection { failureText = HostFlow.errorText(error) }
 
         checks.append(MobileChecks.network(await path))
         checks.append(MobileChecks.localNetwork())

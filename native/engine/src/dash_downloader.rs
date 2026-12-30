@@ -60,9 +60,7 @@ fn dash_runtime(task_id: &str, state: &ProgressState) -> TaskRuntime {
                 active: s.active,
             })
             .collect(),
-        source_bytes: None,
-        hls_fragments: None,
-        recording: None,
+        ..Default::default()
     }
 }
 
@@ -4798,6 +4796,10 @@ mod tests {
         assert_eq!(seen.len(), 1, "单飞：整次运行只询问插件一次");
         assert_eq!(seen[0].2["status"], 403);
         assert_eq!(seen[0].2["stage"], "refresh");
+        assert_eq!(
+            seen[0].2["request"]["url"],
+            format!("http://{address}/s0.m4s")
+        );
     }
 
     #[tokio::test]

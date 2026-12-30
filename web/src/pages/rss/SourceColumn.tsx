@@ -7,10 +7,10 @@ import { cn } from '../../lib/cn'
 import type { RssSourceDto } from '../../lib/rpc'
 import { ActionMenu, Button, Icon, Input, Tooltip } from '../../ui'
 import type { MenuEntry } from '../../ui'
-import { SyncDraftRows, SyncedBadge } from '../settings/sections/account/SyncMemberMark'
-import { RSS_SOURCES_SCOPE } from '../../lib/syncMember'
+import { SourceSyncBadge, SourceSyncDrafts } from '../../shell/RssIntegrations'
 import { sourceDisplayName } from './filter'
 import { sourceStatusLine } from './format'
+import { TransferMenu } from './TransferMenu'
 import {
   SOURCE_FILTER_OPTIONS,
   SOURCE_SORT_OPTIONS,
@@ -53,7 +53,7 @@ function SourceRow({
           <span className={cn('truncate text-sm', selected ? 'font-medium text-nav-selected-foreground' : 'text-muted-foreground mobile:text-foreground')}>
             {sourceDisplayName(source)}
           </span>
-          <SyncedBadge scopeKey={RSS_SOURCES_SCOPE} id={source.sourceId} />
+          <SourceSyncBadge sourceId={source.sourceId} />
         </span>
         <span className={cn('truncate text-xs tabular', unhealthy ? 'text-destructive' : 'text-text-tertiary')}>
           {sourceStatusLine(t, source, refreshing, now, sourceSort)}
@@ -158,7 +158,7 @@ export function SourceColumn({
   return (
     <div className="flex h-full min-h-0 flex-col bg-chrome">
       <div className="flex shrink-0 items-center gap-1 pt-3 pr-2 pb-2 pl-4">
-        <span className="text-caption font-medium text-text-tertiary">{t('rssSubscriptions')}</span>
+        <span className="min-w-0 truncate text-caption font-medium text-text-tertiary" title={t('rssSubscriptions')}>{t('rssSubscriptions')}</span>
         <span className="rounded-full bg-muted px-1.5 text-caption font-medium text-muted-foreground tabular">{countLabel}</span>
         <span className="flex-1" />
         {totalCount > 0 ? (
@@ -178,6 +178,7 @@ export function SourceColumn({
             }
           />
         ) : null}
+        {!disabled ? <TransferMenu empty={totalCount === 0} onImported={onClearFilter} /> : null}
         <Tooltip content={t('rssAddSource')}>
           <Button variant="ghost" iconOnly aria-label={t('rssAddSource')} className="text-muted-foreground hover:text-foreground" disabled={disabled} onClick={onAdd}>
             <Icon icon={Plus} size="md" />
@@ -263,7 +264,7 @@ export function SourceColumn({
             onSelect={() => onSelect(source.sourceId)}
           />
         ))}
-        {!filterActive ? <SyncDraftRows scopeKey={RSS_SOURCES_SCOPE} /> : null}
+        {!filterActive ? <SourceSyncDrafts /> : null}
       </div>
     </div>
   )

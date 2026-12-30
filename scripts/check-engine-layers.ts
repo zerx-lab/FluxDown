@@ -8,10 +8,10 @@ import { dirname, join, normalize } from "node:path";
 
 /** 从低到高；新增顶层模块必须在这里登记。 */
 export const LAYERS: readonly (readonly [name: string, modules: string])[] = [
-  ["types", `bt_durability config_defaults credential_scope data_dir disk_space error events exclusive_rename
+  ["types", `bt_durability bt_file_rule config_defaults credential_scope data_dir diagnostic_windows disk_space error events exclusive_rename
     ffmpeg_args file_exists file_hash logger mark_of_the_web mem_budget model naming net_failure path_guard
     path_scheduler peer_source proc raster recording_state remux_scratch route segment_advisor selection site_auth site_request_headers
-    site_user_agent speed_limiter speed_meter task_jobs temp_file_guard thunder tls transfer_activity
+    site_user_agent speed_limiter speed_meter subscription_folder task_jobs temp_file_guard thunder tls transfer_activity
     ts_remux url_kind user_dirs write_leases`],
   ["storage", "auth conn_policy db publication queue_order speed_history task_activity"],
   ["net", `auto_proxy bt_config bt_types cdn client_cache components egress egress_router geoip http_client
@@ -20,8 +20,8 @@ export const LAYERS: readonly (readonly [name: string, modules: string])[] = [
   ["job", `category_route intercept intercept_port job landed_output media_output media_plan output pac_route
     recording rule_route subscription`],
   ["protocol", `auto_probe bt_downloader bt_guard bt_local_seed bt_move bt_partfile bt_seeding bt_sparse
-    bt_status bt_task_files bt_verify bt_window dash_downloader downloader ed2k flv_downloader ftp_downloader
-    hls_downloader http_exchange meta_prober segment_coordinator`],
+    bt_status bt_task_files bt_verify bt_window dash_downloader downloader drop_input ed2k flv_downloader ftp_downloader
+    hls_downloader http_exchange meta_prober segment_coordinator subscription_local`],
   ["extension", "plugin rss webhook"],
   ["scheduling", "download_manager task_edit"],
   ["facade", "event_loop lib"],

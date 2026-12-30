@@ -94,8 +94,36 @@ impl PatchOutcome {
     }
 }
 
+fn changes_global_cookie(patch: &RequestPatch) -> bool {
+    let has_cookie = |headers: &HashMap<String, String>| {
+        headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("cookie"))
+    };
+    patch.cookies.is_some()
+        || patch.set_headers.as_ref().is_some_and(has_cookie)
+        || patch.replace_headers.as_ref().is_some_and(has_cookie)
+        || patch
+            .remove_headers
+            .iter()
+            .flatten()
+            .any(|name| name.eq_ignore_ascii_case("cookie"))
+}
+
 fn remove_header_ci(headers: &mut HashMap<String, String>, name: &str) {
     headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+}
+
+fn merge_user_agent(
+    target: &mut HashMap<String, String>,
+    headers: &HashMap<String, String>,
+) -> bool {
+    let Some(value) = crate::http_request::selected_user_agent(headers) else {
+        return false;
+    };
+    remove_header_ci(target, "user-agent");
+    target.insert("User-Agent".into(), value.into());
+    true
 }
 
 fn validate_header(name: &str, value: &str) -> Result<(), String> {
@@ -158,13 +186,18 @@ pub fn apply_request_patch(
 
     // 1. resolver extraHeaders：整表替换。
     if let Some(headers) = &patch.replace_headers {
-        spec.extra_headers = headers.clone();
-        if headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
-            spec.pins.user_agent = true;
+        spec.extra_headers.clear();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                validate_header(name, value)?;
+                continue;
+            }
+            if name.eq_ignore_ascii_case("referer") {
+                spec.pins.referrer = true;
+            }
+            spec.extra_headers.insert(name.clone(), value.clone());
         }
-        if headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
-            spec.pins.referrer = true;
-        }
+        spec.pins.user_agent |= merge_user_agent(&mut spec.extra_headers, headers);
         out.mark("请求头");
     }
 
@@ -234,21 +267,24 @@ pub fn apply_request_patch(
         if is_ftp {
             return Err(FTP_HEADER_REJECT.to_string());
         }
-        if ua.is_empty()
-            || ua.chars().any(char::is_control)
-            || reqwest::header::HeaderValue::from_str(ua).is_err()
+        if reqwest::header::HeaderValue::from_str(ua).is_err()
+            || (!ua.trim().is_empty() && ua.chars().any(char::is_control))
         {
             return Err("userAgent 非法".to_string());
         }
-        remove_header_ci(&mut spec.extra_headers, "user-agent");
-        spec.extra_headers
-            .insert("User-Agent".to_string(), ua.clone());
-        spec.pins.user_agent = true;
-        out.mark("User-Agent");
+        if !ua.trim().is_empty() {
+            remove_header_ci(&mut spec.extra_headers, "user-agent");
+            spec.extra_headers
+                .insert("User-Agent".to_string(), ua.clone());
+            spec.pins.user_agent = true;
+            out.mark("User-Agent");
+        }
     }
 
     // 8. removeHeaders。
-    if let Some(names) = &patch.remove_headers {
+    if let Some(names) = &patch.remove_headers
+        && !names.is_empty()
+    {
         if is_ftp {
             return Err(FTP_HEADER_REJECT.to_string());
         }
@@ -273,17 +309,20 @@ pub fn apply_request_patch(
         }
         for (name, value) in headers {
             validate_header(name, value)?;
-        }
-        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
             remove_header_ci(&mut spec.extra_headers, name);
             spec.extra_headers.insert(name.clone(), value.clone());
-            if name.eq_ignore_ascii_case("user-agent") {
-                spec.pins.user_agent = true;
-            } else if name.eq_ignore_ascii_case("referer") {
+            out.mark("请求头");
+            if name.eq_ignore_ascii_case("referer") {
                 spec.pins.referrer = true;
             }
         }
-        out.mark("请求头");
+        if merge_user_agent(&mut spec.extra_headers, headers) {
+            spec.pins.user_agent = true;
+            out.mark("请求头");
+        }
     }
 
     // 10. originHeaders。
@@ -300,6 +339,14 @@ pub fn apply_request_patch(
             for (name, value) in &rule.headers {
                 validate_header(name, value)?;
             }
+            if rule.headers.iter().all(|(name, value)| {
+                name.eq_ignore_ascii_case("user-agent") && value.trim().is_empty()
+            }) {
+                continue;
+            }
+            if let Some(session) = &mut spec.session_cookies {
+                session.reset_origin_cookie(&origin, &rule.headers);
+            }
             let idx = match spec.origin_headers.iter().position(|r| r.origin == origin) {
                 Some(i) => i,
                 None => {
@@ -312,11 +359,14 @@ pub fn apply_request_patch(
             };
             let merged = &mut spec.origin_headers[idx].headers;
             for (name, value) in &rule.headers {
-                remove_header_ci(merged, name);
-                merged.insert(name.clone(), value.clone());
+                if !name.eq_ignore_ascii_case("user-agent") {
+                    remove_header_ci(merged, name);
+                    merged.insert(name.clone(), value.clone());
+                }
             }
+            merge_user_agent(merged, &rule.headers);
+            out.mark("按站点请求头");
         }
-        out.mark("按站点请求头");
     }
 
     // 11. segments。
@@ -406,6 +456,13 @@ pub fn apply_request_patch(
     // An explicit plugin UA replaces any automatic run-local fallback.
     if spec.pins.user_agent {
         spec.temporary_adapted_user_agent = false;
+    }
+
+    // 仅显式重设 Cookie 才清除响应会话。刷新其它站点的令牌不撤销轮换和删除记录。
+    if spec.session_cookies.is_some() && changes_global_cookie(patch) {
+        spec.session_cookies = Some(crate::request_spec::SessionCookies::for_origins(
+            &spec.origin_headers,
+        ));
     }
 
     // 全部通过：一次性提交。
@@ -627,6 +684,74 @@ mod tests {
         );
         assert!(f.spec.pins.user_agent);
         assert!(!f.spec.pins.referrer);
+    }
+
+    #[test]
+    fn blank_patch_user_agents_do_not_pin_or_mask_defaults() {
+        let mut f = Fixture::new("https://example.com/a.bin");
+        let blank = HashMap::from([("user-agent".into(), " \t".into())]);
+        let patch = RequestPatch {
+            replace_headers: Some(blank.clone()),
+            user_agent: Some("   ".into()),
+            set_headers: Some(blank),
+            ..Default::default()
+        };
+        f.apply(ProtocolKind::Http, false, &patch).unwrap();
+        for ua in ["", "\t", " \t "] {
+            let patch = RequestPatch {
+                user_agent: Some(ua.into()),
+                ..Default::default()
+            };
+            f.apply(ProtocolKind::Http, false, &patch).unwrap();
+        }
+        let invalid = RequestPatch {
+            user_agent: Some("\r\n".into()),
+            ..Default::default()
+        };
+        assert!(f.apply(ProtocolKind::Http, false, &invalid).is_err());
+        assert!(!f.spec.pins.user_agent);
+        assert!(f.spec.extra_headers.is_empty());
+        let meta = RunMeta {
+            user_agent: " \t".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            request_snapshot("https://example.com/a.bin", &f.spec, &meta).user_agent,
+            crate::http_client::DEFAULT_UA
+        );
+    }
+
+    #[test]
+    fn patch_user_agent_conflicts_are_deterministic_and_invalid_values_are_atomic() {
+        let mut f = Fixture::new("https://example.com/a.bin");
+        let headers = HashMap::from([
+            ("USER-AGENT".into(), "upper".into()),
+            ("User-Agent".into(), "canonical".into()),
+            ("user-agent".into(), "lower".into()),
+        ]);
+        let patch = RequestPatch {
+            set_headers: Some(headers.clone()),
+            origin_headers: Some(vec![OriginHeaders {
+                origin: "https://example.com".into(),
+                headers,
+            }]),
+            ..Default::default()
+        };
+        f.apply(ProtocolKind::Http, false, &patch).unwrap();
+        assert!(f.spec.pins.user_agent);
+        for headers in [&f.spec.extra_headers, &f.spec.origin_headers[0].headers] {
+            assert_eq!(headers.len(), 1);
+            assert_eq!(headers["User-Agent"], "canonical");
+        }
+        let invalid = RequestPatch {
+            set_headers: Some(HashMap::from([
+                ("User-Agent".into(), "replacement".into()),
+                ("user-agent".into(), "bad\nvalue".into()),
+            ])),
+            ..Default::default()
+        };
+        assert!(f.apply(ProtocolKind::Http, false, &invalid).is_err());
+        assert_eq!(f.spec.extra_headers["User-Agent"], "canonical");
     }
 
     /// 协议前缀长度可能落在多字节字符中间：应报错，不得 panic。

@@ -497,6 +497,13 @@ class TaskActions(
 
     private fun showDetails(task: Task) = nav.push(com.fluxdown.app.nav.Route.TaskDetail(task.taskId))
 
+    internal fun diagnose(task: Task, owner: HostSession) {
+        if (session() !== owner || store.state.value.task(task.taskId)?.createdAt != task.createdAt) return
+        nav.push(com.fluxdown.app.nav.Route.Settings(com.fluxdown.app.nav.SettingsPage.Diagnostics).apply {
+            diagnosticScope = com.fluxdown.app.nav.DiagnosticScope(owner, task.taskId, task.createdAt)
+        })
+    }
+
     /** 行环钮的主动作（按状态）。 */
     fun primary(task: Task, tryOpenFile: Boolean) = when {
         task.status == TaskStatus.Completed && task.fileMissing -> confirmRedownload(task)
@@ -518,6 +525,8 @@ class TaskActions(
         if (st == TaskStatus.Completed && onSelect != null) {
             add(FluxMenuItem.Action(s(R.string.mobileTaskDetail), { showDetails(task) }, FluxIcons.Info))
         }
+        val diagnosticOwner = session()
+        add(FluxMenuItem.Action(s(R.string.downloadDiagTitle), { diagnose(task, diagnosticOwner) }, FluxIcons.Stethoscope))
         if (task.canResume) add(FluxMenuItem.Action(s(R.string.resume), { resume(listOf(task.taskId)) }, FluxIcons.Play))
         if (task.canPause) {
             val recording = store.state.value.runtime[task.taskId]?.isRecording(st) == true

@@ -150,7 +150,7 @@ A very high thread count shows a risk warning because many servers throttle or b
 
 - **User-Agent** - browser identity for download requests: Default, Chrome, Edge, Firefox, Safari or Custom. **Manage presets** edits the saved list.
 - **Site User-Agent rules** - set a default User-Agent for a domain, optionally including its subdomains. For each HTTP(S) download or route-test request, including redirects, the first rule matching the destination wins. A captured or explicitly set task User-Agent takes precedence, and so does a User-Agent set for the exact origin (scheme, host and port) in **Site request headers**; otherwise an unmatched site uses the queue or global default. Rules are stored on the download host. Changes apply when a download starts or resumes; measuring a running task uses its existing rule snapshot.
-- **File manager command** - custom command used to reveal files; empty uses the platform default.
+- **File manager command** - custom command used to open folders and reveal files; empty uses the platform default. `{path}` is the file or folder path and `{dir}` is its folder. Put the program path in quotes if it contains spaces. The program is started directly, not through a shell, so `~` and `%VAR%` are not expanded. Do not put the placeholders inside `sh -c` or `cmd /c`: that shell would interpret special characters in file names. If the command cannot be started, the platform default opens instead.
 - **Aria2 advanced options** - a draft editor for aria2-style options. Size values use 1024-based K/M/G suffixes, `split=0` means automatic, and omitted keys stay unchanged. Changes take effect only after you apply them.
 
 For HTTP and DASH downloads, if a request using a site rule receives a plain HTTP 403 before any data request succeeds, FluxDown can retry with its built-in neutral `FluxDown/<version>` User-Agent. This change lasts only for the current run; it does not change the saved rule or task User-Agent. HLS uses site rules but does not switch to the neutral User-Agent on a 403.
@@ -269,7 +269,11 @@ Tabs: **Plugins**, **Site Defaults** (appears only when a site has a saved defau
 
 ## Doctor
 
-**Environment diagnostics** checks browser extension registration (NMH), the local HTTP service, protocol handlers and the log directory. **Run diagnostics** produces a report, **Copy report** puts it on the clipboard for feedback, and **Repair NMH registration** rewrites the native-messaging registration (restart the browser afterwards).
+**Download diagnostics** shows the download host’s status. Select a task here or open diagnostics from its menu to check queue limits, pending choices and recent transfer activity. Quick checks use existing data and do not contact the source. A disconnected host does not mean the source failed. The optional write check creates and removes a small test file in the displayed directory on the download host only after you confirm.
+
+The built-in checks do not require an account. You can preview and copy a redacted summary of the diagnostic codes for feedback. It excludes names, paths, addresses and task IDs.
+
+**Environment diagnostics** checks browser extension registration (NMH), the local HTTP service, protocol handlers and the log directory. **Run diagnostics** displays the results. **Repair NMH registration** rewrites the native-messaging registration (restart the browser afterwards).
 
 ## About
 

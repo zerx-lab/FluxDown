@@ -487,15 +487,9 @@ impl DaemonClient {
         method: &str,
         params: Option<P>,
     ) -> Result<R, RpcErrorData> {
-        self.call_detailed(method, params).await.map_err(|error| {
-            error.data.unwrap_or_else(|| {
-                if error.code == METHOD_NOT_FOUND_CODE {
-                    RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
-                } else {
-                    internal_error()
-                }
-            })
-        })
+        self.call_detailed(method, params)
+            .await
+            .map_err(application_error)
     }
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
     pub async fn call_detailed<P: Serialize, R: DeserializeOwned>(
@@ -1496,9 +1490,7 @@ async fn drive_link(
                 }
                 let id = link.next_id;
                 link.next_id = link.next_id.saturating_add(1);
-                if method::is_cancellable_daemon_method(&command.method) {
-                    link.slow.insert(id);
-                }
+                let cancellable = method::is_cancellable_daemon_method(&command.method);
                 let request = RpcRequest::new(RequestId::Integer(id), command.method, command.params);
                 let text = match serde_json::to_string(&request) {
                     Ok(text) => text,
@@ -1514,6 +1506,16 @@ async fn drive_link(
                         return Err(());
                     }
                 };
+                // A caller can abandon its queued request before the link ever sends it.
+                // Do not start a cancellable probe in that case. Once dispatched, the
+                // in-flight sweep still sends system.cancel; ordinary writes keep their
+                // existing delivery semantics even if their caller has stopped waiting.
+                if cancellable {
+                    if command.ack.is_closed() {
+                        continue;
+                    }
+                    link.slow.insert(id);
+                }
                 link.pending.insert(id, command.ack);
                 let send = socket.send(Message::Text(text.into()));
                 let result = if let Some(deadline) = command.deadline {
@@ -1853,6 +1855,16 @@ async fn await_page(socket: &mut Socket, link: &mut Link, id: i64) -> Result<Tab
     }
 }
 
+fn application_error(error: RpcErrorObject) -> RpcErrorData {
+    error.data.unwrap_or_else(|| {
+        if error.code == METHOD_NOT_FOUND_CODE {
+            RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
+        } else {
+            internal_error()
+        }
+    })
+}
+
 async fn call_on_socket(
     socket: &mut Socket,
     id: i64,
@@ -1897,13 +1909,7 @@ async fn call_on_socket(
             RpcResponse::Failure(failure) if failure.id == Some(RequestId::Integer(id)) => {
                 // method-not-found 不带应用错误详情：归一为 `Unsupported`，调用方据此识别
                 // 「对端不认识这个方法」。
-                let data = failure.error.data.unwrap_or_else(|| {
-                    if failure.error.code == METHOD_NOT_FOUND_CODE {
-                        RpcErrorData::new(ApplicationErrorCode::Unsupported, false)
-                    } else {
-                        internal_error()
-                    }
-                });
+                let data = application_error(failure.error);
                 return Err(ConnectError::Fatal(data));
             }
             _ => {}
@@ -2088,6 +2094,144 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         (client, receiver, super::SettleOnExit { settled, ready })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rss_categories_publish_latest_clear_and_recover_after_failure_or_reconnect() {
+        use fluxdown_protocol::{
+            AgentEvent, AgentPreferencesDto, AgentSnapshot, CUSTOM_CATEGORIES_PREF_KEY,
+        };
+
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let events = crate::event_hub::AgentEventHub::new(AgentSnapshot {
+            daemon_connected: true,
+            ..AgentSnapshot::default()
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let publisher = crate::rss_category::run(events.clone(), Arc::new(client), cancel.clone());
+        tokio::pin!(publisher);
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let initial = commands.try_recv().expect("connected startup");
+        assert_eq!(initial.method, method::DAEMON_RSS_CATEGORY_ROUTE);
+        assert_eq!(initial.params, Some(json!({"rules": []})));
+
+        for (revision, dir) in [(1, "/old"), (2, "/new")] {
+            events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+                revision,
+                values: [(
+                    CUSTOM_CATEGORIES_PREF_KEY.to_owned(),
+                    json!([{"id":"video","name":"Video","extensions":["mp4"],"saveDir":dir}]),
+                )]
+                .into(),
+            }));
+        }
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err(), "one RPC at a time");
+        initial.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let updated = commands.try_recv().expect("latest category");
+        let params = updated.params.unwrap();
+        assert_eq!(params["rules"][0]["saveDir"], "/new");
+        updated.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(
+            commands.try_recv().is_err(),
+            "do not replay old preferences"
+        );
+
+        events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+            revision: 3,
+            values: Default::default(),
+        }));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let clear = commands.try_recv().expect("explicit clear");
+        assert_eq!(clear.params, Some(json!({"rules": []})));
+        clear.ack.send(Ok(json!(false))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let retry = commands.try_recv().expect("retry without another event");
+        assert_eq!(retry.params, clear.params);
+        retry.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        events.publish(AgentEvent::DaemonConnectionChanged(false));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err());
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let reconnect = commands.try_recv().expect("unchanged on reconnect");
+        assert_eq!(reconnect.params, clear.params);
+        reconnect.ack.send(Ok(json!(true))).unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+
+        // Overrun the broadcast ring with unrelated notices: a reconnect could
+        // have been lost, so even the unchanged empty route must be republished.
+        for _ in 0..=8192 {
+            events.publish(AgentEvent::CaptureTasksStarted(Vec::new()));
+        }
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let lagged = commands.try_recv().expect("resync after lag");
+        assert_eq!(lagged.params, clear.params);
+        lagged
+            .ack
+            .send(Err(super::DaemonCallFailure::Rejected(RpcErrorObject {
+                code: METHOD_NOT_FOUND_CODE,
+                message: "method not found".into(),
+                data: None,
+            })))
+            .unwrap();
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(commands.try_recv().is_err(), "no retry on a legacy daemon");
+        events.publish(AgentEvent::PreferencesChanged(AgentPreferencesDto {
+            revision: 4,
+            values: [(
+                CUSTOM_CATEGORIES_PREF_KEY.to_owned(),
+                json!([{"id":"zip","name":"Zip","extensions":["zip"],"saveDir":"/zip"}]),
+            )]
+            .into(),
+        }));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        assert!(
+            commands.try_recv().is_err(),
+            "preferences cannot add support"
+        );
+        events.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert!(futures_util::poll!(&mut publisher).is_pending());
+        let upgraded = commands.try_recv().expect("probe the next connection");
+        assert_eq!(upgraded.params.unwrap()["rules"][0]["saveDir"], "/zip");
+        upgraded.ack.send(Ok(json!(true))).unwrap();
+        cancel.cancel();
+        publisher.await;
+    }
+
+    #[tokio::test]
+    async fn drop_folder_legacy_daemon_reports_unsupported_to_gateway() {
+        let (client, mut commands, settle) = pending_client();
+        client
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        settle.settle();
+        let call = client.call::<(), Value>(method::DAEMON_DROP_FOLDER_STATUS, None);
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        let cmd = commands.try_recv().unwrap();
+        cmd.ack
+            .send(Err(super::DaemonCallFailure::Rejected(RpcErrorObject {
+                code: METHOD_NOT_FOUND_CODE,
+                message: "method not found".into(),
+                data: None,
+            })))
+            .unwrap();
+        assert_eq!(
+            call.await.unwrap_err().code,
+            ApplicationErrorCode::Unsupported
+        );
     }
 
     #[tokio::test]
@@ -2893,6 +3037,7 @@ mod tests {
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (listener, url) = loopback_listener().await;
+            let (dispatched, observed_dispatch) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -2921,6 +3066,7 @@ mod tests {
                 .await;
                 let measure = read_request(&mut ws).await;
                 assert_eq!(measure.method, method::DAEMON_NET_MEASURE_ROUTES);
+                dispatched.send(()).unwrap();
                 let cancel = read_request(&mut ws).await;
                 assert_eq!(cancel.method, method::SYSTEM_CANCEL);
                 let params: CancelRequestParams =
@@ -2958,6 +3104,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            observed_dispatch.await.unwrap();
             drop(response);
             server.await.unwrap();
             // 命令通道保持打开：链路只能因 daemon 断开而结束（关闭通道会让循环走正常收尾分支）。
@@ -2969,6 +3116,113 @@ mod tests {
         })
         .await
         .expect("abandoned call cancellation");
+    }
+
+    #[tokio::test]
+    async fn abandoned_queued_probe_is_not_sent_but_ordinary_write_still_is() {
+        use fluxdown_protocol::{ServiceHello, ServiceRole, Snapshot, SnapshotBody};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (listener, url) = loopback_listener().await;
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                daemon_handshake(&mut ws, TOKEN).await;
+                let hello = read_request(&mut ws).await;
+                let reply =
+                    ServiceHello::new(ServiceRole::Daemon, "daemon", "test", "instance", vec![]);
+                send_response(
+                    &mut ws,
+                    RpcResponse::success(hello.id, serde_json::to_value(reply).unwrap()),
+                )
+                .await;
+                let snapshot_request = read_request(&mut ws).await;
+                let snapshot = Snapshot {
+                    epoch: "e".into(),
+                    sequence: 1,
+                    body: SnapshotBody::Daemon(Box::default()),
+                };
+                send_response(
+                    &mut ws,
+                    RpcResponse::success(
+                        snapshot_request.id,
+                        serde_json::to_value(snapshot).unwrap(),
+                    ),
+                )
+                .await;
+                // The first frame must be the ordinary write, not the abandoned probe
+                // (nor a system.cancel for a probe which should never have been sent).
+                let write = read_request(&mut ws).await;
+                assert_eq!(write.method, method::DAEMON_PLUGIN_UPDATE_SETTINGS);
+                send_response(&mut ws, RpcResponse::success(write.id, Value::Null)).await;
+                let task = read_request(&mut ws).await;
+                assert_eq!(task.method, method::DAEMON_TASK_LIST);
+                send_response(&mut ws, RpcResponse::success(task.id, Value::Null)).await;
+            });
+
+            let config = super::DaemonClientConfig::new(url.clone(), TOKEN);
+            let super::ConnectedDaemon {
+                socket,
+                snapshot,
+                buffered,
+                ..
+            } = super::connect(&config, &fixed(&url), true)
+                .await
+                .unwrap_or_else(|_| panic!("connect"));
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let (command_tx, mut commands) = tokio::sync::mpsc::channel(3);
+            for (method, params) in [
+                (
+                    method::DAEMON_DIAGNOSTICS_DIRECTORY,
+                    json!({ "action": "run", "key": "test-ticket" }),
+                ),
+                (
+                    method::DAEMON_PLUGIN_UPDATE_SETTINGS,
+                    json!({ "pluginId": "p", "entries": {} }),
+                ),
+            ] {
+                let (ack, response) = tokio::sync::oneshot::channel();
+                command_tx
+                    .send(super::ClientCommand {
+                        method: method.to_owned(),
+                        params: Some(params),
+                        ack,
+                        deadline: None,
+                    })
+                    .await
+                    .unwrap();
+                drop(response);
+            }
+            let (ack, response) = tokio::sync::oneshot::channel();
+            command_tx
+                .send(super::ClientCommand {
+                    method: method::DAEMON_TASK_LIST.to_owned(),
+                    params: None,
+                    ack,
+                    deadline: None,
+                })
+                .await
+                .unwrap();
+
+            // The receivers above are closed while the commands are still queued;
+            // starting the connection runner only now makes the race deterministic.
+            let runner = tokio::spawn(async move {
+                super::run_connected(
+                    socket,
+                    &mut commands,
+                    &tx,
+                    (snapshot.epoch, snapshot.sequence),
+                    buffered,
+                )
+                .await
+            });
+            assert!(response.await.unwrap().is_ok());
+            server.await.unwrap();
+            runner.await.unwrap().expect_err("daemon closed the link");
+            drop(command_tx);
+        })
+        .await
+        .expect("abandoned queued probe");
     }
 
     /// 快照随任务数增长且单帧发出；超过 tungstenite 默认 16 MiB 帧上限时连接仍须建立

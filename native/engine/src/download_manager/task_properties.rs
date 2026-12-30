@@ -825,12 +825,29 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// 归还任务限速器，并让它的诊断窗口不再归属任何限速桶。
+    pub(super) fn release_limiter(&mut self, task_id: &str) {
+        self.limits.release_task(task_id);
+        self.db.speed_history_live().unbind_limiter(task_id);
+    }
+
     pub(super) fn limiter_for_task(
         &mut self,
         task_id: &str,
         queue_id: &str,
         limit: i64,
     ) -> crate::speed_limiter::SpeedLimiter {
+        // 诊断窗口按实际限速桶归属：独立限速的队列用自己的桶，其余归全局。
+        if !self.runs.active(task_id).is_some_and(|run| run.is_bt) {
+            let bucket = if self.queue.speed_limit_kbps(queue_id) > 0 {
+                queue_id
+            } else {
+                ""
+            };
+            self.db
+                .speed_history_live()
+                .bind_limiter(task_id.into(), bucket);
+        }
         self.limits.for_task(
             task_id,
             queue_id,

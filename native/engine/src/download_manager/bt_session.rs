@@ -368,6 +368,11 @@ impl DownloadManager {
         self.db
             .set_task_bt_limits(task_id, download_limit_bps, upload_limit_bps)
             .await?;
+        if download_limit_bps.is_some_and(|bps| bps.max(0) != task.bt_download_limit_bps.max(0)) {
+            self.db
+                .speed_history_live()
+                .policy_changed(|id| id == task_id);
+        }
         #[cfg(feature = "bt")]
         if let Some(task) = self.db.load_task_by_id(task_id).await? {
             self.apply_task_bt_limits(&task).await;
@@ -952,6 +957,13 @@ impl DownloadManager {
             .map_err(BtTaskOpError::StateConflict)
     }
 
+    #[cfg(feature = "bt")]
+    fn bt_selection_starting(&self, task_id: &str) -> bool {
+        self.bt_selection_ready
+            .get(task_id)
+            .is_some_and(|(_, ready)| !ready.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// BT 任务的文件表（「文件」页）：每个非 padding 文件的路径、大小、已校验字节与优先级。
     ///
     /// 任务在会话里时取句柄实况；不在会话里（未启动 / 重启后尚未恢复 / 已完成未做种）时由
@@ -979,7 +991,7 @@ impl DownloadManager {
         let completed = task.status == 3;
         // 文件选择确认之前（选择对话框还开着）不能改：确认会整体覆盖选择。
         let selection = self.db.load_bt_selected_files(task_id).await?;
-        let editable = !completed && selection.is_some();
+        let editable = !completed && selection.is_some() && !self.bt_selection_starting(task_id);
         if let Some(bt) = &self.bt_session
             && let Some(live) = bt.live_task_files(task_id).await
         {
@@ -1137,6 +1149,11 @@ impl DownloadManager {
                 "the download has already completed".to_owned(),
             ));
         }
+        if self.bt_selection_starting(task_id) {
+            return Err(BtTaskOpError::StateConflict(
+                "the initial file selection is still being applied".to_owned(),
+            ));
+        }
         let Some(selection) = self.db.load_bt_selected_files(task_id).await? else {
             return Err(BtTaskOpError::StateConflict(
                 "the files to download have not been chosen yet".to_owned(),
@@ -1209,61 +1226,27 @@ impl DownloadManager {
     /// 优先用库里持久化的种子字节；纯磁力任务只有磁力链接，不返回种子字节。
     ///
     /// # Errors
-    /// 任务不存在、不是 BT 任务或读库失败。
+    /// 任务不存在、不是 BT 任务、导出的 v2 种子元数据不完整或读库失败。
     #[cfg(feature = "bt")]
-    pub async fn torrent_share(
+    pub fn torrent_share(
         &self,
         task_id: &str,
         include_torrent: bool,
-    ) -> Result<
-        (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
-        crate::bt_local_seed::LocalSeedError,
-    > {
-        use crate::bt_local_seed::{LocalSeedError, TorrentShare, torrent_share};
-        let db_error =
-            |error: crate::error::DbError| LocalSeedError::Operation(format!("{error:#}"));
-        let task = self
-            .db
-            .load_task_by_id(task_id)
-            .await
-            .map_err(db_error)?
-            .ok_or_else(|| LocalSeedError::InvalidArgument("task not found".to_owned()))?;
-        let extras = crate::bt_downloader::extra_trackers_for(&self.bt_config);
-        let bytes = self
-            .db
-            .load_torrent_file_bytes(task_id)
-            .await
-            .map_err(db_error)?
-            .filter(|bytes| !bytes.is_empty());
-        if let Some(bytes) = bytes {
-            let share = torrent_share(&bytes, &extras)?;
-            return Ok((share, include_torrent.then_some(bytes)));
-        }
-        if is_magnet(&task.url) {
-            let info_hash = TorrentSource::Magnet(task.url.clone())
-                .info_hash_hex()
-                .ok_or_else(|| LocalSeedError::InvalidArgument("invalid magnet link".to_owned()))?;
-            let info_hash_v2 =
-                librqbit::Magnet::parse(&crate::bt_downloader::normalize_magnet(&task.url))
-                    .ok()
-                    .and_then(|magnet| magnet.as_id32())
-                    .map(|hash| hash.as_string())
-                    .unwrap_or_default();
-            let name = crate::bt_downloader::magnet_display_name(&task.url).unwrap_or_default();
-            let magnet = crate::bt_downloader::magnet_with_trackers(&task.url, &extras);
-            return Ok((
-                TorrentShare {
-                    info_hash,
-                    info_hash_v2,
-                    name,
-                    magnet,
-                },
-                None,
-            ));
-        }
-        Err(LocalSeedError::InvalidArgument(
-            "not a BitTorrent task".to_owned(),
-        ))
+    ) -> impl Future<
+        Output = Result<
+            (crate::bt_local_seed::TorrentShare, Option<Vec<u8>>),
+            crate::bt_local_seed::LocalSeedError,
+        >,
+    > + Send
+    + use<> {
+        super::bt_share::prepare(
+            self.db.clone(),
+            task_id.to_owned(),
+            include_torrent,
+            crate::bt_downloader::extra_trackers_for(&self.bt_config),
+            self.bt_session.clone(),
+            self.app_data_dir.clone(),
+        )
     }
 
     /// 已完成 BT 任务的完整性校验（`daemon.task.verify`）：按种子 piece 表全量重哈希
@@ -1377,7 +1360,13 @@ impl DownloadManager {
     ///
     /// 抓取失败时**不**退化成「把 .torrent 当普通文件下下来」——那正是要修的
     /// 老毛病；条目留在 `New` 并进入指数退避，到期后自动重试（临时网络抖动自愈）。
-    pub(super) async fn on_rss_torrent_ready(&mut self, outcome: crate::rss::RssTorrentOutcome) {
+    pub(super) async fn on_rss_torrent_ready(
+        &mut self,
+        outcome: crate::rss::RssTorrentOutcome,
+    ) -> bool {
+        if !self.rss.torrent_current(&outcome).await {
+            return false;
+        }
         let plan = *outcome.plan;
         if !outcome.error.is_empty() {
             log_info!(
@@ -1390,7 +1379,7 @@ impl DownloadManager {
             self.rss
                 .record_torrent_failure(&plan.source_id, &plan.guid)
                 .await;
-            return;
+            return false;
         }
         let spec = NewTaskSpec {
             // BT 任务的 url 由 create_task 换成 `torrent-file://local` 哨兵，
@@ -1403,18 +1392,19 @@ impl DownloadManager {
             queue_id: plan.queue_id.clone(),
             start_paused: plan.start_paused,
             unattended_selection: true,
-            category_route: Self::rss_category_route(&plan.save_dir),
+            category_route: self.rss_category_route(&plan.save_dir),
             ..Default::default()
         };
         let notify = plan.notify;
         let title = plan.title.clone();
         let source_id = plan.source_id.clone();
         if self.finish_rss_task(&plan, spec).await.is_none() {
-            return;
+            return false;
         }
         self.rss
             .broadcast_items(&source_id, if notify { vec![title] } else { Vec::new() })
             .await;
         self.rss.broadcast_sources().await;
+        true
     }
 }

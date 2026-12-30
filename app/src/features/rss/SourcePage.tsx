@@ -9,6 +9,7 @@ import { daemonField, session } from "../../store";
 import { Banner, Button, Card, CommitNumber, CommitText, EmptyState, Page, Row, Section, Skeleton } from "../../ui";
 import { deleteSource, ignoreAllNew, isRefreshing, refreshSources, settleBacklog } from "./actions";
 import { clock } from "./clock";
+import { failureText } from "./text";
 import { type SourceEditor, useSourceEditor } from "./editor";
 import { DestinationRows, ProviderPart } from "./FormRows";
 
@@ -58,7 +59,7 @@ function StatusPart(props: PartProps): JSX.Element {
         <Banner
           tone="error"
           title={props.source.failCount > 1 ? t("rssFailedTimes", { n: props.source.failCount }) : t("rssEmptyError")}
-          message={`${props.source.lastError}\n${t("appRssFailureHelp")}`}
+          message={failureText(props.source, t("appRssFailureHelp"))}
         />
       </If>
       <Section>

@@ -17,6 +17,7 @@ import {
   RotateCw,
   Square,
   SquareCheck,
+  Stethoscope,
   Trash2,
 } from 'lucide-react'
 import type { GroupDto } from '../../../lib/rpc'
@@ -69,6 +70,7 @@ interface TaskMenuContext {
   t: Translate
   views: readonly DownloadTaskView[]
   showDetail: (taskId: string) => void
+  diagnose?: (taskId: string) => void
   selectAll?: () => void
   /** 插件贡献的任务右键命令（`taskMenu: true`），位于全选与删除组之间。 */
   pluginCommands?: readonly PluginCommandRef[]
@@ -114,7 +116,7 @@ export function pluginTaskMenuEntries(t: Translate, commands: readonly PluginCom
   ]
 }
 
-export function buildTaskMenu({ t, views, showDetail, selectAll, pluginCommands = [] }: TaskMenuContext): MenuEntry[] {
+export function buildTaskMenu({ t, views, showDetail, diagnose, selectAll, pluginCommands = [] }: TaskMenuContext): MenuEntry[] {
   if (views.length === 0) return []
   const entries: MenuEntry[] = []
   const only = views.length === 1 ? views[0] : undefined
@@ -172,6 +174,9 @@ export function buildTaskMenu({ t, views, showDetail, selectAll, pluginCommands 
       icon: FolderOpen,
       onSelect: () => void revealTaskFile(only.taskId),
     })
+  }
+  if (only && only.source === 'local' && diagnose) {
+    entries.push({ type: 'item', key: 'diagnose', label: t('downloadDiagTitle'), icon: Stethoscope, onSelect: () => diagnose(only.taskId) })
   }
   if (only && canEditTaskProperties(only)) {
     entries.push({ type: 'item', key: 'edit-task', label: t('taskEditTitle'), icon: Pen, onSelect: () => openTaskEdit(only.taskId) })

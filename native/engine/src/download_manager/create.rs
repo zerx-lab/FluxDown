@@ -465,6 +465,8 @@ pub struct NewTaskSpec {
     /// 「免打扰跳过二次选择」设置（config `silent_skip_selection`）决定。
     /// 手动新建下载保持 false，用户仍然自己挑文件/画质。
     pub unattended_selection: bool,
+    /// Trusted folder import. Requires an enabled rule and unattended BT input.
+    pub bt_rule_import: bool,
     /// 自定义 HTTP method（None = GET）。
     pub method: Option<String>,
     /// 捕获的请求体（POST 接管）。
@@ -516,6 +518,8 @@ pub enum CreateRejection {
     InvalidChecksum(String),
     /// 请求头无法序列化落库。
     InvalidHeaders(String),
+    /// The requested rule policy is disabled or inconsistent with this task.
+    InvalidBtRule,
 }
 
 /// [`DownloadManager::create_tasks_batch`] 的单项结果（与入参同序）。
@@ -531,7 +535,7 @@ pub enum BatchItemOutcome {
 
 /// 创建流水线「准备」阶段的产物：落库行与发布动作所需的全部内存事实。
 pub(super) struct PreparedTask {
-    task_id: String,
+    pub(super) task_id: String,
     /// 真实下载地址（thunder 已解码）。
     url: String,
     /// 落库 URL：种子文件任务为 `torrent-file://local` 哨兵。
@@ -553,6 +557,7 @@ pub(super) struct PreparedTask {
     torrent_file_bytes: Vec<u8>,
     proxy_url: String,
     user_agent: String,
+    initial_captured_user_agent: bool,
     queue_id: String,
     checksum: String,
     ignore_tls_errors: bool,
@@ -568,6 +573,7 @@ pub(super) struct PreparedTask {
     group_id: String,
     resolver_item: String,
     unattended_selection: bool,
+    bt_rule_state: String,
     resolver_plugin_id: String,
     /// 多插件同时匹配且站点无确认过的默认插件（见 `plugin::routing`）。
     resolver_choice_pending: bool,
@@ -585,6 +591,8 @@ pub(super) struct PreparedTask {
 
 /// 一次创建调用内共享的只读/累积上下文：去重候选与站点凭据库各只读一次。
 pub(super) struct CreateBatchContext {
+    pub(super) folder_import: bool,
+    bt_rule: Result<crate::bt_file_rule::Policy, String>,
     /// 归一化 URL → 活跃任务 ID；`None` = 去重关闭（或本批无可比较 URL）。
     /// 新接受的任务即时并入，批内重复链接因此解析为首项的 ID。
     dedup: Option<HashMap<String, String>>,
@@ -599,6 +607,7 @@ impl std::fmt::Display for CreateRejection {
             Self::InvalidThunderLink(reason) => write!(formatter, "invalid thunder link: {reason}"),
             Self::InvalidChecksum(reason) => write!(formatter, "invalid checksum: {reason}"),
             Self::InvalidHeaders(reason) => write!(formatter, "invalid request headers: {reason}"),
+            Self::InvalidBtRule => formatter.write_str("invalid BT file selection policy"),
         }
     }
 }
@@ -619,7 +628,7 @@ impl PreparedTask {
         if self.start_paused { 2 } else { 0 }
     }
 
-    fn row(&self) -> NewTaskRow<'_> {
+    pub(super) fn row(&self) -> NewTaskRow<'_> {
         let (status, error_message) = if self.resolver_unavailable() {
             (4, RESOLVER_UNAVAILABLE_MESSAGE)
         } else {
@@ -661,7 +670,11 @@ impl PreparedTask {
             resolver_item: &self.resolver_item,
             unattended: self.unattended_selection,
             // 无人值守的 BT 任务按「全部文件」落库（三态语义见 `save_bt_selected_files`）。
-            bt_selected_files: if self.unattended_selection && self.is_bt {
+            bt_rule_state: &self.bt_rule_state,
+            bt_selected_files: if self.unattended_selection
+                && self.is_bt
+                && self.bt_rule_state.is_empty()
+            {
                 "all"
             } else {
                 ""
@@ -681,7 +694,7 @@ impl PreparedTask {
 impl CreateBatchContext {
     /// 登记已接受的任务，使同批后续重复项命中它。创建即失败（status=4）
     /// 的任务不属于活跃集合，与逐条创建时 `active_task_urls` 的状态过滤一致。
-    fn note_accepted(&mut self, task: &PreparedTask) {
+    pub(super) fn note_accepted(&mut self, task: &PreparedTask) {
         if let Some(active) = self.dedup.as_mut()
             && !task.record_flv
             && !task.resolver_unavailable()
@@ -728,13 +741,14 @@ impl DownloadManager {
 
     /// Return the task ID and whether this request created it.
     pub async fn create_task_with_receipt(&mut self, spec: NewTaskSpec) -> Option<(String, bool)> {
-        self.create_single_task(spec, false).await
+        self.create_single_task(spec, false, None).await
     }
 
     pub(super) async fn create_single_task(
         &mut self,
         spec: NewTaskSpec,
         manifest_singleton: bool,
+        feed: Option<&crate::rss::RssDownloadPlan>,
     ) -> Option<(String, bool)> {
         match self
             .create_tasks_inner(
@@ -742,6 +756,7 @@ impl DownloadManager {
                 vec![spec],
                 CreationAnnounce::Single,
                 manifest_singleton,
+                feed,
             )
             .await
         {
@@ -779,7 +794,7 @@ impl DownloadManager {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
-        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false)
+        self.create_tasks_inner(Some(batch_id), specs, CreationAnnounce::Batch, false, None)
             .await
     }
 
@@ -790,6 +805,7 @@ impl DownloadManager {
         specs: Vec<NewTaskSpec>,
         announce: CreationAnnounce,
         manifest_singleton: bool,
+        feed: Option<&crate::rss::RssDownloadPlan>,
     ) -> Result<Vec<BatchItemOutcome>, DbError> {
         if let Some(batch_id) = batch_id
             && let Some(stored) = self.db.load_create_batch_results(batch_id).await?
@@ -847,7 +863,24 @@ impl DownloadManager {
             let record = batch_id
                 .zip(results.as_deref())
                 .map(|(batch_id, results)| CreateBatchRecord { batch_id, results });
-            self.db.insert_new_tasks(&rows, record).await?
+            let receipt = if let (Some(plan), Some(task)) = (feed, prepared.first()) {
+                let source = self
+                    .rss
+                    .source(&plan.source_id)
+                    .ok_or_else(|| DbError::InvalidConfig("subscription removed".into()))?;
+                Some(crate::db::import_receipt::SubscriptionReceipt {
+                    task: &task.task_id,
+                    source,
+                    item: (&plan.source_id, &plan.guid),
+                    url: &plan.url,
+                    login: None,
+                })
+            } else {
+                None
+            };
+            self.db
+                .insert_with_drop_receipt(&rows, record, None, receipt)
+                .await?
         };
 
         // (c) 发布。
@@ -857,7 +890,7 @@ impl DownloadManager {
 
     /// 读取本次创建调用的共享上下文。去重开关与活跃 URL 集合各至多读一次，
     /// 且仅当存在可比较 URL（非种子上传、URL 非空）时才读。
-    async fn begin_create_context(
+    pub(super) async fn begin_create_context(
         &self,
         specs: &[NewTaskSpec],
     ) -> Result<CreateBatchContext, DbError> {
@@ -876,7 +909,22 @@ impl DownloadManager {
         } else {
             None
         };
+        let bt_rule = if specs.iter().any(|s| {
+            s.bt_rule_import
+                || (self.selector.supports_bt_file_rules()
+                    && !s.unattended_selection
+                    && s.selected_file_indices.is_empty()
+                    && (!s.torrent_file_bytes.is_empty()
+                        || is_magnet(&s.url)
+                        || crate::thunder::is_thunder_url(&s.url)))
+        }) {
+            super::bt_rules::current_policy(&self.db).await?
+        } else {
+            Ok(crate::bt_file_rule::Policy::default())
+        };
         Ok(CreateBatchContext {
+            folder_import: false,
+            bt_rule,
             dedup,
             site_auth: SiteAuthSession::default(),
         })
@@ -885,7 +933,7 @@ impl DownloadManager {
     /// 「准备」阶段：把一份 [`NewTaskSpec`] 变成可落库/可发布的 [`PreparedTask`]，
     /// 或判定为去重命中 / 被拒绝。除站点凭据库首次读取与 resolver 插件匹配外
     /// 不做任何 I/O。
-    async fn prepare_new_task(
+    pub(super) async fn prepare_new_task(
         &self,
         spec: NewTaskSpec,
         context: &mut CreateBatchContext,
@@ -914,6 +962,7 @@ impl DownloadManager {
             mut extra_headers,
             selected_file_indices,
             unattended_selection,
+            bt_rule_import,
             method,
             body,
             audio_url,
@@ -971,6 +1020,9 @@ impl DownloadManager {
         } else {
             None
         };
+        if crate::url_kind::remote_url(&url) && !context.folder_import {
+            return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
         // BT 禁用门禁：BT 被用户显式禁用时，拒绝创建 magnet 链接或种子文件任务。
         // 调用方（daemon）可用 `rejects_new_bt_task` 预检；这里是兜底，
         // 保证绕过预检的调用方也不会落库。
@@ -989,6 +1041,36 @@ impl DownloadManager {
                 UNSUPPORTED_PROTOCOL_MESSAGE
             );
             return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
+        let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
+        let source = if bt_rule_import {
+            if !is_bt
+                || !unattended_selection
+                || thunder_origin_url.is_some()
+                || !selected_file_indices.is_empty()
+            {
+                return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+            }
+            Some(super::bt_rules::Source::FolderImport)
+        } else if is_bt
+            && !unattended_selection
+            && selected_file_indices.is_empty()
+            && self.selector.supports_bt_file_rules()
+        {
+            Some(super::bt_rules::Source::Interactive)
+        } else {
+            None
+        };
+        let policy = if let Some(source) = source {
+            let Ok(config) = &context.bt_rule else {
+                return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+            };
+            super::bt_rules::select_policy(config, source)
+        } else {
+            None
+        };
+        if bt_rule_import && policy.is_none() {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
         }
         // URL 去重（config `dedup_same_url`，默认关闭）：种子上传没有真实 URL 可比较。
         if !fresh_download
@@ -1023,24 +1105,25 @@ impl DownloadManager {
         // （覆盖捕获到的同名头）并按需保存到站点凭据库；未显式提供且头中
         // 无 Authorization → 自动套用该站点已保存的凭据。注入发生在请求
         // 上下文持久化之前，resume / probe 全链路自动携带。
-        self.apply_site_auth(
-            &mut context.site_auth,
-            &url,
-            &mut extra_headers,
-            &http_user,
-            &http_password,
-            save_site_auth,
-        )
-        .await;
+        if !context.folder_import {
+            self.apply_site_auth(
+                &mut context.site_auth,
+                &url,
+                &mut extra_headers,
+                &http_user,
+                &http_password,
+                save_site_auth,
+            )
+            .await;
+        }
         // 单任务 UA 也属于请求身份。将显式覆盖值并入已持久化请求头，使暂停、
         // 进程重启后的 resume 与首次请求一致；调用方已捕获的 User-Agent 优先。
-        if !user_agent.is_empty()
-            && !extra_headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("user-agent"))
-        {
-            extra_headers.insert("User-Agent".to_string(), user_agent.clone());
-        }
+        let initial_captured_user_agent =
+            crate::http_request::snapshot_task_user_agent(&mut extra_headers, &user_agent);
+        // resolver 可能整表替换请求头。客户端默认 UA 与恢复时一样取基础快照。
+        let user_agent = crate::http_request::selected_user_agent(&extra_headers)
+            .filter(|captured| *captured != user_agent)
+            .map_or(user_agent, str::to_owned);
         // 任务必属队列：未指定时归入内置主队列（'' 不再是有效归属，统一
         // 覆盖旧客户端信号 / aria2 / REST / CLI 等所有创建入口）。
         let queue_id = if queue_id.is_empty() {
@@ -1069,7 +1152,9 @@ impl DownloadManager {
         // aria2 `out` / REST / 新建对话框 `out=` 允许 `子目录/文件名`（相对 save_dir）。
         // 下载器只把 file_name 当单个组件清洗（防穿越），子目录必须在落库前并入
         // save_dir，否则会被压平成 `子目录_文件名`（#716）。BT 的名字另有语义，不拆。
-        let is_bt = is_magnet(&url) || !torrent_file_bytes.is_empty();
+        let Ok(bt_rule_state) = super::bt_rules::new_state(policy, bt_rule_import) else {
+            return PrepareOutcome::Rejected(CreateRejection::InvalidBtRule);
+        };
         let (save_dir, file_name, has_subdir) = if is_bt {
             (save_dir, file_name, false)
         } else {
@@ -1130,12 +1215,13 @@ impl DownloadManager {
                 }
             }
         };
-        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = if record_flv {
-            (String::new(), false, false)
-        } else {
-            self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
-                .await
-        };
+        let (resolver_plugin_id, choice_pending, resolver_fail_closed) =
+            if record_flv || context.folder_import {
+                (String::new(), false, false)
+            } else {
+                self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
+                    .await
+            };
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
         let resolver_choice_pending = choice_pending && resolver_item.is_empty();
@@ -1234,6 +1320,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,
@@ -1249,6 +1336,7 @@ impl DownloadManager {
             group_id,
             resolver_item,
             unattended_selection,
+            bt_rule_state,
             resolver_plugin_id,
             resolver_choice_pending,
             resolver_fail_closed,
@@ -1263,7 +1351,7 @@ impl DownloadManager {
     /// 「发布」阶段。创建事实先于所有进度帧——尚未 spawn/probe，完整事实必定
     /// 先于任何进度帧；不用完成后再读库补发，也就不会把已完成任务退回 pending。
     /// 建组/裂变仍在尾部统一快照（`suppress_bulk_broadcasts`）。
-    async fn publish_created_tasks(
+    pub(super) async fn publish_created_tasks(
         &mut self,
         prepared: Vec<PreparedTask>,
         tasks: Vec<TaskInfo>,
@@ -1307,6 +1395,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,
@@ -1424,6 +1513,11 @@ impl DownloadManager {
                 probe_spec.egress = egress.router.clone();
                 probe_spec.site_request_headers = self.site_request_headers.clone();
                 probe_spec.explicit_user_agent = !user_agent.trim().is_empty();
+                probe_spec.initial_captured_user_agent = initial_captured_user_agent;
+                if probe_spec.initial_captured_user_agent {
+                    probe_spec.initial_capture_fallback_ua =
+                        Some(self.resolved_task_ua("", &queue_id).to_owned());
+                }
                 if !probe_spec.explicit_user_agent {
                     probe_spec.site_user_agent_rules = self.site_user_agent_rules.clone();
                 }
@@ -1470,6 +1564,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,

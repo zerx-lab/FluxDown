@@ -131,9 +131,13 @@ mod browser_archive;
 mod bt_archive;
 #[cfg(feature = "bt")]
 mod bt_rebuild;
+mod bt_rules;
+#[cfg(feature = "bt")]
+mod bt_share;
 #[cfg(feature = "bt")]
 mod bt_storage_ops;
 pub(crate) mod content_reuse;
+pub mod drop_folder;
 mod group_dirs;
 mod launch;
 pub mod net_probe;
@@ -148,6 +152,7 @@ mod run_registry;
 mod settle;
 #[cfg(feature = "bt")]
 mod startup_cleanup;
+pub(crate) mod subscription_import;
 mod task_limits;
 mod task_properties;
 pub use boost::BoostError;
@@ -478,6 +483,9 @@ pub(crate) enum TaskDonePhase {
     DecisionReady(crate::selection::FileExistsChoice),
     /// Verified bytes found off-actor; serialize association with file operations.
     ReuseCandidate(Box<content_reuse::ReuseCandidate>),
+    /// A metadata-only worker needs the actor to commit an explicit decision.
+    #[cfg(feature = "bt")]
+    BtRuleDecision(Box<bt_rules::Decision>),
     /// Off-actor BT archive recognition or storage move has produced a result.
     #[cfg(all(feature = "bt", feature = "plugins"))]
     BtArchiveWorkReady,
@@ -580,6 +588,7 @@ struct QueuedTask {
     proxy_url: String,
     /// Per-task user-agent override. Empty = use global UA setting.
     user_agent: String,
+    initial_captured_user_agent: bool,
     /// Named queue ID this task belongs to. Empty = default queue.
     queue_id: String,
     /// Checksum spec for post-download integrity verification.
@@ -685,6 +694,9 @@ pub struct DownloadManager {
     /// Wrapped in `Arc` so spawned download tasks can cache handles.
     #[cfg(feature = "bt")]
     bt_session: Option<Arc<SharedBtSession>>,
+    // A cached handle is published before the worker finishes applying its initial choice.
+    #[cfg(feature = "bt")]
+    bt_selection_ready: HashMap<String, (u64, Arc<AtomicBool>)>,
     /// 当前 BT 会话的出口标签（`bt:*`，见 [`crate::auto_proxy::route`]）与脱敏端点：
     /// 代理在建会话时定死，BT 任务起跑 / 恢复 / 续种时按它落「链路」标签。
     #[cfg(feature = "bt")]
@@ -813,6 +825,9 @@ pub struct DownloadManager {
     /// Process-local browser non-GET requests for resuming unfinished tasks.
     /// Removed on completion, deletion, or URL replacement; never persisted.
     replayable_requests: HashMap<String, ReplayableRequest>,
+    /// 未完成任务的 HLS 会话 Cookie：有的站点只下发一次，暂停后继续仍要带上。
+    /// 完成、删除或换源时清除，不落库。
+    hls_sessions: HashMap<String, launch::RetainedSession>,
     /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
     /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
     browser_hosted_tasks: HashMap<String, BrowserHostedTask>,
@@ -899,6 +914,8 @@ pub struct DownloadManager {
     /// RSS 订阅子系统（轮询调度 + 条目状态机）。任务创建仍收敛在
     /// [`DownloadManager::create_task`]，`RssManager` 只产出建任务指令。
     pub rss: crate::rss::RssManager,
+    /// None while a supervising agent is preparing the first local preference snapshot.
+    pub rss_categories: Option<crate::category_route::CategoryRoute>,
     /// 任务事件 Webhook 推送（免费自托管）。`emit` 同步返回、网络 IO 自 spawn，
     /// 因此可以直接在生命周期点位上调用，不影响 actor。
     webhook: Arc<crate::webhook::WebhookDispatcher>,
@@ -1007,6 +1024,7 @@ impl DownloadManager {
         // RSS 子系统与 manager 共享同一个 DB 池与事件出口（两者都只是句柄
         // 克隆，不额外开连接）。
         let (rss_db, rss_sink) = (db.clone(), sink.clone());
+        db.subscriptions.initialize(&data_dir);
         let webhook = Arc::new(crate::webhook::WebhookDispatcher::new(&proxy_config));
         // 防吸血宿主：持有 guard、策略对象与事件泵（空闲时不占任何唤醒源）。
         #[cfg(feature = "bt")]
@@ -1076,6 +1094,7 @@ impl DownloadManager {
             priority_task_id: None,
             auto_paused_ids: Vec::new(),
             replayable_requests: HashMap::new(),
+            hls_sessions: HashMap::new(),
             browser_hosted_tasks: HashMap::new(),
             pending_file_unlinks: HashMap::new(),
             reserved_temp_paths: Arc::new(Mutex::new(HashSet::new())),
@@ -1084,6 +1103,9 @@ impl DownloadManager {
             selector,
             peer_source: None,
             rss: crate::rss::RssManager::new(rss_db, rss_sink),
+            rss_categories: Some(crate::category_route::CategoryRoute::default()),
+            #[cfg(feature = "bt")]
+            bt_selection_ready: HashMap::new(),
             webhook,
             restoring_on_start: false,
             #[cfg(feature = "bt")]
@@ -1195,7 +1217,7 @@ impl DownloadManager {
     /// 任务的上一段经历作废（重下、换源、删除）：清掉限速器、重试次数与定时器、备用链路
     /// 和解析状态。任务不得在运行。
     fn forget(&mut self, task_id: &str) {
-        self.limits.release_task(task_id);
+        self.release_limiter(task_id);
         self.uncommitted.remove(task_id);
         self.retry.forget(task_id);
         self.report_retry_pending();
@@ -1285,6 +1307,17 @@ impl DownloadManager {
     /// Update global speed limit (bytes/sec).  Takes effect immediately on
     /// all active and future HTTP/FTP/BT downloads.  0 = unlimited.
     pub fn set_speed_limit(&mut self, bps: u64) {
+        if self.limits.base_download_bps() != bps {
+            // 只影响走全局限速的运行：BT 与独立限速的队列不变。
+            self.db
+                .speed_history_live()
+                .limiter_policy_changed(|id, bound| {
+                    self.runs.active(id).is_none_or(|run| {
+                        run.is_bt
+                            || self.queue.speed_limit_kbps(bound.unwrap_or(&run.queue_id)) <= 0
+                    })
+                });
+        }
         self.limits.set_base_download(bps);
         self.apply_effective_speed_limits();
     }
@@ -1300,9 +1333,18 @@ impl DownloadManager {
     /// 设置或清除纯内存临时限速上限（如游戏模式），不写入持久化配置。
     ///
     /// 传入 `None` 或 `Some(0)` 表示该方向不施加临时上限；热生效到所有在跑任务与 BT 会话。
-    pub fn set_throttle_override(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
-        self.limits.set_throttle(download_bps, upload_bps);
+    /// 返回下载方向的临时上限是否改变（含独立限速的队列）。
+    pub fn set_throttle_override(
+        &mut self,
+        download_bps: Option<u64>,
+        upload_bps: Option<u64>,
+    ) -> bool {
+        let changed = self.limits.set_throttle(download_bps, upload_bps);
+        if changed {
+            self.db.speed_history_live().policy_changed(|_| true);
+        }
         self.apply_effective_speed_limits();
+        changed
     }
 
     /// Installs device-local protocol routes. Running HTTP-family tasks keep their clients

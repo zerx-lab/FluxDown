@@ -9,6 +9,38 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use super::{
     GatewayService, GatewayShell, Lane, ensure_exposed_auth_token, lane_for, load_or_create_bearer,
 };
+
+#[test]
+fn subscription_parameters_require_named_fields_and_an_authorized_host() {
+    use super::{method, subscription_params};
+    for name in [
+        method::DAEMON_RSS_VALIDATE,
+        method::DAEMON_RSS_CREATE_SOURCE,
+        method::DAEMON_RSS_UPDATE_SOURCE,
+    ] {
+        let mut array = serde_json::json!(["fluxdown.ftp", "ftp://example.test/"]);
+        assert!(subscription_params(&mut array, name, true, false).is_err());
+        for provider in [
+            "fluxdown.ftp",
+            "fluxdown.folder",
+            "fluxdown.sftp",
+            "fluxdown.dav",
+            "fluxdown.ftps",
+        ] {
+            let mut params = serde_json::json!({"providerId": provider, "_subscriptionSession":"fake", "_remoteSession":"fake"});
+            assert!(subscription_params(&mut params, name, false, false).is_err());
+            assert!(subscription_params(&mut params, name, false, true).is_ok());
+            assert_eq!(params, serde_json::json!({"providerId":provider}));
+        }
+    }
+    let mut feed = serde_json::json!({"url":"https://example.test/rss", "discover":true});
+    assert!(subscription_params(&mut feed, method::DAEMON_RSS_VALIDATE, false, false).is_ok());
+    assert!(feed.get("discover").is_none());
+    assert!(
+        subscription_params(&mut feed, method::AGENT_SUBSCRIPTION_AUTHORIZE, false, true).is_err()
+    );
+}
+
 #[tokio::test]
 async fn service_bearer_is_exact_stable_and_private() {
     let dir = std::env::temp_dir().join(format!(
@@ -624,6 +656,7 @@ impl TestGateway {
             blobs.clone(),
             link.clone(),
             None,
+            server_mode,
         ));
         let mut api_config = fluxdown_api::server::ApiServerConfig::from_config_map(
             &std::collections::HashMap::new(),
@@ -2881,8 +2914,12 @@ async fn every_canonical_agent_method_reaches_a_real_dispatch_branch() {
         .filter(|name| name.starts_with("agent."))
         .enumerate()
     {
-        // 版本检查会真的访问官方站点；用非法渠道让它在触网前返回 InvalidArgument。
-        let params = if method_name == fluxdown_protocol::method::AGENT_UPDATE_CHECK {
+        // 订阅分支先校验具名参数，再检查宿主支持；用数组区分平台限制与分发缺失。
+        let subscription = method_name.starts_with("agent.subscription.");
+        let params = if subscription {
+            serde_json::json!([])
+        } else if method_name == fluxdown_protocol::method::AGENT_UPDATE_CHECK {
+            // 版本检查会真的访问官方站点；用非法渠道让它在触网前返回 InvalidArgument。
             serde_json::json!({ "channel": "offline-test" })
         } else if method_name == fluxdown_protocol::method::AGENT_CLOUD_ENDPOINT_SET {
             serde_json::json!({ "baseUrl": &cloud_base })
@@ -2902,7 +2939,18 @@ async fn every_canonical_agent_method_reaches_a_real_dispatch_branch() {
         )
         .await
         .unwrap_or_else(|_| panic!("{method_name} dispatch timed out"));
-        if let RpcResponse::Failure(failure) = response
+        if subscription {
+            let RpcResponse::Failure(failure) = response else {
+                panic!("{method_name} accepted positional parameters");
+            };
+            let data = failure.error.data.expect("subscription error data");
+            assert_eq!(
+                data.code,
+                ApplicationErrorCode::InvalidArgument,
+                "{method_name}"
+            );
+            assert_eq!(data.field.as_deref(), Some("params"), "{method_name}");
+        } else if let RpcResponse::Failure(failure) = response
             && failure.error.data.as_ref().map(|data| data.code)
                 == Some(ApplicationErrorCode::Unsupported)
         {
@@ -2912,6 +2960,58 @@ async fn every_canonical_agent_method_reaches_a_real_dispatch_branch() {
     harness.finish().await;
     shutdown.cancel();
     cloud_server.await.expect("join cloud fixture");
+}
+
+#[tokio::test]
+async fn assistant_measurement_uses_only_the_typed_internal_route() {
+    use crate::daemon_client::DaemonClient;
+    use fluxdown_protocol::{NetMeasureParams, NetMeasureResultDto, method};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let daemon = DaemonClient::answering({
+        let calls = calls.clone();
+        move |name| {
+            assert_eq!(name, method::DAEMON_NET_MEASURE_ROUTES);
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(serde_json::to_value(NetMeasureResultDto::default()).expect("serialize fixture"))
+        }
+    });
+    let harness = TestGateway::new_bound_link(
+        "assistant-measurement-internal",
+        false,
+        false,
+        "127.0.0.1:0",
+        false,
+        false,
+        GatewayTestExtras {
+            daemon: Some(daemon),
+            ..Default::default()
+        },
+    )
+    .await;
+    let params = NetMeasureParams {
+        task_id: Some("task-1".to_owned()),
+        ..Default::default()
+    };
+    let error = harness
+        .service
+        .dispatch_local(
+            method::DAEMON_NET_MEASURE_ROUTES,
+            serde_json::to_value(&params).expect("serialize measurement"),
+        )
+        .await
+        .expect_err("direct RPC remains forbidden");
+    assert_eq!(error.code, ApplicationErrorCode::Unsupported);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let result = harness
+        .service
+        .measure_routes_for_assistant(params)
+        .await
+        .expect("typed assistant route");
+    assert_eq!(result, NetMeasureResultDto::default());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    harness.finish().await;
 }
 
 /// `daemon.bt.guard.cloud.apply` 携带「agent 已验签」的云名单、`daemon.bt.guard.evidence.drain` 弹出
@@ -2948,6 +3048,9 @@ async fn internal_daemon_methods_are_denied_to_every_session_kind() {
         method::DAEMON_DIAGNOSTICS_PROBE,
         method::DAEMON_DIAGNOSTICS_FIX_COMPONENT,
         method::DAEMON_THROTTLE_SET,
+        method::DAEMON_RSS_CATEGORY_ROUTE,
+        method::DAEMON_NET_MEASURE_ROUTES,
+        method::DAEMON_DIAGNOSTICS_DIRECTORY,
     ];
     let forwarded = [
         method::DAEMON_BT_GUARD_STATE,
@@ -3007,6 +3110,34 @@ async fn internal_daemon_methods_are_denied_to_every_session_kind() {
                 );
             }
         }
+        harness.finish().await;
+    }
+}
+
+/// 文件管理器命令是会在本机启动的程序：只有桌面宿主的本机会话能写，写入后不带状态的入口从磁盘
+/// 读到同一值。server 模式下即使连接获准打开 / 定位任务产物也不能写。
+#[tokio::test]
+async fn only_local_desktop_sessions_may_set_the_file_manager_command() {
+    use super::session_auth::RpcCredential;
+
+    let key = crate::platform::file_manager::REVEAL_FILE_CMD_PREF;
+    for (server_mode, local, allowed) in [
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+    ] {
+        let harness = TestGateway::new_mode("file_manager_command", server_mode).await;
+        let session = super::SessionContext::new(local, RpcCredential::AccessKey("key".to_owned()));
+        let request = RpcRequest::new(
+            RequestId::Integer(1),
+            fluxdown_protocol::method::AGENT_PREFERENCES_PATCH,
+            Some(serde_json::json!({ "values": { key: "fm {path}" }, "sync": false })),
+        );
+        let response = harness.service.call_with(&session, request).await;
+        assert_eq!(matches!(response, RpcResponse::Success(_)), allowed);
+        let saved = crate::state::persisted_text_preference(harness.store.data_dir(), key);
+        assert_eq!(saved.as_deref(), allowed.then_some("fm {path}"));
         harness.finish().await;
     }
 }
@@ -4404,6 +4535,7 @@ fn full_request_lane_proves_capture_and_dispatch_were_not_submitted() {
 
     let (sender, _receiver) = tokio::sync::mpsc::channel(1);
     let lanes = super::RequestLanes {
+        diagnostics: Default::default(),
         cloud: sender.clone(),
         daemon: sender.clone(),
         daemon_slow: sender.clone(),
@@ -4439,6 +4571,18 @@ fn slow_network_methods_do_not_share_the_local_lane() {
         Lane::Slow
     ));
     assert!(matches!(lane_for("agent.diagnostics.run"), Lane::Slow));
+    assert!(matches!(
+        lane_for("agent.downloadDiagnostics.plan"),
+        Lane::Slow
+    ));
+    assert!(matches!(
+        lane_for("agent.downloadDiagnostics.run"),
+        Lane::Slow
+    ));
+    assert!(matches!(
+        lane_for("agent.downloadDiagnostics.cancel"),
+        Lane::Local
+    ));
     assert!(matches!(lane_for("system.ping"), Lane::Local));
     assert!(matches!(
         lane_for(fluxdown_protocol::method::AGENT_SOUND_PREVIEW),
@@ -4603,6 +4747,10 @@ async fn reconnect_lane_bypasses_an_inflight_cloud_request() {
 
 #[test]
 fn slow_daemon_methods_leave_the_ordered_daemon_lane() {
+    assert!(matches!(
+        lane_for(fluxdown_protocol::method::DAEMON_RSS_ITEM_ACTION),
+        Lane::DaemonSlow
+    ));
     for name in fluxdown_protocol::method::SLOW_DAEMON_METHODS {
         assert!(matches!(lane_for(name), Lane::DaemonSlow), "{name}");
     }

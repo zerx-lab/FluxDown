@@ -199,6 +199,9 @@ pub struct OfflineBinding {
 /// 暂存账号数上限；超出时丢弃最先的账号，避免状态文件无限增长。
 const SYNC_STASH_LIMIT: usize = 8;
 
+/// 状态文件名。
+const STATE_FILE: &str = "agent-state.json";
+
 /// 设备身份旁路文件名（与 `agent-state.json` 同目录、同权限）。
 const DEVICE_ID_FILE: &str = "device-id";
 
@@ -356,6 +359,38 @@ pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, key: &str) -> bool {
         return !synced;
     }
     fluxdown_protocol::setting_spec(scope).is_none_or(|spec| !spec.default_synced)
+}
+
+/// 从已落盘的状态文件读取一项文本偏好，供没有内存状态的入口（一次性进程、系统通知回调）使用。
+/// 文件或键不存在时返回 `None`；偏好写入在应答前已落盘，读到的就是用户刚保存的值。
+pub(crate) fn persisted_text_preference(data_dir: &Path, key: &str) -> Option<String> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct PreferencesOnly {
+        preferences: AgentPreferencesDto,
+    }
+
+    let path = data_dir.join(STATE_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read saved preferences");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<PreferencesOnly>(&bytes) {
+        Ok(state) => state
+            .preferences
+            .values
+            .get(key)?
+            .as_str()
+            .map(str::to_owned),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not parse saved preferences");
+            None
+        }
+    }
 }
 
 impl AgentState {
@@ -610,7 +645,7 @@ impl StateStore {
         remove_stale_temp_files(&data_dir).await;
         let lock_released = CancellationToken::new();
         Ok(Self {
-            state_path: data_dir.join("agent-state.json"),
+            state_path: data_dir.join(STATE_FILE),
             data_dir,
             lock,
             _announce_release: lock_released.clone().drop_guard(),

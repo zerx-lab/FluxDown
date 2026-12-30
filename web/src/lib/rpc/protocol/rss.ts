@@ -1,5 +1,7 @@
 // RSS 订阅 DTO。
 
+import type { DownloadDiagnosticFinding } from './agent';
+
 /** `RssItemDto.status` 取值。 */
 export const RSS_ITEM_STATUS = {
   new: 0,
@@ -13,13 +15,41 @@ export const RSS_ITEM_STATUS = {
   seeded: 5,
 } as const;
 
-/** 一个 RSS 订阅（服务端输出，所有字段必带）。 */
+/** A current, accessible grant; only the local desktop may create or revoke it. */
+export interface SubscriptionFolder {
+  id: string;
+  path: string;
+  saveDir: string;
+}
+
+export type SubscriptionCredentialParams =
+  | { url: string; username: string; password: string; sourceId?: string }
+  | { action: 'probe'; url: string; credentialRef: string; revision: string }
+  | { action: 'confirm'; url: string; credentialRef: string; revision: string; challengeId: string }
+  | { action: 'discard'; url: string; credentialRef: string };
+
+export interface SubscriptionHostChallenge {
+  id: string;
+  host: string;
+  port: number;
+  algorithm: string;
+  fingerprint: string;
+  previousFingerprint?: string | null;
+}
+
+export interface SubscriptionCredentialResult {
+  credentialRef: string;
+  challenge?: SubscriptionHostChallenge | null;
+}
+
+/** 一个订阅（旧主机不返回 includeExisting）。 */
 export interface RssSourceDto {
   sourceId: string;
   /** 来源 provider 稳定 ID；内置 RSS 为 `rss`。 */
   providerId: string;
   /** provider 专属配置 JSON 字符串。 */
   providerConfig: string;
+  includeExisting?: boolean;
   url: string;
   /** 空 = 用 feed 标题回填。 */
   name: string;
@@ -56,6 +86,7 @@ export interface RssSourceDto {
   lastSuccessAt: number;
   /** 只读：上次失败原因（空 = 健康）。 */
   lastError: string;
+  healthCode?: string;
   /** 只读：连续失败次数。 */
   failCount: number;
   /** 只读：首轮抓取是否已完成。 */
@@ -73,6 +104,30 @@ export interface RssSourceDto {
  * 只读运行态字段（lastFetchAt 等）会被引擎忽略。更新时必须带非空 `sourceId`。
  */
 export type RssSourceInput = Partial<RssSourceDto> & { url: string };
+
+/** Only portable configuration; never pass an RssSourceDto directly over this boundary. */
+export type PortableRssSource = Pick<RssSourceDto,
+  | 'url' | 'name' | 'intervalMinutes' | 'includePattern' | 'excludePattern'
+  | 'useRegex' | 'smartEpisode' | 'sizeMinBytes' | 'sizeMaxBytes' | 'maxPerFetch'
+  | 'autoDownload' | 'startPaused' | 'notifyOnDownload' | 'sendReferer'
+>;
+
+export interface RssTransferParams {
+  action: 'preview' | 'import';
+  sources: readonly PortableRssSource[];
+}
+
+export interface RssTransferResult {
+  rows: { index: number; status: 'ready' | 'duplicate' | 'invalid' | 'imported' }[];
+  count: number;
+}
+
+export interface RssExportResult {
+  file: string;
+  omitted: number;
+  count: number;
+  tooLarge?: boolean;
+}
 
 /** 订阅流条目。 */
 export interface RssItemDto {
@@ -102,6 +157,8 @@ export interface RssItemDto {
 
 /** 订阅地址验证请求（只读，不落库）；`providerId` 缺省为内置 RSS。 */
 export interface RssValidateRequest {
+  /** 编辑时绑定已有来源；新建省略。 */
+  sourceId?: string;
   /** 订阅来源 provider；缺省 / 空 = 内置 `rss`。 */
   providerId?: string;
   /** provider 专属配置 JSON 字符串；缺省为空。 */
@@ -110,6 +167,15 @@ export interface RssValidateRequest {
   cookies?: string;
   userAgent?: string;
   proxyUrl?: string;
+  /** 仅内置 HTTP(S) 预览启用；手选候选时 url 为候选，discoveryPage 为原始网页。 */
+  discover?: boolean;
+  discoveryPage?: string;
+}
+
+export interface RssFeedCandidate {
+  title: string;
+  url: string;
+  sameOrigin: boolean;
 }
 
 /** `error` 非空即验证失败——这是诊断载荷而非传输错误。 */
@@ -118,4 +184,7 @@ export interface RssValidateResponse {
   feedTitle: string;
   items: RssItemDto[];
   error: string;
+  /** 非空列表等待用户选择，不是已验证的订阅。 */
+  candidates?: RssFeedCandidate[];
+  finding?: DownloadDiagnosticFinding;
 }

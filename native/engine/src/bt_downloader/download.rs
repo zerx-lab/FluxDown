@@ -38,6 +38,7 @@ use super::magnet::MAGNET_METADATA_TIMEOUT;
 use super::magnet::source_with_resolved_metadata;
 use super::relocate_bt_save_dir;
 use super::relocate_restart;
+use super::rule_discovery::Discovery;
 use super::save_dirs_differ;
 use super::selection::BtSelectionStrategy;
 use super::selection::apply_only_files_after_init;
@@ -91,7 +92,13 @@ fn torrent_in_use() -> DownloadError {
 /// The actual BT work (add_torrent, progress polling) runs on the shared BT
 /// runtime; this function bridges between the main `current_thread` runtime
 /// and the BT runtime.
-pub(crate) async fn run_bt_download(params: BtDownloadParams) -> Result<Completion, DownloadError> {
+///
+/// `discovery` 携带规则阶段已取得的元数据；`selection_ready` 在选片已定、可以热改选择时置位。
+pub(crate) async fn run_with_discovery(
+    params: BtDownloadParams,
+    mut discovery: Discovery,
+    selection_ready: Option<Arc<AtomicBool>>,
+) -> Result<Completion, DownloadError> {
     let task_id = params.task_id.clone();
 
     // 1. Switch to "preparing" status
@@ -168,6 +175,8 @@ pub(crate) async fn run_bt_download(params: BtDownloadParams) -> Result<Completi
         };
         let save_dir_now = save_dir.clone();
         let inner_params = BtInnerParams {
+            selection_ready: selection_ready.clone(),
+            discovery: std::mem::take(&mut discovery),
             task_id: task_id.clone(),
             torrent_source: source,
             save_dir: save_dir_now.clone(),
@@ -251,6 +260,8 @@ pub(crate) async fn run_bt_download(params: BtDownloadParams) -> Result<Completi
 
 pub(super) async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, DownloadError> {
     let BtInnerParams {
+        selection_ready,
+        discovery,
         task_id,
         torrent_source,
         save_dir,
@@ -441,6 +452,7 @@ pub(super) async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, D
         let mut add_opts =
             build_add_torrent_options(&selection_strategy, stage_dir_str.clone(), upload_limit_bps);
         shared_bt.apply_task_options(&task_id, &mut add_opts).await;
+        discovery.apply(&mut add_opts);
         let add_input = shared_bt.add_input(&torrent_source, &mut add_opts);
 
         log_info!(
@@ -470,7 +482,7 @@ pub(super) async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, D
                 }
             };
             // If delete_task was called while we were waiting for metadata
-            // (handle not yet in `handles`, run_bt_download already returned
+            // (handle not yet in `handles`, run_with_discovery already returned
             // Err(Cancelled)), apply the pending delete now that we have the
             // torrent ID.  This prevents orphaned files from magnets whose
             // DHT metadata resolved after the user deleted the task.
@@ -1349,6 +1361,9 @@ pub(super) async fn bt_download_inner(p: BtInnerParams) -> Result<BtInnerExit, D
     // -----------------------------------------------------------------------
     // Phase 4: Download progress loop
     // -----------------------------------------------------------------------
+    if let Some(ready) = selection_ready {
+        ready.store(true, Ordering::Release);
+    }
 
     let mut last_report = Instant::now();
     let mut last_db_save = Instant::now();

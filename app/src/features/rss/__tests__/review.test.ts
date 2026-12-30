@@ -109,7 +109,7 @@ describe("下载的结果", () => {
     const opened = await openRss({ sources: [source("a")], items: [item("a", "1")], screen: { clock: {} } });
     const { app, fake } = opened;
     const core = fake.core();
-    core.respond(METHOD.DAEMON_RSS_ITEM_ACTION, () => ({ ok: true }));
+    core.respond(METHOD.DAEMON_RSS_ITEM_ACTION, () => ({ ok: true, done: 1, failed: 0 }));
     await app.press("打开订阅页");
     await app.waitFor("id:rss-download:1");
     await app.press("id:rss-download:1");
@@ -241,7 +241,21 @@ describe("下载所选", () => {
     await app.press("全选");
     return opened;
   }
-  const sent = (fake: FakeHost) => fake.argsOf<RssItemActionParams>(METHOD.DAEMON_RSS_ITEM_ACTION).map(({ guid }) => guid);
+  const sent = (fake: FakeHost) =>
+    fake.argsOf<RssItemActionParams>(METHOD.DAEMON_RSS_ITEM_ACTION).flatMap((params) => (params.action === "download" ? params.guids : []));
+
+  test("主机只接受了一部分时，没建成任务的那一条写明，不当作排队中", async () => {
+    const { app, fake, says, until } = await pickAll([item("a", "1"), item("a", "2")]);
+    const core = fake.core();
+    core.respond(METHOD.DAEMON_RSS_ITEM_ACTION, () => {
+      core.respond(METHOD.DAEMON_RSS_GET_ITEMS, () => [{ ...item("a", "1"), status: downloaded, taskId: "t9" }, item("a", "2")]);
+      return { ok: true, done: 1, failed: 1 };
+    });
+    await app.press("id:rss-download-picked");
+    await until("成功 1 项 · 失败 1 项");
+    expect(says("主机没有建立下载任务")).toBe(true);
+    expect(says("准备中")).toBe(false);
+  });
 
   test("有下载过的先问；只下载新的就跳过它们", async () => {
     const { app, fake, until } = await pickAll();

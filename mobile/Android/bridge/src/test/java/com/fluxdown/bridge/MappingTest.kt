@@ -129,7 +129,7 @@ class MappingTest {
     @Test
     fun unsignedFieldsConvertToLong() {
         val runtime = TaskRuntimeDto(
-            "t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), recording = "flv", hlsFragments = null,
+            "t", ULong.MAX_VALUE.shr(1), 3u, null, 10, emptyList(), recording = "flv", hlsFragments = null, diagnosticLimiterQueueId = null,
         ).toCore()
         assertTrue(runtime.isRecording(TaskStatus.Downloading))
         assertEquals(Long.MAX_VALUE, runtime.sampleSequence)
@@ -144,10 +144,22 @@ class MappingTest {
     @Test
     fun hlsFragmentProgressUsesCountsEvenWithoutAByteEstimate() {
         val runtime = TaskRuntimeDto(
-            "t", 1uL, null, null, 0, emptyList(), recording = null, hlsFragments = HlsFragmentProgressDto(2uL, 8uL),
+            "t", 1uL, null, null, 0, emptyList(), recording = null, hlsFragments = HlsFragmentProgressDto(2uL, 8uL), diagnosticLimiterQueueId = null,
         ).toCore()
         assertFalse(runtime.isRecording(TaskStatus.Downloading))
         assertEquals(0.25f, runtime.hlsFragments?.fraction)
+    }
+
+    @Test
+    fun runtimeEventPreservesGlobalOnlyAndOmittedLimiterBindings() {
+        for (binding in listOf(null, "", "old")) {
+            val dto = TaskRuntimeDto(
+                "t", 1uL, null, null, 0, emptyList(),
+                recording = null, hlsFragments = null, diagnosticLimiterQueueId = binding,
+            )
+            val event = HostEventDto.TaskRuntimeChanged(dto).toCore() as HostEvent.TaskRuntimeChanged
+            assertEquals(binding, event.runtime.diagnosticLimiterQueueId)
+        }
     }
 
     @Test
@@ -412,7 +424,7 @@ class MappingTest {
         queues = emptyList(),
         queueOrder = emptyList(),
         groups = emptyList(),
-        stats = RuntimeStatsDto(0u, 0u, 0, 0, null, "", 0u, 0u),
+        stats = RuntimeStatsDto(0u, 0u, 0, 0, null, "", 0u, 0u, 0uL),
         priorityTaskId = null,
         pendingSelections = emptyList(),
         config = emptyMap(),

@@ -378,6 +378,7 @@ impl DownloadManager {
                 torrent_file_bytes: Vec::new(),
                 proxy_url: task.proxy_url.clone(),
                 user_agent: String::new(),
+                initial_captured_user_agent: false,
                 queue_id: task.queue_id.clone(),
                 checksum: String::new(),
                 ignore_tls_errors: task.ignore_tls_errors,
@@ -521,6 +522,7 @@ impl DownloadManager {
                 torrent_file_bytes: Vec::new(),
                 proxy_url: task.proxy_url.clone(),
                 user_agent: String::new(),
+                initial_captured_user_agent: false,
                 queue_id: task.queue_id.clone(),
                 checksum: String::new(),
                 ignore_tls_errors: task.ignore_tls_errors,
@@ -557,6 +559,7 @@ impl DownloadManager {
                     torrent_file_bytes: Vec::new(),
                     proxy_url: task.proxy_url.clone(),
                     user_agent: String::new(),
+                    initial_captured_user_agent: false,
                     queue_id: task.queue_id.clone(),
                     checksum: String::new(),
                     ignore_tls_errors: task.ignore_tls_errors,
@@ -794,7 +797,9 @@ impl DownloadManager {
             category_route,
             ..Default::default()
         };
-        self.create_single_task(task, true).await.map(|(id, _)| id)
+        self.create_single_task(task, true, None)
+            .await
+            .map(|(id, _)| id)
     }
 
     /// 暂停组内成员（批量路径：排队成员批量摘除落库、活跃成员逐个取消，

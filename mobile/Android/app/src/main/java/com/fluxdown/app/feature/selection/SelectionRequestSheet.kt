@@ -196,6 +196,7 @@ internal class SelectionResolver(
         }
         val fresh = items.filter { inFlight.add(it.first.requestId) }
         if (fresh.isEmpty()) return
+        val owner = session()
         for ((request, _) in fresh) ours += request.requestId // 先登记：SelectionResolved 可能先于本协程恢复到达
         scope.launch {
             var done = 0
@@ -203,7 +204,11 @@ internal class SelectionResolver(
             for ((request, outcome) in fresh) {
                 val id = request.requestId
                 try {
-                    session().resolveSelection(id, outcome)
+                    if (session() !== owner || request !in store.state.value.selections) {
+                        ours -= id
+                        continue
+                    }
+                    owner.resolveSelection(id, outcome)
                     done++
                 } catch (e: HostException) {
                     when {

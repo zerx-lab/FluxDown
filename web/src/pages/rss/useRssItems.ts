@@ -10,9 +10,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useT } from '../../i18n'
 import { rpc, shallowEqual, tablesLoading, useDaemon, useServiceEvents } from '../../lib/rpc'
-import type { EventFrame, RssItemDto } from '../../lib/rpc'
+import type { EventFrame, RssItemDto, RssSourceDto } from '../../lib/rpc'
 import { TASK_STATE_UNKNOWN, encodeTaskState } from './format'
 import type { LinkedTaskStates } from './format'
+import { awaitingRefresh, type FetchOutcome } from './health'
+import { actOnItems, loadItems } from './itemRequests'
 
 const EMPTY_ITEMS: readonly RssItemDto[] = []
 const EMPTY_SET: ReadonlySet<string> = new Set()
@@ -21,6 +23,7 @@ const EMPTY_TASKS: LinkedTaskStates = {}
 export type ItemAction = 'download' | 'ignore'
 
 export interface RssItemsState {
+  revision: number
   items: readonly RssItemDto[]
   /** 首次/重拉中（旧条目仍可见）。 */
   loading: boolean
@@ -45,7 +48,8 @@ export interface RssItemsState {
   fail: () => void
 }
 
-export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
+export function useRssItems(source: RssSourceDto, stale: boolean, health: boolean): RssItemsState {
+  const { sourceId, failCount, lastSuccessAt } = source
   const t = useT()
   const revision = useDaemon((daemon) => daemon.rssItemRevisions[sourceId] ?? 0, 0)
   const [items, setItems] = useState<readonly RssItemDto[]>(EMPTY_ITEMS)
@@ -56,7 +60,7 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
   const [refreshBusy, setRefreshBusy] = useState(false)
   const [readBusy, setReadBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [feedback, setFeedback] = useState<string | null>(null)
+  const [feedback, setFeedback] = useState<string | FetchOutcome | null>(null)
 
   const itemsRef = useRef(items)
   itemsRef.current = items
@@ -67,9 +71,13 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
   const key = `${revision}:${reloadTick}`
 
   useEffect(() => {
-    if (stale) return
+    if (stale) {
+      setSettled(null)
+      setFeedback(null)
+      return
+    }
     let cancelled = false
-    rpc.daemon.rss.getItems({ sourceId }).then(
+    loadItems(sourceId, rpc.daemon.rss.getItems, () => cancelled).then(
       (list) => {
         if (cancelled) return
         const guids = new Set(list.map((item) => item.guid))
@@ -125,8 +133,15 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
       if (daemonEvent.type !== 'engine' || daemonEvent.data.type !== 'rssItemsChanged') return
       const message = daemonEvent.data
       if (message.sourceId !== sourceId) return
+      if (message.addedCount !== undefined) {
+        if (message.addedCount > 0) setFeedback(t('rssItemsUpdated', { n: message.addedCount }))
+        return
+      }
       const known = new Set(itemsRef.current.map((item) => item.guid))
-      const added = message.items.filter((item) => !known.has(item.guid)).length
+      let added = 0
+      for (const item of message.items) {
+        if (!known.has(item.guid)) added++
+      }
       if (added > 0) setFeedback(t('rssItemsUpdated', { n: added }))
     },
     [sourceId, t],
@@ -160,30 +175,25 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
     async (guids: readonly string[], action: ItemAction) => {
       if (staleRef.current) return
       const known = new Set(itemsRef.current.map((item) => item.guid))
-      const todo = guids.filter((guid) => known.has(guid) && !busyRef.current.has(guid))
+      const todo = guids.filter((guid) => known.delete(guid) && !busyRef.current.has(guid))
       if (todo.length === 0) return
       for (const guid of todo) busyRef.current.add(guid)
       setBusy(new Set(busyRef.current))
       setActionError(null)
-      let done = 0
-      let failed = 0
-      for (const guid of todo) {
-        try {
-          await rpc.daemon.rss.itemAction({ sourceId, guid, action })
-          done += 1
+      setFeedback(null)
+      const { done, failed } = await actOnItems(sourceId, todo, action, rpc.daemon.rss.itemAction, (batch, complete) => {
+        // A partial receipt doesn't identify the rejected rows. Preserve their selection.
+        if (complete) {
           setSelected((prev) => {
-            if (!prev.has(guid)) return prev
+            if (!batch.some((guid) => prev.has(guid))) return prev
             const next = new Set(prev)
-            next.delete(guid)
+            for (const guid of batch) next.delete(guid)
             return next
           })
-        } catch {
-          failed += 1
-        } finally {
-          busyRef.current.delete(guid)
-          setBusy(new Set(busyRef.current))
         }
-      }
+        for (const guid of batch) busyRef.current.delete(guid)
+        setBusy(new Set(busyRef.current))
+      })
       if (failed > 0) setActionError(t('localServiceActionFailed'))
       setFeedback(done === 1 && failed === 0 && action === 'download' ? t('rssTaskCreated') : t('rssBatchResult', { done, failed }))
       if (done > 0) reload()
@@ -194,15 +204,19 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
   const refresh = useCallback(async () => {
     if (staleRef.current) return
     setRefreshBusy(true)
+    setFeedback(null)
+    setActionError(null)
     try {
-      await rpc.daemon.rss.refreshSource({ sourceId })
+      const { ok } = await rpc.daemon.rss.refreshSource({ sourceId })
+      if (!ok) return setActionError(t('localServiceActionFailed'))
+      if (health && !staleRef.current) setFeedback((prior) => prior ?? { failCount, lastSuccessAt })
       reload()
     } catch {
       setActionError(t('localServiceActionFailed'))
     } finally {
       setRefreshBusy(false)
     }
-  }, [sourceId, t, reload])
+  }, [sourceId, t, reload, health, failCount, lastSuccessAt])
 
   const readAll = useCallback(async () => {
     if (staleRef.current) return
@@ -222,6 +236,7 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
   const fail = useCallback(() => setActionError(t('localServiceActionFailed')), [t])
 
   return {
+    revision,
     items,
     loading,
     loadError,
@@ -230,7 +245,8 @@ export function useRssItems(sourceId: string, stale: boolean): RssItemsState {
     refreshBusy,
     readBusy,
     actionError,
-    feedback,
+    feedback: !feedback || typeof feedback === 'string' ? feedback :
+      health && awaitingRefresh(feedback, source) ? t('rssRefreshAccepted') : null,
     taskStates,
     toggle,
     setMany,
