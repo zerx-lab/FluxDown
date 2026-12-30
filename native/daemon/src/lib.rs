@@ -31,6 +31,9 @@ pub mod service;
 mod torrent_import;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod watch_backoff;
+#[cfg(windows)]
+#[path = "../../windows_acl.rs"]
+mod windows_acl;
 
 use fluxdown_protocol::{ServiceHello, ServiceRole};
 

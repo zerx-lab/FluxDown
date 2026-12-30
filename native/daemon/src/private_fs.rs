@@ -1,18 +1,13 @@
 //! 数据目录 / 凭据文件的私有权限收紧。
 //!
-//! Unix 用 0700/0600；Windows 无安全的 std 封装，改用 `icacls` 子进程把 ACL 收紧为当前用户、
-//! SYSTEM 与 Administrators（保留后两者，账户 SID 变化后管理员仍能接管，#1222）。与 agent
-//! `state.rs` 同一组授权。
+//! Unix 用 0700/0600；Windows 把 ACL 收紧为当前用户、SYSTEM 与 Administrators，与 agent 共用
+//! `native/windows_acl.rs`。
 //!
 //! Windows 便携版（`fluxdown_engine::data_dir::portable_data_dir`）不收紧：便携目录随文件夹在
 //! 机器与账户之间迁移，旁边的程序文件同样只受文件夹权限保护；锁给单一 SID 后重装系统即连
 //! 管理员都打不开。旧版本收紧过的便携目录在首次启动时一次性恢复为继承。
 
 use std::path::Path;
-
-/// 私有 ACL 在当前用户之外授予的账户：SYSTEM 与本机 Administrators 组。
-#[cfg(windows)]
-const EXTRA_SIDS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
 
 /// 便携目录已恢复为继承父目录 ACL 的标记（与 agent 同名）。
 #[cfg(windows)]
@@ -107,14 +102,12 @@ pub async fn restrict_to_current_user(
         return Ok(());
     }
     let sid = current_user_sid().await?;
-    let inherit = if inheritable { "(OI)(CI)" } else { "" };
-    let mut args = vec!["/inheritance:r".to_owned(), "/grant:r".to_owned()];
-    args.extend(
-        std::iter::once(sid.as_str())
-            .chain(EXTRA_SIDS)
-            .map(|sid| format!("*{sid}:{inherit}(F)")),
-    );
-    run_icacls(path, args).await
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::windows_acl::restrict_to_user(&path, &sid, inheritable)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 #[cfg(not(windows))]
@@ -169,6 +162,56 @@ fn parse_whoami_sid(output: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_whoami_sid;
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn restricted_directory_is_private_and_new_files_inherit_it() {
+        let dir = std::env::temp_dir().join(format!("fluxdown-acl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        super::restrict_to_current_user(&dir, true).await.unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, b"secret").unwrap();
+        let inherited = sddl(&file);
+        super::restrict_to_current_user(&file, false).await.unwrap();
+        let own = sddl(&file);
+        let sid = super::current_user_sid().await.unwrap();
+        for (text, kind) in [(sddl(&dir), "OICI"), (inherited, "ID"), (own, "")] {
+            assert_eq!(text.matches("(A;").count(), 3, "{text}");
+            // 内置 Administrator 账户的 SID 在 SDDL 里写作 LA。
+            let user = [sid.as_str(), "LA"]
+                .iter()
+                .any(|user| text.contains(&format!("(A;{kind};FA;;;{user})")));
+            assert!(user, "{text}");
+            for group in ["SY", "BA"] {
+                assert!(text.contains(&format!("(A;{kind};FA;;;{group})")), "{text}");
+            }
+        }
+        assert!(sddl(&dir).contains("D:P"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"secret");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(super::restrict_to_current_user(&dir, true).await.is_err());
+    }
+
+    #[cfg(windows)]
+    fn sddl(path: &std::path::Path) -> String {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-Acl -LiteralPath $env:ACL_PATH).Sddl",
+            ])
+            .env("ACL_PATH", path)
+            // 从 PowerShell 7 启动时会继承它的模块路径，5.1 因此加载不了 Get-Acl 所在模块。
+            .env_remove("PSModulePath")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(
+            !text.is_empty(),
+            "Get-Acl printed nothing: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        text
+    }
 
     #[test]
     fn parses_sid_from_whoami_csv() {

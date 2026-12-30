@@ -51,7 +51,7 @@ zip = { version = "2", default-features = false }
 libc = "=0.2.192"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [target."cfg(windows)".build-dependencies]
 winresource.workspace = true

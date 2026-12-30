@@ -1048,12 +1048,6 @@ async fn sync_parent(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// 私有 ACL 授予的账户：当前用户、SYSTEM 与本机 Administrators 组。保留后两者，管理员在账户 SID
-/// 变化（重装系统、换账户）后仍能接管目录，不会出现连管理员都打不开的数据目录（#1222）。
-/// 与 daemon `private_fs.rs` 同一组授权。
-#[cfg(windows)]
-const PRIVATE_ACL_EXTRA_SIDS: [&str; 2] = ["S-1-5-18", "S-1-5-32-544"];
-
 /// 便携目录已恢复为继承父目录 ACL 的标记：存在即不再重复（`icacls /reset /T` 需遍历整棵树）。
 #[cfg(windows)]
 const INHERITED_ACL_MARKER: &str = ".acl-inherited";
@@ -1102,16 +1096,15 @@ async fn run_icacls(path: &Path, args: Vec<String>) -> Result<(), StateError> {
 /// 去掉继承，只授予当前用户、SYSTEM 与 Administrators 完全控制。SID 取自进程令牌
 /// （`platform::pipe_security`），不依赖 `whoami` 与控制台代码页。
 #[cfg(windows)]
-async fn icacls_grant_full(path: &Path, inheritable: bool) -> Result<(), StateError> {
-    let sid = crate::platform::pipe_security::current_user_sid()?;
-    let inherit = if inheritable { "(OI)(CI)" } else { "" };
-    let mut args = vec!["/inheritance:r".to_owned(), "/grant:r".to_owned()];
-    args.extend(
-        std::iter::once(sid.as_str())
-            .chain(PRIVATE_ACL_EXTRA_SIDS)
-            .map(|sid| format!("*{sid}:{inherit}(F)")),
-    );
-    run_icacls(path, args).await
+async fn grant_private(path: &Path, inheritable: bool) -> Result<(), StateError> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let sid = crate::platform::pipe_security::current_user_sid()?;
+        crate::windows_acl::restrict_to_user(&path, &sid, inheritable)
+    })
+    .await
+    .map_err(|error| StateError::Acl(error.to_string()))?
+    .map_err(|error| StateError::Acl(error.to_string()))
 }
 
 /// 便携目录：一次性把整棵树恢复为继承所在文件夹的 ACL（撤销旧版本锁给单一 SID 的权限）。
@@ -1136,17 +1129,17 @@ pub(crate) async fn apply_windows_acl(path: &Path) -> Result<(), StateError> {
     if acl_exempt(path) {
         return Ok(());
     }
-    icacls_grant_full(path, false).await
+    grant_private(path, false).await
 }
 
 /// 数据目录仅当前用户（及 SYSTEM / Administrators）可访问，且 ACL 可继承：其后在目录内新建的文件
-/// 自动继承，无需每次保存都 spawn `icacls`。便携目录改为恢复继承（见 [`acl_exempt`]）。
+/// 自动继承，无需每次保存都重设。便携目录改为恢复继承（见 [`acl_exempt`]）。
 #[cfg(windows)]
 pub(crate) async fn apply_windows_dir_acl(path: &Path) -> Result<(), StateError> {
     if acl_exempt(path) {
         return restore_inherited_acl(path).await;
     }
-    icacls_grant_full(path, true).await
+    grant_private(path, true).await
 }
 
 #[cfg(not(windows))]

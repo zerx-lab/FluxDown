@@ -65,6 +65,9 @@ mod task_events;
 mod tls;
 pub mod update;
 mod web_assets;
+#[cfg(windows)]
+#[path = "../../windows_acl.rs"]
+mod windows_acl;
 
 pub use category_dir::route_save_dir;
 pub use embedded::{AgentStartError, EmbeddedAgent, EmbeddedConfig, start_embedded};
