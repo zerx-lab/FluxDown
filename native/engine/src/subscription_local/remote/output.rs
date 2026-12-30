@@ -44,18 +44,32 @@ async fn download(p: &DownloadParams) -> Result<(i64, String, Arc<Path>), Downlo
 }
 
 // A task's remote validator alone does not identify a local partial. Bind the
-// checkpoint to the exact regular file flushed by this task, including ctime.
-fn stamp(meta: &Metadata) -> String {
-    format!(
-        "remote:{}:{}:{}:{}:{}:{}:{}",
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec()
-    )
+// checkpoint to the inode created by this task. Length and times keep changing
+// between checkpoints and device numbers change across mounts, so a crash must
+// not turn the task's own file into a stranger's. Without a creation time the
+// inode number may have been reused, so only an unchanged file is recognized.
+fn stamp(path: &Path, meta: &Metadata) -> String {
+    let birth = crate::file_hash::file_birth(path, meta)
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let identity = match birth {
+        Some(elapsed) => elapsed.as_nanos().to_string(),
+        None => format!("c{}.{}", meta.ctime(), meta.ctime_nsec()),
+    };
+    format!("remote2:{}:{identity}:{}", meta.ino(), meta.len())
+}
+
+/// 存过断点的那个文件里已经落盘确认的长度；不是同一个文件时返回 `None`。
+/// 确认之后写入的部分可能没有完整落盘，由调用方截掉。
+fn confirmed_len(path: &Path, meta: &Metadata, saved: &str) -> Option<u64> {
+    if !meta.is_file() || meta.nlink() != 1 {
+        return None;
+    }
+    let (owner, len) = saved.rsplit_once(':')?;
+    let current = stamp(path, meta);
+    let (inode, _) = current.rsplit_once(':')?;
+    let len = len.parse::<u64>().ok()?;
+    // Shorter than the checkpoint: its contents were lost, start over in place.
+    (inode == owner).then_some(if meta.len() < len { 0 } else { len })
 }
 
 struct Partial {
@@ -85,9 +99,7 @@ impl Partial {
                     Err(e) => return Err(e.into()),
                 };
                 if let Some(meta) = existing
-                    && meta.is_file()
-                    && meta.nlink() == 1
-                    && stamp(&meta) == saved
+                    && let Some(confirmed) = confirmed_len(&path, &meta, &saved)
                 {
                     let lease = TempFileGuard::acquire(&path, &p.task_id).await?;
                     let file = OpenOptions::new()
@@ -102,19 +114,21 @@ impl Partial {
                     // its final check. Never publish it without a fresh transfer.
                     let written = if revision.starts_with("strong:")
                         && revision == entry.revision
-                        && meta.len() < entry.size as u64
+                        && confirmed < entry.size as u64
                     {
-                        meta.len() as i64
+                        confirmed
                     } else {
-                        file.set_len(0).await?;
                         0
                     };
+                    if meta.len() != written {
+                        file.set_len(written).await?;
+                    }
                     return Ok(Self {
                         _lease: lease,
                         path,
                         name,
                         writer: BufWriter::with_capacity(BUF_WRITER_CAPACITY, file),
-                        written,
+                        written: written as i64,
                     });
                 }
             }
@@ -158,7 +172,7 @@ impl Partial {
         {
             return Err(DownloadError::UnverifiedSource);
         }
-        p.db.set_task_validator(&p.task_id, revision, &stamp(&meta))
+        p.db.set_task_validator(&p.task_id, revision, &stamp(&self.path, &meta))
             .await?;
         Ok(meta)
     }
@@ -361,6 +375,30 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(fs::read(&path).await.unwrap(), b"abcd");
+        }
+    }
+
+    #[tokio::test]
+    async fn bytes_written_after_the_last_checkpoint_do_not_orphan_the_partial() {
+        // (bytes on disk after the crash, offset the resumed transfer starts at)
+        for (crashed, expected) in [(&b"abXY"[..], 2), (b"a", 0)] {
+            let (dir, mut p, entry) = fixture().await;
+            interrupted(&p, &entry).await;
+            let partial = dir.0.join(format!("f.bin{TEMP_EXT}"));
+            // Same inode, new length and times: what a crash between saves leaves.
+            std::fs::write(&partial, crashed).unwrap();
+            p.is_resume = true;
+            let (_, name, path) = receive(&p, &entry, |offset, tx| async move {
+                assert_eq!(offset, expected);
+                let rest = &b"abcd"[offset as usize..];
+                tx.send(Bytes::from_static(rest)).await.unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(name, "f.bin");
+            assert_eq!(fs::read(&path).await.unwrap(), b"abcd");
+            assert!(!partial.exists(), "no leftover partial");
         }
     }
 
