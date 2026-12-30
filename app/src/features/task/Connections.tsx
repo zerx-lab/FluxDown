@@ -9,6 +9,7 @@ import { displayEndpoint } from "../../shared/settings";
 import { usePageHost, usePageState } from "../../shell";
 import { Card, Disclosure, ProgressLine, Section, SegmentMap, SelectSheet, Text } from "../../ui";
 import { type EditKey, useSaving } from "./editing";
+import { isOpenRecording } from "./rules";
 import { ProxyEditor, RequestEditor, ThreadsEditor } from "./editors";
 import { FieldRow, SettingsFailure } from "./fields";
 import { latestNodes } from "./logText";
@@ -44,7 +45,7 @@ function Settings(props: { facts: TaskFacts }): JSX.Element {
   const { data } = usePageHost();
   const { editable, slot } = useTaskScope();
   const done = () => props.facts.status === TASK_STATUS.completed;
-  const can = (name: keyof TaskEditCapabilities) => editable.snapshot()?.capabilities[name] === true;
+  const can = (name: keyof TaskEditCapabilities) => !isOpenRecording(props.facts) && editable.snapshot()?.capabilities[name] === true;
   /** 已完成的原因写在整组下面，不逐行重复。 */
   const why = (name: keyof TaskEditCapabilities) =>
     editable.snapshot() !== null && !done() && !can(name) ? t("taskEditUnsupported") : undefined;

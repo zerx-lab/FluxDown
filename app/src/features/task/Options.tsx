@@ -11,7 +11,7 @@ import type { TaskChange } from "./edit";
 import { useSaving } from "./editing";
 import { LimitEditor } from "./editors";
 import { FieldRow } from "./fields";
-import { downloadLimitOf, startsAt } from "./rules";
+import { downloadLimitOf, isOpenRecording, startsAt } from "./rules";
 import { ScheduleSheet } from "./Schedule";
 import { type TaskFacts, useTaskScope } from "./scope";
 
@@ -21,7 +21,7 @@ export function Options(props: { facts: TaskFacts }): JSX.Element {
   const queueId = () => props.facts.queueId || MAIN_QUEUE_ID;
   const limit = () => downloadLimitOf(props.facts);
   /** 旧主机不提供限速、计划、分类这些属性。 */
-  const full = () => props.facts.properties !== undefined;
+  const full = () => props.facts.properties !== undefined && !isOpenRecording(props.facts);
   const planned = () => startsAt(props.facts.properties);
   const schedulable = () => editable.snapshot()?.capabilities.schedule === true;
   return (

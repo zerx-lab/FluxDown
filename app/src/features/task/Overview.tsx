@@ -17,7 +17,7 @@ import { HashCheck } from "./HashCheck";
 import { Hero } from "./Hero";
 import { linkShown } from "./name";
 import { Category, Options } from "./Options";
-import { shorten } from "./rules";
+import { isOpenRecording, shorten } from "./rules";
 import { type TaskFacts, useTaskFacts, useTaskScope } from "./scope";
 import { RecordCurve } from "./SpeedCurve";
 import { useFolderChange } from "./useFolderChange";
@@ -25,8 +25,8 @@ import { recordStats, useSpeedHistory } from "./useSpeed";
 
 const finished = (facts: TaskFacts): boolean => facts.status === TASK_STATUS.completed;
 
-/** 旧主机不提供限速、分类、标签这些属性，也不能改保存目录。 */
-const editableHost = (facts: TaskFacts): boolean => facts.properties !== undefined;
+/** 旧主机不提供限速、分类、标签这些属性，也不能改保存目录；没存好的录制同样不能改。 */
+const editableHost = (facts: TaskFacts): boolean => facts.properties !== undefined && !isOpenRecording(facts);
 
 export function Overview(props: { taskId: string }): JSX.Element {
   const facts = useTaskFacts(() => props.taskId);
@@ -136,7 +136,7 @@ function Links(props: { facts: TaskFacts }): JSX.Element {
   const { slot } = useTaskScope();
   const url = () => (linkShown(props.facts.url) ? copyableShareUrl(props.facts) : "");
   const page = () => sourcePageUrl(props.facts);
-  const replaceable = () => !finished(props.facts) && isReplaceableUrl(props.facts.url);
+  const replaceable = () => !finished(props.facts) && !isOpenRecording(props.facts) && isReplaceableUrl(props.facts.url);
   /** 失败的横幅里已经有「更换链接」。 */
   const offered = () => props.facts.status === TASK_STATUS.error && explainFailure(props.facts.errorMessage).fixes.includes("link");
   return (

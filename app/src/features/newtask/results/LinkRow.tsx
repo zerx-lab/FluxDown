@@ -2,6 +2,7 @@
 import type { JSX } from "nsh";
 import { signal, untracked, View } from "nsh";
 import { t } from "../../../i18n";
+import { recordingFileName } from "../../../shared/links";
 import type { LinkProbeResult } from "../../../shared/protocol";
 import { animateNextUpdate } from "../../../theme";
 import { Button, Field, FileIcon, IconButton, Row } from "../../../ui";
@@ -25,7 +26,7 @@ export interface LinkRowProps {
 export function LinkRow(props: LinkRowProps): JSX.Element {
   const editing = signal(false);
   const probe = () => props.probe ?? null;
-  const name = () => shownName(props.link, probe());
+  const name = () => (props.form.recordFlv() ? savedName(props.form, props.link, null) : shownName(props.link, probe()));
   const detail = () => {
     const signedIn = hasRequestContext(props.form.optionsOf(props.link.url));
     return [detailOf(props.link, probe(), signedIn), props.note ?? ""].filter((part) => part !== "").join(" · ");
@@ -82,6 +83,10 @@ export function LinkRow(props: LinkRowProps): JSX.Element {
   );
 }
 
+/** 录制不按链接取名：没改名时引擎固定存为 `live.flv`，改了名也必定以 `.flv` 结尾。 */
+const savedName = (form: NewTaskForm, link: FormLink, probe: Lookup<LinkProbeResult> | null): string =>
+  form.recordFlv() ? recordingFileName(link.fileName || null).output : fileNameOf(link, probe);
+
 interface NameEditorProps {
   form: NewTaskForm;
   link: FormLink;
@@ -103,10 +108,10 @@ interface TypedName {
 function NameEditor(props: NameEditorProps): JSX.Element {
   const typed = signal<TypedName | null>(null);
   // 还没动手时跟着自动名称走，主机可能刚查到更准的。
-  const parts = () => typed()?.parts ?? splitFileName(fileNameOf(props.link, props.probe));
+  const parts = () => typed()?.parts ?? splitFileName(savedName(props.form, props.link, props.probe));
   const type = (change: Partial<NameParts>) => {
     const next = { ...parts(), ...change };
-    const before = typed() ?? { extension: parts().extension, automatic: props.link.renamed ? null : fileNameOf(props.link, props.probe) };
+    const before = typed() ?? { extension: parts().extension, automatic: props.link.renamed ? null : savedName(props.form, props.link, props.probe) };
     typed.set({ ...before, parts: next });
     const name = joinFileName(next);
     // 改回原样就不算改过，仍由主机决定。

@@ -30,6 +30,20 @@ test("explicit recording preserves the literal URL and bypasses download preflig
   noOrdinaryDownload(opened);
 });
 
+test("the form shows the name the recording is saved under, renamed or not", async () => {
+  const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => ({ taskId: "live" })) });
+  const { app, fake } = opened;
+  await enterRecording(opened, "https://media.example/room42.flv");
+  expect(app.texts("id:new-link").join(" ")).toContain("live.flv");
+  expect(app.texts("id:new-link").join(" ")).not.toContain("room42");
+  await app.press("id:new-rename");
+  await app.clear("id:new-name");
+  await app.type("id:new-name", "concert");
+  await app.press("id:new-start-button");
+  await sheetGone(opened);
+  expect(fake.argsOf(METHOD.DAEMON_TASK_RECORD_FLV)[0]).toMatchObject({ request: { fileName: "concert.flv" } });
+});
+
 test("an older service refuses recording without falling back to normal download", async () => {
   const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => {
     throw new BridgeError("unsupported", "not implemented");
