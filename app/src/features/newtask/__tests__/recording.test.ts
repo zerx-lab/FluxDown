@@ -1,7 +1,7 @@
 import { expect, test } from "nsh/test";
 import { BridgeError } from "../../../bridge";
 import { METHOD } from "../../../shared/protocol";
-import { type Opened, openNewTask, openSheet, settle, sheetGone } from "./harness";
+import { LINK, type Opened, openNewTask, openSheet, openWith, settle, sheetGone } from "./harness";
 
 const URL = "https://media.example/live[1-3].flv?sig=a%2Fb#stream";
 
@@ -60,20 +60,26 @@ test("multiple or command-like recording URLs are not expanded or submitted", as
 });
 
 test("recording clears and hides the start time and speed limit it cannot honour", async () => {
-  const opened = await openNewTask({ before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => ({ taskId: "live" })) });
+  const opened = await openWith(LINK, { before: (fake) => fake.core("local").respond(METHOD.DAEMON_TASK_RECORD_FLV, () => ({ taskId: "live" })) });
   const { app, fake } = opened;
-  await openSheet(opened);
   await app.press("id:new-options");
   await app.type("id:new-limit", "512");
   await app.press("id:new-start");
   await app.waitFor("id:task-schedule-sheet");
   await app.press("id:task-schedule-sheet >> text:1 小时后");
   await app.waitFor("id:task-schedule-sheet", { state: "gone" });
+  expect(app.texts("id:new-options")[0]).toContain("已改 2 项");
+  // Clearing only the text keeps the options; id:new-clear would reset them and hide the bug.
+  await app.clear("id:new-input");
+  await settle(opened);
   await app.press("id:new-record-flv");
-  await app.waitFor("id:new-limit", { state: "gone" });
-  await app.waitFor("id:new-start", { state: "gone" });
   await app.paste("id:new-input", { text: URL });
   await settle(opened);
+  // The options are still expanded, so the two missing rows are hidden rather than collapsed.
+  await app.waitFor("id:new-insecure");
+  await app.waitFor("id:new-limit", { state: "gone" });
+  await app.waitFor("id:new-start", { state: "gone" });
+  expect(app.texts("id:new-options")[0]).not.toContain("已改");
   await app.press("id:new-start-button");
   await sheetGone(opened);
   const args = fake.argsOf<{ request: { startPaused?: boolean } }>(METHOD.DAEMON_TASK_RECORD_FLV);
