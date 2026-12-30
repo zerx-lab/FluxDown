@@ -1,10 +1,15 @@
-//! Interactive built-in RSS preview only. A declaration (including one selected by
-//! the user) and every redirect are untrusted destinations, not new user input.
+//! Interactive built-in RSS preview only. A declaration found in a page (including
+//! one selected by the user) is an untrusted destination, not new user input. A
+//! redirect of the address the user typed may change domains, but never reach a
+//! private address or carry credentials along.
+
+use std::net::SocketAddr;
+use std::pin::Pin;
 
 use crate::proxy_config::strict::{strict_route, uses_proxy};
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{StatusCode, header, redirect::Policy};
-use url::Url;
+use url::{Host, Url};
 
 use super::{
     FEED_PARSERS, FETCH_TIMEOUT, FeedCandidate, FetchRequest, MAX_FEED_BYTES,
@@ -13,6 +18,11 @@ use super::{
 use crate::net_failure::{self, NetFailure};
 use crate::subscription::ParsedFeed;
 use crate::{auto_proxy, egress};
+
+/// 本机查一次跳转目标的上限；查不到就不跟随跳转。
+const REDIRECT_LOOKUP: std::time::Duration = std::time::Duration::from_secs(3);
+
+type Lookup = Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>;
 
 type Outcome = (String, Option<ParsedFeed>, Vec<FeedCandidate>);
 
@@ -47,7 +57,12 @@ async fn run(
     loop {
         // Persist the address the user verified, never a redirect's (possibly
         // temporary or signed) target. Only parsing uses the final response URL.
-        let (base, body) = fetch(&mut session, &global, url.clone(), selected).await?;
+        let trust = if selected {
+            Trust::Discovered
+        } else {
+            Trust::Entered
+        };
+        let (base, body) = fetch(&mut session, &global, url.clone(), trust).await?;
         let permit = FEED_PARSERS.acquire().await.map_err(|_| Failure::Unknown)?;
         let (base, content) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -90,9 +105,20 @@ fn check_transition(from: &Url, to: &Url) -> Result<(), Failure> {
     preview::ensure_public_host(to).map_err(|_| Failure::Unsafe)
 }
 
+/// 目的地的来历，决定能走哪些出口、要不要核对地址。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    /// 用户输入的地址，以及留在同一主机内的跳转：路线与轮询相同，可以是内网。
+    Entered,
+    /// 用户输入的地址跳到了别的域名：路线与轮询相同，但不能到内网，也不带凭据。
+    Redirected,
+    /// 网页里声明的地址：必须能核实直连公网，否则拒绝。
+    Discovered,
+}
+
 // A redirect of a user-entered URL may continue within its origin or upgrade
-// the same host from HTTP to HTTPS. This does not confer trust on a discovered
-// candidate or on any hop after an untrusted cross-origin transition.
+// the same host from HTTP to HTTPS and stay `Entered`. This does not confer trust
+// on a discovered candidate or on any hop after a cross-origin transition.
 fn trusted_redirect(from: &Url, to: &Url) -> bool {
     from.origin() == to.origin()
         || (from.scheme() == "http"
@@ -200,7 +226,12 @@ fn looks_like_html(mut bytes: &[u8]) -> bool {
 
 struct Session {
     request: FetchRequest,
+    /// 网页里发现的地址：系统代理核实不了就失败。
     system_route: fn() -> Result<ProxyConfig, Failure>,
+    /// 用户输入的地址：与轮询一致，探测不到系统代理时直连。
+    polling_route: fn() -> Result<ProxyConfig, Failure>,
+    /// 跟随跨域名跳转前，本机查询目标地址。
+    lookup: fn(String, u16) -> Lookup,
 }
 
 impl Session {
@@ -208,6 +239,8 @@ impl Session {
         Self {
             request,
             system_route,
+            polling_route,
+            lookup,
         }
     }
 
@@ -231,6 +264,18 @@ fn system_route() -> Result<ProxyConfig, Failure> {
     Err(Failure::Unsupported)
 }
 
+fn polling_route() -> Result<ProxyConfig, Failure> {
+    let system = ProxyConfig {
+        mode: ProxyMode::System,
+        ..ProxyConfig::default()
+    };
+    Ok(system.resolve())
+}
+
+fn lookup(host: String, port: u16) -> Lookup {
+    Box::pin(async move { Ok(tokio::net::lookup_host((host, port)).await?.collect()) })
+}
+
 enum Hop {
     Redirect(Url),
     Final(Body),
@@ -240,22 +285,30 @@ async fn fetch(
     session: &mut Session,
     global: &ProxyConfig,
     mut url: Url,
-    mut derived: bool,
+    mut trust: Trust,
 ) -> Result<(Url, Body), Failure> {
     // Only redirects within this fetch may use server-issued credentials.
     // A discovered feed must work without the page visit, just like polling.
     let mut learned = Jar::default();
+    let probe = if trust == Trust::Discovered {
+        session.system_route
+    } else {
+        session.polling_route
+    };
     for _ in 0..=5 {
         let proxy = strict_route(
             &session.request.proxy_url,
             global,
             &url,
-            session.system_route,
+            probe,
             Failure::Unknown,
         )
         .await?;
-        let mut result = attempt(session, &learned, &url, &proxy, derived).await;
-        if proxy.mode == ProxyMode::Auto && !derived && matches!(result, Err(Failure::Network(_))) {
+        let mut result = attempt(session, &learned, &url, &proxy, trust).await;
+        if proxy.mode == ProxyMode::Auto
+            && trust != Trust::Discovered
+            && matches!(result, Err(Failure::Network(_)))
+        {
             let candidates =
                 tokio::task::spawn_blocking(move || auto_proxy::resolve_candidates(&proxy))
                     .await
@@ -264,7 +317,7 @@ async fn fetch(
                 if !uses_proxy(&candidate.config, &url) {
                     continue;
                 }
-                result = attempt(session, &learned, &url, &candidate.config, false).await;
+                result = attempt(session, &learned, &url, &candidate.config, trust).await;
                 if !matches!(result, Err(Failure::Network(_))) {
                     break;
                 }
@@ -274,8 +327,10 @@ async fn fetch(
             Hop::Final(body) => return Ok((url, body)),
             Hop::Redirect(next) => {
                 check_url_transition(&url, &next)?;
-                derived |= !trusted_redirect(&url, &next);
-                if derived {
+                if trust == Trust::Entered && !trusted_redirect(&url, &next) {
+                    trust = Trust::Redirected;
+                }
+                if trust != Trust::Entered {
                     preview::ensure_public_host(&next).map_err(|_| Failure::Unsafe)?;
                 }
                 session.transition(&url, &next, &mut learned);
@@ -296,16 +351,43 @@ pub(super) fn transport(error: reqwest::Error) -> Failure {
     }
 }
 
+/// 跳到别的域名时不能落到内网。直连就固定到核对过的地址；走代理时由代理解析，本机先查
+/// 一遍。查到内网或本机查不到都不跟随：查不到就无法排除代理会把它解析到内网。
+async fn guard_redirect(
+    url: &Url,
+    proxied: bool,
+    lookup: fn(String, u16) -> Lookup,
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, Failure> {
+    // Literal addresses were checked before following the redirect.
+    let Some(Host::Domain(host)) = url.host() else {
+        return Ok(builder);
+    };
+    let port = url.port_or_known_default().ok_or(Failure::Unsafe)?;
+    let resolved = tokio::time::timeout(REDIRECT_LOOKUP, lookup(host.to_owned(), port))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(Failure::Network(NetFailure::Dns.code()))?;
+    let allowed = preview::vet_redirect(resolved, proxied).map_err(|_| Failure::Unsafe)?;
+    Ok(if proxied {
+        builder
+    } else {
+        builder.no_proxy().resolve_to_addrs(host, &allowed)
+    })
+}
+
 async fn attempt(
     session: &Session,
     jar: &Jar,
     url: &Url,
     proxy: &ProxyConfig,
-    derived: bool,
+    trust: Trust,
 ) -> Result<Hop, Failure> {
     let direct = ProxyConfig::default();
-    let config = if uses_proxy(proxy, url) {
-        if derived || proxy.host.is_empty() || proxy.port == 0 {
+    let proxied = uses_proxy(proxy, url);
+    let config = if proxied {
+        if trust == Trust::Discovered || proxy.host.is_empty() || proxy.port == 0 {
             return Err(Failure::Unsafe);
         }
         proxy
@@ -314,8 +396,8 @@ async fn attempt(
     };
     let builder = egress::client_builder(config, &session.request.user_agent)
         .map_err(|_| Failure::Unknown)?;
-    let builder = if derived {
-        preview::pin_public_host(url, builder)
+    let builder = match trust {
+        Trust::Discovered => preview::pin_public_host(url, builder)
             .await
             .map_err(|error| {
                 if error.is::<std::io::Error>() {
@@ -323,12 +405,18 @@ async fn attempt(
                 } else {
                     Failure::Unsafe
                 }
-            })?
-    } else {
-        builder
-            .redirect(Policy::none())
-            .referer(false)
-            .cookie_store(false)
+            })?,
+        Trust::Entered | Trust::Redirected => {
+            let builder = builder
+                .redirect(Policy::none())
+                .referer(false)
+                .cookie_store(false);
+            if trust == Trust::Redirected {
+                guard_redirect(url, proxied, session.lookup, builder).await?
+            } else {
+                builder
+            }
+        }
     };
     let client = builder.build().map_err(transport)?;
     let mut get = client.get(url.clone());
@@ -444,14 +532,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_system_probe_never_connects_or_retries_directly() -> anyhow::Result<()> {
+    async fn failed_system_probe_never_connects_to_a_discovered_address() -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = Url::parse(&format!("http://{}/private", listener.local_addr()?))?;
         let mut session = Session::new(request(url.to_string()));
         session.system_route = || Err(Failure::Unsafe);
         let system = ProxyConfig::from_proxy_url(ProxyConfig::SYSTEM_SENTINEL);
         tokio::select! {
-            result = fetch(&mut session, &system, url, false) => {
+            result = fetch(&mut session, &system, url, Trust::Discovered) => {
                 assert_eq!(result.err(), Some(Failure::Unsafe));
             }
             connection = listener.accept() => {
@@ -459,6 +547,134 @@ mod tests {
                 anyhow::bail!("sent a request after an unverifiable system probe");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entered_address_without_a_detected_system_proxy_connects_like_polling()
+    -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}/feed", listener.local_addr()?))?;
+        let mut session = Session::new(request(url.to_string()));
+        session.system_route = || Err(Failure::Unsafe);
+        session.polling_route = || Ok(ProxyConfig::default());
+        let system = ProxyConfig::from_proxy_url(ProxyConfig::SYSTEM_SENTINEL);
+        let done = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(
+                serve_once(&listener, done),
+                fetch(&mut session, &system, url, Trust::Entered)
+            )
+        })
+        .await?;
+        assert!(served?.starts_with("GET /feed"));
+        assert!(result.is_ok());
+        Ok(())
+    }
+
+    const DONE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    fn moved(to: &str) -> String {
+        format!(
+            "HTTP/1.1 301 Moved\r\nLocation: {to}\r\nSet-Cookie: learned=1\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn public(_: String, _: u16) -> Lookup {
+        Box::pin(async { Ok(vec![SocketAddr::from(([1, 1, 1, 1], 80))]) })
+    }
+
+    fn private(_: String, _: u16) -> Lookup {
+        Box::pin(async { Ok(vec![SocketAddr::from(([10, 0, 0, 1], 80))]) })
+    }
+
+    fn unknown(_: String, _: u16) -> Lookup {
+        Box::pin(async { Err(std::io::Error::other("no such host")) })
+    }
+
+    #[tokio::test]
+    async fn entered_address_may_change_domains_through_a_proxy_without_credentials()
+    -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = ProxyConfig::from_proxy_url(&format!("http://{}", listener.local_addr()?));
+        let start = Url::parse("http://feeds.invalid/rss")?;
+        let mut session = Session::new(request(start.to_string()));
+        session.lookup = public;
+        let server = async {
+            let first = serve_once(&listener, &moved("http://www.feeds.invalid/rss")).await?;
+            assert!(first.starts_with("GET http://feeds.invalid/rss "));
+            assert!(first.contains("sid=private"));
+            let second = serve_once(&listener, DONE).await?;
+            assert!(second.starts_with("GET http://www.feeds.invalid/rss "));
+            let second = second.to_ascii_lowercase();
+            assert!(!second.contains("cookie:") && !second.contains("\r\nauthorization:"));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (served, result) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(server, fetch(&mut session, &proxy, start, Trust::Entered))
+        })
+        .await?;
+        served?;
+        let (last, _) = result.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        assert_eq!(last.as_str(), "http://www.feeds.invalid/rss");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entered_public_address_cannot_be_redirected_into_a_private_network()
+    -> anyhow::Result<()> {
+        let dns = Failure::Network(NetFailure::Dns.code());
+        let cases: [(&str, fn(String, u16) -> Lookup, Failure); 5] = [
+            ("http://192.168.1.6/rss", public, Failure::Unsafe),
+            ("http://[::1]/rss", public, Failure::Unsafe),
+            ("http://localhost/rss", super::lookup, Failure::Unsafe),
+            ("http://nas.example/rss", private, Failure::Unsafe),
+            // The proxy might still resolve it to a private address.
+            ("http://nas.example/rss", unknown, dns),
+        ];
+        for (target, lookup, expected) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let proxy = ProxyConfig::from_proxy_url(&format!("http://{}", listener.local_addr()?));
+            let start = Url::parse("http://feeds.invalid/rss")?;
+            let mut session = Session::new(request(start.to_string()));
+            session.lookup = lookup;
+            let response = moved(target);
+            let server = async {
+                serve_once(&listener, &response).await?;
+                // The redirect target must not even be requested from the proxy.
+                let extra =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept());
+                anyhow::ensure!(extra.await.is_err(), "followed {target}");
+                Ok::<_, anyhow::Error>(())
+            };
+            let (served, result) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(server, fetch(&mut session, &proxy, start, Trust::Entered))
+                })
+                .await?;
+            served?;
+            assert_eq!(result.err(), Some(expected), "{target}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_answers_keep_fake_ip_but_never_private_addresses() -> anyhow::Result<()> {
+        let fake: std::net::SocketAddr = "198.18.0.7:443".parse()?;
+        let public: std::net::SocketAddr = "1.1.1.1:443".parse()?;
+        let private: std::net::SocketAddr = "10.0.0.1:443".parse()?;
+        for strict in [false, true] {
+            assert_eq!(preview::vet_redirect(vec![fake], strict)?, vec![fake]);
+            assert_eq!(preview::vet_redirect(vec![public], strict)?, vec![public]);
+            assert!(preview::vet_redirect(vec![private], strict).is_err());
+            assert!(preview::vet_redirect(Vec::new(), strict).is_err());
+        }
+        // A direct connection is pinned to the public answer; a proxy may pick either.
+        assert_eq!(
+            preview::vet_redirect(vec![private, public], false)?,
+            vec![public]
+        );
+        assert!(preview::vet_redirect(vec![private, public], true).is_err());
         Ok(())
     }
 
@@ -489,7 +705,8 @@ mod tests {
         // addresses. Production redirect validation still forbids cross-origin loopback.
         let client = async {
             let mut jar = Jar::default();
-            let Ok(Hop::Redirect(next)) = attempt(&session, &jar, &start, &proxy, false).await
+            let Ok(Hop::Redirect(next)) =
+                attempt(&session, &jar, &start, &proxy, Trust::Entered).await
             else {
                 anyhow::bail!("expected a redirect");
             };
@@ -497,7 +714,7 @@ mod tests {
             for target in [&next, &other, &next] {
                 session.transition(&current, target, &mut jar);
                 anyhow::ensure!(matches!(
-                    attempt(&session, &jar, target, &proxy, false).await,
+                    attempt(&session, &jar, target, &proxy, Trust::Entered).await,
                     Ok(Hop::Final(_))
                 ));
                 current = target.clone();
@@ -537,17 +754,17 @@ mod tests {
             // Use explicit local targets to exercise two independent fetches;
             // no derived-address guard is bypassed by production code.
             anyhow::ensure!(
-                fetch(&mut session, &proxy, page.clone(), false)
+                fetch(&mut session, &proxy, page.clone(), Trust::Entered)
                     .await
                     .is_ok()
             );
-            let first = fetch(&mut session, &proxy, feed.clone(), false).await;
+            let first = fetch(&mut session, &proxy, feed.clone(), Trust::Entered).await;
             assert_eq!(first.err(), Some(Failure::Http(401)));
             let other = Url::parse("https://remote.invalid/")?;
             let mut jar = Jar::default();
             session.transition(&page, &other, &mut jar);
             session.transition(&other, &page, &mut jar);
-            let second = fetch(&mut session, &proxy, feed, false).await;
+            let second = fetch(&mut session, &proxy, feed, Trust::Entered).await;
             assert_eq!(second.err(), Some(Failure::Http(401)));
             Ok::<_, anyhow::Error>(())
         };

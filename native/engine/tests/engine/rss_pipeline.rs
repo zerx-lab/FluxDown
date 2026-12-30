@@ -1037,3 +1037,61 @@ async fn rss_tasks_following_the_default_dir_reach_archive_plugins() {
         eprintln!("best-effort test directory cleanup: {error}");
     }
 }
+
+/// 换订阅地址后，旧条目仍能手动下载，但不带新地址的 Cookie 和来源页。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn items_from_a_previous_address_download_without_the_new_credentials()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work = tempfile::tempdir()?;
+    let mut engine = make_engine(work.path()).await;
+    let (port, _) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
+    let mut source = RssSourceInfo {
+        source_id: "moved".into(),
+        url: format!("http://127.0.0.1:{port}/feed.xml"),
+        start_paused: true,
+        send_referer: true,
+        cookies: "sid=old".into(),
+        ..Default::default()
+    };
+    let id = engine
+        .manager
+        .rss
+        .create_source(source.clone(), None)
+        .await
+        .ok_or("source")?;
+    assert_eq!(
+        engine.manager.refresh_rss_source(&id),
+        RssRefreshOutcome::Started
+    );
+    drain_one_rss_event(&mut engine).await;
+
+    source.url = "https://new.example.invalid/feed.xml".into();
+    source.cookies = "sid=new".into();
+    source.enabled = false;
+    assert!(engine.manager.rss.update_source(source, None).await?);
+    let archived = engine
+        .db
+        .load_rss_items(&id, 10)
+        .await?
+        .into_iter()
+        .find(|item| item.guid.ends_with("ep01"))
+        .ok_or("archived item")?;
+    assert_ne!(archived.guid, "ep01");
+    let plan = engine
+        .manager
+        .rss
+        .manual_download(&id, &archived.guid)
+        .await
+        .ok_or("plan")?;
+    assert!(plan.cookies.is_empty() && plan.referrer.is_empty());
+
+    let (accepted, pending) = engine
+        .manager
+        .download_rss_items(&id, std::slice::from_ref(&archived.guid))
+        .await;
+    assert_eq!((accepted, pending.len()), (1, 0));
+    let tasks = engine.db.load_all_tasks().await?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].url, format!("http://127.0.0.1:{port}/dl/ep01.bin"));
+    Ok(())
+}

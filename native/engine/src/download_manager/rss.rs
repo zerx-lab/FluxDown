@@ -259,16 +259,16 @@ impl DownloadManager {
         let mut accepted = 0;
         let mut folder = Vec::new();
         for guid in guids {
-            if guid.starts_with("urn:fluxdown:history:") {
-                continue;
-            }
             let Ok(Some(item)) = self.db.rss_item(source_id, guid).await else {
                 continue;
             };
             let plan = crate::rss::plan_for(&source, &item);
-            if source.provider_id == crate::subscription_local::FOLDER {
+            // 归档条目来自以前的 RSS 地址，订阅现在换成目录也按普通链接下载。
+            let directory = !crate::rss::is_archived(guid)
+                && crate::subscription_local::is_local(&source.provider_id);
+            if directory && source.provider_id == crate::subscription_local::FOLDER {
                 folder.push(plan);
-            } else if crate::subscription_local::is_local(&source.provider_id) {
+            } else if directory {
                 accepted += usize::from(self.commit_subscription(&source, &plan, None).await);
             } else if plan.is_torrent_file() {
                 let (tx, rx) = tokio::sync::oneshot::channel();

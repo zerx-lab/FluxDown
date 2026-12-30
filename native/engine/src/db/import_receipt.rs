@@ -91,7 +91,13 @@ impl SubscriptionReceipt<'_> {
         self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     ) -> Result<(), DbError> {
-        if self.source.provider_id == FOLDER {
+        // 换地址前留下的条目是普通链接，不属于订阅现在的目录。
+        let provider = if super::subscription_scope::is_archived(self.item.1) {
+            crate::model::RSS_PROVIDER_ID
+        } else {
+            &self.source.provider_id
+        };
+        if provider == FOLDER {
             let id = self
                 .source
                 .url
@@ -120,7 +126,7 @@ impl SubscriptionReceipt<'_> {
             .bind(self.task)
             .execute(&mut **tx)
             .await?;
-        if is_local(&self.source.provider_id) && self.source.provider_id != FOLDER {
+        if is_local(provider) && provider != FOLDER {
             sqlx::query("INSERT INTO subscription_tasks(task_id,credential_ref,original_url,directory_url,version_id) VALUES($1,$2,$3,$4,$5)").bind(self.task).bind(self.login.unwrap_or_default()).bind(self.url).bind(&self.source.url).bind(self.item.1).execute(&mut **tx).await?;
         }
         Ok(())
@@ -259,5 +265,51 @@ impl Db {
             q = q.bind(*key);
         }
         Ok(q.fetch_all(self.pool()).await?.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 订阅换成目录来源后，旧地址留下的条目仍是普通下载，不登记为目录任务。
+    #[tokio::test]
+    async fn archived_items_never_become_directory_tasks() -> Result<(), DbError> {
+        let db = Db::connect("sqlite::memory:").await?;
+        let guid = "urn:fluxdown:history:1:same".to_owned();
+        sqlx::query("INSERT INTO rss_items (source_id,guid,status) VALUES ('s',$1,2)")
+            .bind(&guid)
+            .execute(db.pool())
+            .await?;
+        for (provider, url) in [
+            (crate::db::subscriptions::FTP, "ftp://example.org/new/"),
+            (FOLDER, "folder://not-granted"),
+        ] {
+            let source = RssSourceInfo {
+                source_id: "s".into(),
+                provider_id: provider.into(),
+                url: url.into(),
+                ..Default::default()
+            };
+            let mut tx = db.begin_write().await?;
+            SubscriptionReceipt {
+                task: "t",
+                source: &source,
+                item: ("s", &guid),
+                url: "https://example.org/old.bin",
+                login: None,
+            }
+            .store(&mut tx)
+            .await?;
+            tx.commit().await?;
+        }
+        let directory: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subscription_tasks")
+            .fetch_one(db.pool())
+            .await?;
+        assert_eq!(directory, 0);
+        let item = db.rss_item("s", &guid).await?;
+        assert_eq!(item.map(|item| item.task_id).as_deref(), Some("t"));
+        db.close().await;
+        Ok(())
     }
 }

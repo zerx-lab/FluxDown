@@ -21,6 +21,15 @@ async fn clear_members(tx: &mut Transaction<'_, Any>, id: &str) -> Result<(), Db
     Ok(())
 }
 
+/// 换订阅地址时给旧条目 GUID 加的前缀，后接随机编号。
+const ARCHIVED_GUID: &str = "urn:fluxdown:history:";
+
+/// 换订阅地址后归档的旧条目（见 [`configure`]）。
+/// 它们都来自内置 RSS，与订阅现在的来源类型无关。
+pub(crate) fn is_archived(guid: &str) -> bool {
+    guid.starts_with(ARCHIVED_GUID)
+}
+
 /// Called before replacing the source row, so an installation predating scopes
 /// can be distinguished from a newly created recursive subscription.
 pub(crate) async fn configure(
@@ -41,7 +50,7 @@ pub(crate) async fn configure(
     {
         // Archive on departure, even when the next provider is a directory.
         // A later feed must not inherit GUIDs or supply credentials for old URLs.
-        let prefix = format!("urn:fluxdown:history:{}:", uuid::Uuid::new_v4());
+        let prefix = format!("{ARCHIVED_GUID}{}:", uuid::Uuid::new_v4());
         sqlx::query(
             "UPDATE rss_items SET guid=$2 || guid, episode_key='',
              reason=CASE WHEN status=0 THEN $3 ELSE reason END,

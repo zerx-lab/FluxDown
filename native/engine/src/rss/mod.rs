@@ -50,6 +50,7 @@ use tokio::time::Instant;
 
 use crate::auto_proxy;
 use crate::db::Db;
+pub(crate) use crate::db::subscription_scope::is_archived;
 use crate::egress_router::EgressRouter;
 use crate::events::{EngineEvent, EventSink};
 use crate::logger::log_error;
@@ -67,6 +68,8 @@ pub const MAX_ITEMS_PER_SOURCE: i32 = 500;
 pub const MAX_BACKOFF_SECS: i64 = 6 * 3600;
 /// 单次 feed 抓取的超时。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// 目录扫描期间仍在变化时，不计入失败的连续重扫次数上限。
+const MAX_UNSETTLED_RETRIES: u8 = 5;
 /// 同站上次抓取结束到下次派发的最小间隔。
 const SITE_POLL_GAP: Duration = Duration::from_secs(schedule::cooldown_seconds());
 static FEED_PARSERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -148,6 +151,41 @@ impl PreviewFailure {
         }
     }
 
+    /// [`Self::poll_code`] 的逆：抓取结果跨 `String` 边界后还原类型，认不出的一律 `Unknown`。
+    fn from_poll_code(raw: &str) -> Self {
+        let Some(code) = raw.strip_prefix(HEALTH_PREFIX) else {
+            return Self::Unknown;
+        };
+        if let Some(status) = code.strip_prefix("http:") {
+            return status.parse().map_or(Self::Unknown, Self::Http);
+        }
+        if let Some(tag) = code.strip_prefix("network:") {
+            return crate::net_failure::NetFailure::from_code(tag)
+                .map_or(Self::Unknown, |failure| Self::Network(failure.code()));
+        }
+        match code {
+            "invalid" => Self::Invalid,
+            "limit" => Self::Limit,
+            "unsafe" => Self::Unsafe,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// 可以原样显示的原因，不含地址或服务器返回的文字；措辞与轮询失败
+    /// （`fluxdown_engine_protocol::rss_source_info_to_dto`）一致。
+    fn message(self) -> String {
+        match self {
+            Self::Http(status) => format!("Subscription request failed (HTTP {status})"),
+            Self::Network(tag) => format!("Subscription network error ({tag})"),
+            Self::Missing => "No subscription feed found on this page".to_owned(),
+            Self::Invalid => "Invalid subscription feed".to_owned(),
+            Self::Unsupported => "Unsupported subscription address or content".to_owned(),
+            Self::Limit => "Subscription feed exceeds the size or item limit".to_owned(),
+            Self::Unsafe => "Unsafe subscription address".to_owned(),
+            Self::Unknown => "Subscription fetch failed".to_owned(),
+        }
+    }
+
     fn request_error(error: crate::error::DownloadError) -> Self {
         match error {
             crate::error::DownloadError::Request(error) => discovery::transport(error),
@@ -175,6 +213,11 @@ pub struct RssValidateOutcome {
 }
 
 impl RssValidateOutcome {
+    fn set_failure(&mut self, failure: PreviewFailure) {
+        self.failure = Some(failure);
+        self.error = failure.message();
+    }
+
     fn set_feed(&mut self, feed: ParsedFeed) {
         self.feed_title = feed.title;
         self.items = feed
@@ -292,15 +335,16 @@ pub struct RssDownloadPlan {
 impl RssDownloadPlan {
     /// 与 `plan_for` 投影的来源字段一致；条目自身仍须在回流时独立复核。
     pub(crate) fn matches_source(&self, source: &RssSourceInfo) -> bool {
+        let archived = is_archived(&self.guid);
         self.source_id == source.source_id
             && self.save_dir == source.save_dir
             && self.queue_id == source.queue_id
             && self.start_paused == source.start_paused
-            && self.cookies == source.cookies
+            && self.cookies == if archived { "" } else { &source.cookies }
             && self.user_agent == source.user_agent
             && self.proxy_url == source.proxy_url
             && self.notify == source.notify_on_download
-            && if source.send_referer {
+            && if source.send_referer && !archived {
                 self.referrer == feed_origin(&source.url)
             } else {
                 self.referrer.is_empty()
@@ -399,6 +443,8 @@ enum SiteSlot {
 struct ActiveFetch {
     site: FetchSite,
     discard_result: bool,
+    /// 抓取期间目录又有变化：这次的快照可能没包含它，结束后补抓一次。
+    again: bool,
 }
 
 /// 订阅调度与条目状态机。
@@ -408,6 +454,8 @@ pub struct RssManager {
     /// 内存镜像（顺序即 `position`）。到期扫描不读库。
     sources: Vec<RssSourceInfo>,
     in_flight: HashMap<String, ActiveFetch>,
+    /// 目录扫描时文件还在写入：不计失败、稍后重试的次数。
+    unsettled: HashMap<String, u8>,
     torrent_generations: HashMap<String, Arc<()>>,
     // Automatic rows stay New until the actor commits. Keep a weak dispatch token
     // so a later poll cannot queue the same row repeatedly while it waits for a slot.
@@ -443,6 +491,7 @@ impl RssManager {
             sink,
             sources: Vec::new(),
             in_flight: HashMap::new(),
+            unsettled: HashMap::new(),
             torrent_generations: HashMap::new(),
             pending_auto: HashMap::new(),
             folder_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -776,6 +825,7 @@ impl RssManager {
         }
         // 旧请求仍占用站点名额，直到实际结束。相同 ID 重建时也不能接收旧结果。
         self.torrent_generations.remove(source_id);
+        self.unsettled.remove(source_id);
         self.pending_auto.retain(|(id, _), _| id != source_id);
         if let Some(active) = self.in_flight.get_mut(source_id) {
             active.discard_result = true;
@@ -864,15 +914,20 @@ impl RssManager {
     }
 
     pub(crate) fn queue_automatic_refresh(&mut self, source_id: &str) {
-        if !self.pending_refreshes.iter().any(|(id, _)| id == source_id)
-            && !self
-                .in_flight
-                .get(source_id)
-                .is_some_and(|active| !active.discard_result)
-        {
-            self.pending_refreshes
-                .push_back((source_id.to_owned(), false));
+        if self.pending_refreshes.iter().any(|(id, _)| id == source_id) {
+            return;
         }
+        let folder = self
+            .source(source_id)
+            .is_some_and(|source| source.provider_id == crate::subscription_local::FOLDER);
+        if let Some(active) = self.in_flight.get_mut(source_id)
+            && !active.discard_result
+        {
+            active.again |= folder;
+            return;
+        }
+        self.pending_refreshes
+            .push_back((source_id.to_owned(), false));
     }
 
     /// 主动刷新跳过订阅间隔和失败退避，仍和同站其他订阅串行。
@@ -1001,6 +1056,7 @@ impl RssManager {
             ActiveFetch {
                 site,
                 discard_result: false,
+                again: false,
             },
         );
         let tx = self.tx.clone();
@@ -1135,10 +1191,7 @@ impl RssManager {
                             outcome.set_feed(feed);
                         }
                     }
-                    Err(failure) => {
-                        outcome.failure = Some(failure);
-                        outcome.error = "Feed preview failed".into();
-                    }
+                    Err(failure) => outcome.set_failure(failure),
                 }
                 return outcome;
             }
@@ -1184,7 +1237,9 @@ impl RssManager {
             );
             match result {
                 Ok(feed) => outcome.set_feed(feed),
-                Err(_) if builtin => outcome.error = "Feed preview failed".into(),
+                Err(code) if builtin => {
+                    outcome.set_failure(PreviewFailure::from_poll_code(&code));
+                }
                 Err(error) => outcome.error = error,
             }
             outcome
@@ -1354,7 +1409,10 @@ impl RssManager {
         let now = unix_now();
         self.pending_auto
             .retain(|_, token| token.strong_count() > 0);
+        let unsettled = self.unsettled.remove(&outcome.source_id).unwrap_or(0);
+        let mut again = false;
         if let Some(active) = self.in_flight.remove(&outcome.source_id) {
+            again = active.again;
             self.site_slots.insert(
                 active.site,
                 SiteSlot::CoolingDown(Instant::now() + SITE_POLL_GAP),
@@ -1367,6 +1425,20 @@ impl RssManager {
         let Some(source) = self.source(&outcome.source_id).cloned() else {
             return Vec::new();
         };
+
+        // 目录还在变化不是来源故障：等一个站点间隔再扫，次数用尽才按失败退避。
+        let retry = source.provider_id == crate::subscription_local::FOLDER
+            && crate::subscription_local::unsettled(&outcome.error)
+            && unsettled < MAX_UNSETTLED_RETRIES;
+        if (retry || again) && source.enabled {
+            self.queue_automatic_refresh(&source.source_id);
+        }
+        if retry && source.enabled {
+            self.unsettled
+                .insert(source.source_id.clone(), unsettled + 1);
+            self.emit_sources_snapshot();
+            return Vec::new();
+        }
 
         if !outcome.error.is_empty() {
             let fail_count = source.fail_count.saturating_add(1);
@@ -1874,6 +1946,8 @@ pub fn item_from_parsed(
 }
 
 pub(crate) fn plan_for(source: &RssSourceInfo, item: &RssItemInfo) -> RssDownloadPlan {
+    // 归档条目指向旧地址：订阅现在的 Cookie 和来源页属于新地址，不能发过去。
+    let archived = is_archived(&item.guid);
     RssDownloadPlan {
         source_id: source.source_id.clone(),
         guid: item.guid.clone(),
@@ -1883,10 +1957,14 @@ pub(crate) fn plan_for(source: &RssSourceInfo, item: &RssItemInfo) -> RssDownloa
         save_dir: source.save_dir.clone(),
         queue_id: source.queue_id.clone(),
         start_paused: source.start_paused,
-        cookies: source.cookies.clone(),
+        cookies: if archived {
+            String::new()
+        } else {
+            source.cookies.clone()
+        },
         user_agent: source.user_agent.clone(),
         proxy_url: source.proxy_url.clone(),
-        referrer: if source.send_referer {
+        referrer: if source.send_referer && !archived {
             feed_origin(&source.url)
         } else {
             String::new()
@@ -2874,6 +2952,154 @@ mod tests {
         assert_eq!(
             m.db.rss_item(&id, "g2").await.unwrap().unwrap().status,
             RssItemStatus::Downloaded
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_validation_reports_the_reason_and_its_type() -> anyhow::Result<()> {
+        use super::{Discovery, PreviewFailure};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let m = manager().await;
+        for (response, failure, text) in [
+            (
+                "HTTP/1.1 403 private-detail\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                PreviewFailure::Http(403),
+                "Subscription request failed (HTTP 403)",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<rss><channel>",
+                PreviewFailure::Invalid,
+                "Invalid subscription feed",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/feed", listener.local_addr()?);
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                let mut buf = [0; 4096];
+                anyhow::ensure!(stream.read(&mut buf).await? > 0, "empty request");
+                stream.write_all(response.as_bytes()).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let client = m.validate_future(
+                String::new(),
+                Discovery::Off,
+                "rss".into(),
+                String::new(),
+                url,
+                String::new(),
+                String::new(),
+                String::new(),
+                &ProxyConfig::default(),
+                "FluxDown",
+            );
+            let (served, outcome) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(server, client)
+                })
+                .await?;
+            served?;
+            assert_eq!(outcome.failure, Some(failure));
+            assert_eq!(outcome.error, text);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn poll_codes_round_trip_and_reject_foreign_text() {
+        use super::PreviewFailure::{self, Http, Invalid, Limit, Network, Unknown, Unsafe};
+        for failure in [Http(503), Network("dns"), Invalid, Limit, Unsafe, Unknown] {
+            assert_eq!(
+                PreviewFailure::from_poll_code(&failure.poll_code()),
+                failure
+            );
+        }
+        for raw in [
+            "",
+            "HTTP 403",
+            "rss-health:network:https://user:pw@host",
+            "rss-health:http:x",
+        ] {
+            assert_eq!(PreviewFailure::from_poll_code(raw), Unknown, "{raw}");
+        }
+    }
+
+    async fn watched_folder(m: &mut RssManager) -> String {
+        let mut folder = source("folder", 30, 0);
+        folder.enabled = true;
+        let id = subscribe(m, folder).await;
+        sqlx::query("UPDATE rss_sources SET provider_id=$1, url='folder://test' WHERE id=$2")
+            .bind(crate::subscription_local::FOLDER)
+            .bind(&id)
+            .execute(m.db.pool())
+            .await
+            .unwrap();
+        m.load().await;
+        id
+    }
+
+    fn fetching(m: &mut RssManager, id: &str) {
+        let site = FetchSite::of(m.source(id).unwrap());
+        m.in_flight.insert(
+            id.to_owned(),
+            super::ActiveFetch {
+                site,
+                discard_result: false,
+                again: false,
+            },
+        );
+    }
+
+    async fn fail(m: &mut RssManager, id: &str, error: &str) {
+        let plans = m
+            .apply_fetch(super::RssFetchOutcome {
+                source_id: id.to_owned(),
+                feed: feed(Vec::new()),
+                error: error.to_owned(),
+            })
+            .await;
+        assert!(plans.is_empty());
+    }
+
+    #[tokio::test]
+    async fn folder_change_during_a_scan_is_scanned_again_once() {
+        let mut m = manager().await;
+        let id = watched_folder(&mut m).await;
+        fetching(&mut m, &id);
+        m.queue_automatic_refresh(&id);
+        m.queue_automatic_refresh(&id);
+        assert!(m.pending_refreshes.is_empty(), "one scan at a time");
+        fail(&mut m, &id, "permission").await;
+        assert_eq!(m.pending_refreshes, [(id.clone(), false)]);
+
+        // A web feed already in flight needs no second request.
+        let mut web = source("web", 30, 0);
+        web.enabled = true;
+        let web = subscribe(&mut m, web).await;
+        m.pending_refreshes.clear();
+        fetching(&mut m, &web);
+        m.queue_automatic_refresh(&web);
+        fail(&mut m, &web, "rss-health:invalid").await;
+        assert!(m.pending_refreshes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsettled_folder_retries_without_counting_failures_up_to_a_limit() {
+        let mut m = manager().await;
+        let id = watched_folder(&mut m).await;
+        for _ in 0..super::MAX_UNSETTLED_RETRIES {
+            fetching(&mut m, &id);
+            fail(&mut m, &id, "unstable").await;
+            assert_eq!(m.source(&id).unwrap().fail_count, 0);
+            assert_eq!(m.pending_refreshes.pop_front(), Some((id.clone(), false)));
+        }
+        fetching(&mut m, &id);
+        fail(&mut m, &id, "unstable").await;
+        assert_eq!(m.source(&id).unwrap().fail_count, 1);
+        assert!(
+            m.pending_refreshes.is_empty(),
+            "back to the normal schedule"
         );
     }
 
