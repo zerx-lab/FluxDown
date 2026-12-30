@@ -200,9 +200,17 @@ mod tests {
                 "(Get-Acl -LiteralPath $env:ACL_PATH).Sddl",
             ])
             .env("ACL_PATH", path)
+            // 从 PowerShell 7 启动时会继承它的模块路径，5.1 因此加载不了 Get-Acl 所在模块。
+            .env_remove("PSModulePath")
             .output()
             .unwrap();
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(
+            !text.is_empty(),
+            "Get-Acl printed nothing: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        text
     }
 
     #[test]
