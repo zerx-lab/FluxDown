@@ -26,8 +26,8 @@ impl FileProof {
                 && self.created.is_none_or(|time| actual.created == Some(time))
                 && self.digest.is_none_or(|hash| actual.digest == Some(hash)))
                 || ((self.version.same_media(&actual.version)
-                    || self.version.remount_candidate(&actual.version))
-                    && self.created.is_some()
+                    || (self.created.is_some()
+                        && self.version.remount_candidate(&actual.version)))
                     && self.created == actual.created
                     && self.digest.is_some()
                     && self.digest == actual.digest))

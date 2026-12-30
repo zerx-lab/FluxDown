@@ -21,6 +21,8 @@ use crate::temp_file_guard::TempFileGuard;
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::insert_test_task;
+#[cfg(all(test, unix))]
+pub(crate) use tests::without_birthtime;
 
 fn conflict() -> DownloadError {
     DownloadError::Other("录制轨道与断点不一致，已保留临时文件".into())
@@ -167,10 +169,11 @@ pub(super) async fn verify_source(
         return Ok(None);
     }
     // Unix metadata changes can advance ctime after the writer closes. Unlike
-    // resume, sealing may neither adopt nor truncate an uncommitted tail.
+    // resume, sealing may neither adopt nor truncate an uncommitted tail. Only
+    // a new device number needs a birthtime: old kernels do not report one.
     if !matches!(current, Version::Unix { .. })
-        || proof.created.is_none()
-        || !(proof.version.same_after_rename(current) || proof.version.remount_candidate(current))
+        || !(proof.version.same_media(current)
+            || (proof.created.is_some() && proof.version.remount_candidate(current)))
     {
         return Err(journal::isolated("track differs from committed watermark"));
     }
@@ -584,11 +587,7 @@ fn open_prefix(
     if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
         return Err(conflict());
     }
-    let created = match metadata.created() {
-        Ok(time) => Some(time),
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => None,
-        Err(error) => return Err(error.into()),
-    };
+    let created = crate::file_hash::birthtime(&file)?;
     let version = Version::of(&file)?;
     if !metadata.is_file()
         || initial.is_some_and(|expected| !expected.same_media(&version))

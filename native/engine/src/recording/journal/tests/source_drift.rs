@@ -2,8 +2,9 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 
 use super::*;
+use crate::file_hash::hidden_birthtime::{Hidden, hide};
 use crate::recording::fixtures::{birthtime, change_ctime};
-use crate::recording::store::committed_version;
+use crate::recording::store::{committed_version, without_birthtime};
 
 async fn drift(f: &Fixture, path: &Path, key: &str) -> Result<(String, FileProof), DownloadError> {
     let raw =
@@ -18,8 +19,23 @@ async fn drift(f: &Fixture, path: &Path, key: &str) -> Result<(String, FileProof
     Ok((raw, current))
 }
 
-async fn delivery_after_drift(remux: bool) -> Result<(), DownloadError> {
-    let mut f = Fixture::new().await?;
+/// `birthless`: the recorded track behaves as on a kernel without statx.
+async fn fixture(birthless: bool) -> Result<(Fixture, Option<Hidden>), DownloadError> {
+    let f = Fixture::new().await?;
+    if !birthless {
+        return Ok((f, None));
+    }
+    let hidden = hide(&f.video)?;
+    let raw =
+        f.db.get_config(VIDEO_KEY)
+            .await?
+            .ok_or_else(|| isolated("missing checkpoint"))?;
+    f.db.set_config(VIDEO_KEY, &without_birthtime(&raw)).await?;
+    Ok((f, Some(hidden)))
+}
+
+async fn delivery_after_drift(remux: bool, birthless: bool) -> Result<(), DownloadError> {
+    let (mut f, _hidden) = fixture(birthless).await?;
     let control = Control::new(ID);
     let name = format!("stream.audio.m4a{TEMP_EXT}");
     let audio = f.root.0.join(&name);
@@ -41,20 +57,7 @@ async fn delivery_after_drift(remux: bool) -> Result<(), DownloadError> {
         remux.then_some(audio.as_path()),
         &f.target,
     )
-    .await;
-    if birthtime(&fs::metadata(&f.video)?)?.is_none() {
-        assert!(matches!(delivery, Err(DownloadError::Other(_))));
-        assert!(f.db.recording_journal(ID).await?.is_none());
-        assert_eq!(f.db.get_config(VIDEO_KEY).await?, Some(video_raw));
-        assert_eq!(fs::read(&f.video)?, b"media");
-        if let Some((raw, _)) = audio_state {
-            assert_eq!(f.db.get_config(AUDIO_KEY).await?, Some(raw));
-            assert_eq!(fs::read(&audio)?, b"sound");
-        }
-        f.db.close().await;
-        return Ok(());
-    }
-    let delivery = delivery?;
+    .await?;
     let intent = Journal::decode(ID, &f.pending().await?)?;
     assert!(matches!(intent.phase, Phase::Intent));
     assert!(intent.video == video_proof);
@@ -147,12 +150,14 @@ async fn check_retirement(
 
 #[tokio::test]
 async fn rename_after_ctime_drift_retires_once() -> Result<(), DownloadError> {
-    delivery_after_drift(false).await
+    delivery_after_drift(false, false).await?;
+    delivery_after_drift(false, true).await
 }
 
 #[tokio::test]
 async fn remux_after_ctime_drift_retires_both_inputs_once() -> Result<(), DownloadError> {
-    delivery_after_drift(true).await
+    delivery_after_drift(true, false).await?;
+    delivery_after_drift(true, true).await
 }
 
 async fn reject(f: &Fixture, raw: String, bytes: &[u8]) -> Result<(), DownloadError> {
@@ -169,7 +174,16 @@ async fn reject(f: &Fixture, raw: String, bytes: &[u8]) -> Result<(), DownloadEr
 
 #[tokio::test]
 async fn same_inode_edit_with_restored_mtime_cannot_begin() -> Result<(), DownloadError> {
-    let f = Fixture::new().await?;
+    for birthless in [false, true] {
+        same_inode_edit_with_restored_mtime_is_rejected(birthless).await?;
+    }
+    Ok(())
+}
+
+async fn same_inode_edit_with_restored_mtime_is_rejected(
+    birthless: bool,
+) -> Result<(), DownloadError> {
+    let (f, _hidden) = fixture(birthless).await?;
     let (raw, _) = drift(&f, &f.video, VIDEO_KEY).await?;
     let saved = committed_version(ID, VIDEO_KEY, &raw).ok_or_else(|| isolated("missing video"))?;
     let before = fs::metadata(&f.video)?;
@@ -190,7 +204,14 @@ async fn same_inode_edit_with_restored_mtime_cannot_begin() -> Result<(), Downlo
 
 #[tokio::test]
 async fn identical_replacement_cannot_begin() -> Result<(), DownloadError> {
-    let f = Fixture::new().await?;
+    for birthless in [false, true] {
+        identical_replacement_is_rejected(birthless).await?;
+    }
+    Ok(())
+}
+
+async fn identical_replacement_is_rejected(birthless: bool) -> Result<(), DownloadError> {
+    let (f, _hidden) = fixture(birthless).await?;
     let raw =
         f.db.get_config(VIDEO_KEY)
             .await?
@@ -239,7 +260,16 @@ async fn hard_linked_source_cannot_begin() -> Result<(), DownloadError> {
 
 #[tokio::test]
 async fn edited_output_with_restored_mtime_stays_isolated() -> Result<(), DownloadError> {
-    let f = Fixture::new().await?;
+    for birthless in [false, true] {
+        edited_output_with_restored_mtime_is_isolated(birthless).await?;
+    }
+    Ok(())
+}
+
+async fn edited_output_with_restored_mtime_is_isolated(
+    birthless: bool,
+) -> Result<(), DownloadError> {
+    let (f, _hidden) = fixture(birthless).await?;
     f.publish().await?;
     f.db.update_task_status(ID, 3, "").await?;
     let pending = f.pending().await?;

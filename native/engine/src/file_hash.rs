@@ -292,6 +292,81 @@ impl VerifiedFile {
     }
 }
 
+/// 已打开文件的创建时间；文件系统或内核不提供时返回 `None`。
+///
+/// Linux 直接调用 statx：标准库只在 glibc 上读取它，musl 构建（服务端、NAS 与 Docker 包）的
+/// `Metadata::created()` 恒为 `Unsupported`。两种构建取到的值相同，断点可以互认。
+pub(crate) fn birthtime(file: &fs::File) -> std::io::Result<Option<std::time::SystemTime>> {
+    #[cfg(test)]
+    if hidden_birthtime::contains(file)? {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        match linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
+            // 4.11 以前的内核没有 statx；旧容器运行时的 seccomp 会用 EPERM 拒绝它。
+            Err(Errno::NOSYS | Errno::PERM | Errno::OPNOTSUPP) => Ok(None),
+            birth => Ok(birth?),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match file.metadata()?.created() {
+            Ok(time) => Ok(Some(time)),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// 测试里让指定文件表现得像在不提供创建时间的系统上。
+#[cfg(test)]
+pub(crate) mod hidden_birthtime {
+    use super::PersistentFileVersion;
+    use std::sync::{Mutex, PoisonError};
+
+    static FILES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    fn id(file: &std::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+        Ok(match PersistentFileVersion::of(file)? {
+            PersistentFileVersion::Unix { device, inode, .. } => Some((device, inode)),
+            PersistentFileVersion::Windows { .. } => None,
+        })
+    }
+
+    pub(super) fn contains(file: &std::fs::File) -> std::io::Result<bool> {
+        let id = id(file)?;
+        let files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(id.is_some_and(|id| files.contains(&id)))
+    }
+
+    /// 离开作用域即撤销；须先于文件删除，以免 inode 复用影响并行测试。
+    #[cfg(unix)]
+    pub(crate) struct Hidden((u64, u64));
+
+    #[cfg(unix)]
+    pub(crate) fn hide(path: &std::path::Path) -> std::io::Result<Hidden> {
+        let id = id(&std::fs::File::open(path)?)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+        FILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+        Ok(Hidden(id))
+    }
+
+    #[cfg(unix)]
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(index) = files.iter().position(|id| *id == self.0) {
+                files.swap_remove(index);
+            }
+        }
+    }
+}
+
 /// A durable file stamp; replacing a file or editing it in place need not
 /// change either its modification time or length.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -626,18 +701,18 @@ fn birth_identifies_directory_on(filesystem: &[std::ffi::c_char]) -> bool {
     !is(b"msdos") && !is(b"exfat")
 }
 
-/// 直接 statx 取 BTIME；文件系统不提供时返回 `None`。
+/// 直接 statx 取 BTIME；文件系统不提供时为 `Ok(None)`。
 #[cfg(target_os = "linux")]
 fn linux_birth(
     base: impl rustix::fd::AsFd,
     path: &Path,
     flags: rustix::fs::AtFlags,
-) -> Option<std::time::SystemTime> {
+) -> rustix::io::Result<Option<std::time::SystemTime>> {
     use rustix::fs::{StatxFlags, statx};
     use std::time::{Duration, SystemTime};
-    let stat = statx(base, path, flags, StatxFlags::BTIME).ok()?;
+    let stat = statx(base, path, flags, StatxFlags::BTIME)?;
     if stat.stx_mask & StatxFlags::BTIME.bits() == 0 {
-        return None;
+        return Ok(None);
     }
     let birth = stat.stx_btime;
     let seconds = Duration::from_secs(birth.tv_sec.unsigned_abs());
@@ -646,14 +721,17 @@ fn linux_birth(
     } else {
         SystemTime::UNIX_EPOCH.checked_add(seconds)
     };
-    base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)))
+    let nanos = Duration::from_nanos(u64::from(birth.tv_nsec));
+    Ok(base.and_then(|time| time.checked_add(nanos)))
 }
 
 /// 普通文件的创建时间，不跟随符号链接；`meta` 是同一路径刚读到的元数据。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn file_birth(path: &Path, meta: &fs::Metadata) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
-    if let Some(birth) = linux_birth(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+    if let Ok(Some(birth)) =
+        linux_birth(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    {
         return Some(birth);
     }
     #[cfg(not(target_os = "linux"))]
@@ -670,7 +748,7 @@ pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
         if !birth_identifies_directory(i128::from(rustix::fs::fstatfs(file).ok()?.f_type)) {
             return None;
         }
-        if let Some(birth) = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
+        if let Ok(Some(birth)) = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
             return Some(birth);
         }
     }
@@ -739,7 +817,9 @@ fn linux_directory_media(file: &fs::File) -> DirectoryMedia {
             .flatten()
             .find_map(|dir| fs::read_to_string(dir.join("diskseq")).ok())?;
         // Not `meta.created()`: std lacks it on musl, which the server release uses.
-        let mounted = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH);
+        let mounted = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH)
+            .ok()
+            .flatten();
         attachment_token(&boot, &sequence, mounted)
     };
     attached().map_or(DirectoryMedia::Unverifiable, DirectoryMedia::Attached)
@@ -1101,6 +1181,16 @@ mod tests {
             assert_eq!(hex, expected, "{algorithm:?}");
             assert_eq!(hex.len(), algorithm.hex_len());
         }
+    }
+
+    /// musl 与 glibc 构建必须取到同一个创建时间，否则换包后断点对不上。
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn statx_birthtime_matches_the_standard_library() {
+        let (_dir, path) = temp_file(b"abc");
+        let file = std::fs::File::open(&path).expect("open");
+        let expected = file.metadata().expect("stat").created().ok();
+        assert_eq!(super::birthtime(&file).expect("statx"), expected);
     }
 
     /// 取消即停；文件不存在或是目录（多文件产物）不可哈希。

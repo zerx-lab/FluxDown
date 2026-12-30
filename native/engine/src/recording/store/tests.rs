@@ -24,6 +24,14 @@ pub(crate) async fn insert_test_task(db: &Db, task_id: &str, path: &Path) {
     .unwrap();
 }
 
+/// The checkpoint a build or kernel without birthtime support would have written.
+#[cfg(unix)]
+pub(crate) fn without_birthtime(raw: &str) -> String {
+    let (pos, mut proof, identity) = parse(raw).unwrap();
+    proof.created = None;
+    encode(pos, &proof, identity).unwrap()
+}
+
 struct Fixture {
     db: Db,
     control: Control,
@@ -116,6 +124,41 @@ async fn remount_requires_birthtime_exact_length_and_prefix() {
         .await
         .unwrap();
     assert!(f.open(true).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn without_birthtime_attribute_changes_seal_but_a_remount_is_refused() {
+    let f = Fixture::new().await;
+    f.record().await;
+    let _hidden = crate::file_hash::hidden_birthtime::hide(&f.path).unwrap();
+    let raw = without_birthtime(&f.checkpoint().await);
+    f.db.set_config(KEY, &raw).await.unwrap();
+    crate::recording::fixtures::change_ctime(&f.path).unwrap();
+    let current = Version::capture(&f.path).await.unwrap().unwrap();
+    let refreshed = verify_source(TASK, KEY, raw.clone(), &f.path, &current)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.version(), &current);
+    drop(refreshed);
+    drop(f.open(true).await.unwrap());
+
+    let raw = f.checkpoint().await;
+    let (pos, mut proof, identity) = parse(&raw).unwrap();
+    let Version::Unix { device, .. } = &mut proof.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    let moved = encode(pos, &proof, identity).unwrap();
+    f.db.set_config(KEY, &moved).await.unwrap();
+    assert!(
+        verify_source(TASK, KEY, moved, &f.path, &current)
+            .await
+            .is_err()
+    );
+    assert!(f.open(true).await.is_err());
+    assert_eq!(std::fs::read(&f.path).unwrap(), b"initone");
 }
 
 #[tokio::test]

@@ -146,18 +146,10 @@ async fn inspect_once(path: &Path, hash_content: bool) -> Result<Option<FileProo
             return Ok(None);
         }
         crate::output::flush_all_blocking(&file)?;
-        let created = match file.metadata()?.created() {
-            Ok(time) => Some(time),
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
-            Err(error) => return Err(error.into()),
-        };
-        // A remount proof is only meaningful on Unix files with reliable
-        // birthtime. Keep the exact-identity receipt elsewhere without a full
-        // read of potentially very large media files.
-        let digest = if hash_content
-            && matches!(expected, PersistentFileVersion::Unix { .. })
-            && created.is_some()
-        {
+        let created = crate::file_hash::birthtime(&file)?;
+        // Windows receipts keep the exact identity without a full read of
+        // potentially very large media files.
+        let digest = if hash_content && matches!(expected, PersistentFileVersion::Unix { .. }) {
             let mut hash = Sha256::new();
             if std::io::copy(&mut file, &mut hash)? != expected.len() {
                 return Err(isolated("media changed during sync"));
@@ -210,7 +202,7 @@ async fn source(
         // Retirement matches the intent against the refreshed watermark.
         proof.version = refresh.version().clone();
     }
-    if matches!(proof.version, PersistentFileVersion::Unix { .. }) && proof.created.is_some() {
+    if matches!(proof.version, PersistentFileVersion::Unix { .. }) {
         proof.digest = digest;
     }
     Ok((proof, refresh))
@@ -238,16 +230,14 @@ async fn receipt_paths(db: &Db, id: &str, path: &Path) -> Result<Vec<PathBuf>, D
 async fn landed_proof(path: &Path, record: &Journal) -> Result<FileProof, DownloadError> {
     let mut output = inspect_file(path, false).await?;
     // A rename of a committed track preserves its inode, length, mtime and
-    // independent birthtime. Reuse the writer's durable incremental digest.
+    // birthtime (when reported). Reuse the writer's durable incremental digest.
     // A remux or copy is a new object; publish its exact identity immediately
     // rather than risk losing the receipt during a lengthy shutdown read.
     // Such outputs without a content digest cannot be adopted after a remount.
     if let Some(input) = std::iter::once(&record.video)
         .chain(record.audio.iter())
         .find(|input| {
-            output.created.is_some()
-                && output.created == input.created
-                && input.version.same_after_rename(&output.version)
+            output.created == input.created && input.version.same_after_rename(&output.version)
         })
     {
         output.digest = input.digest;
@@ -301,9 +291,10 @@ async fn verify_receipt(
         }
         // Only an attribute change or a remount of the same object may be
         // confirmed by content; another object never is, even if bytes match.
+        // A new device number also needs a birthtime to tell the two apart.
         let touched = prior.version.same_media(&actual.version);
-        if !(touched || prior.version.remount_candidate(&actual.version))
-            || prior.created.is_none()
+        if !(touched
+            || (prior.created.is_some() && prior.version.remount_candidate(&actual.version)))
             || prior.created != actual.created
             || (prior.digest.is_none() && !touched)
         {
