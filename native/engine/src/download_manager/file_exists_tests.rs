@@ -522,6 +522,83 @@ async fn deleting_a_recording_ignores_attribute_changes_but_not_replacement()
     Ok(())
 }
 
+/// 盘重新接入后编号变了：内容仍是这段录制就清掉；对不上则文件与任务都保留并说明原因，
+/// 只删记录仍可放行。
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_renumbered_recording_checks_its_content()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::file_hash::hidden_birthtime::hide;
+    use crate::recording::store::{Track, renumbered};
+
+    for (replaced, batch) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (selector, _answers) = FakeSelector::new(false);
+        let mut fx = fixture(
+            "recording_renumbered",
+            1,
+            selector,
+            FileExistsBehavior::Rename,
+        )
+        .await;
+        let mut spec = fx.spec("live.mp4");
+        spec.start_paused = true;
+        let id = fx.mgr.create_task(spec).await.ok_or("create")?;
+        let video = fx.dir.join("live.mp4.fdownloading");
+        let audio = fx.dir.join("live.audio.fdownloading");
+        fx.db
+            .record_audio_partial(&id, "live.audio.fdownloading")
+            .await?;
+        let control = crate::recording::Control::new(&id);
+        for (path, prefix) in [(&video, "hls_resume_"), (&audio, "hls_audio_resume_")] {
+            let key = format!("{prefix}{id}");
+            let mut track = Track::open(&fx.db, &control, path, &key, false, "hls").await?;
+            track.append(1, b"", b"media").await?;
+            drop(track);
+            let raw = fx.db.get_config(&key).await?.ok_or("checkpoint")?;
+            fx.db.set_config(&key, &renumbered(&raw)).await?;
+        }
+        if replaced {
+            std::fs::write(&audio, b"other")?;
+        }
+        let hidden = [hide(&video)?, hide(&audio)?];
+        if batch {
+            let result = fx
+                .mgr
+                .delete_tasks_batch(std::slice::from_ref(&id), true)
+                .await?;
+            assert_eq!(result.failed, usize::from(replaced));
+        } else {
+            let result = fx.mgr.delete_task(&id, true).await;
+            assert_eq!(result.is_err(), replaced, "{result:?}");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("remove only the task record"));
+            }
+        }
+        assert_eq!(fx.db.load_task_by_id(&id).await?.is_some(), replaced);
+        if replaced {
+            if batch {
+                let activity = fx
+                    .db
+                    .query_task_activity(&crate::model::TaskActivityQuery {
+                        task_id: id.clone(),
+                        ..Default::default()
+                    })
+                    .await?;
+                assert!(activity.entries.iter().any(|entry| entry.kind == "warning"
+                    && entry.message.contains("remove only the task record")));
+            }
+            fx.mgr.delete_task(&id, false).await?;
+            assert!(fx.db.load_task_by_id(&id).await?.is_none());
+        }
+        // 一条轨道对不上，另一条也不能先删掉。
+        assert_eq!(video.try_exists()?, replaced);
+        assert_eq!(audio.try_exists()?, replaced);
+        drop(hidden);
+        cleanup_flv_fixture(fx).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn recording_flv_failure_cannot_auto_seal_or_retry() -> Result<(), Box<dyn std::error::Error>>
 {

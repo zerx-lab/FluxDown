@@ -60,6 +60,12 @@ pub enum DownloadError {
     DuplicateTorrent { owner_id: String },
     #[error("{}", POST_ONLY_RESUME_MESSAGE)]
     BrowserRequestRequired,
+    /// 盘重新接入后文件编号变了，内容又没能证明它仍是这段录制：删除任务时保留文件。
+    #[error(
+        "cannot confirm that {} is still this recording; remove only the task record to keep the file",
+        .0.display()
+    )]
+    RecordingUnconfirmed(std::path::PathBuf),
     #[error("checksum mismatch: {0}")]
     ChecksumMismatch(String),
     /// Server does not honour `Range` requests — returned the enclosed HTTP

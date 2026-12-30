@@ -164,7 +164,7 @@ async fn without_birthtime_attribute_changes_and_a_remount_are_checked_by_conten
 
 /// The same checkpoint after a remount that renumbered the device and the file.
 #[cfg(unix)]
-fn renumbered(raw: &str) -> String {
+pub(crate) fn renumbered(raw: &str) -> String {
     let (pos, mut proof, identity) = parse(raw).unwrap();
     let Version::Unix { device, inode, .. } = &mut proof.version else {
         unreachable!()
@@ -252,6 +252,50 @@ async fn renumbered_track_resumes_and_seals_only_with_matching_content() -> Resu
         committed_version(TASK, KEY, &f.checkpoint().await),
         Version::capture(&f.path).await?
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_reads_content_only_where_a_remount_changes_the_numbers()
+-> Result<(), DownloadError> {
+    let f = Fixture::new().await;
+    f.record().await;
+    let raw = f.checkpoint().await;
+    let soon = Some(Instant::now() + std::time::Duration::from_secs(60));
+    let same = committed_proof(TASK, KEY, &raw).ok_or_else(conflict)?;
+    assert!(same.allows_removal(&f.path, None).await?);
+
+    let mut remounted = same.clone();
+    let Version::Unix { device, .. } = &mut remounted.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    if same.created.is_some() {
+        assert!(remounted.allows_removal(&f.path, soon).await?);
+        assert!(!remounted.allows_removal(&f.path, None).await?);
+    }
+    let mut moved = same.clone();
+    moved.version = parse(&renumbered(&raw)).ok_or_else(conflict)?.1.version;
+    assert!(
+        !moved.allows_removal(&f.path, soon).await?,
+        "stable numbers must still match"
+    );
+
+    let _hidden = crate::file_hash::hidden_birthtime::hide(&f.path)?;
+    assert!(moved.allows_removal(&f.path, soon).await?);
+    assert!(!moved.allows_removal(&f.path, None).await?);
+    let unconfirmed = |result| matches!(result, Err(DownloadError::RecordingUnconfirmed(_)));
+    assert!(unconfirmed(
+        moved.allows_removal(&f.path, Some(Instant::now())).await
+    ));
+    // Resuming would cut off an unfinished segment; removal may take it too.
+    std::fs::write(&f.path, b"initonetail")?;
+    assert!(moved.allows_removal(&f.path, soon).await?);
+    for bytes in [b"initBAD".as_slice(), b"short"] {
+        std::fs::write(&f.path, bytes)?;
+        assert!(unconfirmed(moved.allows_removal(&f.path, soon).await));
+    }
     Ok(())
 }
 

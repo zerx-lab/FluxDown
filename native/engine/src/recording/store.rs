@@ -2,7 +2,7 @@
 //! the task and track to both a file object and the contents of its exact prefix.
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -22,7 +22,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::insert_test_task;
 #[cfg(all(test, unix))]
-pub(crate) use tests::without_birthtime;
+pub(crate) use tests::{renumbered, without_birthtime};
 
 fn conflict() -> DownloadError {
     DownloadError::Other("录制轨道与断点不一致，已保留临时文件".into())
@@ -78,9 +78,10 @@ fn advance(
     })
 }
 
-#[derive(Serialize, Deserialize)]
+/// What a checkpoint says about the file holding its committed bytes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Proof {
+pub(crate) struct Proof {
     version: Version,
     created: Option<SystemTime>,
     prefix: [u8; 32],
@@ -124,6 +125,84 @@ pub(super) fn committed_digest(task: &str, key: &str, raw: &str) -> Option<[u8; 
 
 pub(crate) fn committed_version(task: &str, key: &str, raw: &str) -> Option<Version> {
     committed(task, key, raw).map(|(_, proof, _)| proof.version)
+}
+
+pub(crate) fn committed_proof(task: &str, key: &str, raw: &str) -> Option<Proof> {
+    committed(task, key, raw).map(|(_, proof, _)| proof)
+}
+
+impl Proof {
+    /// Whether deleting the task may also remove the file at `path`.
+    ///
+    /// Where a remount can change the numbers, reads the committed bytes until
+    /// `read_until` and applies the rules of resuming. Without a deadline nothing
+    /// is read, and such a file is kept.
+    ///
+    /// # Errors
+    /// The file may still be this recording, but its content did not confirm it
+    /// in time.
+    pub(crate) async fn allows_removal(
+        &self,
+        path: &Path,
+        read_until: Option<Instant>,
+    ) -> Result<bool, DownloadError> {
+        let Some(current) = Version::capture(path).await? else {
+            return Ok(false);
+        };
+        if self.version.same_media(&current) {
+            return Ok(true);
+        }
+        let Some(read_until) = read_until else {
+            tracing::warn!(path = %path.display(), "kept a recording file that changed identity");
+            return Ok(false);
+        };
+        if !matches!(current, Version::Unix { .. })
+            || !(self.version.remount_candidate(&current)
+                || crate::file_hash::volatile_path_ids(path).await?)
+        {
+            return Ok(false);
+        }
+        let proof = self.clone();
+        let owned_path = path.to_owned();
+        let read = tokio::task::spawn_blocking(move || {
+            let bytes = proof.version.len();
+            open_prefix(
+                &owned_path,
+                Some(current),
+                Some(&proof),
+                bytes,
+                Some(read_until),
+            )
+            .map(drop)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        match read {
+            Ok(()) => Ok(true),
+            Err(DownloadError::Io(error)) if error.kind() != io::ErrorKind::TimedOut => {
+                Err(error.into())
+            }
+            Err(_) => Err(DownloadError::RecordingUnconfirmed(path.to_owned())),
+        }
+    }
+}
+
+/// Fails with `TimedOut` once the deadline has passed.
+struct ReadUntil<R> {
+    inner: R,
+    deadline: Option<Instant>,
+}
+
+impl<R: io::Read> io::Read for ReadUntil<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.inner.read(buffer)
+    }
 }
 
 fn encode(pos: Position, proof: &Proof, identity: &str) -> Result<String, DownloadError> {
@@ -185,7 +264,7 @@ pub(super) async fn verify_source(
     let initial = current.clone();
     let (file, proof) = tokio::task::spawn_blocking(move || {
         let (file, created, version, _) =
-            open_prefix(&path, Some(initial), Some(&proof), pos.bytes as u64)?;
+            open_prefix(&path, Some(initial), Some(&proof), pos.bytes as u64, None)?;
         proof.version = version;
         proof.created = created;
         Ok::<_, DownloadError>((file, proof))
@@ -375,7 +454,7 @@ impl Track {
         };
         let owned_path = path.to_owned();
         let (file, created, version, hash) = tokio::task::spawn_blocking(move || {
-            open_prefix(&owned_path, initial, proof.as_ref(), pos.bytes as u64)
+            open_prefix(&owned_path, initial, proof.as_ref(), pos.bytes as u64, None)
         })
         .await
         .map_err(io::Error::other)??;
@@ -586,6 +665,7 @@ fn open_prefix(
     initial: Option<Version>,
     proof: Option<&Proof>,
     bytes: u64,
+    deadline: Option<Instant>,
 ) -> Result<(std::fs::File, Option<SystemTime>, Version, Sha256), DownloadError> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -623,7 +703,11 @@ fn open_prefix(
         _ => {}
     }
     let mut hash = Sha256::new();
-    if io::copy(&mut (&mut file).take(bytes), &mut hash)? != bytes
+    let mut prefix = ReadUntil {
+        inner: (&mut file).take(bytes),
+        deadline,
+    };
+    if io::copy(&mut prefix, &mut hash)? != bytes
         || proof.is_some_and(|saved| saved.prefix != <[u8; 32]>::from(hash.clone().finalize()))
     {
         return Err(conflict());
