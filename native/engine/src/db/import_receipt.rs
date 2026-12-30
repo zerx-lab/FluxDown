@@ -277,6 +277,11 @@ mod tests {
     async fn archived_items_never_become_directory_tasks() -> Result<(), DbError> {
         let db = Db::connect("sqlite::memory:").await?;
         let guid = "urn:fluxdown:history:1:same".to_owned();
+        db.insert_rss_source(&RssSourceInfo {
+            source_id: "s".into(),
+            ..Default::default()
+        })
+        .await?;
         sqlx::query("INSERT INTO rss_items (source_id,guid,status) VALUES ('s',$1,2)")
             .bind(&guid)
             .execute(db.pool())
