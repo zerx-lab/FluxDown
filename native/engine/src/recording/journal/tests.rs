@@ -58,11 +58,6 @@ async fn remount_receipt_verifies_content_and_identity_but_old_receipts_do_not()
     *device ^= 1;
     let remounted = record.encode()?;
     f.db.set_config("recording_seal_stream", &remounted).await?;
-    if actual.created.is_none() {
-        assert!(reconcile(&f.db, ID).await.is_err());
-        f.db.close().await;
-        return Ok(());
-    }
     let mut record = Journal::decode(ID, &remounted)?;
     let Phase::Landed(receipt) = &mut record.phase else {
         unreachable!()
@@ -89,6 +84,52 @@ async fn remount_receipt_verifies_content_and_identity_but_old_receipts_do_not()
         .await?;
     assert!(reconcile(&f.db, ID).await.is_err());
     f.db.set_config("recording_seal_stream", &remounted).await?;
+    reconcile(&f.db, ID).await?;
+    assert!(f.db.recording_journal(ID).await?.is_none());
+    assert_eq!(fs::read(&f.target)?, b"media");
+    f.db.close().await;
+    Ok(())
+}
+
+/// FAT, exFAT and FUSE volumes may renumber every file on the next mount.
+#[tokio::test]
+async fn renumbered_output_is_confirmed_only_by_its_content() -> Result<(), DownloadError> {
+    let f = Fixture::new().await?;
+    let hidden = crate::file_hash::hidden_birthtime::hide(&f.video)?;
+    let raw = f.db.get_config(VIDEO_KEY).await?.expect("checkpoint");
+    let raw = crate::recording::store::without_birthtime(&raw);
+    f.db.set_config(VIDEO_KEY, &raw).await?;
+    f.publish().await?;
+    f.db.update_task_status(ID, 3, "").await?;
+    let mut record = Journal::decode(ID, &f.pending().await?)?;
+    let Phase::Landed(receipt) = &mut record.phase else {
+        unreachable!()
+    };
+    let PersistentFileVersion::Unix { device, inode, .. } = &mut receipt.primary.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    *inode ^= 1;
+    let digest = receipt.primary.digest;
+    assert!(digest.is_some());
+    let renumbered = record.encode()?;
+    for wrong in [None, Some([0; 32])] {
+        let Phase::Landed(receipt) = &mut record.phase else {
+            unreachable!()
+        };
+        receipt.primary.digest = wrong;
+        f.db.set_config("recording_seal_stream", &record.encode()?)
+            .await?;
+        assert!(reconcile(&f.db, ID).await.is_err());
+    }
+    f.db.set_config("recording_seal_stream", &renumbered)
+        .await?;
+    drop(hidden);
+    assert!(
+        reconcile(&f.db, ID).await.is_err(),
+        "stable numbers must still match"
+    );
+    let _hidden = crate::file_hash::hidden_birthtime::hide(&f.target)?;
     reconcile(&f.db, ID).await?;
     assert!(f.db.recording_journal(ID).await?.is_none());
     assert_eq!(fs::read(&f.target)?, b"media");

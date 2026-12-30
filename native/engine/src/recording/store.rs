@@ -171,18 +171,23 @@ pub(super) async fn verify_source(
     // Unix metadata changes can advance ctime after the writer closes. Unlike
     // resume, sealing may neither adopt nor truncate an uncommitted tail. Only
     // a new device number needs a birthtime: old kernels do not report one.
+    // Where neither number is stable, only the committed bytes identify it.
+    let identified = proof.version.same_media(current)
+        || (proof.created.is_some() && proof.version.remount_candidate(current));
     if !matches!(current, Version::Unix { .. })
-        || !(proof.version.same_media(current)
-            || (proof.created.is_some() && proof.version.remount_candidate(current)))
+        || !(identified
+            || (proof.version.len() == current.len()
+                && crate::file_hash::volatile_path_ids(path).await?))
     {
         return Err(journal::isolated("track differs from committed watermark"));
     }
     let path = path.to_owned();
     let initial = current.clone();
     let (file, proof) = tokio::task::spawn_blocking(move || {
-        let (file, _, version, _) =
+        let (file, created, version, _) =
             open_prefix(&path, Some(initial), Some(&proof), pos.bytes as u64)?;
         proof.version = version;
+        proof.created = created;
         Ok::<_, DownloadError>((file, proof))
     })
     .await
@@ -482,8 +487,14 @@ impl Track {
     }
 
     async fn watermark(&self, pos: Position) -> Result<(Version, String), DownloadError> {
+        // Ask the open handle: on FAT and exFAT the first write gives an empty
+        // file a new inode, so the number read before the write is stale.
+        let held = self.file.try_clone().await?.into_std().await;
+        let held = tokio::task::spawn_blocking(move || Version::of(&held))
+            .await
+            .map_err(io::Error::other)??;
         let version = Version::capture(&self.path).await?.ok_or_else(conflict)?;
-        if !same_object(&version, &self.version)
+        if !same_object(&version, &held)
             || version.len() != pos.bytes as u64
             || (version.len() == self.version.len() && !self.version.same_media(&version))
         {
@@ -601,7 +612,11 @@ fn open_prefix(
                 || !(same_object(&saved.version, &version)
                     || (created.is_some() && saved.version.remount_candidate(&version))) =>
         {
-            return Err(conflict());
+            // Without stable numbers the digest below decides. It says nothing
+            // about a non-empty file when no byte was ever committed.
+            if (bytes == 0 && version.len() > 0) || !crate::file_hash::volatile_file_ids(&file)? {
+                return Err(conflict());
+            }
         }
         Some(_) if bytes == 0 && version.len() > 0 && created.is_none() => return Err(conflict()),
         None if version.len() != bytes => return Err(conflict()),

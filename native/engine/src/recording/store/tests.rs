@@ -96,7 +96,7 @@ async fn remount_requires_birthtime_exact_length_and_prefix() {
     let changed = encode(pos, &proof, identity).unwrap();
     f.db.set_config(KEY, &changed).await.unwrap();
     if proof.created.is_none() {
-        assert!(f.open(true).await.is_err());
+        // No birthtime on this volume: covered by the renumbering tests below.
         return;
     }
     let refreshed = verify_source(TASK, KEY, changed.clone(), &f.path, &actual)
@@ -128,7 +128,7 @@ async fn remount_requires_birthtime_exact_length_and_prefix() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn without_birthtime_attribute_changes_seal_but_a_remount_is_refused() {
+async fn without_birthtime_attribute_changes_and_a_remount_are_checked_by_content() {
     let f = Fixture::new().await;
     f.record().await;
     let _hidden = crate::file_hash::hidden_birthtime::hide(&f.path).unwrap();
@@ -152,13 +152,123 @@ async fn without_birthtime_attribute_changes_seal_but_a_remount_is_refused() {
     *device ^= 1;
     let moved = encode(pos, &proof, identity).unwrap();
     f.db.set_config(KEY, &moved).await.unwrap();
-    assert!(
-        verify_source(TASK, KEY, moved, &f.path, &current)
-            .await
-            .is_err()
-    );
-    assert!(f.open(true).await.is_err());
+    let refreshed = verify_source(TASK, KEY, moved, &f.path, &current)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.version(), &current);
+    drop(refreshed);
+    drop(f.open(true).await.unwrap());
     assert_eq!(std::fs::read(&f.path).unwrap(), b"initone");
+}
+
+/// The same checkpoint after a remount that renumbered the device and the file.
+#[cfg(unix)]
+fn renumbered(raw: &str) -> String {
+    let (pos, mut proof, identity) = parse(raw).unwrap();
+    let Version::Unix { device, inode, .. } = &mut proof.version else {
+        unreachable!()
+    };
+    *device ^= 1;
+    *inode ^= 1;
+    encode(pos, &proof, identity).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_write_may_renumber_the_open_file() -> Result<(), DownloadError> {
+    let f = Fixture::new().await;
+    let mut track = f.open(false).await?;
+    // What append does, with the inode of the empty file replaced in between.
+    track.check_file().await?;
+    track.pending = true;
+    track.file.write_all(b"one").await?;
+    track.file.flush().await?;
+    crate::output::flush_data(&track.file).await?;
+    track.hash.update(b"one");
+    let Version::Unix { inode, .. } = &mut track.version else {
+        unreachable!()
+    };
+    *inode ^= 1;
+    let pos = Position {
+        units: 1,
+        bytes: 3,
+        next: 1,
+    };
+    // Another file at the same path is still refused, even with equal bytes.
+    let original = f.path.with_extension("original");
+    std::fs::rename(&f.path, &original)?;
+    std::fs::write(&f.path, b"one")?;
+    assert!(track.commit(pos).await.is_err());
+    std::fs::rename(&original, &f.path)?;
+    track.commit(pos).await?;
+    track.append(2, b"", b"two").await?;
+    drop(track);
+    assert_eq!(f.open(true).await?.bytes(), 6);
+    assert_eq!(std::fs::read(&f.path)?, b"onetwo");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn renumbered_track_resumes_and_seals_only_with_matching_content() -> Result<(), DownloadError>
+{
+    let f = Fixture::new().await;
+    f.record().await;
+    let raw = renumbered(&f.checkpoint().await);
+    let seal = async || {
+        let current = Version::capture(&f.path).await?.ok_or_else(conflict)?;
+        verify_source(TASK, KEY, raw.clone(), &f.path, &current)
+            .await
+            .map(|refresh| refresh.map(|refresh| refresh.version().clone()))
+    };
+    f.db.set_config(KEY, &raw).await?;
+    assert!(seal().await.is_err(), "stable numbers must still match");
+    assert!(f.open(true).await.is_err());
+
+    let _hidden = crate::file_hash::hidden_birthtime::hide(&f.path)?;
+    for bytes in [b"initBAD".as_slice(), b"short"] {
+        std::fs::write(&f.path, bytes)?;
+        assert!(seal().await.is_err());
+        assert!(f.open(true).await.is_err());
+        assert_eq!(std::fs::read(&f.path)?, bytes);
+    }
+    std::fs::write(&f.path, b"initonetail")?;
+    assert!(seal().await.is_err(), "sealing never drops a tail");
+    std::fs::write(&f.path, b"initone")?;
+    let alias = f.path.with_extension("alias");
+    std::fs::hard_link(&f.path, &alias)?;
+    assert!(seal().await.is_err());
+    assert!(f.open(true).await.is_err());
+    std::fs::remove_file(alias)?;
+    assert_eq!(seal().await?, Version::capture(&f.path).await?);
+
+    std::fs::write(&f.path, b"initonetail")?;
+    let mut track = f.open(true).await?;
+    track.append(43, b"", b"two").await?;
+    drop(track);
+    assert_eq!(std::fs::read(&f.path)?, b"initonetwo");
+    assert_eq!(
+        committed_version(TASK, KEY, &f.checkpoint().await),
+        Version::capture(&f.path).await?
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn renumbered_empty_checkpoint_never_adopts_existing_bytes() -> Result<(), DownloadError> {
+    let f = Fixture::new().await;
+    f.open(false).await?.skip(39).await?;
+    let raw = renumbered(&f.checkpoint().await);
+    f.db.set_config(KEY, &raw).await?;
+    let _hidden = crate::file_hash::hidden_birthtime::hide(&f.path)?;
+    std::fs::write(&f.path, b"foreign")?;
+    assert!(f.open(true).await.is_err());
+    assert_eq!(std::fs::read(&f.path)?, b"foreign");
+    std::fs::write(&f.path, b"")?;
+    assert_eq!(f.open(true).await?.next(), Some(39));
+    Ok(())
 }
 
 #[tokio::test]

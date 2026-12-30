@@ -320,6 +320,74 @@ pub(crate) fn birthtime(file: &fs::File) -> std::io::Result<Option<std::time::Sy
     }
 }
 
+/// inode 和设备号是否会在首次写入或重新挂载后变化，因而不能单独证明文件换没换。
+///
+/// FAT / exFAT 的盘上没有 inode：macOS 取起始簇号，写入首个字节就变；Linux 在加载时临时分配，
+/// 重新挂载就变。FUSE 与 SMB 的编号可能同样是临时的。取不到创建时间（Android、旧内核）时也没有
+/// 可靠身份。返回 `true` 时调用方须改按完整内容核对。Windows 恒为 `false`。
+pub(crate) fn volatile_file_ids(file: &fs::File) -> std::io::Result<bool> {
+    if !cfg!(unix) {
+        return Ok(false);
+    }
+    if birthtime(file)?.is_none() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(volatile_ids_on_linux(i128::from(
+            rustix::fs::fstatfs(file)?.f_type,
+        )))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(volatile_ids_on_macos(
+            &rustix::fs::fstatfs(file)?.f_fstypename,
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(false)
+    }
+}
+
+/// 见 [`volatile_file_ids`]；路径不存在时返回错误。
+pub(crate) async fn volatile_path_ids(path: &Path) -> std::io::Result<bool> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || volatile_file_ids(&fs::File::open(path)?))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+#[cfg(target_os = "linux")]
+fn volatile_ids_on_linux(filesystem: i128) -> bool {
+    const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+    const CIFS_SUPER_MAGIC: i128 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: i128 = 0xFE53_4D42;
+    // 32 位平台的 `f_type` 有符号，高位为 1 的值会读成负数。
+    let filesystem = filesystem & 0xFFFF_FFFF;
+    !birth_identifies_directory(filesystem)
+        || matches!(
+            filesystem,
+            FUSE_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+        )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn volatile_ids_on_macos(filesystem: &[std::ffi::c_char]) -> bool {
+    // macFUSE 会在类型后面附上具体文件系统名，只比较前缀。
+    let starts = |name: &[u8]| {
+        filesystem.len() >= name.len()
+            && filesystem
+                .iter()
+                .zip(name)
+                .all(|(unit, byte)| unit.to_ne_bytes()[0] == *byte)
+    };
+    !birth_identifies_directory_on(filesystem)
+        || [&b"smbfs"[..], b"macfuse", b"osxfuse"]
+            .into_iter()
+            .any(starts)
+}
+
 /// 测试里让指定文件表现得像在不提供创建时间的系统上。
 #[cfg(test)]
 pub(crate) mod hidden_birthtime {
@@ -1003,6 +1071,48 @@ mod tests {
         assert!(super::volatile_directory_ids(FUSE, 8));
         assert!(!super::volatile_directory_ids(FUSE, 0));
         assert!(!super::volatile_directory_ids(0xEF53, 8));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_disks_with_volatile_file_ids_are_recognised() {
+        for kind in [
+            0x4d44,
+            0x2011_BAB0,
+            0x6573_5546,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            // `f_type` read as a signed 32-bit value.
+            i128::from(0xFF53_4D42_u32.cast_signed()),
+        ] {
+            assert!(super::volatile_ids_on_linux(kind), "{kind:x}");
+        }
+        for kind in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994] {
+            assert!(!super::volatile_ids_on_linux(kind), "{kind:x}");
+        }
+    }
+
+    #[test]
+    fn macos_disks_with_volatile_file_ids_are_recognised() {
+        let field = |name: &[u8]| {
+            let mut field = [0; 16];
+            for (unit, byte) in field.iter_mut().zip(name) {
+                *unit = std::ffi::c_char::from_ne_bytes([*byte]);
+            }
+            field
+        };
+        for name in [
+            &b"msdos"[..],
+            b"exfat",
+            b"smbfs",
+            b"macfuse",
+            b"osxfuse_ntfs",
+        ] {
+            assert!(super::volatile_ids_on_macos(&field(name)));
+        }
+        for name in [&b"apfs"[..], b"hfs", b"nfs"] {
+            assert!(!super::volatile_ids_on_macos(&field(name)));
+        }
     }
 
     #[test]

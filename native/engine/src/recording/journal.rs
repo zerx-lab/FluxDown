@@ -292,16 +292,20 @@ async fn verify_receipt(
         // Only an attribute change or a remount of the same object may be
         // confirmed by content; another object never is, even if bytes match.
         // A new device number also needs a birthtime to tell the two apart.
+        // Volumes that renumber files leave nothing but the content to compare.
         let touched = prior.version.same_media(&actual.version);
-        if !(touched
-            || (prior.created.is_some() && prior.version.remount_candidate(&actual.version)))
-            || prior.created != actual.created
-            || (prior.digest.is_none() && !touched)
-        {
+        let identified = prior.created == actual.created
+            && (touched
+                || (prior.created.is_some() && prior.version.remount_candidate(&actual.version)));
+        let volatile = !identified
+            && matches!(actual.version, PersistentFileVersion::Unix { .. })
+            && prior.version.len() == actual.version.len()
+            && crate::file_hash::volatile_path_ids(path).await?;
+        if !(identified || volatile) || (prior.digest.is_none() && !(identified && touched)) {
             return Ok(false);
         }
         // Outputs created by a muxer have no digest to compare with.
-        if prior.digest.is_some() && !prior.verifies(&inspect_file(path, true).await?) {
+        if prior.digest.is_some() && !prior.verifies(&inspect_file(path, true).await?, volatile) {
             return Ok(false);
         }
     }
