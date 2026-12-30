@@ -67,6 +67,20 @@ describe('buildTaskMenu essential entries', () => {
     ])
   })
 
+  test('diagnosis only targets one local task, even if a cloud projection has the same id', () => {
+    const local = bt('same')
+    const remote = bt('same', { source: 'remote', remoteStatus: 'paused' })
+    const opened: string[] = []
+    const diagnosis = (views: DownloadTaskView[]) => buildTaskMenu({
+      t, views, showDetail: () => undefined, diagnose: (id) => opened.push(id),
+    }).find((entry) => entry.key === 'diagnose')
+    expect(diagnosis([remote])).toBeUndefined()
+    expect(diagnosis([local, remote])).toBeUndefined()
+    const action = diagnosis([local])
+    if (action?.type === 'item') action.onSelect()
+    expect(opened).toEqual(['same'])
+  })
+
   test('remote task hides local-only edit and detail entries', () => {
     expect(build([bt('a', { source: 'remote', remoteStatus: 'paused' })])).toEqual([
       'resume',

@@ -4,6 +4,9 @@
 import type { RpcCall } from '../call';
 import { METHOD } from '../protocol';
 import type {
+  SubscriptionCredentialParams,
+  SubscriptionCredentialResult,
+  SubscriptionFolder,
   AssistantAskParams,
   AssistantAskResult,
   AssistantClearedSessions,
@@ -78,6 +81,9 @@ import type {
   DeviceRenameParams,
   DiagnosticRepairParams,
   DiagnosticsReportDto,
+  DownloadDiagnosticCheck,
+  DownloadDiagnosticPlan,
+  DownloadDiagnosticReport,
   GatewayPatchParams,
   GatewayRevealTokenResult,
   GatewayStatusDto,
@@ -356,6 +362,23 @@ const capture = (call: RpcCall) => ({
     call<CreateGroupResponse>(METHOD.AGENT_CAPTURE_CREATE_GROUP, params),
 });
 
+const downloadDiagnostics = (call: RpcCall) => ({
+  snapshot: (params: { taskId?: string }) =>
+    call<DownloadDiagnosticReport>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT, params),
+  plan: (params: { reportId: string; checks: DownloadDiagnosticCheck[] }) =>
+    call<DownloadDiagnosticPlan>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_PLAN, params),
+  run: (params: { ticket: string }) =>
+    call<DownloadDiagnosticReport>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_RUN, params, { timeoutMs: 30_000 }),
+  cancel: (params: { ticket: string }) =>
+    call<null>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL, params),
+});
+
+const subscription = (call: RpcCall) => ({
+  folders: () => call<{ folders: SubscriptionFolder[]; remoteDirectories?: boolean }>(METHOD.AGENT_SUBSCRIPTION_FOLDERS, {}),
+  credential: (params: SubscriptionCredentialParams) =>
+    call<SubscriptionCredentialResult>(METHOD.AGENT_SUBSCRIPTION_CREDENTIAL, params),
+});
+
 const diagnostics = (call: RpcCall) => ({
   run: () =>
     call<DiagnosticsReportDto>(METHOD.AGENT_DIAGNOSTICS_RUN, undefined, {
@@ -463,6 +486,7 @@ const platform = (call: RpcCall) => ({
 });
 
 export const createAgentMethods = (call: RpcCall) => ({
+  subscription: subscription(call),
   session: session(call),
   auth: auth(call),
   profile: profile(call),
@@ -478,6 +502,7 @@ export const createAgentMethods = (call: RpcCall) => ({
   pluginFavorite: pluginFavorite(call),
   privatePlugin: privatePlugin(call),
   capture: capture(call),
+  downloadDiagnostics: downloadDiagnostics(call),
   diagnostics: diagnostics(call),
   update: update(call),
   power: power(call),

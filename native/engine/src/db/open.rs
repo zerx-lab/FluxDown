@@ -43,13 +43,19 @@ pub struct EngineWriteGuard {
 }
 
 pub(crate) fn sqlite_url(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    // Windows 对 `\\?\` 路径不做规范化，换成 `/` 就打不开；编码后由驱动还原成反斜杠。
+    let separator = if path.starts_with(r"\\?\") {
+        "%5C"
+    } else {
+        "/"
+    };
     // 驱动会对路径做百分号解码，并把 `?` / `#` 当作分隔符。
     let path = path
-        .to_string_lossy()
-        .replace('\\', "/")
         .replace('%', "%25")
         .replace('?', "%3F")
-        .replace('#', "%23");
+        .replace('#', "%23")
+        .replace('\\', separator);
     format!("sqlite:{path}?mode=rwc")
 }
 
@@ -295,6 +301,30 @@ impl Db {
             }
             Backend::Postgres => {}
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sqlite_url;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use std::path::Path;
+
+    #[test]
+    fn verbatim_windows_paths_reach_sqlite_unchanged() -> Result<(), sqlx::Error> {
+        for path in [
+            r"\\?\C:\Users\a b\100%41 #1\flux_down.db",
+            r"\\?\UNC\nas\share\flux_down.db",
+        ] {
+            let url = sqlite_url(Path::new(path));
+            let options: SqliteConnectOptions = url.parse()?;
+            assert_eq!(options.get_filename(), Path::new(path), "{url}");
+        }
+        assert_eq!(
+            sqlite_url(Path::new(r"C:\data\flux_down.db")),
+            "sqlite:C:/data/flux_down.db?mode=rwc"
+        );
         Ok(())
     }
 }

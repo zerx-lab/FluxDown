@@ -9,6 +9,7 @@
 //! - Parsing a Windows `ProxyServer` registry value (multi-protocol format)
 
 pub mod rules;
+pub(crate) mod site_route;
 
 use std::collections::HashMap;
 use std::sync::Arc;

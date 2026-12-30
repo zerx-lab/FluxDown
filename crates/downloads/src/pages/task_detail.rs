@@ -1765,6 +1765,18 @@ impl TaskDetailView {
                 .flex_wrap()
                 .gap(tokens.spacing.sm)
                 .pt(tokens.spacing.md)
+                .when_some(self.host.open_download_diagnostics.clone(), |this, open| {
+                    this.child(
+                        Button::new("detail-diagnose")
+                            .outline()
+                            .control(cx)
+                            .icon(FluxIcon::Search)
+                            .label(self.strings.download_diagnostics.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                open(this.task_id.clone(), window, cx);
+                            })),
+                    )
+                })
                 // 详情页没有「复制磁力链接」，磁力原文仍走这里；只藏无链接的哨兵任务。
                 .when(
                     facts.is_some_and(|facts| facts.share_link != ShareLink::None),

@@ -361,8 +361,11 @@ impl DownloadManager {
             .save_requested_bt_name(task_id, &torrent_source, file_name)
             .await
             .map_err(|error| format!("persist BT custom name: {error}"))?;
+        let mut admission = self.bt_admission(task_id).await?;
         let session = self.open_bt_session(slot, "session_start").await?;
-        let (persisted, skip_file_selection) = self.persisted_bt_selection(task_id).await;
+        if admission.indices.is_empty() {
+            admission.indices = selected_file_indices;
+        }
         // 任务级选项按库登记（选片方式、两个方向的限速、文件优先级）；行刚插入时通常都是
         // 缺省值，恢复路径会带上用户后来设置的值。
         let upload_limit_bps = match self.db.load_task_by_id(task_id).await {
@@ -375,15 +378,10 @@ impl DownloadManager {
         };
         Ok(LaunchPlan::Bt(Box::new(BtPlan {
             session,
-            torrent_source,
+            torrent_source: admission.source(torrent_source),
             save_dir,
             existing_handle: None,
-            pre_selected_indices: if persisted.is_empty() {
-                selected_file_indices
-            } else {
-                persisted
-            },
-            skip_file_selection,
+            admission,
             custom_name,
             upload_limit_bps,
         })))

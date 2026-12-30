@@ -139,6 +139,7 @@ pub struct TaskRuntimeDto {
     pub total_bytes: i64,
     pub segments: Vec<SegmentDto>,
     pub hls_fragments: Option<HlsFragmentProgressDto>,
+    pub diagnostic_limiter_queue_id: Option<String>,
 }
 
 impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
@@ -156,6 +157,7 @@ impl From<&proto::TaskRuntimeDto> for TaskRuntimeDto {
                     written: progress.written,
                     total: progress.total,
                 }),
+            diagnostic_limiter_queue_id: runtime.diagnostic_limiter_queue_id.clone(),
         }
     }
 }
@@ -248,6 +250,7 @@ pub struct RuntimeStatsDto {
     pub retry_pending_tasks: u32,
     /// 正在进行的本机校验、收尾、插件工具与组件安装；旧主机不提供时为 0。
     pub local_work_count: u32,
+    pub download_policy_epoch: u64,
 }
 
 impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
@@ -261,6 +264,7 @@ impl From<&proto::DaemonRuntimeStatsDto> for RuntimeStatsDto {
             save_dir: stats.save_dir.clone(),
             retry_pending_tasks: stats.retry_pending_tasks,
             local_work_count: stats.local_work_count.unwrap_or(0),
+            download_policy_epoch: stats.download_policy_epoch,
         }
     }
 }

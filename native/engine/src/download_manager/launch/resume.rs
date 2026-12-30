@@ -158,6 +158,20 @@ impl DownloadManager {
         if is_bt_url(&task.url) && self.bt_move_pending(task_id).await {
             return;
         }
+        if is_bt_url(&task.url) {
+            match self.may_resume_drop(task_id).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    crate::logger::report_error(
+                        "download-manager",
+                        "check folder capacity",
+                        &error,
+                    );
+                    return;
+                }
+            }
+        }
         if !task.checksum.is_empty() {
             // An interrupted discard can make the in-memory checksum claim
             // unowned while the database still describes the invalid file.
@@ -468,15 +482,21 @@ impl DownloadManager {
         task: TaskInfo,
     ) -> Result<LaunchPlan, String> {
         let task_id = slot.task_id.as_str();
+        let mut admission = self.bt_admission(task_id).await?;
         let bt_ref = self.open_bt_session(slot, "session_resume").await?;
         // Try to resume from a cached handle (pause→resume within the
         // same app session).  If the handle is found, unpause it and
         // pass it to the download loop so it skips add_torrent entirely.
-        let mut existing = match bt_ref.resume_task(task_id).await {
-            Ok(h) => h,
-            Err(e) => {
-                log_warn!("[manager] BT resume_task error (will re-add): {}", e);
-                None
+        // 规则尚未决定时不得复用会话里的句柄：它可能已在写数据。
+        let mut existing = if admission.needs_decision() {
+            None
+        } else {
+            match bt_ref.resume_task(task_id).await {
+                Ok(h) => h,
+                Err(e) => {
+                    log_warn!("[manager] BT resume_task error (will re-add): {}", e);
+                    None
+                }
             }
         };
 
@@ -549,12 +569,6 @@ impl DownloadManager {
             TorrentSource::Magnet(task.url.clone())
         };
 
-        // 复用同会话句柄时 librqbit 已有正确的文件选择，不再读库。
-        let (pre_selected_indices, skip_file_selection) = if existing.is_none() {
-            self.persisted_bt_selection(task_id).await
-        } else {
-            (Vec::new(), false)
-        };
         // Load user-specified custom name from DB for BT rename on completion.
         // 存量防护:修复前创建的任务可能把 magnet `dn` 回显误存成了
         // custom_name(见 do_start_task 的 dn_echo 规则)——恢复时同样按
@@ -575,11 +589,10 @@ impl DownloadManager {
             .upload_limit_bps;
         Ok(LaunchPlan::Bt(Box::new(BtPlan {
             session: bt_ref,
-            torrent_source,
+            torrent_source: admission.source(torrent_source),
             save_dir: task.save_dir,
             existing_handle: existing,
-            pre_selected_indices,
-            skip_file_selection,
+            admission,
             custom_name,
             upload_limit_bps,
         })))

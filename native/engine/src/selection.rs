@@ -67,6 +67,26 @@ pub struct BtFileChoice {
 /// 非 dyn 兼容(`E0038`)。
 #[async_trait::async_trait]
 pub trait HostSelection: Send + Sync {
+    /// Opt in only when rule previews and explicit, validated replies are supported.
+    fn supports_bt_file_rules(&self) -> bool {
+        false
+    }
+
+    /// Ask for an explicit selection. Empty suggestions mean no matches, never all.
+    /// Hosts without this capability must not answer using the legacy fallback.
+    async fn select_bt_files_with_rule(
+        &self,
+        _task_id: &str,
+        _files: &[BtFileEntry],
+        _save_dir: &str,
+        _suggested_indices: &[i32],
+    ) -> SelectionOutcome<BtFileChoice> {
+        SelectionOutcome::NoSelectorConfigured(BtFileChoice {
+            indices: vec![-1],
+            ..Default::default()
+        })
+    }
+
     /// 发起 HLS 画质选择等待;`timeout` 到期后返回 `TimedOutDefaulted`。
     async fn select_hls_quality(
         &self,

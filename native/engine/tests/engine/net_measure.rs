@@ -1,4 +1,4 @@
-//! `DownloadManager::measure_routes_future`（AI 助手 `fd_measure_routes`）的确定性 e2e。
+//! `DownloadManager::measure_routes_future`（内部路线测速）的确定性 e2e。
 //!
 //! 本地 raw-tokio HTTP/1.1 服务器：一个支持 Range（多连接、读取量上限截停），一个忽略 Range
 //! 只回 200（退回单连接、读完即止）。测量不建任务、不写盘：数据库任务数保持为零。

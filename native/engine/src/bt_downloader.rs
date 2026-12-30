@@ -21,6 +21,8 @@ mod completion;
 mod download;
 mod flat_paths;
 mod magnet;
+pub(crate) mod rule_discovery;
+pub(crate) mod rule_metadata;
 mod selection;
 mod session;
 #[cfg(test)]
@@ -30,11 +32,12 @@ mod verify;
 
 use crate::bt_types::BtHandle;
 use crate::bt_types::torrent_relative_path_is_safe;
+pub(crate) use completion::accepted_custom_name;
 pub use completion::rescue_stranded_staging_files;
 pub(crate) use completion::{
     discard_partial_copy, move_path_with_file_replace, restore_unfinished_completion,
 };
-pub(crate) use download::run_bt_download;
+pub(crate) use download::run_with_discovery;
 use flat_paths::FLAT_PRIVATE_PUBLICATION_PREFIX;
 pub(crate) use flat_paths::FlatCompletionPaths;
 pub(crate) use flat_paths::FlatDeletionDisposition;
@@ -468,6 +471,8 @@ pub struct BtDownloadParams {
 
 /// Parameters for the inner BT download loop (avoids too-many-arguments warning).
 struct BtInnerParams {
+    selection_ready: Option<Arc<AtomicBool>>,
+    discovery: rule_discovery::Discovery,
     task_id: String,
     torrent_source: TorrentSource,
     save_dir: String,
@@ -858,11 +863,13 @@ fn bt_runtime(
         sample_sequence: crate::transfer_activity::next_sample_sequence(),
         active_transfers: None,
         connected_peers,
+        display_only_progress: true,
         parallelism_limit: None,
         total_bytes,
         segments: Vec::new(),
         source_bytes: None,
         hls_fragments: None,
+        ..Default::default()
     }
 }
 
@@ -1204,7 +1211,7 @@ impl librqbit::storage::StorageFactory for PathGuardFactory {
 }
 
 /// 只有上传限速的 torrent 级 [`librqbit::limits::LimitsConfig`]：任务没有经 manager 登记
-/// [`BtTaskOptions`] 时（直接驱动 `run_bt_download` 的宿主 / 测试）add 用的回退值。登记过的
+/// [`BtTaskOptions`] 时（直接驱动 `run_with_discovery` 的宿主 / 测试）add 用的回退值。登记过的
 /// 任务由 [`SharedBtSession::apply_task_options`] 覆盖为两个方向的限速。与会话级限速两层叠加。
 pub fn task_ratelimits(upload_limit_bps: u64) -> librqbit::limits::LimitsConfig {
     librqbit::limits::LimitsConfig {
@@ -1222,7 +1229,7 @@ enum BtInnerExit {
     Relocate {
         save_dir: String,
         indices: Vec<i32>,
-        /// 搬回 `run_bt_download`，避免每趟下载都克隆种子字节。
+        /// 搬回 `run_with_discovery`，避免每趟下载都克隆种子字节。
         torrent_source: TorrentSource,
     },
 }
@@ -1255,6 +1262,22 @@ pub(crate) fn normalize_save_dir(dir: &str) -> String {
     } else {
         text.into_owned()
     }
+}
+
+pub(crate) async fn prepare_selection_dir(
+    task_id: &str,
+    current_dir: &str,
+    new_dir: &str,
+) -> Result<(), DownloadError> {
+    let stage = bt_stage_dir(current_dir, task_id);
+    if save_dir_inside_stage(Path::new(new_dir), &stage) {
+        return Err(DownloadError::Other(format!(
+            "cannot use '{new_dir}' as the save directory: it is inside the temporary staging folder '{}'",
+            stage.display()
+        )));
+    }
+    ensure_save_dir(Path::new(new_dir)).await?;
+    Ok(())
 }
 
 fn same_stage_path(left: &Path, right: &Path) -> bool {
@@ -1418,15 +1441,7 @@ async fn relocate_bt_save_dir(
             ));
         }
     };
-    let stage = bt_stage_dir(current_dir, task_id);
-    if save_dir_inside_stage(Path::new(&new_dir), &stage) {
-        return Err(DownloadError::Other(format!(
-            "cannot use '{new_dir}' as the save directory: it is inside the temporary staging folder '{}'",
-            stage.display()
-        )));
-    }
-    // 先建并确认新目录。失败不摘会话、不删已暂存的数据、不改库。
-    ensure_save_dir(Path::new(&new_dir)).await?;
+    prepare_selection_dir(task_id, current_dir, &new_dir).await?;
     if cancelled.load(Ordering::SeqCst) {
         return Err(DownloadError::Cancelled);
     }

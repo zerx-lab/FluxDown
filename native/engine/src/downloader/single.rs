@@ -179,6 +179,7 @@ pub(super) fn single_runtime(
         },
         source_bytes: None,
         hls_fragments: None,
+        ..Default::default()
     }
 }
 

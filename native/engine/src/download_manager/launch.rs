@@ -20,7 +20,7 @@ use super::{
 #[cfg(feature = "bt")]
 use super::{send_task_done, worker_panicked};
 #[cfg(feature = "bt")]
-use crate::bt_downloader::{self, BtDownloadParams, SharedBtSession, TorrentSource};
+use crate::bt_downloader::{BtDownloadParams, SharedBtSession, TorrentSource};
 use crate::downloader::outcome::WorkerOutcome;
 use crate::file_exists::OverwritePolicy;
 use crate::job::DownloadParams;
@@ -96,8 +96,8 @@ struct BtPlan {
     torrent_source: TorrentSource,
     save_dir: String,
     existing_handle: Option<crate::bt_types::BtHandle>,
-    pre_selected_indices: Vec<i32>,
-    skip_file_selection: bool,
+    /// 已确认的文件选择，或仍待规则决定的回执。
+    admission: super::bt_rules::Admission,
     custom_name: String,
     upload_limit_bps: u64,
 }
@@ -459,28 +459,9 @@ impl DownloadManager {
         })
     }
 
-    /// 已持久化的文件选择 → (预选文件, 是否跳过选择框)：
-    /// - 从未确认过 → 弹选择框；
-    /// - 空列表 = 已确认「全部文件」（RSS 等无人值守入口建任务时即写入）→ 跳过；
-    /// - 子集 → 直接应用。
-    #[cfg(feature = "bt")]
-    async fn persisted_bt_selection(&self, task_id: &str) -> (Vec<i32>, bool) {
-        match self
-            .db
-            .load_bt_selected_files(task_id)
-            .await
-            .unwrap_or(None)
-        {
-            None => (Vec::new(), false),
-            Some(indices) => {
-                let all = indices.is_empty();
-                (indices, all)
-            }
-        }
-    }
-
     #[cfg(feature = "bt")]
     fn spawn_bt(&mut self, slot: &RunSlot, plan: BtPlan) -> JoinHandle<()> {
+        let mut admission = plan.admission;
         let params = BtDownloadParams {
             task_id: slot.task_id.clone(),
             torrent_source: plan.torrent_source,
@@ -492,14 +473,17 @@ impl DownloadManager {
             bt_runtime: plan.session.runtime_handle(),
             shared_bt: plan.session,
             existing_handle: plan.existing_handle,
-            pre_selected_indices: plan.pre_selected_indices,
-            skip_file_selection: plan.skip_file_selection,
+            pre_selected_indices: std::mem::take(&mut admission.indices),
+            skip_file_selection: admission.all,
             custom_name: plan.custom_name,
             selector: self.selector.clone(),
             sink: self.sink.clone(),
             upload_limit_bps: plan.upload_limit_bps,
         };
         let (task_id, generation) = (slot.task_id.clone(), slot.generation);
+        let selection_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.bt_selection_ready
+            .insert(task_id.clone(), (generation, Arc::clone(&selection_ready)));
         let done_tx = self.done_tx.clone();
         // 上一次完成的清理会删 staging，不能与新一轮重叠。登记留着：这一轮可能没等到就被取消，
         // 下一轮仍要等。
@@ -528,7 +512,13 @@ impl DownloadManager {
                         .await;
                     return;
                 }
-                let run = std::panic::AssertUnwindSafe(bt_downloader::run_bt_download(params));
+                let run = std::panic::AssertUnwindSafe(super::bt_rules::run(
+                    params,
+                    admission,
+                    &done_tx,
+                    generation,
+                    selection_ready,
+                ));
                 let outcome = match run.catch_unwind().await {
                     Ok(Ok(done)) => WorkerOutcome::Completed(done),
                     Ok(Err(error)) => {

@@ -34,6 +34,7 @@ import { formatEta, seedingUploadLabel } from './text'
 import type { Translate } from './text'
 import { usePluginTaskCommands } from '../../plugins/usePluginContributions'
 import { buildGroupMenu, buildTaskMenu } from './menus'
+import { useDiagnose } from '../dialogs/useDiagnose'
 import { SelectionHeaderBar } from '../selection'
 import { TaskEmpty } from './TaskEmpty'
 import { TaskLoading } from './TaskLoading'
@@ -291,6 +292,7 @@ function BucketHeaderRow({ row, onToggle }: { row: BucketRow; onToggle: () => vo
 }
 
 export function TaskTable() {
+  const diagnose = useDiagnose()
   const t = useT()
   const ctx = useDownloads()
   const conflictTaskIds = useConflictTaskIds()
@@ -386,10 +388,11 @@ export function TaskTable() {
       t: tRef.current,
       views: current.selected.has(view.key) ? current.selectedViews : [view],
       showDetail: current.showDetail,
+      diagnose,
       selectAll: current.selectAll,
       pluginCommands: pluginCommandsRef.current,
     })
-  }, [])
+  }, [diagnose])
   const onGroupClick = useCallback((event: MouseEvent, row: GroupFolderRow) => {
     ctxRef.current.clickGroup(row, { shift: event.shiftKey, secondary: event.ctrlKey || event.metaKey })
   }, [])

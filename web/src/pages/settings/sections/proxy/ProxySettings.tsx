@@ -163,7 +163,7 @@ function serverSummary(type: string, host: string, port: string): string {
   return `${type.trim() || 'http'}://${address}${p ? `:${p}` : ''}`
 }
 
-function MainSections() {
+function MainSections({ subpageLinks }: { subpageLinks: boolean }) {
   const t = useT()
   const mode = useDaemonValue('proxy_mode')
   // 快照未就绪前 useDaemonValue 回落到目录默认值（none），无需额外判空。
@@ -212,12 +212,14 @@ function MainSections() {
         >
           {systemRows}
         </SettingsKids>
-        <SubpageRow tab="server" name="ProxyServer" value={host.trim() === '' ? t('setValueUnset') : serverSummary(type, host, port)} />
+        {subpageLinks ? <SubpageRow tab="server" name="ProxyServer" value={host.trim() === '' ? t('setValueUnset') : serverSummary(type, host, port)} /> : null}
       </SettingsSection>
-      <SettingsSection>
-        <SubpageRow tab="rules" name="ProxyRules" value={ruleCount === 0 ? t('setValueUnset') : t('setValueRules', { n: ruleCount })} />
-        <SubpageRow tab="protocols" name="ProxyProtocols" value={t(btProxy ? 'setValueBtProxy' : 'setValueBtDirect')} />
-      </SettingsSection>
+      {subpageLinks ? (
+        <SettingsSection>
+          <SubpageRow tab="rules" name="ProxyRules" value={ruleCount === 0 ? t('setValueUnset') : t('setValueRules', { n: ruleCount })} />
+          <SubpageRow tab="protocols" name="ProxyProtocols" value={t(btProxy ? 'setValueBtProxy' : 'setValueBtDirect')} />
+        </SettingsSection>
+      ) : null}
     </>
   )
 }
@@ -316,29 +318,41 @@ function ProtocolProxyRow({ row: [key, name, helpKey] }: { row: (typeof PROTOCOL
   )
 }
 
-export function ProxySettings() {
+function ProtocolSections() {
   const t = useT()
+  return (
+    <>
+      <BtProxySection />
+      <SettingsSection title={t('setSecProtocolProxy')} subtitle={t('setSecProtocolProxyDesc')} wide>
+        {PROTOCOL_ROWS.map((row) => <ProtocolProxyRow key={row[0]} row={row} />)}
+      </SettingsSection>
+    </>
+  )
+}
+
+/** `embedded`：对话框内嵌（下载诊断）。子页依赖设置页路由，此时把全部分组平铺在一页。 */
+export function ProxySettings({ embedded = false }: { embedded?: boolean }) {
+  const t = useT()
+  if (embedded) {
+    return (
+      <SettingsPage title={t('setPageNetwork')} action={<AddProxyRuleButton />}>
+        <MainSections subpageLinks={false} />
+        <ServerSections />
+        <ProxyRulesGroup />
+        <ProtocolSections />
+      </SettingsPage>
+    )
+  }
   return (
     <SettingsPage
       title={t('setPageNetwork')}
       subpages={[
         { id: 'server', label: subpageTitle(t, 'ProxyServer'), content: <ServerSections /> },
         { id: 'rules', label: subpageTitle(t, 'ProxyRules'), action: <AddProxyRuleButton />, content: <ProxyRulesGroup /> },
-        {
-          id: 'protocols',
-          label: subpageTitle(t, 'ProxyProtocols'),
-          content: (
-            <>
-              <BtProxySection />
-              <SettingsSection title={t('setSecProtocolProxy')} subtitle={t('setSecProtocolProxyDesc')} wide>
-                {PROTOCOL_ROWS.map((row) => <ProtocolProxyRow key={row[0]} row={row} />)}
-              </SettingsSection>
-            </>
-          ),
-        },
+        { id: 'protocols', label: subpageTitle(t, 'ProxyProtocols'), content: <ProtocolSections /> },
       ]}
     >
-      <MainSections />
+      <MainSections subpageLinks />
     </SettingsPage>
   )
 }

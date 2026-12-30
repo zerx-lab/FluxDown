@@ -391,3 +391,17 @@ fn verify_pieces_core_skips_pieces_without_a_known_hash() {
         crate::log_warn!("[BT tests] fixture cleanup failed: {}", error);
     }
 }
+
+#[test]
+fn slow_first_piece_never_reports_display_bytes_as_writes_or_stalls() {
+    let mut tracker = BtDisplayProgress::default();
+    let mut windows = crate::diagnostic_windows::DiagnosticWindows::default();
+    let runtime = crate::bt_downloader::bt_runtime("slow", 8192, None);
+    let start = std::time::Instant::now();
+    for tick in 0..=6 {
+        let now = start + std::time::Duration::from_secs(tick * 10);
+        let displayed = tracker.update(0, tick as i64 * 1024, 8192, 4096, false);
+        windows.observe_progress(now, &runtime, None, displayed, 1, false);
+        assert!(windows.snapshot(now).is_none());
+    }
+}

@@ -16,11 +16,17 @@ enum class AppTab { Downloads, Rss, Devices, Settings }
 
 /** 推入页。medium / expanded 档下 [TaskDetail] 进入右侧详情栏（paneable）。 */
 sealed interface Route {
-    data class TaskDetail(val taskId: String) : Route
+    data class TaskDetail(val taskId: String) : Route {
+        internal var selectedTab: String? = null
+    }
     /** R2：某订阅的条目流（订阅页点按订阅行进入）。 */
     data class RssItems(val sourceId: String) : Route
     /** [arg]：子页参数（如插件详情的插件标识）；分类根页为空。 */
-    data class Settings(val page: SettingsPage, val arg: String = "") : Route
+    data class Settings(val page: SettingsPage, val arg: String = "") : Route {
+        // Ephemeral only: the same task ID on a different host must never inherit this selection.
+        internal var diagnosticScope by mutableStateOf<DiagnosticScope?>(null)
+        internal var diagnosticOwner: HostSession? = null
+    }
 }
 
 /**
@@ -30,6 +36,13 @@ sealed interface Route {
 enum class SettingsPage {
     Account, General, Appearance, Notify, Download, Bt, Ed2k, Network,
     Extensions, PluginMarket, PluginDetail, Webhook, Api, Diagnostics, About,
+}
+
+internal class DiagnosticConflict(val requestId: String, val current: () -> Boolean)
+
+internal class DiagnosticScope(val owner: HostSession, val taskId: String, val createdAt: Long) {
+    var removed by mutableStateOf(false)
+    var conflict by mutableStateOf<DiagnosticConflict?>(null)
 }
 
 /** 浮动 Sheet（同时最多一个；X1–X3 选择请求由 shell 依据主机状态单独呈现）。 */
@@ -93,11 +106,24 @@ class AppNavigator {
     var deferredFileConflicts by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    // Closing a diagnostic prompt must not put its request in the next global bulk action.
+    internal var deferredDiagnosticConflicts by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    internal fun deferDiagnosticConflict(id: String) {
+        deferredDiagnosticConflicts = deferredDiagnosticConflicts + id
+    }
+
+    internal fun retainDiagnosticConflicts(pending: Set<String>) {
+        deferredDiagnosticConflicts = deferredDiagnosticConflicts.intersect(pending)
+    }
+
     fun deferFileConflicts(ids: Set<String>) {
         deferredFileConflicts = ids
     }
 
     fun reopenFileConflicts() {
+        if (deferredDiagnosticConflicts.isNotEmpty()) deferredDiagnosticConflicts = emptySet()
         if (deferredFileConflicts.isNotEmpty()) deferredFileConflicts = emptySet()
     }
 
@@ -133,6 +159,18 @@ class AppNavigator {
                 stack.add(r)
             }
         }
+    }
+
+    internal fun bindDiagnostics(route: Route.Settings, owner: HostSession) {
+        if (top !== route) return
+        val previous = route.diagnosticOwner ?: route.diagnosticScope?.owner
+        if (previous != null && owner !== previous) {
+            route.diagnosticScope = null
+            // Do not return to a detail page for an unrelated task with the same ID on a different host.
+            if (stack.removeAll { it is Route.TaskDetail }) revision++
+            if (selecting) exitSelection()
+        }
+        route.diagnosticOwner = owner
     }
 
     fun pop(): Boolean {

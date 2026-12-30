@@ -29,6 +29,18 @@ class FileConflictsTest {
     }
 
     @Test
+    fun diagnosticConflictNeverFallsBackToAnotherTaskOrReplacement() {
+        val a = conflict("a", actions = all)
+        val b = conflict("b", actions = all)
+        val pending = listOf(b, a, bt("x"))
+        assertEquals(a, FileConflicts.forDiagnosis(pending, "t-a", "a"))
+        assertNull(FileConflicts.forDiagnosis(pending, "t-a", "b"))
+        assertNull(FileConflicts.forDiagnosis(pending, "t-x", "x"))
+        assertNull(FileConflicts.forDiagnosis(pending, "t-a", null))
+        assertNull(FileConflicts.forDiagnosis(listOf(b, a.copy(requestId = "new")), "t-a", "a"))
+    }
+
+    @Test
     fun deferredBatchStaysHiddenUntilANewRequestArrives() {
         val a = conflict("a", actions = all)
         val b = conflict("b", actions = all)

@@ -1,0 +1,549 @@
+[
+  {
+    "name": "invalid queue position cannot enable queue actions", "task": true, "stale": false,
+    "findings": [
+      {"code": "queuePosition", "layer": "policy", "level": "info", "value": 0, "action": "queue"}
+    ],
+    "guide": "unknown", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "directory success cannot resolve an unknown task state", "task": true, "stale": false,
+    "findings": [
+      {"code": "unknownStatus", "layer": "task", "level": "unknown"},
+      {"code": "tlsIgnored", "layer": "network", "level": "warning", "action": "settings"},
+      {"code": "directoryOk", "layer": "device", "level": "ok"}
+    ],
+    "guide": "unknown", "action": "", "alerts": ["tlsIgnored", "directoryOk"], "limits": []
+  },
+  {
+    "name": "denied despite schedule and proxy controls", "task": true, "stale": false,
+    "findings": [
+      {"code": "http403", "layer": "task", "level": "error", "value": 403},
+      {"code": "queueSchedule", "layer": "policy", "level": "info", "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"},
+      {"code": "hostConnected", "layer": "device", "level": "ok"}
+    ],
+    "guide": "http403", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "rate limited without retry", "task": true, "stale": false,
+    "findings": [
+      {"code": "http429", "layer": "task", "level": "error", "value": 429, "action": "retry"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "http429", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "proxy credentials", "task": true, "stale": false,
+    "findings": [
+      {"code": "http407", "layer": "network", "level": "error", "value": 407, "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "http407", "action": "settings", "alerts": [], "limits": []
+  },
+  {
+    "name": "incorrect action never falls through", "task": true, "stale": false,
+    "findings": [
+      {"code": "http407", "layer": "network", "level": "error", "value": 407, "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "http407", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "HTTP 401", "task": true, "stale": false,
+    "findings": [
+      {"code": "http401", "layer": "task", "level": "error", "value": 401},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "http401", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "HTTP 404", "task": true, "stale": false,
+    "findings": [
+      {"code": "http404", "layer": "task", "level": "error", "value": 404},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "http404", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "HTTP 418", "task": true, "stale": false,
+    "findings": [
+      {"code": "httpStatus", "layer": "task", "level": "error", "value": 418},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "httpStatus", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "HTTP 500", "task": true, "stale": false,
+    "findings": [
+      {"code": "httpStatus", "layer": "task", "level": "error", "value": 500},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "httpServer", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "HTTP 503", "task": true, "stale": false,
+    "findings": [
+      {"code": "httpStatus", "layer": "task", "level": "error", "value": 503},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "httpServer", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netDns", "task": true, "stale": false,
+    "findings": [
+      {"code": "netDns", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netDns", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netTls", "task": true, "stale": false,
+    "findings": [
+      {"code": "netTls", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netTls", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netInterrupted", "task": true, "stale": false,
+    "findings": [
+      {"code": "netInterrupted", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netConnectTimeout", "task": true, "stale": false,
+    "findings": [
+      {"code": "netConnectTimeout", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netRefused", "task": true, "stale": false,
+    "findings": [
+      {"code": "netRefused", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netReset", "task": true, "stale": false,
+    "findings": [
+      {"code": "netReset", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netStalled", "task": true, "stale": false,
+    "findings": [
+      {"code": "netStalled", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netUnreachable", "task": true, "stale": false,
+    "findings": [
+      {"code": "netUnreachable", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netTimeout", "task": true, "stale": false,
+    "findings": [
+      {"code": "netTimeout", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "netConnect", "task": true, "stale": false,
+    "findings": [
+      {"code": "netConnect", "layer": "network", "level": "error", "action": "settings"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "netConnect", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "checksumMismatch", "task": true, "stale": false,
+    "findings": [
+      {"code": "checksumMismatch", "layer": "task", "level": "error"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "checksumMismatch", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "rangeFailure", "task": true, "stale": false,
+    "findings": [
+      {"code": "rangeFailure", "layer": "protocol", "level": "error"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "rangeFailure", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "versionChanged", "task": true, "stale": false,
+    "findings": [
+      {"code": "versionChanged", "layer": "task", "level": "error"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "versionChanged", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "failed", "task": true, "stale": false,
+    "findings": [
+      {"code": "failed", "layer": "task", "level": "error"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "failed", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "disk check requires confirmation", "task": true, "stale": false,
+    "findings": [
+      {"code": "ioFailure", "layer": "device", "level": "error", "action": "environment"},
+      {"code": "diskUnknown", "layer": "device", "level": "unknown"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "ioFailure", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "cleanup before denial", "task": true, "stale": false,
+    "findings": [
+      {"code": "directoryCleanup", "layer": "device", "level": "error"},
+      {"code": "http403", "layer": "task", "level": "error", "value": 403},
+      {"code": "tlsIgnored", "layer": "network", "level": "warning", "action": "settings"}
+    ],
+    "guide": "directoryCleanup", "action": "", "alerts": ["http403", "tlsIgnored"], "limits": []
+  },
+  {
+    "name": "write test failed", "task": true, "stale": false,
+    "findings": [
+      {"code": "directoryFailed", "layer": "device", "level": "error"},
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "directoryFailed", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "write success does not clear denial", "task": true, "stale": false,
+    "findings": [
+      {"code": "http403", "layer": "task", "level": "error", "value": 403},
+      {"code": "tlsIgnored", "layer": "network", "level": "warning", "action": "settings"},
+      {"code": "directoryOk", "layer": "device", "level": "ok"}
+    ],
+    "guide": "http403", "action": "", "alerts": ["tlsIgnored", "directoryOk"], "limits": []
+  },
+  {
+    "name": "environment write success", "task": false, "stale": false,
+    "findings": [
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"},
+      {"code": "hostConnected", "layer": "device", "level": "ok"},
+      {"code": "directoryOk", "layer": "device", "level": "ok"}
+    ],
+    "guide": "directoryOk", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "environment with queue summary", "task": false, "stale": false,
+    "findings": [
+      {"code": "stoppedQueues", "layer": "policy", "level": "info", "value": 2, "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"},
+      {"code": "hostConnected", "layer": "device", "level": "ok"}
+    ],
+    "guide": "environment", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "service offline", "task": false, "stale": false,
+    "findings": [
+      {"code": "hostOffline", "layer": "device", "level": "error", "action": "environment"}
+    ],
+    "guide": "hostOffline", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "scope mismatch", "task": false, "stale": false,
+    "findings": [
+      {"code": "http403", "layer": "task", "level": "error", "value": 403},
+      {"code": "hostConnected", "layer": "device", "level": "ok"}
+    ],
+    "guide": "unknown", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "waiting for selection", "task": true, "stale": false,
+    "findings": [
+      {"code": "selectionPending", "layer": "task", "level": "warning", "action": "selection"},
+      {"code": "queueSchedule", "layer": "policy", "level": "info", "action": "queue"}
+    ],
+    "guide": "selectionPending", "action": "selection", "alerts": [], "limits": []
+  },
+  {
+    "name": "queueStopped", "task": true, "stale": false,
+    "findings": [
+      {"code": "queueStopped", "layer": "policy", "level": "warning", "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "queueStopped", "action": "queue", "alerts": [], "limits": []
+  },
+  {
+    "name": "queued", "task": true, "stale": false,
+    "findings": [
+      {"code": "queued", "layer": "task", "level": "info", "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "queued", "action": "queue", "alerts": [], "limits": []
+  },
+  {
+    "name": "queuePosition", "task": true, "stale": false,
+    "findings": [
+      {"code": "queuePosition", "layer": "policy", "level": "info", "value": 3, "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "queued", "action": "queue", "alerts": [], "limits": []
+  },
+  {
+    "name": "paused", "task": true, "stale": false,
+    "findings": [
+      {"code": "paused", "layer": "task", "level": "info", "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "paused", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "scheduled", "task": true, "stale": false,
+    "findings": [
+      {"code": "scheduled", "layer": "policy", "level": "info", "action": "queue"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "scheduled", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "completed", "task": true, "stale": false,
+    "findings": [
+      {"code": "completed", "layer": "task", "level": "ok"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "completed", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "seeding", "task": true, "stale": false,
+    "findings": [
+      {"code": "seeding", "layer": "task", "level": "ok"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "seeding", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "seedQueued", "task": true, "stale": false,
+    "findings": [
+      {"code": "seedQueued", "layer": "task", "level": "ok"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "seedQueued", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "missing overrides seeding", "task": true, "stale": false,
+    "findings": [
+      {"code": "fileMissing", "layer": "device", "level": "warning"},
+      {"code": "seeding", "layer": "task", "level": "ok"}
+    ],
+    "guide": "fileMissing", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "task missing", "task": true, "stale": false,
+    "findings": [
+      {"code": "taskMissing", "layer": "task", "level": "error"}
+    ],
+    "guide": "taskMissing", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "loading", "task": true, "stale": false,
+    "findings": [
+      {"code": "tasksLoading", "layer": "task", "level": "unknown"}
+    ],
+    "guide": "tasksLoading", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "preparing", "task": true, "stale": false,
+    "findings": [
+      {"code": "preparing", "layer": "task", "level": "info"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "preparing", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "progress unknown, not zero", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "runtimeMissing", "layer": "protocol", "level": "unknown"}
+    ],
+    "guide": "sampling", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "transfer", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "writtenRate", "layer": "protocol", "level": "info", "value": 100},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "downloading", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "no observed movement", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "noProgress", "layer": "protocol", "level": "info"},
+      {"code": "proxyNone", "layer": "network", "level": "info", "action": "settings"}
+    ],
+    "guide": "noProgress", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "zero peers and no progress", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "noProgress", "layer": "protocol", "level": "info"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 0}
+    ],
+    "guide": "peerZero", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "zero peers and rounded rate", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 0},
+      {"code": "receivedRate", "layer": "protocol", "level": "info", "value": 0}
+    ],
+    "guide": "peerZero", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "peers without progress", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "noProgress", "layer": "protocol", "level": "info"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 5},
+      {"code": "btLimit", "layer": "policy", "level": "info", "value": 65536}
+    ],
+    "guide": "peerIdle", "action": "", "alerts": [], "limits": ["btLimit"]
+  },
+  {
+    "name": "peer count but speed unknown", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 5},
+      {"code": "speedUnknown", "layer": "protocol", "level": "unknown"}
+    ],
+    "guide": "peerSeen", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "progress despite last zero peers", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 0},
+      {"code": "writtenRate", "layer": "protocol", "level": "info", "value": 100}
+    ],
+    "guide": "peerMoving", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "protocol limit without peer count", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "btLimit", "layer": "policy", "level": "info", "value": 65536},
+      {"code": "runtimeMissing", "layer": "protocol", "level": "unknown"}
+    ],
+    "guide": "btUnknown", "action": "", "alerts": [], "limits": ["btLimit"]
+  },
+  {
+    "name": "write stalled before peer count", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "writeStalled", "layer": "device", "level": "warning"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 5},
+      {"code": "tlsIgnored", "layer": "network", "level": "warning", "action": "settings"}
+    ],
+    "guide": "writeStalled", "action": "", "alerts": ["tlsIgnored"], "limits": []
+  },
+  {
+    "name": "limit is evidence not an action", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "taskLimit", "layer": "policy", "level": "info", "value": 4096},
+      {"code": "nearTaskLimit", "layer": "policy", "level": "info", "action": "settings"},
+      {"code": "receivedRate", "layer": "protocol", "level": "info", "value": 4095}
+    ],
+    "guide": "nearTaskLimit", "action": "", "alerts": [], "limits": ["taskLimit"]
+  },
+  {
+    "name": "configured caps at different scopes", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "taskLimit", "layer": "policy", "level": "info", "value": 4096},
+      {"code": "btLimit", "layer": "policy", "level": "info", "value": 65536},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 5},
+      {"code": "writtenRate", "layer": "protocol", "level": "info", "value": 100},
+      {"code": "gameLimit", "layer": "policy", "level": "info", "value": 2048},
+      {"code": "globalLimit", "layer": "policy", "level": "info", "value": 1048576},
+      {"code": "queueLimit", "layer": "policy", "level": "info", "value": 100}
+    ],
+    "guide": "peerMoving", "action": "", "alerts": [], "limits": ["btLimit", "taskLimit", "queueLimit", "globalLimit", "gameLimit"]
+  },
+  {
+    "name": "expired snapshot", "task": true, "stale": true,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "taskLimit", "layer": "policy", "level": "info", "value": 4096},
+      {"code": "writeStalled", "layer": "device", "level": "warning"},
+      {"code": "nearTaskLimit", "layer": "policy", "level": "info", "action": "settings"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info", "value": 0},
+      {"code": "tlsIgnored", "layer": "network", "level": "warning", "action": "settings"}
+    ],
+    "guide": "stale", "action": "", "alerts": ["tlsIgnored"], "limits": []
+  },
+  {
+    "name": "host already marked stale", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "runtimeStale", "layer": "protocol", "level": "unknown"},
+      {"code": "btLimit", "layer": "policy", "level": "info", "value": 65536}
+    ],
+    "guide": "stale", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "unknown retains warning", "task": true, "stale": false,
+    "findings": [
+      {"code": "futureObservation", "layer": "task", "level": "info"},
+      {"code": "tlsIgnored", "layer": "network", "level": "warning", "action": "settings"}
+    ],
+    "guide": "unknown", "action": "", "alerts": ["tlsIgnored"], "limits": []
+  },
+  {
+    "name": "missing HTTP number", "task": true, "stale": false,
+    "findings": [
+      {"code": "httpStatus", "layer": "task", "level": "error"}
+    ],
+    "guide": "unknown", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "mismatched layer", "task": true, "stale": false,
+    "findings": [
+      {"code": "http407", "layer": "task", "level": "error", "value": 407, "action": "settings"}
+    ],
+    "guide": "unknown", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "empty", "task": true, "stale": false,
+    "findings": [
+
+    ],
+    "guide": "unknown", "action": "", "alerts": [], "limits": []
+  },
+  {
+    "name": "missing peer value", "task": true, "stale": false,
+    "findings": [
+      {"code": "downloading", "layer": "task", "level": "info"},
+      {"code": "noProgress", "layer": "protocol", "level": "info"},
+      {"code": "connectedPeers", "layer": "protocol", "level": "info"}
+    ],
+    "guide": "noProgress", "action": "", "alerts": [], "limits": []
+  }
+]

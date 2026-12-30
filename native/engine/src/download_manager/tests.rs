@@ -1011,18 +1011,18 @@ async fn probe_artifact_reports_existing_directory_as_present() {
 
 /// 文件跟踪 e2e 测试用的记录型 sink：原样收集每个 `emit` 的事件，供测试
 /// 断言 `scan_missing_files` 触发的 `FileMissingChanged` 的内容与次数。
-struct RecordingSink {
+pub(super) struct RecordingSink {
     events: std::sync::Mutex<Vec<EngineEvent>>,
 }
 
 impl RecordingSink {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             events: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    fn events(&self) -> Vec<EngineEvent> {
+    pub(super) fn events(&self) -> Vec<EngineEvent> {
         self.events.lock().expect("sink mutex poisoned").clone()
     }
 }
@@ -1087,6 +1087,52 @@ async fn insert_flat_delete_test_task(
     .await
     .unwrap();
     db.update_task_status(id, status, "").await.unwrap();
+}
+
+#[tokio::test]
+async fn paused_remote_revision_does_not_consume_new_version() -> Result<(), crate::error::DbError>
+{
+    use crate::model::{RssItemInfo, RssSourceInfo};
+    use crate::rss::RssDownloadPlan;
+    let db = Db::connect("sqlite::memory:").await?;
+    db.set_config("dedup_same_url", "true").await?;
+    let save_dir = std::env::temp_dir().to_string_lossy().into_owned();
+    let mut manager = retention_test_manager(db.clone(), &save_dir);
+    let source = RssSourceInfo {
+        source_id: "ftp".into(),
+        provider_id: crate::subscription_local::FTP.into(),
+        provider_config: "{}".into(),
+        url: "ftp://example.org/files/".into(),
+        save_dir: save_dir.clone(),
+        ..Default::default()
+    };
+    db.insert_rss_source(&source).await?;
+    let mut ids = std::collections::HashSet::new();
+    for guid in ["revision-one", "revision-two"] {
+        let plan = RssDownloadPlan {
+            source_id: source.source_id.clone(),
+            guid: guid.into(),
+            url: "ftp://example.org/files/report.txt".into(),
+            save_dir: save_dir.clone(),
+            start_paused: true,
+            ..Default::default()
+        };
+        db.insert_rss_items(&[RssItemInfo {
+            source_id: source.source_id.clone(),
+            guid: guid.into(),
+            enclosure_url: plan.url.clone(),
+            ..Default::default()
+        }])
+        .await?;
+        assert!(manager.commit_subscription(&source, &plan, None).await);
+        let id: String =
+            sqlx::query_scalar("SELECT task_id FROM subscription_tasks WHERE version_id=$1")
+                .bind(guid)
+                .fetch_one(db.pool())
+                .await?;
+        assert!(ids.insert(id));
+    }
+    Ok(())
 }
 
 fn retention_test_manager(db: Db, save_dir: &str) -> DownloadManager {
@@ -1175,7 +1221,7 @@ async fn without_ed2k_backend_rejects_ed2k_tasks() {
 
 /// 重建进行中时等旧会话关停并收尾，相当于事件循环处理一次回流。
 #[cfg(feature = "bt")]
-async fn settle_bt_rebuild(mgr: &mut DownloadManager) {
+pub(in crate::download_manager) async fn settle_bt_rebuild(mgr: &mut DownloadManager) {
     if mgr.bt_rebuild.is_none() {
         return;
     }
@@ -1190,7 +1236,7 @@ async fn settle_bt_rebuild(mgr: &mut DownloadManager) {
 }
 
 #[cfg(feature = "bt")]
-fn bt_test_config(port: u16) -> BtConfig {
+pub(super) fn bt_test_config(port: u16) -> BtConfig {
     BtConfig {
         enabled: true,
         enable_dht: false,
@@ -1203,7 +1249,7 @@ fn bt_test_config(port: u16) -> BtConfig {
 }
 
 #[cfg(feature = "bt")]
-fn bt_test_manager(db: Db, work: &std::path::Path, config: BtConfig) -> DownloadManager {
+pub(super) fn bt_test_manager(db: Db, work: &std::path::Path, config: BtConfig) -> DownloadManager {
     DownloadManager::new(
         db,
         DownloadManagerConfig {
@@ -1221,6 +1267,44 @@ fn bt_test_manager(db: Db, work: &std::path::Path, config: BtConfig) -> Download
         Arc::new(crate::NoopSelection),
     )
     .expect("construct manager")
+}
+
+#[cfg(feature = "bt")]
+#[tokio::test]
+async fn live_bt_download_cap_invalidates_only_download_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    db.insert_task(
+        "bt",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "a",
+        ".",
+        1,
+        0,
+        "",
+        "",
+        "",
+        0,
+    )
+    .await
+    .unwrap();
+    let manager = bt_test_manager(db.clone(), dir.path(), bt_test_config(0));
+    let observe = || crate::speed_history::observe(&db, "bt", true, 12, std::time::Instant::now());
+    let initial = observe().await;
+    assert!(
+        manager
+            .set_task_bt_limits("bt", None, Some(100))
+            .await
+            .unwrap()
+    );
+    assert_eq!(initial, observe().await);
+    assert!(
+        manager
+            .set_task_bt_limits("bt", Some(200), None)
+            .await
+            .unwrap()
+    );
+    assert_ne!(initial, observe().await);
 }
 
 #[cfg(feature = "bt")]
@@ -3083,6 +3167,7 @@ async fn progress_reporter_terminal_clears_only_observed_activity_and_keeps_rang
             segments: vec![segment],
             source_bytes: None,
             hls_fragments: None,
+            ..Default::default()
         }),
         ..Default::default()
     })

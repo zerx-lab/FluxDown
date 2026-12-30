@@ -418,6 +418,8 @@ mod selection_save_lifecycle {
         let (progress_tx, progress_rx) = tokio::sync::mpsc::channel(32);
         (
             BtInnerParams {
+                selection_ready: None,
+                discovery: Default::default(),
                 task_id: "selection-task".to_string(),
                 torrent_source: TorrentSource::TorrentFileBytes(torrent.to_vec()),
                 save_dir: save_dir.to_string_lossy().into_owned(),

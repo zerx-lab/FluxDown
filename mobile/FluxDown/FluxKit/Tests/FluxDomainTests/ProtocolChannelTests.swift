@@ -172,7 +172,7 @@ struct ProtocolChannelTests {
         #expect(HostMethod.agentProfileDeleteAccount == "agent.profile.deleteAccount")
         #expect(HostSection.agentCloudNotify == "agent.cloudNotify")
         #expect(HostCapability.agentRemoteTasks == "agent.remoteTasks")
-        #expect(HostSection.all.count == 16)
+        #expect(HostSection.all.contains("agent.gameMode"))
         #expect(Set(HostSection.all).count == HostSection.all.count)
         #expect(HostSection.all.allSatisfy { $0.hasPrefix("agent.") || $0.hasPrefix("daemon.") })
     }

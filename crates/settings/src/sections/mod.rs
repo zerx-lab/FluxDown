@@ -28,6 +28,7 @@ pub(crate) mod cloud_push;
 mod cloud_theme_dialog;
 mod cloud_theme_share;
 pub(crate) mod doctor;
+mod drop_folder;
 pub(crate) mod ed2k;
 mod ed2k_probe;
 pub(crate) mod extensions;

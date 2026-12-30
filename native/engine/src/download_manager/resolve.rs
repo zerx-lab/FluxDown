@@ -1719,6 +1719,20 @@ impl DownloadManager {
     ) -> Arc<dyn crate::intercept_port::TaskInterceptor> {
         #[cfg(feature = "plugins")]
         if let Some(pm) = &self.plugin_manager {
+            if !task_id.is_empty() {
+                match self.db.is_folder_import(task_id).await {
+                    Ok(false) => {}
+                    Ok(true) => return crate::intercept::noop(),
+                    Err(error) => {
+                        crate::logger::report_error(
+                            "download-manager",
+                            "check import origin",
+                            &error,
+                        );
+                        return crate::intercept::noop();
+                    }
+                }
+            }
             return pm.task_interceptor(task_id, source_url, current_url).await;
         }
         #[cfg(not(feature = "plugins"))]

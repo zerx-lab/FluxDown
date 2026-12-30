@@ -511,6 +511,7 @@ impl DownloadManager {
         drain_freed_slot: bool,
         reconnect: bool,
     ) {
+        let retry_reserved = self.retry.is_scheduled(task_id);
         if !reconnect {
             self.edit_resumes.remove(task_id);
             self.forget_startup_resume(task_id).await;
@@ -521,7 +522,7 @@ impl DownloadManager {
         if self.bt_move_running(task_id) && !queued {
             if !reconnect {
                 self.retry_unschedule(task_id);
-                let paused = self.pause_failed_task(task_id).await;
+                let paused = self.pause_failed_task(task_id, retry_reserved).await;
                 #[cfg(feature = "bt")]
                 let paused = paused || self.stop_moving_seeder(task_id).await;
                 if paused && notify {
@@ -667,7 +668,7 @@ impl DownloadManager {
 
         // 失败任务（可能正等待自动重试）：落 paused 才能让已排程的重试在到点时
         // 被 `is_task_in_error` 拦下（定时器本身不可取消），并结束本轮自动恢复周期。
-        if unsaved_pause || self.pause_failed_task(task_id).await {
+        if unsaved_pause || self.pause_failed_task(task_id, retry_reserved).await {
             // 已写成并在此通知，补写不得再发一次。
             self.uncommitted.remove(task_id);
             if notify {
@@ -800,13 +801,40 @@ impl DownloadManager {
         }
     }
 
+    // A paused import reserves capacity. An exhausted failure no longer owns
+    // a slot; only resume (with admission), not pause, can reacquire one.
+    async fn can_pause_failure(&self, id: &str) -> bool {
+        if self.retry.is_scheduled(id) || self.runs.is_active(id) {
+            return true;
+        }
+        match sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM drop_folder_receipts WHERE task_id=$1 AND bt=1 AND conflict=0 UNION ALL SELECT 1 FROM previous_import_tasks WHERE task_id=$1 AND bt=1",
+        )
+        .bind(id)
+        .fetch_optional(self.db.pool())
+        .await
+        {
+            Ok(row) => row.is_none(),
+            Err(error) => {
+                crate::logger::report_error(
+                    "download-manager",
+                    "check failed import reservation",
+                    &error,
+                );
+                false
+            }
+        }
+    }
+
     /// 把失败任务（status 4）落为暂停并发进度帧；非失败任务返回 `false` 不做任何事。
     ///
     /// 撤销重试 = 取消定时器并让任务离开失败态：定时器可能刚好已到点、消息已在通道里，由
     /// `is_task_in_error` 拦下。同时结束本轮备用链路排程。
-    async fn pause_failed_task(&mut self, task_id: &str) -> bool {
+    async fn pause_failed_task(&mut self, task_id: &str, retry_reserved: bool) -> bool {
         match self.db.load_task_by_id(task_id).await {
-            Ok(Some(task)) if task.status == 4 => {}
+            Ok(Some(task))
+                if task.status == 4
+                    && (retry_reserved || self.can_pause_failure(task_id).await) => {}
             Ok(_) => return false,
             Err(error) => {
                 crate::logger::report_error("download-manager", "load task state", &error);
@@ -1203,9 +1231,9 @@ impl DownloadManager {
         }
         let mut timed_out = HashSet::new();
         for (task_id, mut handle) in handles {
-            if wait_for_download_exit(&mut handle, deadline, "wait for batch deleted download")
-                .await
-            {
+            let wait =
+                wait_for_download_exit(&mut handle, deadline, "wait for batch deleted download");
+            if self.receipts.collect_while(wait).await {
                 timed_out.insert(task_id);
                 self.runs.restore_worker(task_id, handle);
             }
@@ -1632,7 +1660,9 @@ impl DownloadManager {
                 continue;
             }
             match self.db.load_task_by_id(id).await {
-                Ok(Some(task)) if task.status == 4 => failed.push(task.task_id),
+                Ok(Some(task)) if task.status == 4 && self.can_pause_failure(id).await => {
+                    failed.push(task.task_id)
+                }
                 Ok(_) => {}
                 Err(error) => {
                     crate::logger::report_error("download-manager", "load task state", &error);
@@ -1697,7 +1727,8 @@ impl DownloadManager {
     /// 取消所有在途任务并等待下载 task 与 BT/DHT 持久化退出。
     pub async fn shutdown(&mut self) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-        self.begin_shutdown(deadline).await.await;
+        let wait = self.begin_shutdown(deadline).await;
+        self.receipts.collect_while(wait).await;
         let deadline = tokio::time::Instant::now() + SESSION_STOP_BUDGET;
         if !self.finish_shutdown(deadline).await {
             crate::logger::log_warn!("[manager] BT session did not stop in time");

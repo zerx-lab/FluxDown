@@ -174,6 +174,13 @@ impl DaemonEventHub {
         self.publish_locked(&mut state, DaemonEvent::RuntimeStatsChanged(stats));
     }
 
+    pub(crate) fn download_policy_changed(&self) {
+        let mut state = lock_or_recover(&self.state);
+        let mut stats = state.snapshot.runtime_stats.clone();
+        stats.download_policy_epoch = stats.download_policy_epoch.wrapping_add(1);
+        self.publish_locked(&mut state, DaemonEvent::RuntimeStatsChanged(stats));
+    }
+
     fn publish_directory_updates(
         &self,
         updates: Vec<fluxdown_engine::events::TaskDirectoryUpdate>,
@@ -247,6 +254,15 @@ impl DaemonEventHub {
         now: Instant,
     ) -> Arc<EventFrame> {
         state.accounting.apply(&event, now);
+        if let DaemonEvent::ConfigChanged(config) = &event {
+            let configured = config.values.get("default_save_dir");
+            if configured != state.snapshot.config.values.get("default_save_dir")
+                && configured.is_none_or(|path| path.trim().is_empty())
+            {
+                let dir = crate::disk_free::stats_save_dir(None);
+                set_stats_directory(&mut state.snapshot.runtime_stats, &dir);
+            }
+        }
         apply_daemon_event(&mut state.snapshot, &event);
         update_runtime_stats(state, now);
         if let DaemonEvent::RuntimeStatsChanged(stats) = &mut event {
@@ -734,6 +750,14 @@ fn runtime_measurements(stats: &fluxdown_protocol::DaemonRuntimeStatsDto) -> (u3
     )
 }
 
+fn set_stats_directory(stats: &mut fluxdown_protocol::DaemonRuntimeStatsDto, dir: &str) {
+    if stats.save_dir != dir {
+        stats.save_dir.clear();
+        stats.save_dir.push_str(dir);
+        stats.disk_free_bytes = None;
+    }
+}
+
 fn update_runtime_stats(state: &mut EventState, now: Instant) {
     state.snapshot.runtime_stats.active_tasks = state.accounting.active;
     state.snapshot.runtime_stats.pending_tasks = state.accounting.pending;
@@ -747,7 +771,7 @@ fn update_runtime_stats(state: &mut EventState, now: Instant) {
         .get("default_save_dir")
         .filter(|path| !path.trim().is_empty() && **path != state.snapshot.runtime_stats.save_dir)
     {
-        state.snapshot.runtime_stats.save_dir.clone_from(save_dir);
+        set_stats_directory(&mut state.snapshot.runtime_stats, save_dir);
     }
 }
 
@@ -1178,6 +1202,19 @@ mod tests {
     };
 
     use super::{DaemonEngineEventSink, DaemonEventHub};
+
+    #[test]
+    fn download_policy_change_reaches_reconnects_and_current_subscribers() {
+        let hub = DaemonEventHub::new(DaemonSnapshot::default(), 8);
+        let mut subscriber = hub.subscribe();
+        hub.download_policy_changed();
+        assert_eq!(hub.inspect(|s| s.runtime_stats.download_policy_epoch), 1);
+        let frame = subscriber.try_recv().expect("policy change");
+        let ServiceEvent::Daemon(DaemonEvent::RuntimeStatsChanged(stats)) = &frame.event else {
+            panic!("expected updated policy");
+        };
+        assert_eq!(stats.download_policy_epoch, 1);
+    }
 
     #[test]
     fn local_work_blocks_power_until_every_guard_finishes_and_reaches_subscribers() {

@@ -31,6 +31,7 @@ import { CAPTURE_DEVICE_RULES_PREF, parseCaptureDeviceRules } from './captureDev
 import { AddCategoryButton, CategoriesGroup } from './CategoriesGroup'
 import { useCategories } from './categoryModel'
 import { DirPickerDialog } from './DirPickerDialog'
+import { DropFolderSection } from './DropFolderSection'
 
 function DefaultSaveDirRow() {
   const t = useT()
@@ -99,6 +100,7 @@ function FolderSections() {
         <SaveDirHistoryRows />
         <SubpageRow tab="categories" name="Categories" value={t('setValueCount', { n: categoryCount })} />
       </SettingsSection>
+      <DropFolderSection />
       <SettingsSection title={t('setSecDevices')}>
         <SubpageRow tab="devices" name="DeviceRules" value={ruleCount === 0 ? t('setValueUnset') : t('setValueRules', { n: ruleCount })} />
       </SettingsSection>

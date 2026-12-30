@@ -1007,7 +1007,7 @@ impl DownloadManager {
         if self.has_owner(task_id) {
             return;
         }
-        self.limits.release_task(task_id);
+        self.release_limiter(task_id);
         if self.park_ownerless_row(task_id).await {
             self.sync_queue_occupancy();
         }
@@ -1173,11 +1173,12 @@ impl DownloadManager {
         // 删除可能失败并留下暂停的任务，重启不得把它拉起来。
         self.forget_startup_resume(task_id).await;
         let deadline = tokio::time::Instant::now() + DELETE_HANDLE_WAIT;
-        if let Some(mut handle) = self.runs.discard(task_id)
-            && wait_for_download_exit(&mut handle, deadline, "wait for deleted download").await
-        {
-            self.runs.restore_worker(task_id, handle);
-            unfinished = true;
+        if let Some(mut handle) = self.runs.discard(task_id) {
+            let wait = wait_for_download_exit(&mut handle, deadline, "wait for deleted download");
+            if self.receipts.collect_while(wait).await {
+                self.runs.restore_worker(task_id, handle);
+                unfinished = true;
+            }
         }
         if !unfinished {
             match self.settle_stopped_workers(&[task_id], deadline).await {
@@ -1749,7 +1750,7 @@ impl DownloadManager {
                     match self.db.load_task_by_id(task_id).await {
                         Ok(Some(task)) if matches!(task.status, 0 | 1 | 5) => {
                             Box::pin(self.pause_task_inner(task_id, false, false, false)).await;
-                            self.limits.release_task(task_id);
+                            self.release_limiter(task_id);
                         }
                         Ok(_) => {}
                         Err(error) => crate::logger::report_error(
@@ -2341,6 +2342,10 @@ impl DownloadManager {
             }
         };
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
+        self.db
+            .speed_history_live()
+            .contexts_changed(moved_ids.iter().map(String::as_str))
+            .await;
         self.runs.reassign_queue(&queue_id, MAIN_QUEUE_ID);
         self.queue.pending.reassign_queue(&queue_id, MAIN_QUEUE_ID);
         self.retry.reassign_queue(&queue_id, MAIN_QUEUE_ID);

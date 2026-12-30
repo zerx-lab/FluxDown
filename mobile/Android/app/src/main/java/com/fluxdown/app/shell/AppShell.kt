@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.res.stringResource
 import com.fluxdown.app.R
 import com.fluxdown.app.actions.LocalTaskActions
@@ -75,6 +76,7 @@ import com.fluxdown.app.feature.rss.RssItemsScreen
 import com.fluxdown.app.feature.rss.RssScreen
 import com.fluxdown.app.feature.search.CommandSearch
 import com.fluxdown.app.feature.selection.FileConflictHost
+import com.fluxdown.app.feature.selection.conflictPresentation
 import com.fluxdown.app.feature.selection.SelectionRequestSheet
 import com.fluxdown.app.feature.settings.ConfigEditor
 import com.fluxdown.app.feature.settings.LocalConfigEditor
@@ -193,8 +195,17 @@ fun AppShell() {
     // 本机有活跃 / 排队任务 → 前台服务（dataSync）；首次下载时请求通知权限
     DownloadServiceEffect()
     val portal = remember { FluxPortalState() }
+    val origin by container.downloadOrigin.collectAsStateWithLifecycle()
+    val conflictOwner = origin?.session ?: container.session
+    LaunchedEffect(conflictOwner) { nav.reopenFileConflicts() }
+    if (nav.deferredDiagnosticConflicts.isNotEmpty()) {
+        LaunchedEffect(fileConflicts) { nav.retainDiagnosticConflicts(fileConflicts.mapTo(HashSet()) { it.requestId }) }
+    }
+    val conflicts by remember(conflictOwner, fileConflicts) {
+        derivedStateOf { nav.conflictPresentation(conflictOwner, fileConflicts) }
+    }
     val pagingBlocked = orb.fanOpen || overlays.hasMenu || overlays.hasDialog ||
-        selection != null || FileConflicts.shouldShow(fileConflicts, nav.deferredFileConflicts)
+        selection != null || conflicts.visible
 
     CompositionLocalProvider(
         LocalFluxBackdrop provides backdrop,
@@ -233,7 +244,7 @@ fun AppShell() {
                 FluxPortalHost(portal)
                 SelectionRequestSheet(request = selection)
                 InboundPairingPrompt()
-                FileConflictHost(requests = fileConflicts, blocked = selection != null)
+                FileConflictHost(conflicts, blocked = selection != null)
                 CommandSearch(visible = nav.searchOpen, onDismiss = nav::closeSearch)
                 FluxOverlayHost(overlays)
                 if (windowClass != FluxWindowClass.Expanded) FluxOrbFanLayer(orb)

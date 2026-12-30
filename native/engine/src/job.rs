@@ -10,6 +10,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
+#[cfg(feature = "bt")]
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 /// 进度帧来自哪里。
@@ -49,6 +51,24 @@ impl ProgressSender {
     pub async fn send(&self, mut frame: ProgressUpdate) -> Result<(), SendError<()>> {
         frame.source = self.source;
         self.tx.send(frame).await.map_err(|_| SendError(()))
+    }
+
+    /// 尽力发送一帧：通道已满或接收方已退出时丢弃，不等待。
+    ///
+    /// # Errors
+    /// 该帧未送出。
+    #[cfg(feature = "bt")]
+    pub(crate) fn try_send(&self, mut frame: ProgressUpdate) -> Result<(), TrySendError<()>> {
+        frame.source = self.source;
+        self.tx.try_send(frame).map_err(|error| match error {
+            TrySendError::Full(_) => TrySendError::Full(()),
+            TrySendError::Closed(_) => TrySendError::Closed(()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn channel(&self) -> &mpsc::Sender<ProgressUpdate> {
+        &self.tx
     }
 
     pub(crate) fn is_closed(&self) -> bool {

@@ -2,7 +2,7 @@
 // （Web = client.ts 的 WebSocket 连接，NSH = 原生外壳）。
 
 export interface CallOptions {
-  /** 请求超时（ms），默认 30s。安装类长任务请调大。 */
+  /** 请求超时（ms），默认 30s。0 = 等待写操作回执或断线，不由客户端定时判失败。 */
   timeoutMs?: number
 }
 

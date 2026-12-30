@@ -110,7 +110,7 @@ internal fun SettingsPage.meta(): SettingsCategoryMeta = when (this) {
     SettingsPage.PluginDetail -> SettingsCategoryMeta(R.string.settingsCatExtensions, null, FluxIcons.Puzzle)
     SettingsPage.Webhook -> SettingsCategoryMeta(R.string.webhookNavTitle, null, FluxIcons.Webhook)
     SettingsPage.Api -> SettingsCategoryMeta(R.string.settingsCatApiService, R.string.settingsCatApiServiceDesc, FluxIcons.Code)
-    SettingsPage.Diagnostics -> SettingsCategoryMeta(R.string.settingsCatDoctor, R.string.settingsCatDoctorDesc, FluxIcons.Stethoscope)
+    SettingsPage.Diagnostics -> SettingsCategoryMeta(R.string.downloadDiagTitle, R.string.androidDiagDescription, FluxIcons.Stethoscope)
     SettingsPage.About -> SettingsCategoryMeta(R.string.settingsCatAbout, R.string.settingsCatAboutDesc, FluxIcons.Info)
 }
 
@@ -176,7 +176,7 @@ internal object SettingsIndex {
         SettingsPage.Network to listOf(R.string.searchKeywordsProxy),
         SettingsPage.Webhook to listOf(R.string.searchKeywordsWebhook),
         SettingsPage.Api to listOf(R.string.searchKeywordsApiService),
-        SettingsPage.Diagnostics to listOf(R.string.searchKeywordsDoctor),
+        SettingsPage.Diagnostics to listOf(R.string.settingsCatDoctor, R.string.searchKeywordsDoctor),
         SettingsPage.About to listOf(R.string.searchKeywordsUpdate),
     )
 

@@ -320,6 +320,7 @@ async fn rss_restart_smooths_same_site_backlog_and_keeps_other_sites_parallel() 
                 None
             )
             .await
+            .expect("disable subscription")
     );
 
     let Some(deadline) = engine.manager.rss.next_dispatch() else {
@@ -376,7 +377,36 @@ async fn rss_manual_refresh_queues_once_behind_a_failing_same_site_feed() {
             .expect("subscribe");
     }
 
+    engine.manager.rss_categories = None;
+    engine.manager.schedule_rss_refresh("failing");
+    assert!(engine.manager.rss.next_dispatch().is_none());
+    assert_eq!(
+        engine
+            .manager
+            .rss
+            .source("failing")
+            .map(|s| s.last_fetch_at),
+        Some(0)
+    );
+    engine.manager.rss_categories = Some(Default::default());
     engine.manager.tick_rss_sources();
+    let mut queued = RssSourceInfo {
+        source_id: "queued".into(),
+        url: format!("http://127.0.0.1:{other_port}/queued.xml"),
+        ..Default::default()
+    };
+    assert!(
+        engine
+            .manager
+            .create_rss_source(queued.clone(), None)
+            .await
+            .is_some()
+    );
+    queued.enabled = false;
+    assert!(matches!(
+        engine.manager.rss.update_source(queued, None).await,
+        Ok(true)
+    ));
     assert_eq!(
         engine.manager.refresh_rss_source("manual"),
         RssRefreshOutcome::Started
@@ -644,6 +674,57 @@ async fn subscribing_fetches_immediately_without_waiting_for_a_tick() {
     {
         eprintln!("best-effort test directory cleanup: {error}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_source_never_auto_dispatches_and_manual_download_uses_current_categories()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work = tempfile::tempdir()?;
+    let mut engine = make_engine(work.path()).await;
+    let (port, hits) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
+    let id = engine
+        .manager
+        .create_rss_source(
+            RssSourceInfo {
+                url: format!("http://127.0.0.1:{port}/feed.xml"),
+                enabled: false,
+                include_existing: true,
+                start_paused: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .ok_or("source")?;
+    engine.manager.tick_rss_sources();
+    assert_eq!(
+        engine.manager.refresh_rss_source(&id),
+        RssRefreshOutcome::Started
+    );
+    drain_one_rss_event(&mut engine).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(engine.db.load_all_tasks().await?.is_empty());
+
+    let category = work.path().join("category");
+    tokio::fs::create_dir(&category).await?;
+    engine.manager.rss_categories = Some(fluxdown_engine::category_route::CategoryRoute {
+        other_dir: category.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    engine.manager.download_rss_item(&id, "ep01").await;
+    let tasks = engine.db.load_all_tasks().await?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(std::path::Path::new(&tasks[0].save_dir), category);
+    engine.manager.rss_categories = Some(Default::default());
+    engine.manager.download_rss_item(&id, "ep02-720").await;
+    let tasks = engine.db.load_all_tasks().await?;
+    assert_eq!(tasks.len(), 2);
+    assert!(
+        tasks
+            .iter()
+            .any(|t| std::path::Path::new(&t.save_dir) == work.path())
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -955,4 +1036,62 @@ async fn rss_tasks_following_the_default_dir_reach_archive_plugins() {
     {
         eprintln!("best-effort test directory cleanup: {error}");
     }
+}
+
+/// 换订阅地址后，旧条目仍能手动下载，但不带新地址的 Cookie 和来源页。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn items_from_a_previous_address_download_without_the_new_credentials()
+-> Result<(), Box<dyn std::error::Error>> {
+    let work = tempfile::tempdir()?;
+    let mut engine = make_engine(work.path()).await;
+    let (port, _) = spawn_feed_server(|host| vec![FEED_ROUND1.replace("HOST", host)]);
+    let mut source = RssSourceInfo {
+        source_id: "moved".into(),
+        url: format!("http://127.0.0.1:{port}/feed.xml"),
+        start_paused: true,
+        send_referer: true,
+        cookies: "sid=old".into(),
+        ..Default::default()
+    };
+    let id = engine
+        .manager
+        .rss
+        .create_source(source.clone(), None)
+        .await
+        .ok_or("source")?;
+    assert_eq!(
+        engine.manager.refresh_rss_source(&id),
+        RssRefreshOutcome::Started
+    );
+    drain_one_rss_event(&mut engine).await;
+
+    source.url = "https://new.example.invalid/feed.xml".into();
+    source.cookies = "sid=new".into();
+    source.enabled = false;
+    assert!(engine.manager.rss.update_source(source, None).await?);
+    let archived = engine
+        .db
+        .load_rss_items(&id, 10)
+        .await?
+        .into_iter()
+        .find(|item| item.guid.ends_with("ep01"))
+        .ok_or("archived item")?;
+    assert_ne!(archived.guid, "ep01");
+    let plan = engine
+        .manager
+        .rss
+        .manual_download(&id, &archived.guid)
+        .await
+        .ok_or("plan")?;
+    assert!(plan.cookies.is_empty() && plan.referrer.is_empty());
+
+    let (accepted, pending) = engine
+        .manager
+        .download_rss_items(&id, std::slice::from_ref(&archived.guid))
+        .await;
+    assert_eq!((accepted, pending.len()), (1, 0));
+    let tasks = engine.db.load_all_tasks().await?;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].url, format!("http://127.0.0.1:{port}/dl/ep01.bin"));
+    Ok(())
 }

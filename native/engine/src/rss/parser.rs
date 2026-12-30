@@ -183,6 +183,7 @@ fn map_entry(
     };
 
     ParsedItem {
+        nested: false,
         guid,
         title,
         link,

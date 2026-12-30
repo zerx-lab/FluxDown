@@ -1174,7 +1174,7 @@ pub(super) fn resolve_completion_verify_path(
 }
 
 /// 选择窗传来的落盘名：去首尾空白后为空 = 不改名；否则按文件名规则清洗成单段名字。
-pub(super) fn accepted_custom_name(raw: Option<&str>) -> Option<String> {
+pub(crate) fn accepted_custom_name(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     (!trimmed.is_empty()).then(|| crate::naming::sanitize_filename(trimmed))
 }

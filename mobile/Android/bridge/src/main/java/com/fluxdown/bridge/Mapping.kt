@@ -206,6 +206,7 @@ internal fun TaskRuntimeDto.toCore() = TaskRuntime(
     totalBytes = totalBytes,
     segments = segments.map { it.toCore() },
     hlsFragments = hlsFragments?.let { HlsFragmentProgress(it.written.toLong(), it.total.toLong()) },
+    diagnosticLimiterQueueId = diagnosticLimiterQueueId,
 )
 
 internal fun QueueDto.toCore() = Queue(
@@ -241,6 +242,7 @@ internal fun RuntimeStatsDto.toCore() = RuntimeStats(
     diskFreeBytes = diskFreeBytes?.toLong(),
     saveDir = saveDir,
     retryPendingTasks = retryPendingTasks.toInt(),
+    downloadPolicyEpoch = downloadPolicyEpoch.toLong(),
 )
 
 internal fun SelectionRequestDto.toCore() = SelectionRequest(

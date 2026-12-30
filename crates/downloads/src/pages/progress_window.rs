@@ -101,6 +101,8 @@ pub enum ProgressWindowEvent {
     ShowCompletionChanged(bool),
     /// 用户点「打开主界面」：宿主关闭本窗口并显示主窗口。
     OpenMainWindow,
+    /// Show diagnostics for the failed local download without closing this window.
+    Diagnose(String),
 }
 
 /// 交给系统打开的对象，对应完成视图的两个按钮。
@@ -982,18 +984,24 @@ impl ProgressWindowView {
                 ),
             )
             .when(segments.is_some(), |this| this.child(self.render_parts(cx)))
-            .when(
-                row.state == TaskState::Failed && !row.error_message.is_empty(),
-                |this| {
-                    this.child(Self::render_error(
-                        0,
-                        SharedString::from(
-                            self.strings.task_error_text(&row.error_message).to_owned(),
-                        ),
-                        cx,
-                    ))
-                },
-            )
+            .when(row.state == TaskState::Failed, |this| {
+                let message = if row.error_message.is_empty() {
+                    self.strings.state_label(TaskState::Failed)
+                } else {
+                    SharedString::from(self.strings.task_error_text(&row.error_message).to_owned())
+                };
+                this.child(
+                    Self::render_error(0, message, cx).child(
+                        Button::new("progress-diagnose")
+                            .outline()
+                            .control(cx)
+                            .label(self.strings.download_diagnostics.clone())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.emit(ProgressWindowEvent::Diagnose(this.task_id.clone()));
+                            })),
+                    ),
+                )
+            })
             .when_some(self.last_error.clone(), |this, error| {
                 this.child(Self::render_error(1, error, cx))
             })
@@ -1727,6 +1735,7 @@ mod tests {
                         ProgressWindowEvent::HandOffAborted => Seen::Aborted,
                         ProgressWindowEvent::HandedOff => Seen::HandedOff,
                         ProgressWindowEvent::Close
+                        | ProgressWindowEvent::Diagnose(_)
                         | ProgressWindowEvent::OpenMainWindow
                         | ProgressWindowEvent::ShowCompletionChanged(_) => {
                             return;

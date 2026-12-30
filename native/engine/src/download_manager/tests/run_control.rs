@@ -938,6 +938,7 @@ async fn hls_terminal_progress_publishes_unsampled_checkpoint_before_resume() {
             segments: Vec::new(),
             hls_fragments: Some((written, 4)),
             source_bytes: None,
+            ..Default::default()
         };
         for update in [
             ProgressUpdate {

@@ -162,12 +162,21 @@ impl Db {
             for id in chunk {
                 query = query.bind(id.as_str());
             }
+            let clear = format!(
+                "UPDATE drop_folder_receipts SET conflict=0 WHERE conflict=2 AND task_id IN ({placeholders})"
+            );
+            let mut refusals = sqlx::query(AssertSqlSafe(clear));
+            for id in chunk {
+                refusals = refusals.bind(id.as_str());
+            }
+            refusals.execute(&mut *tx).await?;
             let properties: Vec<Option<String>> = query.fetch_all(&mut *tx).await?;
             for properties in properties.into_iter().flatten() {
                 delete_inline_credential(&mut tx, &properties).await?;
             }
             receipts.extend(self.remux_scratch_for_tasks(&mut tx, chunk).await?);
         }
+        super::subscriptions::collect_logins(&mut tx).await?;
         tx.commit().await?;
         self.reclaim_remux_scratch(receipts).await;
         let mut affected_sources: Vec<_> = affected_sources.into_iter().collect();

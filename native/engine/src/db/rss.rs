@@ -48,6 +48,12 @@ impl Db {
     ) -> Result<Vec<String>, DbError> {
         // RAII 事务：任何 `?` 提前返回时 Drop 自动 ROLLBACK，不会泄漏事务。
         let mut tx = self.pool.begin().await?;
+        // 1 = system-removed duplicate, 2 = live rule refusal. User deletion keeps only the key.
+        sqlx::query("UPDATE drop_folder_receipts SET conflict=$1 WHERE task_id=$2 AND bt=1")
+            .bind(i32::from(reason == "duplicate_torrent"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM task_segments WHERE task_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -96,6 +102,7 @@ impl Db {
         if let Some(properties) = properties.flatten() {
             delete_inline_credential(&mut tx, &properties).await?;
         }
+        super::subscriptions::collect_logins(&mut tx).await?;
         let receipt = self.remux_scratch_for_tasks(&mut tx, &[id]).await?;
         tx.commit().await?;
         self.reclaim_remux_scratch(receipt).await;
@@ -129,13 +136,24 @@ impl Db {
     /// # }
     /// ```
     pub async fn insert_rss_source(&self, source: &RssSourceInfo) -> Result<(), DbError> {
-        sqlx::query(
+        self.insert_rss_sources(std::slice::from_ref(source)).await
+    }
+
+    pub(crate) async fn insert_rss_sources(
+        &self,
+        sources: &[RssSourceInfo],
+    ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        for source in sources {
+            super::subscriptions::activate(&mut tx, source).await?;
+            super::subscription_scope::configure(&mut tx, source).await?;
+            sqlx::query(
             "INSERT INTO rss_sources (id, provider_id, provider_config, url, name, enabled, auto_download, start_paused, queue_id, save_dir, \
               interval_minutes, include_pattern, exclude_pattern, use_regex, smart_episode, size_min_bytes, \
              size_max_bytes, send_referer, notify_on_download, max_per_fetch, cookies, user_agent, proxy_url, \
-             last_fetch_at, last_success_at, last_error, fail_count, seeded, position, updated_at) \
+             last_fetch_at, last_success_at, last_error, fail_count, seeded, position, updated_at, include_existing) \
               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, \
-              $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
+              $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)",
         )
         .bind(&source.source_id)
         .bind(&source.provider_id)
@@ -167,8 +185,11 @@ impl Db {
         .bind(i32::from(source.seeded))
         .bind(source.position)
         .bind(source.updated_at)
-        .execute(&self.pool)
+        .bind(i32::from(source.include_existing))
+        .execute(&mut *tx)
         .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -180,12 +201,15 @@ impl Db {
         source: &RssSourceInfo,
         synced_position: Option<i32>,
     ) -> Result<(), DbError> {
+        let mut tx = self.pool.begin().await?;
+        super::subscriptions::activate(&mut tx, source).await?;
+        super::subscription_scope::configure(&mut tx, source).await?;
         sqlx::query(
             "UPDATE rss_sources SET provider_id = $1, provider_config = $2, url = $3, name = $4, enabled = $5, auto_download = $6, start_paused = $7, \
              queue_id = $8, save_dir = $9, interval_minutes = $10, include_pattern = $11, exclude_pattern = $12, \
              use_regex = $13, smart_episode = $14, size_min_bytes = $15, size_max_bytes = $16, send_referer = $17, \
              notify_on_download = $18, max_per_fetch = $19, cookies = $20, user_agent = $21, proxy_url = $22, \
-             updated_at = $23, position = COALESCE($24, position) \
+             updated_at = $23, position = COALESCE($24, position), include_existing = $26 \
              WHERE id = $25",
         )
         .bind(&source.provider_id)
@@ -213,8 +237,10 @@ impl Db {
         .bind(source.updated_at)
         .bind(synced_position)
         .bind(&source.source_id)
-        .execute(&self.pool)
+        .bind(i32::from(source.include_existing))
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -262,6 +288,14 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        for sql in [
+            "DELETE FROM subscription_members WHERE source_id=$1",
+            "DELETE FROM subscription_scopes WHERE source_id=$1",
+            "DELETE FROM subscription_bindings WHERE source_id=$1",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        }
+        super::subscriptions::collect_logins(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -274,7 +308,7 @@ impl Db {
              s.interval_minutes, s.include_pattern, s.exclude_pattern, s.use_regex, s.smart_episode, \
              s.size_min_bytes, s.size_max_bytes, s.send_referer, s.notify_on_download, s.max_per_fetch, \
              s.cookies, s.user_agent, s.proxy_url, s.last_fetch_at, s.last_success_at, s.last_error, \
-             s.fail_count, s.seeded, s.position, s.updated_at, \
+             s.fail_count, s.seeded, s.position, s.updated_at, s.include_existing, \
              CAST((SELECT COUNT(*) FROM rss_items i WHERE i.source_id = s.id AND i.status = 0) AS BIGINT) AS unread \
              FROM rss_sources s ORDER BY s.position ASC, s.id ASC",
         )
@@ -288,6 +322,7 @@ impl Db {
                     .try_get("provider_id")
                     .unwrap_or_else(|_| "rss".to_string()),
                 provider_config: row.try_get("provider_config").unwrap_or_default(),
+                include_existing: row.try_get::<i32, _>("include_existing")? != 0,
                 url: row.try_get("url")?,
                 name: row.try_get("name")?,
                 enabled: row.try_get::<i32, _>("enabled").unwrap_or(1) != 0,
@@ -360,6 +395,8 @@ impl Db {
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
              status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items \
              WHERE source_id = $1 AND status = 0 AND retry_after <= $3 \
+             AND (NOT EXISTS (SELECT 1 FROM subscription_scopes s WHERE s.source_id = rss_items.source_id) \
+               OR EXISTS (SELECT 1 FROM subscription_members m WHERE m.source_id = rss_items.source_id AND m.guid = rss_items.guid)) \
              ORDER BY CASE WHEN reason = '' THEN 0 ELSE 1 END ASC, pub_date ASC, fetched_at ASC, guid ASC LIMIT $2",
         )
         .bind(source_id)
@@ -379,13 +416,23 @@ impl Db {
         source_id: &str,
         limit: i32,
     ) -> Result<Vec<RssItemInfo>, DbError> {
+        self.load_rss_page(source_id, limit, 0).await
+    }
+
+    pub async fn load_rss_page(
+        &self,
+        source_id: &str,
+        limit: i32,
+        offset: u32,
+    ) -> Result<Vec<RssItemInfo>, DbError> {
         let rows = sqlx::query(
             "SELECT source_id, guid, title, link, enclosure_url, enclosure_type, enclosure_length, pub_date, fetched_at, \
              status, task_id, episode_key, resolver_item, reason, image_urls FROM rss_items WHERE source_id = $1 \
-             ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2",
+             ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2 OFFSET $3",
         )
         .bind(source_id)
         .bind(limit.max(1))
+        .bind(i64::from(offset))
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -444,7 +491,15 @@ impl Db {
     /// 批量落库新条目（已存在的 guid 原样保留——同 guid 内容变化不重下，
     /// guid 即身份，§2.2）。返回实际插入的行数。
     pub async fn insert_rss_items(&self, items: &[RssItemInfo]) -> Result<u64, DbError> {
-        if items.is_empty() {
+        self.insert_scoped_rss_items(items, None).await
+    }
+
+    pub(crate) async fn insert_scoped_rss_items(
+        &self,
+        items: &[RssItemInfo],
+        snapshot: Option<(&RssSourceInfo, &[crate::model::ParsedItem])>,
+    ) -> Result<u64, DbError> {
+        if items.is_empty() && snapshot.is_none() {
             return Ok(0);
         }
         let mut tx = self.pool.begin().await?;
@@ -474,6 +529,9 @@ impl Db {
             .execute(&mut *tx)
             .await?;
             inserted += r.rows_affected();
+        }
+        if let Some((source, parsed)) = snapshot {
+            super::subscription_scope::publish(&mut tx, source, parsed).await?;
         }
         tx.commit().await?;
         Ok(inserted)
@@ -626,7 +684,7 @@ impl Db {
         let failures = previous.unwrap_or(0).saturating_add(1);
         sqlx::query(
             "UPDATE rss_items SET status = $1, reason = $2, fetch_failures = $3, retry_after = $4 \
-             WHERE source_id = $5 AND guid = $6",
+             WHERE source_id = $5 AND guid = $6 AND status = $1",
         )
         .bind(RssItemStatus::New.as_i32())
         .bind(reason)
@@ -664,16 +722,19 @@ impl Db {
         Ok(r.rows_affected())
     }
 
-    /// 条目保留策略：每源只留最近 `keep` 条，超量的**非已下载**条目按发布/
-    /// 抓取时间淘汰最旧的（已下载条目是任务溯源的锚，永不淘汰）。
+    /// 清理每源最近 `keep` 条以外的历史，仅自动下载开启时保留待处理条目，
+    /// 始终保留已下载和首轮跳过的条目。
+    /// 首轮基线丢失会让未变化的旧条目在下次抓取时被当作新增。
     pub async fn prune_rss_items(&self, source_id: &str, keep: i32) -> Result<u64, DbError> {
         let r = sqlx::query(
-            "DELETE FROM rss_items WHERE source_id = $1 AND status <> 1 AND guid NOT IN ( \
-             SELECT guid FROM rss_items WHERE source_id = $1 \
+            "DELETE FROM rss_items WHERE source_id = $1 AND status NOT IN (1,$3) \
+             AND (status <> 0 OR NOT EXISTS (SELECT 1 FROM rss_sources WHERE id = $1 AND auto_download <> 0)) \
+             AND guid NOT IN (SELECT guid FROM rss_items WHERE source_id = $1 \
              ORDER BY pub_date DESC, fetched_at DESC, guid ASC LIMIT $2)",
         )
         .bind(source_id)
         .bind(keep.max(1))
+        .bind(RssItemStatus::SeedSkipped.as_i32())
         .execute(&self.pool)
         .await?;
         Ok(r.rows_affected())

@@ -5,7 +5,7 @@ import { native } from "../../bridge";
 import { t } from "../../i18n";
 import type { RssItemDto, RssSourceDto } from "../../shared/protocol";
 import { METHOD, RSS_ITEM_STATUS } from "../../shared/protocol";
-import { sourceDisplayName } from "../../shared/rss";
+import { actOnItems, sourceDisplayName } from "../../shared/rss";
 import { appVisible, confirm, type PageHost, toast } from "../../shell";
 import { session } from "../../store";
 import { findItem, reloadItems } from "./feed";
@@ -53,7 +53,7 @@ const waiting = signal<ReadonlyMap<string, Work>>(new Map());
 const problems = signal<ReadonlyMap<string, Problem>>(new Map());
 const anyWaiting = computed(() => waiting().size > 0);
 
-const workKey = (hostId: string, item: RssItemDto): string => `${hostId}\n${itemKey(item)}`;
+const workKey = (hostId: string, item: Pick<RssItemDto, "sourceId" | "guid">): string => `${hostId}\n${itemKey(item)}`;
 
 function finished(item: RssItemDto, { action, before }: Work): boolean {
   if (action === "ignore") return item.status !== before.status;
@@ -112,7 +112,7 @@ export function watchResults(): void {
   });
 }
 
-/** 逐条执行；失败写在各自的行里，多条时另报合计。 */
+/** 下载按订阅源成批发，忽略逐条发；失败写在各自的行里，多条时另报合计。只有主机接受了的才继续等结果。 */
 export async function runItems(host: PageHost, items: readonly RssItemDto[], action: ItemAction): Promise<void> {
   const { hostId } = host;
   const todo = untracked(() => items.filter((item) => !itemBusy(item)));
@@ -120,20 +120,58 @@ export async function runItems(host: PageHost, items: readonly RssItemDto[], act
   const started = new Map(todo.map((before): [string, Work] => [workKey(hostId, before), { hostId, action, before, waited: 0 }]));
   work.update((all) => new Map([...all, ...started]));
   problems.update((all) => new Map([...all].filter(([key]) => !started.has(key))));
+  const bySource = new Map<string, string[]>();
+  for (const { sourceId, guid } of todo) {
+    const guids = bySource.get(sourceId);
+    if (guids === undefined) bySource.set(sourceId, [guid]);
+    else guids.push(guid);
+  }
   let failed = 0;
   let failure: unknown = null;
-  for (const [key, current] of started) {
-    const { sourceId, guid } = current.before;
-    try {
-      await host.rpc.daemon.rss.itemAction({ sourceId, guid, action });
-      waiting.update((all) => withEntry(all, key, current));
-    } catch (error) {
-      failed += 1;
-      failure = error;
-      work.update((all) => withEntry(all, key, undefined));
-      problems.update((all) => withEntry(all, key, { work: current, text: hostFailure(error, host) }));
-    }
+  /** 主机没有全部接受、回执又说不出是哪几条的。 */
+  const unconfirmed = new Map<string, Work>();
+  for (const [sourceId, guids] of bySource) {
+    /** 当前这一批没有收到回执的原因。 */
+    let thrown: unknown = null;
+    const result = await actOnItems(
+      sourceId,
+      guids,
+      action,
+      async (params) => {
+        try {
+          return await host.rpc.daemon.rss.itemAction(params);
+        } catch (error) {
+          thrown = failure = error;
+          throw error;
+        }
+      },
+      (sent, complete) => {
+        const rows = sent.map((guid): [string, Work] => {
+          const key = workKey(hostId, { sourceId, guid });
+          return [key, started.get(key)!];
+        });
+        if (complete) {
+          waiting.update((all) => new Map([...all, ...rows]));
+        } else if (thrown === null) {
+          for (const [key, current] of rows) unconfirmed.set(key, current);
+        } else {
+          const text = hostFailure(thrown, host);
+          thrown = null;
+          batch(() => {
+            work.update((all) => {
+              const next = new Map(all);
+              for (const [key] of rows) next.delete(key);
+              return next;
+            });
+            problems.update((all) => new Map([...all, ...rows.map(([key, current]): [string, Problem] => [key, { work: current, text }])]));
+          });
+        }
+      },
+    );
+    failed += result.failed;
   }
+  // 按主机现在的条目分出哪几条没有建成任务。
+  if (unconfirmed.size > 0) await judge(unconfirmed);
   const batched = todo.length > 1;
   const summary = t("rssBatchResult", { done: todo.length - failed, failed });
   if (failed === 0) {
@@ -145,9 +183,12 @@ export async function runItems(host: PageHost, items: readonly RssItemDto[], act
     toast.show({ tone: "error", text: onHost(host, summary) });
   } else if (untracked(() => session.hostId()) === hostId) {
     Haptics.notification("error");
-  } else {
+  } else if (failure !== null) {
     // 那一行已经看不到了。
     reportFailure(failure, host);
+  } else {
+    Haptics.notification("error");
+    toast.show({ tone: "error", text: onHost(host, t("appRssNotCreated")) });
   }
 }
 

@@ -56,6 +56,10 @@ impl TaskLimits {
         }
     }
 
+    pub(super) const fn base_download_bps(&self) -> u64 {
+        self.base_download_bps
+    }
+
     pub(super) fn set_base_download(&mut self, bps: u64) {
         self.base_download_bps = bps;
     }
@@ -64,9 +68,17 @@ impl TaskLimits {
         self.base_upload_bps = bps;
     }
 
-    pub(super) fn set_throttle(&mut self, download_bps: Option<u64>, upload_bps: Option<u64>) {
-        self.throttle_download_bps = download_bps.filter(|&bps| bps > 0);
+    /// 返回下载方向的上限是否改变。
+    pub(super) fn set_throttle(
+        &mut self,
+        download_bps: Option<u64>,
+        upload_bps: Option<u64>,
+    ) -> bool {
+        let download_bps = download_bps.filter(|&bps| bps > 0);
+        let changed = self.throttle_download_bps != download_bps;
+        self.throttle_download_bps = download_bps;
         self.throttle_upload_bps = upload_bps.filter(|&bps| bps > 0);
+        changed
     }
 
     /// 把当前生效值推给全局和全部队列限速器。独立限速的队列同样受临时上限夹紧。

@@ -52,7 +52,8 @@ enum SettingsIndex {
         if !isLocalHost, state.has(HostCapability.agentGateway) {
             list.append(category(.api, "settingsCatApiService", "settingsCatApiServiceDesc", "curlybraces", ["searchKeywordsApiService"]))
         }
-        list.append(category(.diagnostics, "settingsCatDoctor", "settingsCatDoctorDesc", "stethoscope", ["searchKeywordsDoctor"]))
+        list.append(category(.diagnostics, "downloadDiagTitle", "mobileDownloadDiagDesc", "stethoscope",
+                             ["settingsCatDoctor", "searchKeywordsDoctor", "mobileDownloadDiagAliases"]))
         list += DiagnosticsPage.searchEntries(ctx)
         list.append(category(.about, "settingsCatAbout", "settingsCatAboutDesc", "info.circle.fill", ["searchKeywordsUpdate"]))
         list += AboutPage.searchEntries(ctx)

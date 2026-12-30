@@ -59,7 +59,7 @@ interface Pending {
   method: string
   resolve: (value: unknown) => void
   reject: (error: RpcError) => void
-  timer: ReturnType<typeof setTimeout>
+  timer: ReturnType<typeof setTimeout> | undefined
 }
 
 type EventListener = (frame: EventFrame) => void
@@ -683,7 +683,7 @@ class RpcConnection {
     const id = this.nextId++
     const frame = { jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }
     return new Promise<R>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = timeoutMs === 0 ? undefined : setTimeout(() => {
         this.pending.delete(id)
         reject(transportError(`request timed out: ${method}`, 'timeout', 'receiptLost', method))
       }, timeoutMs)

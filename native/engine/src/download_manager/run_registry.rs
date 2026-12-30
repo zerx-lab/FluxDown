@@ -340,6 +340,14 @@ impl RunRegistry {
         self.stopping.iter().filter(|(_, run)| run.resume_requested)
     }
 
+    /// 活跃的 BT 运行。
+    pub(super) fn active_bt(&self) -> impl Iterator<Item = &str> {
+        self.active
+            .iter()
+            .filter(|(_, run)| run.is_bt)
+            .map(|(id, _)| id.as_str())
+    }
+
     pub(super) fn active_len(&self) -> usize {
         self.active.len()
     }

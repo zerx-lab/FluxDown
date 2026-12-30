@@ -10,8 +10,11 @@ pub mod actor;
 pub mod blob_store;
 pub mod community;
 pub mod config;
+mod directory_check;
 mod disk_free;
 mod doctor_probe;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod drop_folder;
 pub mod event_hub;
 mod event_pump;
 pub mod http;
@@ -26,6 +29,8 @@ pub mod selection;
 pub mod service;
 #[cfg(feature = "bt")]
 mod torrent_import;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod watch_backoff;
 
 use fluxdown_protocol::{ServiceHello, ServiceRole};
 

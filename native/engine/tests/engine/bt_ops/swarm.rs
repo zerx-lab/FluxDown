@@ -248,6 +248,24 @@ impl Seeder {
         upload_bps: Option<u32>,
         version: TorrentVersion,
     ) -> Self {
+        Self::start_with_options(files, tracker, upload_bps, version, false).await
+    }
+
+    pub async fn start_private(
+        files: &[(&str, Vec<u8>)],
+        tracker: &Tracker,
+        upload_bps: Option<u32>,
+    ) -> Self {
+        Self::start_with_options(files, tracker, upload_bps, TorrentVersion::V1, true).await
+    }
+
+    async fn start_with_options(
+        files: &[(&str, Vec<u8>)],
+        tracker: &Tracker,
+        upload_bps: Option<u32>,
+        version: TorrentVersion,
+        private: bool,
+    ) -> Self {
         let dir = unique_dir("seed");
         let content = dir.join(TORRENT_NAME);
         for (rel, bytes) in files {
@@ -262,6 +280,7 @@ impl Seeder {
                 trackers: vec![tracker.url.clone()],
                 piece_length: Some(PIECE_LEN),
                 version,
+                private,
                 ..Default::default()
             },
             &librqbit::spawn_utils::BlockingSpawner::new(1),
@@ -606,6 +625,32 @@ impl Downloader {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// 同 [`Self::wait_for_status`]，等待期间驱动引擎：规则决定与启动失败要经事件循环处理。
+    pub async fn drive_until_status(&mut self, task_id: &str, status: i32) -> TaskInfo {
+        let db = self.engine.db.clone();
+        let reached = async {
+            while db
+                .load_task_by_id(task_id)
+                .await
+                .expect("load task")
+                .is_none_or(|task| task.status != status)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let waited = drive(
+            &mut self.engine,
+            tokio::time::timeout(Duration::from_secs(60), reached),
+        )
+        .await;
+        let task = self.task(task_id).await;
+        assert!(
+            waited.is_ok(),
+            "timed out waiting for status {status}; task: {task:?}"
+        );
+        task
     }
 
     /// 等任务的下载过程结束并交回 manager 收尾，返回落库的任务行。

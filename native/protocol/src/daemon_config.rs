@@ -416,6 +416,7 @@ pub const DAEMON_CONFIG_FIELDS: &[DaemonConfigField] = &[
     field("bt_guard_filter_urls", DaemonConfigKind::Text, ""),
     // 本机名字规则：JSON 数组（顺序即优先级），元素形态同云名单 `clientRules`。
     field("bt_guard_client_rules", DaemonConfigKind::Text, ""),
+    field("bt_file_rule_policy", DaemonConfigKind::Text, ""),
     field("bt_guard_cloud_enabled", DaemonConfigKind::Bool, "true"),
     // 设备本地（不进云同步）：是否向 FluxCloud 上报命中规则的对端证据。
     field("bt_guard_report_enabled", DaemonConfigKind::Bool, "false"),
@@ -569,6 +570,13 @@ pub fn normalize_daemon_config_value(key: &str, value: &str) -> Result<String, D
                 return Err(invalid("must not contain control characters".to_owned()));
             }
             Ok(trimmed.to_owned())
+        }
+        DaemonConfigKind::Text
+            if key == "bt_file_rule_policy" && !value.is_empty() && value.trim().is_empty() =>
+        {
+            Err(invalid(
+                "expected a BT file rule object or an empty string".to_owned(),
+            ))
         }
         DaemonConfigKind::Text => Ok(value.trim().to_owned()),
     }
@@ -818,11 +826,19 @@ mod tests {
     }
 
     #[test]
-    fn bt_guard_report_flag_is_device_local() {
+    fn bt_guard_reporting_and_file_rules_are_device_local() {
+        assert!(normalize_daemon_config_value("bt_file_rule_policy", " \t").is_err());
+        assert_eq!(
+            normalize_daemon_config_value("bt_file_rule_policy", "").as_deref(),
+            Ok("")
+        );
         assert!(
             crate::settings::SYNC_SETTING_SPECS
                 .iter()
-                .all(|spec| spec.storage_key != "bt_guard_report_enabled")
+                .all(|spec| !matches!(
+                    spec.storage_key,
+                    "bt_guard_report_enabled" | "bt_file_rule_policy"
+                ))
         );
     }
 }

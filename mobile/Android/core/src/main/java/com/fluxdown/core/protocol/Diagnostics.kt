@@ -1,8 +1,5 @@
 package com.fluxdown.core.protocol
 
-import java.time.Instant
-import java.time.temporal.ChronoUnit
-
 // 环境诊断与日志（`agent.diagnostics.*` / `daemon.diagnostics.describe`）。
 // 镜像 `native/protocol/src/agent.rs`（DiagnosticLevel / DiagnosticCheckDto / DiagnosticRepairParams /
 // DiagnosticsReportDto / LogExportParams / LogExportResult / LogPathsDto）与 `native/daemon` 的
@@ -32,9 +29,6 @@ sealed interface DiagnosticLevel {
 
     /** 计入「N 项问题」：warn + error（同 Web / GPUI）。 */
     val isIssue: Boolean get() = this == Warn || this == Error
-
-    /** 报告里的级别标签（`[WARN]`）：wire 名大写（同 Web `check.level.toUpperCase()`）。 */
-    val reportTag: String get() = wire.uppercase()
 
     /** 严重度排序（unknown 按 info 处理）：error 3 > warn 2 > info 1 > ok 0。 */
     val severity: Int
@@ -184,7 +178,7 @@ data class DaemonDiagnosticsDescribe(
     }
 }
 
-/** 诊断页的纯逻辑（过滤 / 文案键 / 报告文本）；同 iOS `DiagnosticsLogic`。 */
+/** 其他环境检查的过滤与文案键。 */
 object DiagnosticsLogic {
     /** 桌面专属检查项（NMH、协议 / 文件关联、自启、系统通知、root 运行）：移动端与 Web 一样隐藏。 */
     val desktopOnlyChecks: Set<String> = setOf(
@@ -237,60 +231,6 @@ object DiagnosticsLogic {
     /** 正在修复的检查项标识（`index-id-target`：同名队列 / 目录会产生相同的 id·target）。 */
     fun repairTag(index: Int, check: DiagnosticCheckDto): String = "$index-${check.id}-${check.target}"
 
-    // ───────────────────────────── 报告文本 ─────────────────────────────
-
-    data class ReportLine(
-        val level: DiagnosticLevel,
-        val label: String,
-        val target: String = "",
-        val detail: String,
-        val hint: String = "",
-    )
-
-    data class HostPart(
-        val name: String,
-        val appVersion: String,
-        val platform: String,
-        val dataDir: String,
-        val daemonConnected: Boolean,
-        /** `daemon.diagnostics.describe` 的一行摘要（版本 · 任务 / 队列 / 任务组 · 日志目录）；取不到为 null。 */
-        val daemonSummary: String? = null,
-        val lines: List<ReportLine>,
-    )
-
-    data class ReportInput(
-        val appVersion: String,
-        val deviceDescription: String,
-        val generatedAtUnixMs: Long,
-        val device: List<ReportLine>,
-        val host: HostPart?,
-    )
-
-    /** 纯文本报告（复制到反馈）：版本、平台、时间、数据目录、daemon 连接、逐项 `[LEVEL] 标题 (目标): 详情` + 提示。 */
-    fun renderReport(input: ReportInput): String = buildString {
-        append("FluxDown ${input.appVersion} · ${input.deviceDescription} · ${isoTime(input.generatedAtUnixMs)}\n")
-        append("\n[This device]\n")
-        appendLines(input.device)
-        val host = input.host ?: return@buildString
-        append("\n[Download host: ${host.name}]\n")
-        append("host: ${host.appVersion} · ${host.platform}\n")
-        append("agent data dir: ${host.dataDir}\n")
-        append("daemon connected: ${host.daemonConnected}\n")
-        host.daemonSummary?.let { append("daemon: $it\n") }
-        append("\n")
-        appendLines(host.lines)
-    }
-
-    private fun StringBuilder.appendLines(items: List<ReportLine>) {
-        for (item in items) {
-            append("[${item.level.reportTag}] ${item.label}")
-            if (item.target.isNotEmpty()) append(" (${item.target})")
-            append(": ${item.detail}\n")
-            if (item.hint.isNotEmpty()) append("  hint: ${item.hint}\n")
-        }
-    }
-
-    private fun isoTime(unixMs: Long): String = Instant.ofEpochMilli(unixMs).truncatedTo(ChronoUnit.SECONDS).toString()
 }
 
 /**

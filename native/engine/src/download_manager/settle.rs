@@ -115,6 +115,10 @@ impl DownloadManager {
                     .await;
                 candidate.respond(committed);
             }
+            #[cfg(feature = "bt")]
+            TaskDonePhase::BtRuleDecision(decision) => {
+                self.commit_bt_rule(task_id, generation, &decision).await;
+            }
             TaskDonePhase::RetryCommit => self.retry_commit(task_id, generation).await,
             TaskDonePhase::Finished(outcome) => self.settle(task_id, generation, outcome).await,
         }
@@ -144,7 +148,15 @@ impl DownloadManager {
             _ => None,
         };
         if current {
-            self.limits.release_task(task_id);
+            self.release_limiter(task_id);
+            #[cfg(feature = "bt")]
+            if self
+                .bt_selection_ready
+                .get(task_id)
+                .is_some_and(|(owner, _)| *owner == generation)
+            {
+                self.bt_selection_ready.remove(task_id);
+            }
             if let Some(run) = &stopping {
                 self.commit_stopped(task_id, run, outcome).await;
             } else {

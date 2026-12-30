@@ -791,7 +791,9 @@ impl DownloadManager {
             category_route,
             ..Default::default()
         };
-        self.create_single_task(task, true).await.map(|(id, _)| id)
+        self.create_single_task(task, true, None)
+            .await
+            .map(|(id, _)| id)
     }
 
     /// 暂停组内成员（批量路径：排队成员批量摘除落库、活跃成员逐个取消，

@@ -2,6 +2,7 @@
 // 「已读」只记在本机：主机的 `readAll` 会把等待自动下载的条目改成已忽略，不能因为看了一眼就调用。
 import { batch, cleanup, computed, effect, signal, untracked } from "nsh";
 import type { RssItemDto, RssSourceDto } from "../../shared/protocol";
+import { loadItems } from "../../shared/rss";
 import { appVisible } from "../../shell";
 import { daemonField, prefs, session } from "../../store";
 import { startClock } from "./clock";
@@ -120,7 +121,8 @@ async function load(sourceId: string, stamp: string): Promise<void> {
     cache.update((all) => new Map(all).set(sourceId, { stamp, items: items ?? all.get(sourceId)?.items ?? null, error }));
   };
   try {
-    store(await session.rpc.daemon.rss.getItems({ sourceId }), null);
+    // 途中换了连接就不再取后面的页；`store` 同样丢掉这次的结果。
+    store(await loadItems(sourceId, session.rpc.daemon.rss.getItems, () => mine !== connection), null);
   } catch (error) {
     store(null, error);
   } finally {

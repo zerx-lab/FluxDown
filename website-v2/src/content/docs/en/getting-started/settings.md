@@ -269,7 +269,11 @@ Tabs: **Plugins**, **Site Defaults** (appears only when a site has a saved defau
 
 ## Doctor
 
-**Environment diagnostics** checks browser extension registration (NMH), the local HTTP service, protocol handlers and the log directory. **Run diagnostics** produces a report, **Copy report** puts it on the clipboard for feedback, and **Repair NMH registration** rewrites the native-messaging registration (restart the browser afterwards).
+**Download diagnostics** shows the download host’s status. Select a task here or open diagnostics from its menu to check queue limits, pending choices and recent transfer activity. Quick checks use existing data and do not contact the source. A disconnected host does not mean the source failed. The optional write check creates and removes a small test file in the displayed directory on the download host only after you confirm.
+
+The built-in checks do not require an account. You can preview and copy a redacted summary of the diagnostic codes for feedback. It excludes names, paths, addresses and task IDs.
+
+**Environment diagnostics** checks browser extension registration (NMH), the local HTTP service, protocol handlers and the log directory. **Run diagnostics** displays the results. **Repair NMH registration** rewrites the native-messaging registration (restart the browser afterwards).
 
 ## About
 

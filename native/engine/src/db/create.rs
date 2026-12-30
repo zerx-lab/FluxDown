@@ -49,6 +49,8 @@ pub struct NewTaskRow<'a> {
     pub unattended: bool,
     /// `bt_selected_files` 列的编码值（`""` / `"all"` / `"0,2,5"`）。
     pub bt_selected_files: &'a str,
+    /// Empty for legacy tasks, otherwise the immutable policy and its decision.
+    pub bt_rule_state: &'a str,
     /// 分类目录路由列值（`CategoryRoute` JSON；空串 = 不路由）。
     pub category_route: &'a str,
     /// 浏览器捕获的非 GET 请求方法（`POST` 等）；空串 = GET。请求体不落库。
@@ -169,6 +171,16 @@ impl Db {
         rows: &[NewTaskRow<'_>],
         batch: Option<CreateBatchRecord<'_>>,
     ) -> Result<Vec<TaskInfo>, DbError> {
+        self.insert_with_drop_receipt(rows, batch, None, None).await
+    }
+
+    pub(crate) async fn insert_with_drop_receipt(
+        &self,
+        rows: &[NewTaskRow<'_>],
+        batch: Option<CreateBatchRecord<'_>>,
+        receipt: Option<super::import_receipt::Receipt<'_>>,
+        subscription: Option<super::import_receipt::SubscriptionReceipt<'_>>,
+    ) -> Result<Vec<TaskInfo>, DbError> {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -237,9 +249,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, bt_rule_state) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -274,6 +286,7 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(row.bt_rule_state)
             .execute(&mut *tx)
             .await?;
             if let Some(profile) = row.inline_credentials {
@@ -315,6 +328,14 @@ impl Db {
             tasks.push(loaded.remove(row.id).ok_or(sqlx::Error::RowNotFound)?);
         }
 
+        if let Some(receipt) = receipt {
+            receipt
+                .store(&mut tx, now_secs as i64, subscription.is_some())
+                .await?;
+        }
+        if let Some(subscription) = subscription {
+            subscription.store(&mut tx).await?;
+        }
         if let Some(batch) = batch {
             sqlx::query(
                 "INSERT INTO task_create_batches (batch_id, results, created_at) VALUES ($1, $2, $3)",

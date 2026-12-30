@@ -268,6 +268,20 @@ impl DownloadManager {
             Ok(None) => return Err("not-found".to_string()),
             Err(e) => return Err(format!("db: {e}")),
         };
+        if crate::url_kind::remote_url(&t.url)
+            || crate::url_kind::remote_url(new_url)
+            || (crate::url_kind::is_ftp_url(&t.url)
+                && sqlx::query_scalar::<_, String>(
+                    "SELECT task_id FROM subscription_tasks WHERE task_id=$1",
+                )
+                .bind(task_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(|e| format!("db: {e}"))?
+                .is_some())
+        {
+            return Err("credential-origin-mismatch".into());
+        }
         // status 1/5 而不在 active_tasks 属异常残留，与 rename_task 同款守卫。
         if t.status == 1 || t.status == 5 {
             return Err("task-active".to_string());

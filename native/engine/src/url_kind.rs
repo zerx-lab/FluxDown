@@ -7,8 +7,20 @@ pub fn is_dash_url(url: &str) -> bool {
     lower.ends_with(".mpd")
 }
 
+/// 目录来源专用的地址（WebDAV / SFTP / FTPS），由 `subscription_local` 的传输实现下载。
+pub(crate) fn remote_url(raw: &str) -> bool {
+    raw.split_once("://").is_some_and(|(scheme, _)| {
+        ["dav", "davs", "sftp", "ftps"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    })
+}
+
 /// Determine if a URL uses the FTP protocol (case-insensitive).
 pub(crate) fn is_ftp_url(url: &str) -> bool {
+    if remote_url(url) {
+        return true;
+    }
     url.get(..6)
         .map(|prefix| prefix.eq_ignore_ascii_case("ftp://"))
         .unwrap_or(false)

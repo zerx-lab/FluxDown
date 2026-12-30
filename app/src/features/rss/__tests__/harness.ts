@@ -65,17 +65,25 @@ export async function openRss(options: OpenOptions): Promise<Opened> {
   core.replace({ ...core.snapshot, daemon: { ...core.snapshot.daemon, rssSources: counted(options.sources), rssItemRevisions: {}, plugins: [...(options.plugins ?? [])] } });
 
   const ok = { ok: true };
-  core.respond("daemon.rss.getItems", (params) => items.filter((row) => row.sourceId === (params as RssSourceIdParams).sourceId));
+  // 与主机一样按 `offset` 分页，每页最多 500 条。
+  core.respond("daemon.rss.getItems", (params) => {
+    const { sourceId, offset } = params as RssSourceIdParams & { offset: number };
+    return items.filter((row) => row.sourceId === sourceId).slice(offset, offset + 500);
+  });
   core.respond("daemon.rss.itemAction", (params) => {
-    const { sourceId, guid, action } = params as RssItemActionParams;
-    if (action === "readAll") {
+    const request = params as RssItemActionParams;
+    const { sourceId } = request;
+    if (request.action === "readAll") {
       change(sourceId, (row) => (row.status === RSS_ITEM_STATUS.new ? { ...row, status: RSS_ITEM_STATUS.ignored } : row));
-    } else if (action === "ignore") {
-      change(sourceId, (row) => (row.guid === guid ? { ...row, status: RSS_ITEM_STATUS.ignored } : row));
+    } else if (request.action === "ignore") {
+      change(sourceId, (row) => (row.guid === request.guid ? { ...row, status: RSS_ITEM_STATUS.ignored } : row));
     } else {
-      const taskId = `rss-${guid}`;
-      core.daemon({ type: "taskChanged", data: sampleTask({ taskId, fileName: `${guid}.iso`, status: 0 }) });
-      change(sourceId, (row) => (row.guid === guid ? { ...row, status: RSS_ITEM_STATUS.downloaded, taskId } : row));
+      for (const guid of request.guids) {
+        const taskId = `rss-${guid}`;
+        core.daemon({ type: "taskChanged", data: sampleTask({ taskId, fileName: `${guid}.iso`, status: 0 }) });
+        change(sourceId, (row) => (row.guid === guid ? { ...row, status: RSS_ITEM_STATUS.downloaded, taskId } : row));
+      }
+      return { ok: true, done: request.guids.length, failed: 0 };
     }
     return ok;
   });

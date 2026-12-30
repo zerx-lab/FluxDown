@@ -510,7 +510,7 @@ fn windows_storage_identity(
 }
 
 #[cfg(windows)]
-fn windows_file_info(
+pub(crate) fn windows_file_info(
     file: &std::fs::File,
 ) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle as _;
@@ -580,6 +580,227 @@ pub(crate) fn same_file_version(a: &std::fs::Metadata, b: &std::fs::Metadata) ->
     }
 }
 
+/// 该文件系统的目录创建时间能否用来识别目录。参数是 `statfs` 的 `f_type`。
+///
+/// Linux 对两种文件系统都报告支持创建时间，但根目录的值不可用：vfat 恒为 0，换盘后
+/// 看不出区别；exFAT 取挂载时刻，同一只盘重新挂载就变。
+#[cfg(target_os = "linux")]
+fn birth_identifies_directory(filesystem: i128) -> bool {
+    const MSDOS_SUPER_MAGIC: i128 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: i128 = 0x2011_BAB0;
+    !matches!(filesystem, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
+}
+
+/// 同上，参数是 macOS `statfs` 的 `f_fstypename`（以 NUL 结尾）。
+///
+/// macOS 的 FAT 根目录没有卷标时，日期固定为 1980-01-01，换盘后看不出区别；
+/// exFAT 与 Linux 一致，不采用根目录的创建时间。
+#[cfg(any(target_os = "macos", test))]
+fn birth_identifies_directory_on(filesystem: &[std::ffi::c_char]) -> bool {
+    let is = |name: &[u8]| {
+        filesystem
+            .iter()
+            .map(|unit| unit.to_ne_bytes()[0])
+            .take_while(|byte| *byte != 0)
+            .eq(name.iter().copied())
+    };
+    !is(b"msdos") && !is(b"exfat")
+}
+
+/// 直接 statx 取 BTIME；文件系统不提供时返回 `None`。
+#[cfg(target_os = "linux")]
+fn linux_birth(
+    base: impl rustix::fd::AsFd,
+    path: &Path,
+    flags: rustix::fs::AtFlags,
+) -> Option<std::time::SystemTime> {
+    use rustix::fs::{StatxFlags, statx};
+    use std::time::{Duration, SystemTime};
+    let stat = statx(base, path, flags, StatxFlags::BTIME).ok()?;
+    if stat.stx_mask & StatxFlags::BTIME.bits() == 0 {
+        return None;
+    }
+    let birth = stat.stx_btime;
+    let seconds = Duration::from_secs(birth.tv_sec.unsigned_abs());
+    let base = if birth.tv_sec < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(seconds)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(seconds)
+    };
+    base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)))
+}
+
+/// 普通文件的创建时间，不跟随符号链接；`meta` 是同一路径刚读到的元数据。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn file_birth(path: &Path, meta: &fs::Metadata) -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    if let Some(birth) = linux_birth(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        return Some(birth);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+    meta.created().ok()
+}
+
+/// 从已经打开的目录读取创建时间。Linux 的 musl std 元数据可能缺少 created，
+/// 直接 statx 取 BTIME；没有创建时间的文件系统不得用随子目录更新的 ctime 替代。
+/// FAT / exFAT 和无法确定文件系统时（Linux、macOS）返回 `None`，由调用方改用设备号。
+pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    {
+        if !birth_identifies_directory(i128::from(rustix::fs::fstatfs(file).ok()?.f_type)) {
+            return None;
+        }
+        if let Some(birth) = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
+            return Some(birth);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !birth_identifies_directory_on(&rustix::fs::fstatfs(file).ok()?.f_fstypename) {
+        return None;
+    }
+    file.metadata().ok()?.created().ok()
+}
+
+/// 目录所在的盘换过之后，目录自身的身份能不能看出来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryMedia {
+    /// 目录的编号与创建时间足以识别，见 [`directory_grant_token`]。
+    Persistent,
+    /// 认不出换盘的文件系统（FAT、exFAT 等）：另附本次接入的编号，拔插、换盘或重启后都会变。
+    Attached(String),
+    /// 既认不出换盘，也取不到接入编号：不能用于无人确认的自动导入。
+    Unverifiable,
+}
+
+/// 判断换盘后能否看出来，并为看不出来的盘取得本次接入的编号。
+///
+/// Linux 用块设备的 `diskseq`（内核 5.15 起，每次接入或换介质递增，重启后重新计数，所以
+/// 与启动编号合用）。它属于磁盘而不是挂载，容器和其他挂载命名空间里读到的相同。exFAT 根目录
+/// 的创建时间就是挂载时刻，一并计入。macOS 没有不用 unsafe 就能取得的同类编号。
+/// Windows 的卷序列号在格式化时生成，已经随目录身份核对。
+pub fn directory_media(file: &fs::File) -> DirectoryMedia {
+    #[cfg(target_os = "linux")]
+    {
+        linux_directory_media(file)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match rustix::fs::fstatfs(file) {
+            Ok(stat) if birth_identifies_directory_on(&stat.f_fstypename) => {
+                DirectoryMedia::Persistent
+            }
+            _ => DirectoryMedia::Unverifiable,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _file = file;
+        DirectoryMedia::Persistent
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_directory_media(file: &fs::File) -> DirectoryMedia {
+    use std::os::unix::fs::MetadataExt as _;
+    let (Ok(stat), Ok(meta)) = (rustix::fs::fstatfs(file), file.metadata()) else {
+        return DirectoryMedia::Unverifiable;
+    };
+    let kind = i128::from(stat.f_type);
+    let (major, minor) = (rustix::fs::major(meta.dev()), rustix::fs::minor(meta.dev()));
+    if !volatile_directory_ids(kind, major) {
+        return DirectoryMedia::Persistent;
+    }
+    let attached = || {
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let device = fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+        // Partitions have no diskseq of their own; their parent is the disk.
+        let sequence = [Some(device.as_path()), device.parent()]
+            .into_iter()
+            .flatten()
+            .find_map(|dir| fs::read_to_string(dir.join("diskseq")).ok())?;
+        // Not `meta.created()`: std lacks it on musl, which the server release uses.
+        let mounted = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH);
+        attachment_token(&boot, &sequence, mounted)
+    };
+    attached().map_or(DirectoryMedia::Unverifiable, DirectoryMedia::Attached)
+}
+
+#[cfg(target_os = "linux")]
+fn attachment_token(
+    boot: &str,
+    sequence: &str,
+    mounted: Option<std::time::SystemTime>,
+) -> Option<String> {
+    let sequence = sequence.trim().parse::<u64>().ok()?;
+    let boot = boot.trim();
+    let mounted = mounted
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    (!boot.is_empty()).then(|| format!("boot:{boot}:disk:{sequence}:mount:{mounted}"))
+}
+
+/// 该目录的 inode 或设备号会不会随重新挂载变化，不能写进持久授权。
+///
+/// FAT / exFAT 没有磁盘上的 inode；fuseblk（ntfs-3g、fuse-exfat）与网络类 FUSE 的类型相同，
+/// 只有前者带真实块设备号。
+#[cfg(target_os = "linux")]
+fn volatile_directory_ids(filesystem: i128, major: u32) -> bool {
+    const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+    !birth_identifies_directory(filesystem) || filesystem == FUSE_SUPER_MAGIC && major != 0
+}
+
+/// 编号不稳定的盘（见 [`directory_media`]）返回文件系统类型，持久授权用它代替编号：同一路径
+/// 重新挂载后仍然匹配；盘没挂上时露出的下层目录类型不同，不会匹配。其他盘返回 `None`。
+/// 它认不出换盘，来源目录还要核对 [`directory_media`]。
+pub fn directory_volume_token(file: &fs::File) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let kind = i128::from(rustix::fs::fstatfs(file).ok()?.f_type);
+        let major = rustix::fs::major(file.metadata().ok()?.dev());
+        volatile_directory_ids(kind, major).then(|| format!("filesystem:{kind:x}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name = rustix::fs::fstatfs(file).ok()?.f_fstypename;
+        (!birth_identifies_directory_on(&name)).then(|| "filesystem:fat".to_owned())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _file = file;
+        None
+    }
+}
+
+/// 持久目录授权只认同一路径下的编号和创建时间。设备号可在重启/重新挂载后变化，
+/// 只在无法取得创建时间时作保守回退；运行中的文件读取和别名判断须另外检查设备号。
+pub fn directory_grant_token(
+    device: u64,
+    index: u64,
+    birth: Option<std::time::SystemTime>,
+) -> String {
+    match birth {
+        Some(time) => {
+            let (sign, elapsed) = match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                Ok(duration) => (1, duration),
+                Err(error) => (-1, error.duration()),
+            };
+            let nanos = sign
+                * (i128::from(elapsed.as_secs()) * 1_000_000_000
+                    + i128::from(elapsed.subsec_nanos()));
+            format!("inode:{index}:birth:{nanos}")
+        }
+        None => format!("device:{device}:inode:{index}"),
+    }
+}
+
+/// 内存数据的 SHA-256，小写十六进制。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
 fn digest_reader<D: sha2::Digest>(
     mut reader: impl Read,
     is_cancelled: &impl Fn() -> bool,
@@ -636,6 +857,72 @@ pub(crate) async fn remove_staged_file(path: &Path, claimed: VerifiedFile) -> st
 #[cfg(test)]
 mod tests {
     use super::{FileHashError, HashAlgorithm, hash_file};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attachment_token_changes_with_the_disk_the_mount_and_the_boot() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let token = super::attachment_token;
+        let original = token("boot-a\n", "7\n", Some(UNIX_EPOCH));
+        assert!(original.is_some());
+        assert_eq!(original, token("boot-a", "7", None));
+        for other in [
+            token("boot-a", "8", Some(UNIX_EPOCH)),
+            token("boot-b", "7", Some(UNIX_EPOCH)),
+            token("boot-a", "7", Some(UNIX_EPOCH + Duration::from_secs(9))),
+        ] {
+            assert!(other.is_some());
+            assert_ne!(original, other);
+        }
+        // Without evidence the caller must refuse, not fall back to a device number.
+        assert_eq!(token("boot-a", "", None), None);
+        assert_eq!(token("", "7", None), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vfat_creation_time_never_identifies_a_directory() {
+        assert!(!super::birth_identifies_directory(0x4d44));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exfat_creation_time_never_identifies_a_directory() {
+        assert!(!super::birth_identifies_directory(0x2011_BAB0));
+        // ext4、btrfs 仍使用创建时间。
+        assert!(super::birth_identifies_directory(0xEF53));
+        assert!(super::birth_identifies_directory(0x9123_683E));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_disks_without_stable_numbers_are_matched_by_filesystem() {
+        const FUSE: i128 = 0x6573_5546;
+        assert!(super::volatile_directory_ids(0x4d44, 8));
+        assert!(super::volatile_directory_ids(0x2011_BAB0, 8));
+        // ntfs-3g has a real block device; network FUSE mounts do not.
+        assert!(super::volatile_directory_ids(FUSE, 8));
+        assert!(!super::volatile_directory_ids(FUSE, 0));
+        assert!(!super::volatile_directory_ids(0xEF53, 8));
+    }
+
+    #[test]
+    fn macos_fat_creation_time_never_identifies_a_directory() {
+        // 与 `f_fstypename` 一样定长，NUL 之后的内容不参与比较。
+        let field = |name: &[u8]| {
+            let mut field = [0; 16];
+            for (unit, byte) in field.iter_mut().zip(name) {
+                *unit = std::ffi::c_char::from_ne_bytes([*byte]);
+            }
+            field
+        };
+        for name in [&b"msdos"[..], b"exfat", b"msdos\0left"] {
+            assert!(!super::birth_identifies_directory_on(&field(name)));
+        }
+        for name in [&b"apfs"[..], b"hfs", b"smbfs", b"msdosfs"] {
+            assert!(super::birth_identifies_directory_on(&field(name)));
+        }
+    }
 
     /// 测试夹具目录：随返回值释放时删除。
     struct TempDir(std::path::PathBuf);

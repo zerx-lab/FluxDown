@@ -1409,7 +1409,7 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
                 claim_worker_reservation(checksum_prelude.as_ref(), reservation, hls_http_fallback)
             });
             let outcome = if protocol == DownloadProtocol::Ftp {
-                ftp_downloader::run_ftp_download(params).await
+                run_ftp_family(params).await
             } else if let Some(discard) = &hls_discard {
                 match hls_downloader::run_hls_download_with_root(params, discard, hls_root).await {
                     Ok(outcome) => outcome,
@@ -1463,4 +1463,13 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
         }
     };
     TaskDonePhase::Finished(outcome)
+}
+
+/// FTP 类任务：目录来源的 SFTP / WebDAV / FTPS 走各自的传输，其余走 FTP 下载器。
+async fn run_ftp_family(params: DownloadParams) -> WorkerOutcome {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::url_kind::remote_url(&params.url) {
+        return crate::subscription_local::remote::output::run(params).await;
+    }
+    ftp_downloader::run_ftp_download(params).await
 }

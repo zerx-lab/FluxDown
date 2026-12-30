@@ -13,7 +13,7 @@ use crate::ui::{
     Control, NavGroup, SettingsPage, SettingsSection, WIDE_CONTROL_WIDTH, body_text, row_button,
 };
 
-const PAGE: &str = "files";
+pub(crate) const PAGE: &str = "files";
 const CATEGORIES_TAB: &str = "categories";
 const DEVICES_TAB: &str = "devices";
 
@@ -43,6 +43,7 @@ pub(crate) fn page(ctx: &SectionContext, cx: &mut App) -> SettingsPage {
                 "Categories",
                 ctx.t_count("setValueCount", category_count),
             )),
+            super::drop_folder::section(ctx, cx),
             ctx.section("Devices")
                 .row(ctx.setting(
                     "RememberLastDownloadTarget",

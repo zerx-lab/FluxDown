@@ -8,6 +8,7 @@ import { cn } from '../../lib/cn'
 import { Sheet, toast, useIsMobile } from '../../ui'
 import { SETTINGS_ERROR_KEYS, clearSettingsError, useSettingsError } from '../settings/kit/writeStore'
 import { DownloadDialogsHost, openNewDownload } from './dialogs'
+import { DiagnosticOverlay } from './dialogs/DiagnosticOverlay'
 import { DetailPanel } from './detail'
 import { confirmDeleteWithFiles, deleteViews } from './model/actions'
 import { DETAIL_SIZE_RANGE, SIDEBAR_WIDTH_RANGE } from './model/viewPrefs'
@@ -265,9 +266,11 @@ function DownloadsBody() {
 export function DownloadsPage() {
   return (
     <DownloadsProvider>
-      <DownloadsTitleBar />
-      <DownloadsBody />
-      <DownloadDialogsHost />
+      <DiagnosticOverlay>
+        <DownloadsTitleBar />
+        <DownloadsBody />
+        <DownloadDialogsHost />
+      </DiagnosticOverlay>
     </DownloadsProvider>
   )
 }
