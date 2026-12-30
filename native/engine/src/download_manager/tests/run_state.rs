@@ -146,7 +146,7 @@ fn occupy_with_slow_flush(manager: &mut DownloadManager, id: &str, is_bt: bool) 
         ActiveRun {
             awaiting_decision: false,
             token,
-            hls_discard: None,
+            recording: None,
             generation: 1,
             handle: Some(handle),
             is_bt,

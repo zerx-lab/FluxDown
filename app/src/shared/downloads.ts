@@ -4,7 +4,7 @@ export {
   STATE_RANK, PROTOCOL_LABEL, localKey, remoteKey, isLocalKey, taskIdOfKey, PLUGIN_ERROR_PREFIX, urlHost,
   detectProtocol, extensionOf, stateOfStatus, isSeeding, canPause, canResumeSeeding, isBrowserOnlyUrl,
   parseTimestampSecs, buildLocalView, buildRemoteView, shareUrl, copyableShareUrl, sourceSite, sourcePageUrl,
-  activeTransfers, formatBytes, formatDateTime, MAX_ETA_SECS, percentLabel,
+  knownRecording, isRecording, activeTransfers, formatBytes, formatDateTime, MAX_ETA_SECS, percentLabel,
 } from "../../../web/src/pages/downloads/model/task";
 export type {
   TaskState, TaskProtocol, TaskSource, RowKey, DownloadTaskView,

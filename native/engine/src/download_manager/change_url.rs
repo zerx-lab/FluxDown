@@ -292,6 +292,16 @@ impl DownloadManager {
         if is_bt_url(&t.url) {
             return Err("bt-unsupported".to_string());
         }
+        if t.record_flv
+            || self
+                .db
+                .recording_journal(task_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Err("protocol-unsupported".into());
+        }
         let mut decoded_new = if crate::thunder::is_thunder_url(new_url) {
             crate::thunder::decode_thunder_url(new_url)?
         } else {
@@ -367,15 +377,20 @@ impl DownloadManager {
             let dash_or_pair = audio.is_some()
                 || crate::url_kind::is_dash_url(&t.url)
                 || crate::url_kind::is_dash_url(&decoded_new);
-            // 已录的直播内容无法用新清单核对，换源会从头录制并清空它。原链接失效后继续任务
-            // 会用已录内容定稿，新链接应另建任务。
+            // Legacy live checkpoints cannot authenticate a new source. The
+            // recording store's versioned identity permits the replacement HLS
+            // adapter to prove continuity (or refuse without changing bytes).
             if self
                 .db
                 .get_config(&format!("hls_resume_{task_id}"))
                 .await
                 .map_err(|error| format!("db: {error:#}"))?
                 .as_deref()
-                .is_some_and(crate::hls_downloader::has_live_recording)
+                .is_some_and(|raw| {
+                    crate::hls_downloader::has_live_recording(raw)
+                        && !crate::recording::store::identity(raw)
+                            .is_some_and(|id| id.starts_with("hls:"))
+                })
             {
                 return Err(CHANGE_URL_CHECKPOINT_ERROR.to_owned());
             }

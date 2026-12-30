@@ -182,6 +182,7 @@ export function ActionBar(props: ActionBarProps): JSX.Element {
 }
 
 function startLabel(form: NewTaskForm): string {
+  if (form.recordFlv()) return t("recordHttpFlv");
   const total = totalOf(form);
   if (form.destination().kind === "devices") return total <= 1 ? t("mobileDispatchSend") : t("appDispatchMany", { n: total });
   if (total > 1) return t("appNewStartMany", { n: total });

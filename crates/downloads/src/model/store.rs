@@ -536,6 +536,7 @@ fn same_view_fields(left: &DownloadTaskView, right: &DownloadTaskView) -> bool {
         && left.save_dir == right.save_dir
         && left.to_device == right.to_device
         && left.seeding_status == right.seeding_status
+        && left.is_recording() == right.is_recording()
         && left.file_missing == right.file_missing
         && left.category_override == right.category_override
         && left.category_fold == right.category_fold

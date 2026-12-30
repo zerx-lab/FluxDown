@@ -28,6 +28,8 @@ pub const DAEMON_TASK_ACTIVITY: &str = "daemon.task.activity";
 /// 单任务速度历史（`TaskSpeedHistoryQuery` → `Option<TaskSpeedHistoryDto>`）。
 pub const DAEMON_TASK_SPEED_HISTORY: &str = "daemon.task.speedHistory";
 pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
+/// Explicit single-stream recording. Never fall back to ordinary creation.
+pub const DAEMON_TASK_RECORD_FLV: &str = "daemon.task.recordFlv";
 /// Read-only duplicate URL and target checks for a single draft.
 pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
@@ -693,6 +695,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_ACTIVITY,
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
+    DAEMON_TASK_RECORD_FLV,
     DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,

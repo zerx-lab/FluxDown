@@ -73,11 +73,11 @@ fn ftp_runtime(
             })
             .collect(),
         source_bytes: None,
+        recording: None,
         hls_fragments: None,
         ..Default::default()
     }
 }
-
 // ---------------------------------------------------------------------------
 // FTP URL parsing
 // ---------------------------------------------------------------------------

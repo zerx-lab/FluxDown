@@ -1,7 +1,7 @@
 use super::{GATED_PLAYLIST, HlsRequestCtx, M3u8Content, refresh_calls, token_params};
 use crate::hls_downloader::{
-    CancellationToken, DownloadSpec, ProtocolKind, Refresher, RequestFailure, RootRequest,
-    parse_m3u8, recheck_playlist, run_hls_download_inner,
+    Control, DownloadSpec, ProtocolKind, Refresher, RequestFailure, RootRequest, parse_m3u8,
+    recheck_playlist, run_hls_download_inner,
 };
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -86,9 +86,9 @@ async fn prepared_root_keeps_refreshed_token_across_http2_fallback_and_segments(
         params.file_name.clear();
         assert!(root.prepare_name(&mut params).await.is_some());
         params.file_name = "v.ts".into();
-        let (total, _) =
-            run_hls_download_inner(&mut params, &CancellationToken::new(), root).await?;
-        assert_eq!(total, 8);
+        let control = Control::new(&params.task_id);
+        let output = run_hls_download_inner(&mut params, &control, root).await?;
+        assert_eq!(output.total, 8);
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::time::timeout(Duration::from_secs(15), async {

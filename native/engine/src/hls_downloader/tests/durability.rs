@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::super::{CancellationToken, FinalizeInput, run_hls_download_inner};
+use super::super::{CancellationToken, Control, FinalizeInput, run_hls_download_inner};
 use super::{DownloadError, scratch_dir, static_server, vod_params};
 use crate::db::Db;
 use crate::hls_downloader::live::finalize_recording;
@@ -71,7 +71,7 @@ impl Recorded {
                 audio_temp_path: with_audio.then(|| self.audio.clone()),
                 ffmpeg: ffmpeg.map(Path::to_path_buf),
                 actual_name: "v.ts".into(),
-                resume_key: self.resume_key(),
+                resume_key: Some(self.resume_key()),
                 is_fmp4: false,
                 downloaded_bytes: 5,
                 audio_bytes: if with_audio { 6 } else { 0 },
@@ -224,17 +224,18 @@ async fn download(
     params.ffmpeg_path = Some(dir.join("missing-ffmpeg"));
     let temp = dir.join("v.ts.fdownloading");
     let cancel = params.cancel_token.clone();
+    let control = Control::new(task_id);
     let stop = async {
         let Some(bytes) = stop_at else { return };
         while std::fs::metadata(&temp).map_or(0, |meta| meta.len()) < bytes {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        control.save();
         cancel.cancel();
     };
-    let discard = CancellationToken::new();
     let (finished, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
-            run_hls_download_inner(&mut params, &discard, RootRequest::Fetch(None)),
+            run_hls_download_inner(&mut params, &control, RootRequest::Fetch(None)),
             stop
         )
     })

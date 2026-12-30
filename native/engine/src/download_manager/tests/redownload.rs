@@ -581,7 +581,7 @@ async fn change_task_url_rejects_active_completed_bt_and_protocol_mismatch() {
             awaiting_decision: false,
             site_user_agent_rules: None,
             active_identity: None,
-            hls_discard: None,
+            recording: None,
             token: CancellationToken::new(),
             generation: 0,
             handle: None,

@@ -67,17 +67,58 @@ pub(super) struct TrackTiming {
     /// `media_start` 对应的源时间戳（90kHz、33 位）；整条轨没有时间戳时为 `None`。
     pub source_start: Option<u64>,
     breaks: Vec<Break>,
+    /// 最终 stts 总长；断点延长时同步更新。
+    pub media_duration: u64,
+    /// 仅重排视频需要独立的呈现跨度（视频媒体时基与电影时基相同）。
+    composition_span: Option<u64>,
+}
+
+fn presentation_span(first: u64, last: u64, tail: u32) -> Option<u64> {
+    if last < first {
+        return None;
+    }
+    (last - first).checked_add(u64::from(tail))
 }
 
 impl TrackTiming {
-    /// 全部样本时长之和（媒体时基）。
-    pub fn media_duration(&self) -> u64 {
-        self.durations.iter().map(|&d| u64::from(d)).sum()
+    /// 断点对齐后按最终 stts 重建呈现区间，返回首个呈现时刻的增量。
+    /// 最后呈现的样本可能在解码序中间，其 DTS 间隔可能包含空洞；
+    /// 没有后继 PTS 时沿用视频末项的名义帧长估计尾长。
+    pub(super) fn finish_video(&mut self) -> Option<u64> {
+        if self.ctts.0.is_empty() {
+            return Some(0);
+        }
+        let mut first = u64::MAX;
+        let mut last = 0;
+        let mut dts = 0u64;
+        let mut durations = self.durations.iter();
+        for &(count, offset) in &self.ctts.0 {
+            for _ in 0..count {
+                let cts = dts + u64::from(offset);
+                first = first.min(cts);
+                last = last.max(cts);
+                dts += u64::from(*durations.next()?);
+            }
+        }
+        let span = presentation_span(first, last, *self.durations.last()?)?;
+        let shift = first.checked_sub(self.media_start)?;
+        self.composition_span = Some(span);
+        self.media_start = first;
+        self.source_start = self.source_start.map(|pts| pts_add(pts, shift as i64));
+        Some(shift)
     }
 
     /// 呈现时长（电影时基）。
     pub fn presented_movie(&self) -> u64 {
-        self.to_movie(self.media_duration().saturating_sub(self.media_start))
+        self.composition_span
+            .unwrap_or_else(|| self.to_movie(self.media_duration))
+    }
+
+    pub(super) fn needs_edit(&self) -> bool {
+        self.media_start != 0
+            || self
+                .composition_span
+                .is_some_and(|span| span != self.media_duration)
     }
 
     fn to_movie(&self, media: u64) -> u64 {
@@ -210,6 +251,8 @@ pub(super) fn video(timestamps: &[(Option<u64>, Option<u64>)]) -> TrackTiming {
         media_start,
         source_start: origin.map(|origin| pts_add(origin, media_start as i64)),
         breaks,
+        media_duration: media_time,
+        composition_span: None,
     }
 }
 
@@ -270,6 +313,8 @@ pub(super) fn audio(timestamps: &[Option<u64>], sample_rate: u32) -> TrackTiming
         media_start: 0,
         source_start: origin,
         breaks,
+        media_duration: position,
+        composition_span: None,
     }
 }
 
@@ -346,6 +391,7 @@ fn extend_sample(track: &mut TrackTiming, sample: usize, amount: u64) -> bool {
     {
         Some(extended) => {
             *duration = extended;
+            track.media_duration += amount;
             true
         }
         None => false,

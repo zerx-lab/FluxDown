@@ -21,7 +21,6 @@ pub mod bt_config;
 /// BitTorrent 会话与下载实现（librqbit）。仅 `bt` feature 下编译。
 #[cfg(feature = "bt")]
 pub mod bt_downloader;
-#[cfg(feature = "bt")]
 pub(crate) mod bt_durability;
 pub mod bt_file_rule;
 /// BT 防吸血（peer 行为检测 / 封禁账本 / 云名单应用）。与 `bt` feature 同门控。
@@ -88,6 +87,7 @@ pub(crate) mod ffmpeg_args;
 pub mod file_exists;
 /// 已完成任务落盘文件的哈希（按需计算 / 下载完成后自动计算）。
 pub mod file_hash;
+mod flv_downloader;
 pub mod ftp_downloader;
 /// IP → 国家（peer 国旗）：最小 MaxMind DB 读取器 + DB-IP 国家库按月下载。
 #[cfg(feature = "bt")]
@@ -143,6 +143,8 @@ pub(crate) mod publication;
 /// 排队顺序的增量发布（稳定排序键 + 差异计算）。
 pub mod queue_order;
 pub mod raster;
+mod recording;
+mod recording_state;
 pub(crate) mod remux_scratch;
 pub mod request_spec;
 /// `ProxyMode::Auto` 各路径单连接速率的跨重启折扣先验。

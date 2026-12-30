@@ -211,6 +211,7 @@ class HostStore(
             }
             is HostSignal.Fatal -> {
                 w.connection = Connection.Failed(signal.error)
+                w.runtime.clear()
                 w.speeds.clear()
                 publishNow()
             }
@@ -370,6 +371,7 @@ class HostStore(
     }
 
     private fun inactive(rt: TaskRuntime) = rt.copy(
+        recording = null,
         diagnosticLimiterQueueId = null,
         activeTransfers = 0,
         connectedPeers = 0,
@@ -482,8 +484,8 @@ class HostStore(
                 for ((id, sample) in s.runtime) {
                     val status = tasks[id]?.status ?: continue
                     if (!status.retainsRuntime) continue
-                    runtime[id] = if (!status.isActive && sample.diagnosticLimiterQueueId != null) {
-                        sample.copy(diagnosticLimiterQueueId = null)
+                    runtime[id] = if (!status.isActive && (sample.diagnosticLimiterQueueId != null || sample.recording != null)) {
+                        sample.copy(diagnosticLimiterQueueId = null, recording = null)
                     } else sample
                 }
                 queues = s.queues

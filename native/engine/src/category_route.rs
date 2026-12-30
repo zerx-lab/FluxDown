@@ -385,8 +385,8 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// 完成前按最终文件名复核落点（见模块文档第 2 步）；产物已移入分类目录且文件名因目标目录
-/// 占名而改变时返回 `(新文件名, 大小)`，供完成帧上报。任何失败都只记日志与任务活动、产物
+/// 完成前按最终文件名复核落点（见模块文档第 2 步）；移动后无论是否改名都返回
+/// `(最终文件名, 大小)`，供交付核验和完成帧上报。任何失败都只记日志与任务活动、产物
 /// 留在原目录，绝不让已下载完成的任务失败。
 pub(crate) async fn relocate_completed(
     p: &DownloadParams,
@@ -482,8 +482,15 @@ pub(crate) async fn relocate_completed(
         crate::logger::report_error("category-route", "persist archive route", &error);
         return None;
     }
+    let recording = match p.db.recording_journal(&p.task_id).await {
+        Ok(journal) => journal.is_some(),
+        Err(error) => {
+            crate::logger::report_warning("category-route", "verify recording delivery", &error);
+            return None;
+        }
+    };
     if let Some(archive) = route.archive.as_ref() {
-        match ensure_archive_target(archive).await {
+        match ensure_archive_target_with_durability(archive, recording).await {
             Ok(verified) => target = verified,
             Err(error) => {
                 log_warn!(
@@ -502,15 +509,30 @@ pub(crate) async fn relocate_completed(
     // mux 降级留下独立音轨（DASH / HLS 音频组 / 轨对）时产物是两个文件：不拆散，整体
     // 留在原目录。无法确认是否存在时同样保守处理。
     match p.db.load_cleanup_task(&p.task_id).await {
-        Ok(Some(task))
-            if !task.audio_partial_name.is_empty() || !task.audio_output_name.is_empty() =>
-        {
-            notes
-                .add("存在独立音轨文件，未移入分类目录".to_string())
-                .await;
-            return None;
+        Ok(Some(task)) => {
+            let mut separate = !task.audio_output_name.is_empty();
+            if !separate && !task.audio_partial_name.is_empty() {
+                let path = Path::new(&row.save_dir).join(task.audio_partial_name);
+                match p.db.recording_owns_audio_input(&p.task_id, &path).await {
+                    Ok(owned) => separate = !owned,
+                    Err(error) => {
+                        crate::logger::report_warning(
+                            "category-route",
+                            "verify recording input",
+                            &error,
+                        );
+                        return None;
+                    }
+                }
+            }
+            if separate {
+                notes
+                    .add("存在独立音轨文件，未移入分类目录".to_string())
+                    .await;
+                return None;
+            }
         }
-        Ok(_) => {}
+        Ok(None) => return None,
         Err(error) => {
             crate::logger::report_error(
                 "category-route",
@@ -535,6 +557,17 @@ pub(crate) async fn relocate_completed(
         return None;
     }
     let target_dir = Path::new(&target);
+    if recording
+        && let Err(error) =
+            crate::recording::journal::ensure_parent(&target_dir.join(&row.file_name)).await
+    {
+        notes
+            .add(format!(
+                "未能同步录制目标目录 {target}（{error}），文件保留在原目录"
+            ))
+            .await;
+        return None;
+    }
     // 全局「覆盖」对目标目录同样生效；逐任务覆盖答复只绑定询问时的目录与名字，不外推。
     let overwrite = match p.overwrite {
         crate::file_exists::OverwritePolicy::Any => crate::file_exists::OverwritePolicy::Any,
@@ -594,7 +627,7 @@ pub(crate) async fn relocate_completed(
             row.total_bytes
         }
     };
-    (chosen != row.file_name).then_some((chosen, size))
+    Some((chosen, size))
 }
 
 /// 新位置随完整任务事实广播（进度帧不携带保存目录）；与整表快照互斥，见 `Db::lock_event_order`。
@@ -1083,12 +1116,25 @@ async fn prepare_cross_volume_copy(
 }
 
 async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String> {
+    ensure_archive_target_with_durability(archive, false).await
+}
+
+async fn ensure_archive_target_with_durability(
+    archive: &ArchiveRoute,
+    recording: bool,
+) -> std::io::Result<String> {
     let base = if archive.directories.is_empty() {
         Path::new(&archive.category_dir)
     } else {
         Path::new(&archive.base_dir)
     };
-    tokio::fs::create_dir_all(base).await?;
+    if recording {
+        crate::recording::journal::ensure_parent(&base.join(".recording-parent"))
+            .await
+            .map_err(std::io::Error::other)?;
+    } else {
+        tokio::fs::create_dir_all(base).await?;
+    }
     let canonical_base = tokio::fs::canonicalize(base).await?;
     let parts: &[String] = if archive.directories.is_empty() {
         std::slice::from_ref(&archive.folder_name)
@@ -1114,7 +1160,13 @@ async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match tokio::fs::create_dir(&path).await {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if recording {
+                            crate::recording::journal::sync_parents(&path)
+                                .await
+                                .map_err(std::io::Error::other)?;
+                        }
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         // Another task may create the same author/collection directory.
                         let metadata = tokio::fs::symlink_metadata(&path).await?;
@@ -1123,6 +1175,11 @@ async fn ensure_archive_target(archive: &ArchiveRoute) -> std::io::Result<String
                                 std::io::ErrorKind::PermissionDenied,
                                 "archive destination changed to a non-directory or symbolic link",
                             ));
+                        }
+                        if recording {
+                            crate::recording::journal::sync_parents(&path)
+                                .await
+                                .map_err(std::io::Error::other)?;
                         }
                     }
                     Err(error) => return Err(error),
@@ -1387,7 +1444,7 @@ pub(crate) async fn finalize_with_interceptors(
 
 /// 完成前收尾（写状态 3 之前）：插件后处理（[`finalize_with_interceptors`]）→ 按最终
 /// 文件名复核分类目录（[`crate::category_route::relocate_completed`]）。返回需随完成帧
-/// 上报的 `(文件名, 大小)`——插件替换了产物，或移入分类目录时因占名改名；`None` = 不变。
+/// 上报的 `(文件名, 大小)`——插件替换了产物，或移入分类目录（含同名移动）；`None` = 不变。
 pub(crate) async fn finalize_output(
     p: &DownloadParams,
     protocol: crate::url_kind::ProtocolKind,

@@ -23,6 +23,7 @@
 | `README.md`（本文件） | 决定细则、架构全图、顶层目录树 |
 | `desktop-notifications.md` | 桌面原生通知、开发包身份、激活与验证边界 |
 | `engine.md` | 状态与数据模型、DB 表与字段语义、6 协议、引擎子系统、插件系统、受管组件 |
+| `live-recording.md` | 直播录制设计：三协议、控制权、恢复与跨端验收 |
 | `hosts-and-api.md` | HTTP API 路由组与鉴权、agent / cli / nmh / updater、headless server env 与路由 |
 | `clients.md` | GPUI 桌面、原生 Android/iOS、旧数据与主题兼容、扩展、用户脚本、Web SPA、官网 |
 | `ops.md` | 日志系统、发布与 CI、设计文档实现状态 |

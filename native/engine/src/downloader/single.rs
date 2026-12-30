@@ -178,6 +178,7 @@ pub(super) fn single_runtime(
             Vec::new()
         },
         source_bytes: None,
+        recording: None,
         hls_fragments: None,
         ..Default::default()
     }

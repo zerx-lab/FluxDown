@@ -56,6 +56,7 @@ export function RequestFields(props: { form: NewTaskForm; single: boolean; error
         testID="new-headers"
       />
       <If when={props.single}>
+        <If when={!props.form.recordFlv() || options().checksum !== ""}>
         <Field
           label={t("taskChecksum")}
           kind="code"
@@ -67,6 +68,7 @@ export function RequestFields(props: { form: NewTaskForm; single: boolean; error
           disabled={props.form.busy()}
           testID="new-checksum"
         />
+        </If>
         <Field
           label={t("taskHttpAuthUser")}
           kind="code"

@@ -215,7 +215,7 @@ async fn failover_pending_after_transport_error(auto_route: &str, override_url: 
         id.clone(),
         ActiveRun {
             awaiting_decision: false,
-            hls_discard: None,
+            recording: None,
             token: CancellationToken::new(),
             generation: 1,
             handle: None,

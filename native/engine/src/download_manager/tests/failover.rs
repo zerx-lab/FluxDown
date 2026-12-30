@@ -168,7 +168,7 @@ async fn auto_failover_runs_when_general_auto_retry_is_disabled() {
         "t-auto-failover".to_string(),
         ActiveRun {
             awaiting_decision: false,
-            hls_discard: None,
+            recording: None,
             token: CancellationToken::new(),
             generation: 7,
             handle: None,

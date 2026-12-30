@@ -62,6 +62,7 @@ pub struct NewTaskRow<'a> {
     pub bt_first_last_pieces_first: bool,
     pub(crate) html_only: bool,
     pub(crate) hls_hint: bool,
+    pub(crate) record_flv: bool,
     pub(crate) edit_properties: Option<&'a str>,
     pub(crate) inline_credentials: Option<&'a crate::model::AuthProfile>,
 }
@@ -249,9 +250,9 @@ impl Db {
                  created_at, proxy_url, queue_id, checksum, ignore_tls_errors, queue_order, cookies, referrer, \
                  extra_headers, origin_url, audio_url, resolver_plugin_id, group_id, resolver_item, unattended, \
                  bt_selected_files, resolver_choice_pending, category_route, request_method, \
-                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, bt_rule_state) \
+                 bt_sequential, bt_first_last_pieces_first, html_only, edit_properties, hls_hint, manifest_singleton, record_flv, bt_rule_state) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, \
-                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)",
+                 $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35)",
             )
             .bind(row.id)
             .bind(row.url)
@@ -286,6 +287,7 @@ impl Db {
             .bind(edit_properties)
             .bind(i32::from(row.hls_hint))
             .bind(i32::from(row.manifest_singleton))
+            .bind(i32::from(row.record_flv))
             .bind(row.bt_rule_state)
             .execute(&mut *tx)
             .await?;

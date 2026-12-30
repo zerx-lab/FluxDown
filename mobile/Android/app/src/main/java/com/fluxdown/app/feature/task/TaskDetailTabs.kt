@@ -108,7 +108,7 @@ internal fun GeneralTab(modelOf: () -> DetailModel?) {
     val unfinished = model.visual != TaskVisualState.Completed && model.visual != TaskVisualState.Seeding && model.visual != TaskVisualState.Missing
     val path = "${task.saveDir.trimEnd('/')}/${task.fileName}"
     GlassSection(Modifier.fluxFlowIn(2)) {
-        row { FluxKeyValue(str(R.string.infoStatus), statusWord(model.visual, model.queuePosition, task.duplicateDownload)) }
+        row { FluxKeyValue(str(R.string.infoStatus), model.statusWord()) }
         if (task.totalBytes > 0) row { FluxKeyValue(str(R.string.infoSize), Format.bytes(task.totalBytes).toString()) }
         if (unfinished) row {
             val usesFragments = model.hlsFragments != null
@@ -118,7 +118,9 @@ internal fun GeneralTab(modelOf: () -> DetailModel?) {
         }
         if (model.isTransferring) {
             row { FluxKeyValue(str(R.string.infoSpeed), Format.speed(model.speedDown)?.toString() ?: "—") }
-            row { FluxKeyValue(str(R.string.infoRemaining), etaText(Format.etaSeconds(task.downloadedBytes, task.totalBytes, model.speedDown))) }
+            if (!model.isRecording) {
+                row { FluxKeyValue(str(R.string.infoRemaining), etaText(Format.etaSeconds(task.downloadedBytes, task.totalBytes, model.speedDown))) }
+            }
         }
         if (task.createdAt > 0) row { FluxKeyValue(str(R.string.infoStartedAt), formatDateTime(task.createdAt), mono = true) }
         if (task.completedAt > 0) row { FluxKeyValue(str(R.string.infoCompletedAt), formatDateTime(task.completedAt), mono = true) }
@@ -330,9 +332,12 @@ internal fun SpeedTab(taskId: String, modelOf: () -> DetailModel?) {
     }
 
     val runtime = model.runtime
-    if (model.isTransferring && runtime != null) {
+    if (model.isTransferring && runtime != null && (!model.isRecording || runtime.activeTransfers != null ||
+            (task.protocol == TaskProtocol.Bt && runtime.connectedPeers != null))) {
         GlassSection(Modifier.fluxFlowIn(2)) {
-            row { FluxKeyValue(str(R.string.infoRemaining), etaText(Format.etaSeconds(task.downloadedBytes, task.totalBytes, model.speedDown))) }
+            if (!model.isRecording) {
+                row { FluxKeyValue(str(R.string.infoRemaining), etaText(Format.etaSeconds(task.downloadedBytes, task.totalBytes, model.speedDown))) }
+            }
             runtime.activeTransfers?.let { n -> row { FluxKeyValue(str(R.string.detailActiveTransfers), n.toString(), mono = true) } }
             if (task.protocol == TaskProtocol.Bt) {
                 runtime.connectedPeers?.let { n -> row { FluxKeyValue(str(R.string.detailConnectedPeers), n.toString(), mono = true) } }

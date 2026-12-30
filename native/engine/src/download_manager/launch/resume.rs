@@ -65,6 +65,9 @@ impl DownloadManager {
     }
 
     async fn resume_run(&mut self, task_id: &str) {
+        if !self.recording_resume_allowed(task_id).await {
+            return;
+        }
         if self.browser_hosted_tasks.contains_key(task_id) {
             log_info!(
                 "[manager] do_resume_task {}: task is actively hosted by browser",
@@ -101,6 +104,14 @@ impl DownloadManager {
         #[cfg(feature = "plugins")]
         let plugin_applied: Option<crate::plugin::ResolveResult> = {
             let mut resolver = self.db.get_task_resolver(task_id).await.unwrap_or_default();
+            if self
+                .db
+                .load_task_by_id(task_id)
+                .await
+                .is_ok_and(|row| row.is_some_and(|task| task.record_flv))
+            {
+                resolver.clear();
+            }
             let reentered = self.resume_applied.remove(task_id);
             if resolver.is_empty() {
                 // 二段解析任务（任务组成员）的链接是分享页，绝不能按原始链接下载：绑定为空
@@ -620,7 +631,7 @@ impl DownloadManager {
         } = facts;
         let task_id = slot.task_id.as_str();
         let html_only = task.html_only;
-        let protocol = if html_only {
+        let protocol = if html_only || task.record_flv {
             DownloadProtocol::Http
         } else if is_ed2k_url(&task.url) {
             DownloadProtocol::Ed2k
@@ -639,7 +650,8 @@ impl DownloadManager {
             DownloadProtocol::for_source(&task.url, audio_url.is_some(), task.hls_hint)
         };
         // 保留原 HLS 请求身份和出口，必须在命名、占用临时文件或结算文件大小之前验证新响应。
-        let verify_hls_source = source_change == SourceChange::Hls
+        let verify_hls_source = !task.record_flv
+            && source_change == SourceChange::Hls
             && !html_only
             && !request_replaced
             && audio_url.is_none()
@@ -752,9 +764,15 @@ impl DownloadManager {
         };
         // 重放非 GET 请求事务：探测发出的就是那唯一一次提交（单请求探测，响应即数据
         // 连接），库里的大小属于上一次响应，不能当 hint 跳过它。
-        let resume_hint = if replay.is_some() { 0 } else { resume_hint };
+        let resume_hint = if task.record_flv {
+            -1
+        } else if replay.is_some() {
+            0
+        } else {
+            resume_hint
+        };
 
-        let overwrite = if html_only || decision == ExistsDecision::Rename {
+        let overwrite = if html_only || task.record_flv || decision == ExistsDecision::Rename {
             crate::file_exists::OverwritePolicy::Never
         } else if matches!(self.file_exists_behavior, FileExistsBehavior::Overwrite) {
             crate::file_exists::OverwritePolicy::Any
@@ -803,6 +821,7 @@ impl DownloadManager {
             overwrite,
             protocol,
             html_only,
+            record_flv: task.record_flv,
             verify_hls_source,
             hls_http_fallback,
             fresh_download: restart_missing || task.properties.fresh_download,

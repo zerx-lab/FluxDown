@@ -609,6 +609,183 @@ mod tests {
     }
 
     #[test]
+    fn recording_category_follows_the_finished_file_name() {
+        with_download_view(|win, _| {
+            win.update(|view, window, cx| {
+                view.context.save_dir = "/downloads".to_owned();
+                view.context.category_route = Some(CategoryRouteDto {
+                    rules: vec![
+                        CategoryRuleDto {
+                            match_mode: "regex".to_owned(),
+                            regex_pattern: r"^live\.flv$".to_owned(),
+                            save_dir: "/default-live".to_owned(),
+                            ..Default::default()
+                        },
+                        CategoryRuleDto {
+                            match_mode: "regex".to_owned(),
+                            regex_pattern: r"^节目\.zip\.flv$".to_owned(),
+                            save_dir: "/shows".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                });
+                view.set_recording_form(true, window, cx);
+                view.recording_url
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |input, cx| {
+                        input.replace_all("https://example.test/stream", window, cx);
+                    });
+            });
+            for (rename, expected) in [
+                ("", "/default-live"),
+                (" 节目.zip ", "/shows"),
+                ("节目.zip.FLV", "/shows"),
+                (" ", "/default-live"),
+            ] {
+                edit_name(win, rename);
+                win.update(|view, _, cx| {
+                    assert_eq!(&*view.save_dir.read(cx).value(), expected);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn recording_editor_never_probes_or_expands_and_submits_one_literal_get() {
+        struct NoRequests;
+        impl DownloadsPort for NoRequests {
+            fn execute(&self, _: DownloadsCommand) -> PortFuture<DownloadsResult> {
+                panic!("recording input must not trigger a host request")
+            }
+        }
+
+        for later in [false, true] {
+            with_download_view(|win, app| {
+                let submitted = Rc::new(RefCell::new(None));
+                win.update(|view, window, cx| {
+                    view.port = Arc::new(NoRequests);
+                    view.save_dir
+                        .update(cx, |input, cx| input.set_value("/downloads", window, cx));
+                    view.context.manual_proxy_url = "http://proxy.test:8080".into();
+                    view.proxy_choice = crate::model::new_download::ProxyChoice::GlobalManual;
+                    view.set_recording_form(true, window, cx);
+                    let submitted = submitted.clone();
+                    view.on_submit = Rc::new(move |submission, _, _| {
+                        assert!(submitted.replace(Some(submission)).is_none());
+                    });
+                });
+                for invalid in [
+                    "rtmp://example.test/live",
+                    "https:///no-host",
+                    "https://[bad",
+                    "https://[not-ipv6]/live",
+                    "http://example.test:99999/live",
+                    "http://example.test:port/live",
+                    "https://example.test\\live",
+                    "https://a.test\nhttps://a.test",
+                    "https://a.test\n out=other.flv",
+                    "aria2c https://a.test",
+                ] {
+                    win.update(|view, window, cx| {
+                        view.recording_url
+                            .as_ref()
+                            .unwrap()
+                            .update(cx, |input, cx| {
+                                input.replace_all(invalid, window, cx);
+                            });
+                    });
+                    win.update(|view, window, cx| {
+                        assert!(!view.can_submit(cx));
+                        view.submit(later, None, window, cx);
+                        assert!(submitted.borrow().is_none());
+                        let draft = view.recording_url.as_ref().unwrap().read(cx).value();
+                        assert_eq!(&*draft, invalid);
+                    });
+                }
+                let live = if later {
+                    "http://example.test:65535/live[1-3]?sig=a%20b&token=2"
+                } else {
+                    "https://[::1]:8443/live[1-3]?sig=a%20b&token=2"
+                };
+                win.update(|view, window, cx| {
+                    view.recording_url
+                        .as_ref()
+                        .unwrap()
+                        .update(cx, |input, cx| {
+                            input.replace_all(live, window, cx);
+                        });
+                });
+                app.run_until_parked();
+                win.update(|view, window, cx| {
+                    view.set_recording_form(false, window, cx);
+                    assert!(view.is_recording_form());
+                    assert_eq!(view.probe.target, None);
+                    assert!(view.draft_preflight_params(cx).is_none());
+                    assert!(view.can_submit(cx));
+                    view.push_header_row("X-Range", "allowed", window, cx);
+                    let key = view.headers.last().unwrap().key.clone();
+                    for blocked in [" rAnGe ", "IF-Range"] {
+                        key.update(cx, |input, cx| input.set_value(blocked, window, cx));
+                        assert!(!view.can_submit(cx));
+                        view.submit(later, None, window, cx);
+                        assert!(submitted.borrow().is_none());
+                    }
+                    key.update(cx, |input, cx| input.set_value("X-Range", window, cx));
+                    assert!(view.can_submit(cx));
+                    view.submit(later, Some("stream-queue".into()), window, cx);
+                });
+                app.run_until_parked();
+                let submission = submitted.take().expect("explicit recording submission");
+                assert_eq!(submission.starts_immediately(), !later);
+                let NewDownloadSubmission::RecordFlv { request, .. } = submission else {
+                    panic!("unexpected ordinary or batch submission");
+                };
+                assert_eq!(request.url, live);
+                assert_eq!(request.queue_id, "stream-queue");
+                assert_eq!(request.proxy_url, "http://proxy.test:8080");
+                assert_eq!(request.save_dir, "/downloads");
+                assert_eq!(request.start_paused, later);
+                assert!(
+                    request.method.is_none()
+                        && request.body.is_none()
+                        && request.audio_url.is_none()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn recording_cannot_be_selected_over_an_existing_link_or_capture() {
+        with_download_view(|win, _| {
+            win.update(|view, window, cx| {
+                view.append_urls(
+                    vec!["https://example.test/movie.flv#recordFlv".into()],
+                    window,
+                    cx,
+                );
+                view.set_recording_form(true, window, cx);
+                assert!(!view.is_recording_form());
+                assert_eq!(
+                    view.probe.target.as_deref(),
+                    Some("https://example.test/movie.flv#recordFlv")
+                );
+            });
+        });
+        with_download_view(|win, _| {
+            win.update(|view, window, cx| {
+                view.add_captures(vec![capture(URL, "name", 1)], window, cx);
+                view.urls
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                view.refresh_entries(window, cx);
+                view.set_recording_form(true, window, cx);
+                assert!(!view.is_recording_form());
+            });
+        });
+    }
+
+    #[test]
     fn offline_mode_never_probes_and_direct_mode_resumes() {
         with_download_view(|win, _| {
             win.update(|view, window, cx| {

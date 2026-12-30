@@ -530,7 +530,16 @@ impl DownloadManager {
 
     /// 终态已落库：发布终态帧，再开始清理。
     async fn publish_outcome(&mut self, task_id: &str, generation: u64, outcome: WorkerOutcome) {
-        let (frame, after_commit) = outcome.into_frame(&self.db, task_id).await;
+        let (frame, mut after_commit) = outcome.into_frame(&self.db, task_id).await;
+        // 录制的交付核对要求成品身份原样：来源标记、插件 onDone 都在本函数返回后启动，
+        // 必须等它做完，不能放到后台。
+        if after_commit
+            .as_ref()
+            .is_some_and(AfterCommit::runs_before_notify)
+            && let Some(cleanup) = after_commit.take()
+        {
+            cleanup.run().await;
+        }
         if let Some(mut frame) = frame {
             // 回执排队期间做种可能已被限制停下：以库为准。
             if frame.seeding_status != 0
@@ -789,7 +798,7 @@ impl DownloadManager {
     }
 
     /// 状态 3 之后的清理在后台做；同一任务重新起跑、归档或搬移前会等它结束。
-    fn spawn_after_commit(&mut self, task_id: &str, mut cleanup: AfterCommit) {
+    pub(super) fn spawn_after_commit(&mut self, task_id: &str, mut cleanup: AfterCommit) {
         // 自动哈希、插件与改名紧接着就会访问成品，不能等后台清理才放开。
         cleanup.release_outputs();
         self.after_commits.retain(|_, done| !done.is_cancelled());
@@ -1019,7 +1028,7 @@ impl DownloadManager {
     /// Auto 代理：传输失败归因到具体路径，并尝试一次备用链路。返回是否已排程。
     async fn schedule_route_failover(&mut self, task: &TaskInfo) -> bool {
         let task_id = task.task_id.as_str();
-        let manual_resume = requires_manual_resume(&task.error_message);
+        let manual_resume = task.record_flv || requires_manual_resume(&task.error_message);
         if task.status == 4
                 && !manual_resume
                 && task.request_method.is_empty()
@@ -1126,6 +1135,7 @@ impl DownloadManager {
         // 通用自动重试只在备用链路没有接管本轮时参与。备用链路始终有
         // 一次机会，即使用户把 max_auto_retries 设为 0 或配额已耗尽。
         if task.status != 4
+            || task.record_flv
             || !task.request_method.is_empty()
             || !is_retriable_error(&task.error_message)
         {
@@ -1188,7 +1198,7 @@ impl DownloadManager {
     ) -> bool {
         let task_id = task.task_id.clone();
         let task_id = task_id.as_str();
-        let manual_resume = requires_manual_resume(&task.error_message);
+        let manual_resume = task.record_flv || requires_manual_resume(&task.error_message);
         let mut terminal_failure =
             task.status == 4 && task.error_message != CANCELLED_ERROR_MESSAGE;
         if let Some(pm) = &self.plugin_manager {

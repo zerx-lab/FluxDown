@@ -26,7 +26,7 @@ export interface Duplicates {
 export function useDuplicates(form: NewTaskForm, active: () => boolean): Duplicates {
   const listed = () => {
     const destination = form.destination();
-    return destination.kind === "host" && destination.hostId === session.hostId();
+    return !form.recordFlv() && destination.kind === "host" && destination.hostId === session.hostId();
   };
   const found = signal(NONE);
   const known = () => (listed() ? found() : NONE);
@@ -51,7 +51,7 @@ export function useDuplicates(form: NewTaskForm, active: () => boolean): Duplica
     () => {
       const link = only();
       const place = form.place();
-      if (!active() || link === undefined || form.destination().kind !== "host" || form.target.rpc() === null) return null;
+      if (form.recordFlv() || !active() || link === undefined || form.destination().kind !== "host" || form.target.rpc() === null) return null;
       const fileName = link.fileName || (probedFile(form.probe())?.fileName ?? "");
       return { url: link.url, fileName, saveDir: place.requestDir, ...(place.route === null ? {} : { categoryRoute: place.route }) };
     },

@@ -247,6 +247,8 @@ pub struct TaskInfo {
     pub html_only: bool,
     /// 捕获方识别或换源后经正文确认的 HLS 清单标记，只对当前来源有效。
     pub hls_hint: bool,
+    /// Explicit HTTP-FLV intent, never inferred from a filename or response.
+    pub record_flv: bool,
     /// 浏览器捕获的非 GET 请求方法（如 `POST`）；空串 = 普通 GET。
     /// 请求体不落库，前端据此在重试 / 恢复前提示用户可能重复提交表单。
     pub request_method: String,
@@ -1623,6 +1625,7 @@ pub struct TaskRuntime {
     pub parallelism_limit: Option<u32>,
     pub total_bytes: i64,
     pub segments: Vec<TaskSegment>,
+    pub recording: Option<&'static str>,
     /// HLS 点播已写入的媒体分片数与总数（含独立音轨）；直播不提供。
     pub hls_fragments: Option<(u64, u64)>,
     /// Display progress may include provisional bytes and is not a write counter.

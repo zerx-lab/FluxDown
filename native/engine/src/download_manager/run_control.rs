@@ -40,7 +40,7 @@ const STOP_PREPARE_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 /// 只是没能记录完成；定时未到的等它自己开始。
 pub(super) fn may_auto_resume(task: &TaskInfo) -> bool {
     task.status != 3
-        && !(task.status == 4 && requires_manual_resume(&task.error_message))
+        && !(task.status == 4 && (task.record_flv || requires_manual_resume(&task.error_message)))
         && task.properties.scheduled_at <= crate::auth::now_unix()
 }
 
@@ -59,6 +59,7 @@ impl QueuedTask {
             referrer: String::new(),
             hint_file_size: 0,
             hls_hint: task.hls_hint,
+            record_flv: task.record_flv,
             torrent_file_bytes: Vec::new(),
             proxy_url: task.proxy_url,
             user_agent: String::new(),
@@ -125,6 +126,7 @@ impl DownloadManager {
         match self.db.load_task_by_id(task_id).await {
             Ok(task) => task.is_some_and(|t| {
                 t.status == 4
+                    && !t.record_flv
                     && t.error_message != CANCELLED_ERROR_MESSAGE
                     && !requires_manual_resume(&t.error_message)
             }),
@@ -1054,8 +1056,8 @@ impl DownloadManager {
             {
                 tracing::error!(task_id, error = %e, "failed to persist task auto retry");
             }
+            self.resume_task_inner(task_id).await;
         }
-        self.resume_task_inner(task_id).await;
     }
 
     pub(super) async fn resume_restarted_task(&mut self, task_id: &str, baseline: i64) {
@@ -1087,6 +1089,40 @@ impl DownloadManager {
         );
         self.resume_task(task_id).await;
         self.send_tasks_snapshot().await;
+    }
+
+    pub(super) async fn recording_resume_allowed(&self, task_id: &str) -> bool {
+        if self
+            .after_commits
+            .get(task_id)
+            .is_some_and(|done| !done.is_cancelled())
+            && self
+                .db
+                .recording_journal(task_id)
+                .await
+                .is_ok_and(|journal| journal.is_some())
+        {
+            return false;
+        }
+        if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
+            tracing::warn!(%error, %task_id, "recording delivery blocks resume");
+            if self
+                .db
+                .load_task_by_id(task_id)
+                .await
+                .is_ok_and(|row| row.is_some_and(|t| matches!(t.status, 0 | 2 | 4)))
+            {
+                super::persist_task_failure(
+                    task_id,
+                    format!("{error}; remove only the task record to keep all recording files"),
+                    &self.db,
+                    &self.progress_tx,
+                )
+                .await;
+            }
+            return false;
+        }
+        true
     }
 
     pub(super) async fn resume_task_inner(&mut self, task_id: &str) {
@@ -1161,6 +1197,10 @@ impl DownloadManager {
 
         // Also check if already in the pending queue.
         if self.queue.pending.iter().any(|q| q.task_id == task_id) {
+            return;
+        }
+
+        if !self.recording_resume_allowed(task_id).await {
             return;
         }
 

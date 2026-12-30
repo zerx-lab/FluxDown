@@ -137,6 +137,7 @@ impl DownloadManager {
             referrer,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -256,7 +257,9 @@ impl DownloadManager {
                 Err(self.bt_unavailable(&slot, "session_start").await)
             }
         } else {
-            let protocol = if is_ed2k_url(&url) {
+            let protocol = if record_flv {
+                DownloadProtocol::Http
+            } else if is_ed2k_url(&url) {
                 DownloadProtocol::Ed2k
             } else {
                 DownloadProtocol::for_source(&url, audio_url.is_some(), hls_hint)
@@ -288,9 +291,14 @@ impl DownloadManager {
                 // 时按已验证多段起飞。非 hint 任务照常 probe，此值不参与判定。
                 range_verified: hint_file_size == 0 || range_supported,
                 is_resume: false,
-                overwrite: self.global_overwrite_policy(),
+                overwrite: if record_flv {
+                    crate::file_exists::OverwritePolicy::Never
+                } else {
+                    self.global_overwrite_policy()
+                },
                 protocol,
                 html_only: false,
+                record_flv,
                 verify_hls_source: false,
                 hls_http_fallback: false,
                 fresh_download: task_properties.fresh_download,

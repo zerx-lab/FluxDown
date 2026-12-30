@@ -175,6 +175,34 @@ struct TaskDetailTests {
         }
     }
 
+    @Test func recordingAllowsRenameOnlyAfterCompletion() {
+        for status in TaskStatus.allCases {
+            var stream = task(status: status)
+            stream.recordFlv = true
+            #expect(stream.canRename == (status == .completed))
+        }
+        #expect(task(status: .paused).canRename)
+        #expect(!task(status: .downloading).canRename)
+        #expect(!task(url: "magnet:?xt=urn:btih:x", status: .completed).canRename)
+    }
+
+    @Test func persistentFlvIntentBlocksRecreationAndSourceChangesWithoutRuntime() throws {
+        for status: TaskStatus in [.paused, .failed, .completed] {
+            var stream = task(status: status)
+            stream.recordFlv = true
+            stream.fileMissing = status == .completed
+            #expect(!stream.canRedownload)
+            #expect(!stream.canChangeUrl)
+            var state = HostState()
+            state.tasks = [stream]
+            let model = try #require(TaskDetailModel(state: state, taskId: "t1"))
+            #expect(!model.showsMissingFileRedownload)
+            #expect(!model.isRecording)
+        }
+        #expect(task(url: "https://example.com/video.flv", status: .completed).canRedownload)
+        #expect(task(status: .failed).canChangeUrl)
+    }
+
     @Test func capturedRequestsCannotBeRedownloaded() throws {
         for status in [TaskStatus.completed, .failed] {
             var captured = task(url: "https://example.com/a.bin", status: status)
@@ -206,6 +234,24 @@ struct TaskDetailTests {
         #else
         #expect(!magnet.showsMissingFileRedownload)
         #endif
+    }
+
+    @Test func recordingDetailRequiresAnActiveTaskAndRecognizedRuntime() throws {
+        var state = HostState()
+        state.tasks = [task()]
+        state.runtime["t1"] = TaskRuntime(
+            taskId: "t1", sampleSequence: 1, activeTransfers: nil, connectedPeers: nil,
+            totalBytes: 0, segments: [], recording: "dash"
+        )
+        let live = try #require(TaskDetailModel(state: state, taskId: "t1"))
+        #expect(TaskDetailText.statusWord(live) == L("liveRecording"))
+        state.runtime["t1"]?.recording = "future"
+        let plain = try #require(TaskDetailModel(state: state, taskId: "t1"))
+        #expect(TaskDetailText.statusWord(plain) == L("statusDownloading"))
+        state.runtime["t1"]?.recording = "hls"
+        state.tasks = [task(status: .completed)]
+        let done = try #require(TaskDetailModel(state: state, taskId: "t1"))
+        #expect(TaskDetailText.statusWord(done) == L("statusCompleted"))
     }
 
     @Test func heroSpansUseInclusiveEnd() {

@@ -232,7 +232,9 @@ impl DownloadsPort for AgentDownloadsPort {
         // CreateMany can be resent idempotently with the same batchId.
         let torrent = matches!(&command, DownloadsCommand::SubmitTorrentFile { .. });
         let source = match &command {
-            DownloadsCommand::Create(params) => Some(params.request.url.clone()),
+            DownloadsCommand::Create(params) | DownloadsCommand::RecordFlv(params) => {
+                Some(params.request.url.clone())
+            }
             DownloadsCommand::CreateGroup { context, .. } => Some(context.url.clone()),
             DownloadsCommand::SubmitTorrentFile { path, .. } => Some(path.clone()),
             DownloadsCommand::SeedLocal(params) => Some(params.path.clone()),
@@ -450,6 +452,9 @@ impl AgentDownloadsPort {
                 }
                 DownloadsCommand::Create(params) => {
                     (method::DAEMON_TASK_CREATE, serialize(params)?)
+                }
+                DownloadsCommand::RecordFlv(params) => {
+                    (method::DAEMON_TASK_RECORD_FLV, serialize(params)?)
                 }
                 DownloadsCommand::Pause { task_id } => {
                     (method::DAEMON_TASK_PAUSE, json!({ "taskId": task_id }))

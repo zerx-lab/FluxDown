@@ -85,26 +85,38 @@ impl Plan {
             ));
         }
         let mut video = timing::video(&meta.video_timestamps);
-        if audio_samples == 0 {
-            return Ok(Self {
-                video,
-                video_delay: 0,
-                audio: None,
-            });
-        }
-        let config = meta.audio_config.ok_or_else(|| {
-            io::Error::new(ErrorKind::InvalidData, "AAC samples without configuration")
+        let (mut video_delay, mut audio) = if audio_samples == 0 {
+            (0, None)
+        } else {
+            let config = meta.audio_config.ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidData, "AAC samples without configuration")
+            })?;
+            let mut timing = timing::audio(&meta.audio_timestamps, config.sample_rate());
+            let (delay, audio_delay) = timing::align(&mut video, &mut timing);
+            (
+                delay,
+                Some(AudioTrack {
+                    timing,
+                    config,
+                    delay: audio_delay,
+                }),
+            )
+        };
+        let shift = video.finish_video().ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "invalid video composition timeline")
         })?;
-        let mut audio = timing::audio(&meta.audio_timestamps, config.sample_rate());
-        let (video_delay, audio_delay) = timing::align(&mut video, &mut audio);
+        if let Some(audio) = &mut audio {
+            // 断点延长可能后移最早呈现的 B 帧。补回编辑起点的增量后，
+            // 只移除两轨共有的空白，不重新配对断点。
+            video_delay += shift;
+            let common = video_delay.min(audio.delay);
+            video_delay -= common;
+            audio.delay -= common;
+        }
         Ok(Self {
             video,
             video_delay,
-            audio: Some(AudioTrack {
-                timing: audio,
-                config,
-                delay: audio_delay,
-            }),
+            audio,
         })
     }
 
@@ -331,7 +343,7 @@ impl Track<'_> {
 
         let mut mdia = build_mdhd(
             self.timing.timescale,
-            duration_u32(self.timing.media_duration())?,
+            duration_u32(self.timing.media_duration)?,
         );
         mdia.extend_from_slice(&build_hdlr(self.handler));
         mdia.extend_from_slice(&boxed(b"minf", &minf));
@@ -347,9 +359,9 @@ impl Track<'_> {
 }
 
 /// 编辑列表：起始推迟写空编辑（media_time = −1），首个呈现样本不在媒体时间 0 时
-/// 从它开始播放。两者都没有时不写。
+/// 从它开始播放。即使从零开始，呈现跨度不同于解码总长时也需显式声明。
 fn build_edts(delay: u64, timing: &TrackTiming) -> io::Result<Option<Vec<u8>>> {
-    if delay == 0 && timing.media_start == 0 {
+    if delay == 0 && !timing.needs_edit() {
         return Ok(None);
     }
     let mut entries: Vec<(u32, i32)> = Vec::with_capacity(2);

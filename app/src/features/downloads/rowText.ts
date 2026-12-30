@@ -1,7 +1,7 @@
 // 列表行里的次信息。大小写法、时间写法与失败原因集中在这里。
 import { fmt, t } from "../../i18n";
 import type { DownloadTaskView } from "../../shared/downloads";
-import { sourceSite } from "../../shared/downloads";
+import { isRecording, sourceSite } from "../../shared/downloads";
 import type { TaskRuntimeDto } from "../../shared/protocol";
 import { session } from "../../store";
 import { receivers } from "../remote/device";
@@ -37,6 +37,7 @@ export function transferLine(view: DownloadTaskView, runtime: TaskRuntimeDto | u
   if (view.state === "completed") return join([t("statusCompleted"), fmt.bytes(Math.max(view.sizeBytes, view.downloadedBytes))]);
   const parts = view.sizeBytes <= 0 ? runtime?.hlsFragments : null;
   const size = parts ? t("appTaskFragments", { done: parts.written, total: parts.total }) : amount(view);
+  if (isRecording(view)) return join([t("liveRecording"), amount(view), view.speed === null ? null : fmt.speed(view.speed)]);
   if (view.state !== "downloading") return join([pendingText(view), size]);
   return join([
     size,
@@ -75,12 +76,12 @@ export function historyLine(view: DownloadTaskView, notes: readonly string[], da
     case "paused":
       return join([place, t("statusPaused"), amount(view), site]);
     case "pending":
-      return join([place, pendingText(view), amount(view), site]);
+      return join([place, isRecording(view) ? t("liveRecording") : pendingText(view), amount(view), site]);
     default:
       // 收不到那台设备的新进度时，速度是断开前的数值，不显示。
       if (view.source === "remote" && receivers(session.current().data)(view.toDevice).online !== true) {
         return join([place, t("appRemoteLastKnown", { status: t("statusDownloading") }), amount(view)]);
       }
-      return join([place, t("statusDownloading"), amount(view), view.speed ? fmt.speed(view.speed) : null]);
+      return join([place, t(isRecording(view) ? "liveRecording" : "statusDownloading"), amount(view), view.speed ? fmt.speed(view.speed) : null]);
   }
 }

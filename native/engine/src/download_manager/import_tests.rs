@@ -57,7 +57,7 @@ fn occupy_five_slots(manager: &mut DownloadManager) {
             format!("occupied-{slot}"),
             ActiveRun {
                 awaiting_decision: false,
-                hls_discard: None,
+                recording: None,
                 token: CancellationToken::new(),
                 generation: 0,
                 handle: None,

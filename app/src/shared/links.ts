@@ -10,7 +10,7 @@ export type {
 
 export {
   captureEntry, batchExportRow, downloadFileName, activeRename, captureNameSuggestions, preflightFileName,
-  draftPreflight, checkDraftPreflight, parseEntries, parseInput, URL_RANGE_LIMIT, parseManualInput,
+  draftPreflight, checkDraftPreflight, parseEntries, parseInput, URL_RANGE_LIMIT, parseManualInput, parseFlvInput, recordingFileName,
   entryToText, parseUrlDraft, editUrlDraft, removeDraftUrls, appendLiteralEntries, PROXY_CHOICES, proxyWire,
   manualProxyUrl, UA_PRESETS, UA_PRESET_DEFAULT, UA_PRESET_CUSTOM, UA_PRESET_KEYS, detectUaPreset,
   uaPresetValue, THREAD_PRESETS, MAX_THREADS, threadChoiceFromSegments, customSegments, HASH_ALGORITHMS,

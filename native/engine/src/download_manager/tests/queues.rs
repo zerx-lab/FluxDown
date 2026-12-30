@@ -482,6 +482,7 @@ async fn queued_task_with_uninstalled_resolver_starts_direct_download() {
         referrer: String::new(),
         hint_file_size: 0,
         hls_hint: false,
+        record_flv: false,
         torrent_file_bytes: Vec::new(),
         proxy_url: String::new(),
         user_agent: String::new(),
@@ -1381,7 +1382,7 @@ async fn reconcile_priority_keeps_boost_while_reconnect_resume_is_pending() {
         "boosted".into(),
         run_registry::StoppingRun {
             intent: StopIntent::Pause,
-            hls_discard: None,
+            recording: None,
             generation: 1,
             handle: None,
             notify: false,

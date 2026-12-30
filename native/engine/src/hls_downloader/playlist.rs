@@ -88,6 +88,7 @@ pub struct HlsSegment {
     /// 绝对 media sequence(播放列表 `MEDIA-SEQUENCE` + 位置);过滤分片后仍保持
     /// 原值,AES-128 隐式 IV 与直播游标都依赖它。
     pub sequence: u64,
+    pub gap: bool,
     pub(super) timing: resume::SegmentTiming,
 }
 
@@ -191,6 +192,13 @@ pub(super) fn external_audio_uri(
     chosen.uri.as_deref().map(|u| resolve_uri(base_url, u))
 }
 
+const NO_SEGMENTS: &str = "M3U8 media playlist has no segments";
+
+/// 清单能解析但一个分片都没有：源站重启或停播后会短暂这样返回。
+pub(super) fn has_no_segments(error: &DownloadError) -> bool {
+    matches!(error, DownloadError::Other(message) if message == NO_SEGMENTS)
+}
+
 /// Parse already-fetched M3U8 bytes against a resolved base URL.
 ///
 /// Split out from [`parse_m3u8`] purely for unit-testability: the HTTP fetch
@@ -239,6 +247,31 @@ pub(super) fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Conte
         }
         m3u8_rs::Playlist::MediaPlaylist(media) => {
             let media_sequence = media.media_sequence;
+            let mut explicit_sequence = false;
+            let mut partial = false;
+            for line in bytes.split(|&b| b == b'\n').map(<[u8]>::trim_ascii) {
+                if let Some(raw) = line.strip_prefix(b"#EXT-X-MEDIA-SEQUENCE:") {
+                    if explicit_sequence
+                        || std::str::from_utf8(raw)
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            != Some(media_sequence)
+                    {
+                        return Err(DownloadError::Other("Invalid HLS media sequence".into()));
+                    }
+                    explicit_sequence = true;
+                }
+                if line.starts_with(b"#EXT-X-SKIP:") {
+                    return Err(DownloadError::Other(
+                        "HLS delta playlist requires a full snapshot".into(),
+                    ));
+                }
+                partial |=
+                    line.starts_with(b"#EXT-X-PART:") || line.starts_with(b"#EXT-X-PRELOAD-HINT:");
+            }
+            media_sequence
+                .checked_add(media.segments.len() as u64)
+                .ok_or_else(|| DownloadError::Other("HLS media sequence overflow".into()))?;
             let live = !media.end_list
                 && !matches!(media.playlist_type, Some(m3u8_rs::MediaPlaylistType::Vod));
             let mut total_duration: f32 = 0.0;
@@ -383,7 +416,8 @@ pub(super) fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Conte
                     bitrate_kbps: current_bitrate.filter(|_| byte_range.is_none()),
                     discontinuity: seg.discontinuity,
                     map: current_map.clone(),
-                    sequence: media_sequence.saturating_add(segments.len() as u64),
+                    sequence: media_sequence + segments.len() as u64,
+                    gap: seg.unknown_tags.iter().any(|tag| tag.tag == "X-GAP"),
                     timing: resume::SegmentTiming {
                         start,
                         discontinuity_sequence,
@@ -393,10 +427,9 @@ pub(super) fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Conte
                 start += f64::from(seg.duration);
             }
 
-            if segments.is_empty() {
-                return Err(DownloadError::Other(
-                    "M3U8 media playlist has no segments".to_string(),
-                ));
+            let empty_snapshot = live && partial || media.end_list && media.target_duration != 0;
+            if segments.is_empty() && !empty_snapshot {
+                return Err(DownloadError::Other(NO_SEGMENTS.to_string()));
             }
 
             let has_map = segments.iter().any(|s| s.map.is_some());
@@ -644,6 +677,7 @@ pub(super) async fn retain_separate_audio(
     video: &Path,
     avoid: &std::collections::HashSet<String>,
     mux_error: DownloadError,
+    clear_vod_checkpoint: bool,
 ) -> Result<(), DownloadError> {
     let desired = build_audio_path(video);
     let (Some(dir), Some(name)) = (
@@ -658,7 +692,9 @@ pub(super) async fn retain_separate_audio(
     let audio =
         output::publish_numbered_audio(&p.db, &p.task_id, audio_temp, dir, name, avoid).await?;
     crate::category_route::record_audio_output(p, &audio).await?;
-    if let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await {
+    if clear_vod_checkpoint
+        && let Err(error) = p.db.delete_config(&audio_resume_key(&p.task_id)).await
+    {
         crate::logger::report_warning("hls-download", "remove_audio_checkpoint", &error);
     }
     let message = format!(
@@ -690,6 +726,8 @@ pub(super) async fn filter_vod_track(
     target_duration: u64,
 ) -> Result<(Vec<HlsSegment>, String), DownloadError> {
     if !wants(p.interceptor.as_ref(), InterceptStage::Segments) {
+        let mut segments = segments;
+        segments.retain(|s| !s.gap);
         return Ok((segments, String::new()));
     }
     let items = segment_items(raw, &segments, 0..segments.len());
@@ -733,7 +771,7 @@ pub(super) async fn filter_vod_track(
     };
     let kept = segments
         .into_iter()
-        .filter(|s| !dropped.contains(&s.sequence))
+        .filter(|s| !s.gap && !dropped.contains(&s.sequence))
         .map(|mut s| {
             if let Some(uri) = rewrites.remove(&s.sequence) {
                 s.uri = uri;

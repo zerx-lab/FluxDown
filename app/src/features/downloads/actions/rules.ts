@@ -39,6 +39,7 @@ export const hasPartial = (task: TaskDto): boolean => stateOf(task) !== "complet
 export function redownloadable(task: TaskDto): boolean {
   const state = stateOf(task);
   return (
+    !task.recordFlv &&
     (state === "completed" || state === "failed") &&
     task.requestMethod === "" &&
     !browserOnly(task) &&

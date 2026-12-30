@@ -215,6 +215,7 @@ public final class HostStore {
             publishNow()
         case let .fatal(error):
             w.connection = .failed(error)
+            w.runtime.removeAll()
             w.speeds.removeAll()
             publishNow()
         }
@@ -370,6 +371,7 @@ public final class HostStore {
 
     private static func inactive(_ runtime: TaskRuntime) -> TaskRuntime {
         var next = runtime
+        next.recording = nil
         next.activeTransfers = 0
         next.connectedPeers = 0
         next.diagnosticLimiterQueueId = nil
@@ -534,7 +536,10 @@ private struct Working {
         if s.daemonConnected {
             for (id, var sample) in s.runtime {
                 guard let status = tasks[id]?.status, status.retainsRuntime else { continue }
-                if !status.isActive { sample.diagnosticLimiterQueueId = nil }
+                if !status.isActive {
+                    sample.diagnosticLimiterQueueId = nil
+                    sample.recording = nil
+                }
                 runtime[id] = sample
             }
         }

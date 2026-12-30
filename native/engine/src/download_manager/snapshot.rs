@@ -192,6 +192,33 @@ impl DownloadManager {
     }
 
     pub async fn load_and_send_all_tasks(&mut self) {
+        match self.db.list_config_with_prefix("recording_seal_").await {
+            Ok(rows) => {
+                for (key, _) in rows {
+                    if let Some(id) = key.strip_prefix("recording_seal_")
+                        && !self.runs.is_active(id)
+                        && !self.runs.is_stopping(id)
+                        && !self.uncommitted.contains_key(id)
+                        && !self
+                            .after_commits
+                            .get(id)
+                            .is_some_and(|done| !done.is_cancelled())
+                    {
+                        let db = self.db.clone();
+                        let task = id.to_owned();
+                        self.spawn_after_commit(
+                            id,
+                            crate::downloader::outcome::AfterCommit::recording(async move {
+                                if let Err(error) = crate::recording::journal::reconcile(&db, &task).await {
+                                    tracing::warn!(%error, task_id = %task, "isolated unfinished recording publication");
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot enumerate pending recording deliveries"),
+        }
         // 启动时将残留的 downloading/pending 状态矫正为 paused（仅首次执行）
         // 后续由 create_task / batch_create 触发时不重复重置，避免将刚插入的
         // pending 任务误改为 paused 导致前端显示"已暂停"

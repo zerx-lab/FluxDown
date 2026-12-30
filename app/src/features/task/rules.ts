@@ -1,10 +1,14 @@
 // 编辑区里的解析与判断（纯函数）。
 import { isBtUrl } from "../../shared/downloads";
-import type { TaskDto } from "../../shared/protocol";
+import { TASK_STATUS, type TaskDto } from "../../shared/protocol";
 
 /** 任务自己的下载限速（字节 / 秒），0 为不限。种子任务的限速另存一处，保存时两处一起写。 */
 export const downloadLimitOf = (task: Pick<TaskDto, "url" | "btDownloadLimitBps" | "properties">): number =>
   Math.max(0, isBtUrl(task.url) ? task.btDownloadLimitBps : (task.properties?.downloadLimitBps ?? 0));
+
+/** 录制存好之前主机不接受任何属性修改，重试也不会成功；与 Web 的 `canEditTaskProperties` 一致。 */
+export const isOpenRecording = (task: Pick<TaskDto, "recordFlv" | "status">): boolean =>
+  task.recordFlv === true && task.status !== TASK_STATUS.completed;
 
 /** 还没到的时刻（Unix 秒）；已经过去时为 0。 */
 export const upcoming = (at: number): number => (at * 1000 > Date.now() ? at : 0);

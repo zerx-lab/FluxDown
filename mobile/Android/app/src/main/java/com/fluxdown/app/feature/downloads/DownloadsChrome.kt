@@ -30,6 +30,7 @@ import com.fluxdown.core.protocol.RemoteCommandAction
 import com.fluxdown.core.protocol.RemoteTaskDto
 import com.fluxdown.core.protocol.RemoteTaskRules
 import com.fluxdown.core.protocol.has
+import com.fluxdown.core.store.HostState
 import com.fluxdown.fluxui.chrome.FluxRailHeader
 import com.fluxdown.fluxui.chrome.FluxRailItem
 import com.fluxdown.fluxui.chrome.SelectionDock
@@ -138,15 +139,44 @@ private fun RailCategoryItems(view: DownloadsView, nested: Boolean) {
 }
 
 @Immutable
-private data class SelectionCaps(
+internal data class SelectionCaps(
     val canResume: Boolean,
     val canPause: Boolean,
     val hasLocal: Boolean,
     val canExport: Boolean,
+    val allRecording: Boolean,
+    val hasRecording: Boolean,
 ) {
     companion object {
-        val None = SelectionCaps(false, false, false, false)
+        val None = SelectionCaps(false, false, false, false, false, false)
     }
+}
+
+internal inline fun selectionCaps(
+    host: HostState,
+    selected: Set<String>,
+    remote: List<RemoteTaskDto>,
+    online: (String) -> Boolean?,
+): SelectionCaps {
+    var resume = false
+    var pause = false
+    var local = false
+    var recordingCount = 0
+    for (t in host.tasks) {
+        if (t.taskId !in selected) continue
+        local = true
+        if (t.canResume) resume = true
+        if (t.canPause) pause = true
+        if (host.runtime[t.taskId]?.isRecording(t.status) == true) recordingCount++
+    }
+    for (r in remote) {
+        val connected = online(r.toDevice)
+        if (RemoteTaskRules.canIssue(RemoteCommandAction.Resume, r, connected)) resume = true
+        if (RemoteTaskRules.canIssue(RemoteCommandAction.Pause, r, connected)) pause = true
+    }
+    // Compare with all selected IDs, including cloud rows and tasks not in the current snapshot.
+    return SelectionCaps(resume, pause, local, canExport = local || remote.isNotEmpty(),
+        allRecording = local && recordingCount == selected.size, hasRecording = recordingCount > 0)
 }
 
 internal fun selectedTaskInfoRows(
@@ -204,23 +234,7 @@ private fun SelectionDockContent(modifier: Modifier, reservedEnd: Dp) {
             if (!nav.selecting || nav.selection.isEmpty()) {
                 SelectionCaps.None
             } else {
-                var resume = false
-                var pause = false
-                var local = false
-                val sel = nav.selection
-                for (t in host.value.tasks) {
-                    if (t.taskId !in sel) continue
-                    local = true
-                    if (t.canResume) resume = true
-                    if (t.canPause) pause = true
-                }
-                val remote = batch.selected()
-                for (r in remote) {
-                    val online = view.remoteTargets[r.toDevice]?.online
-                    if (RemoteTaskRules.canIssue(RemoteCommandAction.Resume, r, online)) resume = true
-                    if (RemoteTaskRules.canIssue(RemoteCommandAction.Pause, r, online)) pause = true
-                }
-                SelectionCaps(resume, pause, local, canExport = local || remote.isNotEmpty())
+                selectionCaps(host.value, nav.selection, batch.selected()) { view.remoteTargets[it]?.online }
             }
         }
     }
@@ -270,7 +284,7 @@ private fun SelectionDockContent(modifier: Modifier, reservedEnd: Dp) {
         val remote = batch.eligible(RemoteCommandAction.Pause)
         if (local.isEmpty() && remote.isEmpty()) return
         if (!actions.guard()) return
-        if (local.isNotEmpty()) actions.pause(local)
+        if (local.isNotEmpty()) actions.pause(local, stoppingRecordings = caps.hasRecording)
         batch.run(RemoteCommandAction.Pause, remote, announceDone = local.isEmpty())
     }
 
@@ -289,7 +303,7 @@ private fun SelectionDockContent(modifier: Modifier, reservedEnd: Dp) {
     }
 
     val resumeLabel = stringResource(R.string.resume)
-    val pauseLabel = stringResource(R.string.pause)
+    val pauseLabel = stringResource(if (caps.allRecording) R.string.stopAndSaveRecording else R.string.pause)
     val moveLabel = stringResource(R.string.mobileDockMove)
     val deleteLabel = stringResource(R.string.delete)
     val selectedFmt = stringResource(R.string.selectedCount)
@@ -298,7 +312,10 @@ private fun SelectionDockContent(modifier: Modifier, reservedEnd: Dp) {
     val dockActions = remember(caps, actions, batch, resumeLabel, pauseLabel, moveLabel, deleteLabel, exportLabel, exportTaskInfo) {
         buildList {
             if (caps.canResume) add(SelectionDockAction("resume", resumeLabel, FluxIcons.Play, ::resumeSelected))
-            if (caps.canPause) add(SelectionDockAction("pause", pauseLabel, FluxIcons.Pause, ::pauseSelected))
+            if (caps.canPause) {
+                val icon = if (caps.allRecording) FluxIcons.Square else FluxIcons.Pause
+                add(SelectionDockAction("pause", pauseLabel, icon, ::pauseSelected))
+            }
             // 队列是本机概念：只含远程项时不提供「移动到队列」。
             if (caps.hasLocal) {
                 add(SelectionDockAction("move", moveLabel, FluxIcons.Rows3, { actions.moveToQueue(selectedTasks().map { it.taskId }) }))

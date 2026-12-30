@@ -437,6 +437,8 @@ pub struct NewTaskSpec {
     pub hint_file_size: i64,
     /// 浏览器识别出的 HLS 播放列表。仅用于单 URL 的 HTTP(S) GET。
     pub hls_hint: bool,
+    /// Record a direct HTTP(S) FLV stream, not an ordinary file download.
+    pub record_flv: bool,
     /// `.torrent` 文件内容（非空 = 种子任务）。
     pub torrent_file_bytes: Vec<u8>,
     /// 单任务代理（空 = 全局）。
@@ -551,6 +553,7 @@ pub(super) struct PreparedTask {
     segments: i32,
     hint_file_size: i64,
     hls_hint: bool,
+    record_flv: bool,
     torrent_file_bytes: Vec<u8>,
     proxy_url: String,
     user_agent: String,
@@ -679,6 +682,7 @@ impl PreparedTask {
             category_route: &self.category_route,
             request_method: &self.request_method,
             hls_hint: self.hls_hint,
+            record_flv: self.record_flv,
             torrent_file_bytes: &self.torrent_file_bytes,
             bt_sequential: self.bt_sequential,
             bt_first_last_pieces_first: self.bt_first_last_pieces_first,
@@ -692,6 +696,7 @@ impl CreateBatchContext {
     /// 的任务不属于活跃集合，与逐条创建时 `active_task_urls` 的状态过滤一致。
     pub(super) fn note_accepted(&mut self, task: &PreparedTask) {
         if let Some(active) = self.dedup.as_mut()
+            && !task.record_flv
             && !task.resolver_unavailable()
         {
             register_active_url(active, &task.db_url, &task.resolver_item, &task.task_id);
@@ -819,6 +824,12 @@ impl DownloadManager {
         let mut outcomes = Vec::with_capacity(specs.len());
         let mut prepared: Vec<PreparedTask> = Vec::with_capacity(specs.len());
         for spec in specs {
+            if batch_id.is_some() && spec.record_flv {
+                outcomes.push(BatchItemOutcome::Rejected(
+                    CreateRejection::UnsupportedProtocol,
+                ));
+                continue;
+            }
             match self
                 .prepare_new_task(spec, &mut context, manifest_singleton)
                 .await
@@ -941,6 +952,7 @@ impl DownloadManager {
             referrer,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -963,6 +975,33 @@ impl DownloadManager {
             save_site_auth,
             category_route,
         } = spec;
+        if record_flv {
+            super::normalize_task_url_scheme(&mut url);
+        }
+        if record_flv
+            && (!reqwest::Url::parse(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+                || url.chars().any(char::is_whitespace)
+                || method
+                    .as_deref()
+                    .is_some_and(|m| !m.eq_ignore_ascii_case("GET"))
+                || body.is_some()
+                || audio_url.is_some()
+                || hls_hint
+                || !torrent_file_bytes.is_empty()
+                || !checksum.is_empty()
+                || !explicit_resolver.is_empty()
+                || !resolver_item.is_empty()
+                || !selected_file_indices.is_empty()
+                || !group_id.is_empty()
+                || browser_source.is_some()
+                || unattended_selection
+                || extra_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("range") || k.eq_ignore_ascii_case("if-range")))
+        {
+            return PrepareOutcome::Rejected(CreateRejection::UnsupportedProtocol);
+        }
+        let fresh_download = fresh_download || record_flv;
         let name_explicit = !name_is_hint && !file_name.trim().is_empty() && group_id.is_empty();
         // thunder:// 是迅雷专有的 base64 封装协议，真实下载地址被包裹在
         // `AA`…`ZZ` 之间。先于站点鉴权匹配和协议判定解出真实地址，后续
@@ -1124,14 +1163,30 @@ impl DownloadManager {
             // 显式名（用户改名 / `out=`）缺类型扩展名：先用无需联网的确定性参照补全，
             // 建任务即定名——列表、「文件已存在」询问与下载中都显示带扩展名的名字，
             // hint 任务（一次性 URL，启动期不探测）也不必等到完成期。
-            let file_name = naming::complete_extension_offline(&file_name, &name_hint, &url)
-                .unwrap_or(file_name);
+            let file_name = if record_flv {
+                let name = file_name.trim();
+                if name.is_empty() {
+                    "live.flv".to_owned()
+                } else if name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("flv"))
+                    && name.contains('.')
+                {
+                    file_name
+                } else {
+                    format!("{name}.flv")
+                }
+            } else {
+                naming::complete_extension_offline(&file_name, &name_hint, &url)
+                    .unwrap_or(file_name)
+            };
             (split_dir, file_name, has_subdir)
         };
         // When segments <= 0 ("auto"), store 0 in DB and let the downloader
         // dynamically calculate the optimal count after probing file size,
         // CPU cores, and bandwidth.
-        let segments = if segments <= 0 { 0 } else { segments };
+        let segments = if record_flv { 1 } else { segments.max(0) };
 
         // Determine the URL to store in DB.  For .torrent file tasks, use a
         // sentinel URL since the actual content is in torrent_file_bytes.
@@ -1160,12 +1215,13 @@ impl DownloadManager {
                 }
             }
         };
-        let (resolver_plugin_id, choice_pending, resolver_fail_closed) = if context.folder_import {
-            (String::new(), false, false)
-        } else {
-            self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
-                .await
-        };
+        let (resolver_plugin_id, choice_pending, resolver_fail_closed) =
+            if record_flv || context.folder_import {
+                (String::new(), false, false)
+            } else {
+                self.plugin_bind_resolver(&url, &explicit_resolver, &group_id, &resolver_item)
+                    .await
+            };
         // 二段解析任务（resolver_item 非空）不进入多插件选择：组成员由预览同款规则 / 显式
         // 绑定定案，RSS 条目沿用 `route_resolver` 的首选。
         let resolver_choice_pending = choice_pending && resolver_item.is_empty();
@@ -1181,13 +1237,16 @@ impl DownloadManager {
             && !resolver_choice_pending
             && !crate::url_kind::is_dash_url(&db_url);
         let protocol = DownloadProtocol::for_source(&db_url, audio_url.is_some(), hls_hint);
-        let hint_file_size = if protocol == DownloadProtocol::Hls {
+        let hint_file_size = if record_flv {
+            -1
+        } else if protocol == DownloadProtocol::Hls {
             0
         } else {
             hint_file_size
         };
         // 稍后下载时将占位名随任务一并写入，恢复后仍可区分用户定名。
         let provisional_name = if start_paused
+            && !record_flv
             && resolver_plugin_id.is_empty()
             && resolver_item.is_empty()
             && !is_bt
@@ -1257,6 +1316,7 @@ impl DownloadManager {
             segments,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -1331,6 +1391,7 @@ impl DownloadManager {
             segments,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,
@@ -1402,6 +1463,9 @@ impl DownloadManager {
             return;
         }
         if start_paused {
+            if record_flv {
+                return;
+            }
             // 稍后下载：不启动、不排队。后台 probe 让 UI 尽快拿到文件名/
             // 大小；带 resolver（探测原始页面 URL 无意义）或 BT（无 HTTP
             // 元数据可探）任务跳过，语义与排队/直启分支一致。
@@ -1496,6 +1560,7 @@ impl DownloadManager {
             referrer,
             hint_file_size,
             hls_hint,
+            record_flv,
             torrent_file_bytes,
             proxy_url,
             user_agent,

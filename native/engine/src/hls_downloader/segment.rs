@@ -1,6 +1,5 @@
 //! 分片传输：请求、重试、解密与初始化段。
 
-use super::duration_f64;
 use super::playlist::FetchedPlaylist;
 use super::playlist::HlsKeyMethod;
 use super::playlist::HlsSegment;
@@ -10,6 +9,7 @@ use super::playlist::parse_m3u8_bytes;
 use super::playlist::trim_playlist_prefix;
 use super::size_estimate::TrackProgress;
 use super::transfer::ReorderWindow;
+use super::{duration_f64, live_resume};
 use crate::error::DownloadError;
 use crate::events::EventSink;
 use crate::http_client::SEGMENT_HEADER_TIMEOUT;
@@ -21,6 +21,7 @@ use crate::intercept::ctx::DateRangeCtx;
 use crate::intercept::ctx::KeyCtx;
 use crate::intercept::ctx::MapCtx;
 use crate::intercept::ctx::SegmentItem;
+use crate::intercept::drive::SegmentDecision;
 use crate::logger::log_info;
 use crate::request_spec::RequestSpec;
 use crate::transfer_activity::TransferTracker;
@@ -220,60 +221,45 @@ pub(super) async fn fetch_key_with_retry(
     ctx: &HlsRequestCtx<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<u8>, RequestFailure> {
-    let mut attempts = 0u32;
+    let mut attempt = 0;
     loop {
-        match fetch_key_once(client, key_uri, ctx, cancel).await {
-            Ok(key) => return Ok(key),
-            Err(fatal @ RequestFailure::Fatal(_)) => return Err(fatal),
-            Err(RequestFailure::Retryable(DownloadError::Cancelled)) => {
-                return Err(DownloadError::Cancelled.into());
+        attempt += 1;
+        // A 200 with a transient empty/truncated body still has the same retry
+        // budget. An exhausted malformed key is not a recoverable network gap.
+        let (error, malformed) = match ctx.fetch_small(client, key_uri, cancel).await {
+            Ok(response) if response.body.len() == AES_BLOCK_SIZE => {
+                return Ok(response.body.to_vec());
             }
-            Err(RequestFailure::Retryable(e)) => {
-                attempts += 1;
-                if attempts >= MAX_RETRIES {
-                    return Err(DownloadError::Other(crate::net_failure::append_tag(
-                        format!(
-                            "HLS key fetch failed after {} attempts: {}",
-                            MAX_RETRIES,
-                            crate::error::download_error_chain_text(&e)
-                        ),
-                        crate::net_failure::classify_download_error(&e),
-                    ))
-                    .into());
-                }
-                log_info!(
-                    "[hls-download] key {} attempt {}/{} failed: {}",
-                    key_uri,
-                    attempts,
-                    MAX_RETRIES,
-                    e
-                );
-                let delay = RETRY_BASE_DELAY * 2u32.saturating_pow(attempts - 1);
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(DownloadError::Cancelled.into()),
-                    _ = tokio::time::sleep(delay) => {}
-                }
+            Ok(response) => (
+                DownloadError::Other(format!(
+                    "AES-128 key must be 16 bytes, got {} bytes",
+                    response.body.len()
+                )),
+                true,
+            ),
+            Err(RequestFailure::Retryable(error)) if !matches!(error, DownloadError::Cancelled) => {
+                (error, false)
             }
+            Err(error) => return Err(error),
+        };
+        if attempt >= MAX_RETRIES {
+            let failure = DownloadError::Other(crate::net_failure::append_tag(
+                format!("HLS key fetch failed after {attempt} attempts: {error}"),
+                crate::net_failure::classify_download_error(&error),
+            ));
+            return Err(if malformed {
+                RequestFailure::Fatal(failure)
+            } else {
+                RequestFailure::Retryable(failure)
+            });
+        }
+        log_info!("[hls-download] key attempt {attempt}/{MAX_RETRIES} failed: {error}");
+        let delay = RETRY_BASE_DELAY * 2u32.saturating_pow(attempt - 1);
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DownloadError::Cancelled.into()),
+            _ = tokio::time::sleep(delay) => {}
         }
     }
-}
-
-pub(super) async fn fetch_key_once(
-    client: &Client,
-    key_uri: &str,
-    ctx: &HlsRequestCtx<'_>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<u8>, RequestFailure> {
-    let body = ctx.fetch_small(client, key_uri, cancel).await?.body;
-    if body.len() != 16 {
-        return Err(DownloadError::Other(format!(
-            "AES-128 key must be 16 bytes, got {} bytes from {}",
-            body.len(),
-            key_uri
-        ))
-        .into());
-    }
-    Ok(body.to_vec())
 }
 
 /// Decrypt AES-128-CBC encrypted segment data in-place.
@@ -380,23 +366,45 @@ pub(super) fn segment_jobs(segments: &[HlsSegment], first_idx: usize) -> Vec<Seg
         .iter()
         .enumerate()
         .skip(first_idx)
-        .map(|(idx, segment)| SegmentJob {
-            idx,
-            sequence: segment.sequence,
-            uri: segment.uri.clone(),
-            byte_range: segment.byte_range,
-            // Extract only the encryption fields needed to decrypt this segment.
-            key_info: segment.key.as_ref().and_then(|k| {
-                if k.method == HlsKeyMethod::Aes128 && !k.uri.is_empty() {
-                    Some((k.uri.clone(), k.iv.clone()))
-                } else {
-                    None
-                }
-            }),
+        .map(|(idx, segment)| segment_job(idx, segment, None))
+        .collect()
+}
+
+pub(super) fn selected_segment_jobs(
+    segments: &[HlsSegment],
+    first_idx: usize,
+    mut decision: SegmentDecision,
+) -> Vec<SegmentJob> {
+    segments
+        .iter()
+        .enumerate()
+        .skip(first_idx)
+        .filter(|(_, segment)| {
+            live_resume::request_segment(segment.gap, decision.dropped.contains(&segment.sequence))
+        })
+        .map(|(idx, segment)| {
+            segment_job(idx, segment, decision.rewrites.remove(&segment.sequence))
         })
         .collect()
 }
 
+fn segment_job(idx: usize, segment: &HlsSegment, rewrite: Option<String>) -> SegmentJob {
+    SegmentJob {
+        idx,
+        sequence: segment.sequence,
+        uri: rewrite.unwrap_or_else(|| segment.uri.clone()),
+        byte_range: segment.byte_range,
+        key_info: segment.key.as_ref().and_then(|k| {
+            if k.method == HlsKeyMethod::Aes128 && !k.uri.is_empty() {
+                Some((k.uri.clone(), k.iv.clone()))
+            } else {
+                None
+            }
+        }),
+    }
+}
+
+/// 把毫秒级精度的 f32 时长转成 f64(避免 `6.006f32 as f64` 的尾数噪声)。
 /// 构造交给插件的分片列表(`range` 为 `segments` 下标区间)。
 ///
 /// 其余字段直接取自 `HlsSegment`;标题 / 绝对时间 / DATERANGE / 未识别标签需要对原文再
@@ -693,7 +701,7 @@ pub(super) async fn download_and_decrypt_segment(
     // Determine IV — explicit IV from the playlist, else derived from this
     // segment's own index so concurrency never changes the IV.
     let iv = match iv_str {
-        Some(iv_hex) => parse_iv_hex(iv_hex)?,
+        Some(iv_hex) => parse_iv_hex(iv_hex).map_err(RequestFailure::Fatal)?,
         None => compute_default_iv(job.sequence, 0),
     };
 

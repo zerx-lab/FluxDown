@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
     html_only INTEGER NOT NULL DEFAULT 0,
+    record_flv INTEGER NOT NULL DEFAULT 0,
     hls_hint INTEGER NOT NULL DEFAULT 0,
     manifest_singleton INTEGER NOT NULL DEFAULT 0,
     queue_order INTEGER NOT NULL DEFAULT 0,
@@ -424,6 +425,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     request_method TEXT NOT NULL DEFAULT '',
     edit_properties TEXT NOT NULL DEFAULT '{}',
     html_only INTEGER NOT NULL DEFAULT 0,
+    record_flv INTEGER NOT NULL DEFAULT 0,
     hls_hint INTEGER NOT NULL DEFAULT 0,
     manifest_singleton INTEGER NOT NULL DEFAULT 0,
     queue_order INTEGER NOT NULL DEFAULT 0,
@@ -1102,6 +1104,8 @@ impl Db {
         self.add_column_if_missing("tasks", "edit_properties", "TEXT NOT NULL DEFAULT '{}'")
             .await?;
         self.add_column_if_missing("tasks", "html_only", "INTEGER NOT NULL DEFAULT 0")
+            .await?;
+        self.add_column_if_missing("tasks", "record_flv", "INTEGER NOT NULL DEFAULT 0")
             .await?;
         self.add_column_if_missing("tasks", "hls_hint", "INTEGER NOT NULL DEFAULT 0")
             .await?;

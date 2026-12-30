@@ -32,6 +32,8 @@ pub enum BoostError {
     Completed,
     #[error("task has ended with an error")]
     Ended,
+    #[error("boost would interrupt a non-resumable recording")]
+    Recording,
     #[error("load task for boost: {0}")]
     Db(#[from] DbError),
 }
@@ -70,6 +72,19 @@ impl DownloadManager {
             Some(3) => return Err(BoostError::Completed),
             Some(4) => return Err(BoostError::Ended),
             Some(_) => {}
+        }
+
+        for (id, entry) in self.runs.iter_active() {
+            if id != &task_id
+                && entry.recording.is_some()
+                && self
+                    .db
+                    .load_task_by_id(id)
+                    .await?
+                    .is_some_and(|row| row.record_flv)
+            {
+                return Err(BoostError::Recording);
+            }
         }
 
         // 切换 boost 目标时，保留上一轮 boost 自动暂停的任务 ID，
@@ -147,7 +162,11 @@ impl DownloadManager {
         listed.push(task_id.clone());
         self.save_boost(&task_id, listed).await;
         for id in active_ids {
-            self.pause_task_silent(&id).await;
+            if let Some(control) = self.runs.active(&id).and_then(|e| e.recording.as_ref()) {
+                control.preserve();
+            }
+            // Don't promote queued streams just to interrupt them in the next pass.
+            self.pause_task_inner(&id, false, false, false).await;
         }
 
         // Step 3: Pause all remaining tasks in the pending queue (excluding the target).
@@ -160,7 +179,7 @@ impl DownloadManager {
             .collect();
         for id in queued_ids {
             self.record_auto_paused(&id);
-            self.pause_task_silent(&id).await;
+            self.pause_task_inner(&id, false, false, false).await;
         }
 
         // Step 4: Mop up — drain_queue() calls in step 2/3 may have promoted additional
@@ -173,7 +192,10 @@ impl DownloadManager {
             .collect();
         for id in stray_active {
             self.record_auto_paused(&id);
-            self.pause_task_silent(&id).await;
+            if let Some(control) = self.runs.active(&id).and_then(|e| e.recording.as_ref()) {
+                control.preserve();
+            }
+            self.pause_task_inner(&id, false, false, false).await;
         }
 
         self.priority_task_id = Some(task_id.clone());

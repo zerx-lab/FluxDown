@@ -1,6 +1,5 @@
 //! 键值配置。
 
-#[cfg(feature = "bt")]
 use super::Backend;
 use super::Db;
 use crate::error::DbError;
@@ -47,7 +46,6 @@ impl Db {
     }
 
     /// Commit a recovery record before the caller discards filesystem proof.
-    #[cfg(feature = "bt")]
     pub(crate) async fn set_config_durable(&self, key: &str, value: &str) -> Result<(), DbError> {
         let mut write = self.durable_storage_write().await?;
         let query = sqlx::query(CONFIG_UPSERT).bind(key).bind(value);

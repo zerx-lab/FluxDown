@@ -395,7 +395,7 @@ mod tests {
             id.into(),
             ActiveRun {
                 awaiting_decision: false,
-                hls_discard: None,
+                recording: None,
                 token: token.clone(),
                 generation: 1,
                 handle: None,
@@ -836,7 +836,7 @@ mod tests {
             "reuse".into(),
             ActiveRun {
                 awaiting_decision: false,
-                hls_discard: None,
+                recording: None,
                 token: tokio_util::sync::CancellationToken::new(),
                 generation: 1,
                 handle: None,
@@ -945,7 +945,7 @@ mod tests {
             "reuse".into(),
             ActiveRun {
                 awaiting_decision: false,
-                hls_discard: None,
+                recording: None,
                 token: tokio_util::sync::CancellationToken::new(),
                 generation: 1,
                 handle: None,

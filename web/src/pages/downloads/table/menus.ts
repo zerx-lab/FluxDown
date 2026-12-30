@@ -15,6 +15,7 @@ import {
   Pen,
   Play,
   RotateCw,
+  Square,
   SquareCheck,
   Stethoscope,
   Trash2,
@@ -54,7 +55,8 @@ import {
 } from '../model/actions'
 import { canCopyUrls, canShareTorrent } from '../model/share'
 import { remoteCan } from '../model/batchPlan'
-import { canPause, canResumeSeeding, isBrowserOnlyUrl, isSeeding } from '../model/task'
+import { canEditTaskProperties } from '../model/taskEdit'
+import { canPause, canResumeSeeding, isBrowserOnlyUrl, isRecording, isSeeding } from '../model/task'
 import type { DownloadTaskView } from '../model/task'
 import { anyActive, anyResumable } from '../model/groupTree'
 import type { GroupCounts } from '../model/groupTree'
@@ -80,6 +82,10 @@ const resumeApplies = (view: DownloadTaskView): boolean =>
     : canResumeSeeding(view)) && remoteCan(view, 'resume')
 
 const pauseApplies = (view: DownloadTaskView): boolean => canPause(view) && remoteCan(view, 'pause')
+
+export function pauseTargetsOnlyRecordings(views: readonly DownloadTaskView[]): boolean {
+  return views.length > 0 && views.every(isRecording)
+}
 
 /** 「继续」作用的任务全是可恢复做种的已完成任务：菜单项改称「继续做种」（对齐 GPUI `resume_targets_only_seeds`）。 */
 export function resumeTargetsOnlySeeds(views: readonly DownloadTaskView[]): boolean {
@@ -120,8 +126,9 @@ export function buildTaskMenu({ t, views, showDetail, diagnose, selectAll, plugi
     entries.push({ type: 'item', key: 'resume', label, icon: Play, onSelect: () => void resumeViews(views) })
   }
   if (views.some(pauseApplies)) {
-    const label = pauseTargetsOnlySeeds(views) ? t('btSeedStopSeeding') : t('pause')
-    entries.push({ type: 'item', key: 'pause', label, icon: Pause, onSelect: () => void pauseViews(views) })
+    const recording = pauseTargetsOnlyRecordings(views)
+    const label = recording ? t('stopAndSaveRecording') : pauseTargetsOnlySeeds(views) ? t('btSeedStopSeeding') : t('pause')
+    entries.push({ type: 'item', key: 'pause', label, icon: recording ? Square : Pause, onSelect: () => void pauseViews(views) })
   }
   if (only && isPluginRetryError(only)) {
     entries.push({
@@ -168,8 +175,10 @@ export function buildTaskMenu({ t, views, showDetail, diagnose, selectAll, plugi
       onSelect: () => void revealTaskFile(only.taskId),
     })
   }
-  if (only && only.source === 'local') {
-    if (diagnose) entries.push({ type: 'item', key: 'diagnose', label: t('downloadDiagTitle'), icon: Stethoscope, onSelect: () => diagnose(only.taskId) })
+  if (only && only.source === 'local' && diagnose) {
+    entries.push({ type: 'item', key: 'diagnose', label: t('downloadDiagTitle'), icon: Stethoscope, onSelect: () => diagnose(only.taskId) })
+  }
+  if (only && canEditTaskProperties(only)) {
     entries.push({ type: 'item', key: 'edit-task', label: t('taskEditTitle'), icon: Pen, onSelect: () => openTaskEdit(only.taskId) })
   }
   if (views.every(canRedownload)) {

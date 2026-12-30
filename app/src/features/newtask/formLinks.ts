@@ -1,7 +1,7 @@
 // 表单里的链接：输入框的文字、从中认出的链接、改过的文件名与单独去掉的条目。
 import type { Accessor } from "nsh";
 import { batch, computed, signal, untracked } from "nsh";
-import { entryToText, removeDraftUrls } from "../../shared/links";
+import { entryToText, parseFlvInput, removeDraftUrls } from "../../shared/links";
 import type { BatchLink } from "./batch";
 import { isolate, type LineIssue, type LinkCommand, recognize, tidy } from "./recognize";
 
@@ -89,7 +89,7 @@ interface LinkEvents {
 }
 
 /** 组件体内调用。 */
-export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
+export function useFormLinks(initial: LinkSeed, events: LinkEvents, recording: Accessor<boolean> = () => false) {
   const text = signal(initial.text ?? "");
   const literal = signal<ReadonlySet<string>>(new Set(initial.literal));
   const removed = signal<ReadonlySet<string>>(new Set(initial.removed));
@@ -99,7 +99,11 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   const streams = new Set(initial.streams);
   const forms = new Map(initial.forms);
 
-  const recognition = computed(() => recognize({ text: text(), literalUrls: literal() }));
+  const recognition = computed(() => {
+    if (!recording()) return recognize({ text: text(), literalUrls: literal() });
+    const parsed = parseFlvInput(text());
+    return { entries: parsed.entries, repeated: 0, issues: [], rangeLimitExceeded: false, unexpanded: [] };
+  });
   const links = computed<readonly FormLink[]>(() => {
     const gone = removed();
     const renamed = names();
@@ -146,6 +150,10 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   };
   const remove = (urls: readonly string[]) => {
     const gone = new Set(urls);
+    if (untracked(recording)) {
+      if (gone.has(untracked(text).trim())) replaceText("");
+      return;
+    }
     const next = removeDraftUrls(isolate({ text: untracked(text), literalUrls: untracked(literal) }, gone), gone);
     // 编号范围一行展开成多条，去不掉整行，单独记下。
     const left = recognize(next).entries.filter((entry) => gone.has(entry.url));
@@ -159,10 +167,12 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   const api: FormLinks = {
     text,
     setText(next) {
+      if (untracked(recording)) { replaceText(next); return; }
       const pasted = insertedLength(untracked(text), next) >= PASTED_LENGTH;
       batch(() => replaceText(pasted ? absorb(next) : next));
     },
     paste(raw) {
+      if (untracked(recording)) { replaceText(raw); return; }
       batch(() => {
         const added = absorb(raw).trim();
         if (added === "") return;

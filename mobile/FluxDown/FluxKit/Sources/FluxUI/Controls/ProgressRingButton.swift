@@ -4,6 +4,7 @@ import SwiftUI
 public nonisolated enum RingGlyph: Sendable, Hashable, CaseIterable {
     /// 下载中 / 排队：`pause.fill`，环显示进度。
     case pause
+    case stop
     /// 已暂停：`play.fill`，环显示进度。
     case resume
     /// 失败：`arrow.clockwise`，满环（轨道 tint α .25）。
@@ -18,6 +19,7 @@ public nonisolated enum RingGlyph: Sendable, Hashable, CaseIterable {
     var symbolName: String {
         switch self {
         case .pause, .preparing: FluxSymbol.pause
+        case .stop: FluxSymbol.stop
         case .resume: FluxSymbol.resume
         case .retry, .redownload: FluxSymbol.retry
         case .open: FluxSymbol.openFile
@@ -91,7 +93,7 @@ public struct ProgressRingButton: View {
             switch glyph {
             case .open, .redownload:
                 Circle().fill(tint.opacity(glyph == .open ? 0.14 : 0.15))
-            case .retry:
+            case .retry, .stop:
                 Circle().stroke(tint.opacity(0.25), lineWidth: lineWidth)
                 Circle().stroke(tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
             case .preparing:

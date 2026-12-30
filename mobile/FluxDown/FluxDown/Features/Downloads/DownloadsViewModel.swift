@@ -79,6 +79,8 @@ nonisolated struct SelectionCaps: Equatable {
     var hasRemote = false
     var resumeIds: [String] = []
     var pauseIds: [String] = []
+    var stopsRecordingsOnly = false
+    var hasRecording = false
     var moveIds: [String] = []
     var remoteResumeIds: [String] = []
     var remotePauseIds: [String] = []
@@ -318,12 +320,16 @@ final class DownloadsModel {
             return
         }
         var caps = SelectionCaps()
-        for task in store.state.tasks where selection.contains(task.taskId) {
+        let state = store.state
+        var recordingCount = 0
+        for task in state.tasks where selection.contains(task.taskId) {
             caps.hasLocal = true
             switch task.status {
             case .paused: caps.resumeIds.append(task.taskId)
             case .failed: if !task.isBrowserOnlyUrl { caps.resumeIds.append(task.taskId) }
-            case .downloading, .pending, .preparing: caps.pauseIds.append(task.taskId)
+            case .downloading, .pending, .preparing:
+                caps.pauseIds.append(task.taskId)
+                if state.runtime[task.taskId]?.isRecording(for: task.status) == true { recordingCount += 1 }
             case .completed:
                 if task.presentsSeeding {
                     caps.pauseIds.append(task.taskId)
@@ -334,7 +340,8 @@ final class DownloadsModel {
             }
             if task.status != .completed, task.status != .unknown { caps.moveIds.append(task.taskId) }
         }
-        let state = store.state
+        caps.stopsRecordingsOnly = recordingCount == selection.count
+        caps.hasRecording = recordingCount > 0
         let remote = selectedRemoteTasks(state)
         caps.hasRemote = !remote.isEmpty
         if !remote.isEmpty {

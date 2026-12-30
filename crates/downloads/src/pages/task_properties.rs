@@ -3,6 +3,7 @@
 use std::{collections::HashMap, rc::Rc};
 
 use crate::{
+    components::task_table::TaskMenuFacts,
     controller::{DownloadsCommand, DownloadsResult},
     model::RowKey,
     pages::task_edit::TaskEditTarget,
@@ -205,6 +206,17 @@ impl PropertiesForm {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.target.allows(TaskMenuFacts::can_edit) {
+            self.error = Some(
+                self.target
+                    .translator
+                    .read(cx)
+                    .text("errReasonTaskStateConflict")
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
@@ -885,6 +897,9 @@ fn category_picker(
 }
 
 pub(crate) fn open_task_properties(target: TaskEditTarget, window: &mut Window, cx: &mut App) {
+    if !target.allows(TaskMenuFacts::can_edit) {
+        return;
+    }
     let target = Rc::new(target);
     let form = cx.new(|cx| PropertiesForm::new(target.clone(), cx));
     let form_content = form.clone();
@@ -918,6 +933,18 @@ fn request_snapshot(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if !target.allows(TaskMenuFacts::can_edit) {
+        window.push_notification(
+            toast::error(
+                target
+                    .translator
+                    .read(cx)
+                    .text("errReasonTaskStateConflict"),
+            ),
+            cx,
+        );
+        return;
+    }
     let port = target.port.clone();
     let task_id = target.key.task_id().to_owned();
     let handle = window.window_handle();

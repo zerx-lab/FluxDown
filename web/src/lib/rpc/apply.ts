@@ -71,6 +71,7 @@ function windowContextChanged(old: TaskDto, next: TaskDto): boolean {
 /** 读数已清零时为 true，可复用原引用。 */
 function isRuntimeCleared(runtime: TaskRuntimeDto): boolean {
   return (
+    runtime.recording == null &&
     runtime.activeTransfers === 0 &&
     runtime.connectedPeers === 0 &&
     runtime.segments.every((segment) => !segment.active)
@@ -83,10 +84,13 @@ const INACTIVE_DIAGNOSTICS = { ...EMPTY_WINDOWS, diagnosticLimiterQueueId: null 
 /** 清零传输活跃读数（对应 Rust `zero_runtime_activity`）。 */
 function clearedRuntime(runtime: TaskRuntimeDto): TaskRuntimeDto {
   if (isRuntimeCleared(runtime)) {
-    return hasWindows(runtime) || runtime.diagnosticLimiterQueueId != null ? { ...runtime, ...INACTIVE_DIAGNOSTICS } : runtime
+    return hasWindows(runtime) || runtime.diagnosticLimiterQueueId != null || runtime.recording != null
+      ? { ...runtime, recording: null, ...INACTIVE_DIAGNOSTICS }
+      : runtime
   }
   return {
     ...runtime,
+    recording: null,
     ...INACTIVE_DIAGNOSTICS,
     activeTransfers: 0,
     connectedPeers: 0,

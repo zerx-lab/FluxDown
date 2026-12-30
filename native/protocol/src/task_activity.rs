@@ -74,6 +74,8 @@ pub struct TaskRuntimeDto {
     pub diagnostic_limiter_queue_id: Option<String>,
     pub total_bytes: i64,
     pub segments: Vec<TaskSegmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<String>,
     /// 与字节区间分段无关；直播与旧主机不提供。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hls_fragments: Option<HlsFragmentProgress>,

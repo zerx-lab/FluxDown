@@ -168,7 +168,7 @@ pub(super) struct MuxPair<'a> {
     pub(super) ffmpeg: &'a Path,
     pub(super) steps: &'a [crate::media_output::Step],
     pub(super) workspace: Option<&'a Arc<crate::media_plan::RemuxWorkspace>>,
-    pub(super) video_resume_key: &'a str,
+    pub(super) video_resume_key: Option<&'a str>,
     pub(super) avoid: &'a std::collections::HashSet<String>,
 }
 

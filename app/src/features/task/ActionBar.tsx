@@ -75,7 +75,7 @@ export function ActionBar(props: { taskId: string }): JSX.Element {
               block
               hero
               // 正在下载时「暂停」只是备用，强调色让给进度；停着时「继续」才是要按的那个。
-              variant={main().icon === "pause" ? "tonal" : "primary"}
+              variant={main().icon === "pause" || main().icon === "square-check" ? "tonal" : "primary"}
               label={main().label}
               icon={main().icon}
               busy={running() === main().id}

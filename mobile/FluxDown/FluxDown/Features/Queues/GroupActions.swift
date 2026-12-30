@@ -145,6 +145,13 @@ extension EnvironmentValues {
 
 // MARK: - 行滑动（下载列表与组详情共用）
 
+extension TaskItem {
+    // Stopping seals a recording; reveal the action first instead of triggering it with a full swipe.
+    var allowsLeadingFullSwipe: Bool { ring != .stop }
+    var swipePauseTitle: String { ring == .stop ? L("stopAndSaveRecording") : L("pause") }
+    var swipePauseSymbol: String { ring == .stop ? FluxSymbol.stop : FluxSymbol.pause }
+}
+
 /// 任务行滑动动作（02-downloads §1.3 状态矩阵）：左滑 暂停 / 继续 / 重试 + 优先，右滑 删除 + 复制链接。
 private struct TaskRowSwipeActions: ViewModifier {
     let item: TaskItem
@@ -156,7 +163,7 @@ private struct TaskRowSwipeActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            .swipeActions(edge: .leading, allowsFullSwipe: item.allowsLeadingFullSwipe) {
                 if !readOnly { leading }
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
@@ -168,8 +175,7 @@ private struct TaskRowSwipeActions: ViewModifier {
     private var leading: some View {
         switch item.task.status {
         case .downloading, .pending:
-            Button(L("pause"), systemImage: FluxSymbol.pause) { actions.pause([item.id]) }
-                .tint(Color.fdStatusWarning)
+            pauseButton
             Button(item.boosted ? L("cancelBoost") : L("boostDownload"), systemImage: FluxSymbol.boost) {
                 actions.boost(item.task, boosted: item.boosted)
             }
@@ -188,9 +194,16 @@ private struct TaskRowSwipeActions: ViewModifier {
                 Button(L("resume"), systemImage: FluxSymbol.resume) { actions.resume([item.id]) }
                     .tint(accent.color)
             }
-        case .preparing, .unknown:
+        case .preparing:
+            if item.ring == .stop { pauseButton }
+        case .unknown:
             EmptyView()
         }
+    }
+
+    private var pauseButton: some View {
+        Button(item.swipePauseTitle, systemImage: item.swipePauseSymbol) { actions.pause([item.id]) }
+            .tint(Color.fdStatusWarning)
     }
 
     @ViewBuilder

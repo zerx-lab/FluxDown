@@ -37,6 +37,7 @@ fn queued(task_id: &str, url: &str, queue_id: &str, torrent: bool) -> QueuedTask
         referrer: String::new(),
         hint_file_size: 0,
         hls_hint: false,
+        record_flv: false,
         torrent_file_bytes: if torrent { vec![1, 2, 3] } else { Vec::new() },
         proxy_url: String::new(),
         user_agent: String::new(),
@@ -157,7 +158,7 @@ fn occupy(manager: &mut DownloadManager, id: &str, queue_id: &str) {
         id.to_string(),
         ActiveRun {
             awaiting_decision: false,
-            hls_discard: None,
+            recording: None,
             token: CancellationToken::new(),
             generation: 0,
             handle: None,

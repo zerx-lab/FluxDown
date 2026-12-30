@@ -3,7 +3,8 @@ import { untracked } from "nsh";
 import { BridgeError } from "../../bridge";
 import { t } from "../../i18n";
 import { buildBatch } from "../../shared/links";
-import type { CreateTaskRequest } from "../../shared/protocol";
+import { METHOD_NOT_FOUND_CODE, type CreateTaskRequest } from "../../shared/protocol";
+import { RpcError } from "../../shared/reducer";
 import { hostErrorText, type NewTaskSource, newTaskSources, type PickedFiles, reasonOf } from "../../shell";
 import { hosts, type TargetSession } from "../../store";
 import { editTask, engineFailure } from "../task/edit";
@@ -57,6 +58,7 @@ export type Outcome =
   | { kind: "running"; notice: string | null; left: readonly string[]; repick?: Repick }
   /** 只有一个链接，下载列表里已经有它：没有提交，由用户决定要不要再下一份。 */
   | { kind: "listed" }
+  | { kind: "recording-uncertain" }
   /** 只有一个链接，上次其实已经添加，而且下载完了：这次什么也没有下载。 */
   | { kind: "finished"; taskId: string; text: string }
   /**
@@ -86,8 +88,8 @@ export function takeSubmission(form: NewTaskForm, how: How): Submission | null {
     if (destination.kind === "host" && defaults === null) return null;
     const links = form.links();
     const [only] = links;
-    // 限速与计划时间只对单个链接有效。
-    const { startAt, limitBps } = only !== undefined && links.length === 1 ? form.optionsOf(only.url) : { startAt: 0, limitBps: 0 };
+    // 限速与计划时间只对单个链接有效；录制中的任务不能修改，也没有这两项。
+    const { startAt, limitBps } = only !== undefined && links.length === 1 && !form.recordFlv() ? form.optionsOf(only.url) : { startAt: 0, limitBps: 0 };
     const timing: Timing = { later: how.later, startAt, limitBps, held: !how.later && startAt * 1000 > Date.now() };
     return {
       how,
@@ -201,6 +203,7 @@ export const groupReason = (error: unknown, hostId: string): string =>
 
 export async function submit(form: NewTaskForm, submission: Submission, hooks: SubmitHooks): Promise<Outcome> {
   const { destination } = submission;
+  if (submission.origin.seed.recordFlv) return submitRecording(form, submission, hooks);
   if (destination.kind === "devices") return toDevices(form, submission, destination.values, hooks);
   const { hostId } = destination;
   const urls = submission.links.map((link) => link.url);
@@ -223,6 +226,46 @@ export async function submit(form: NewTaskForm, submission: Submission, hooks: S
     form.failure.set(reason);
     hooks.onResult(resultOn(hostId, [], urls.map((url) => ({ url, reason }))));
     return { kind: "kept", left: urls };
+  } finally {
+    release();
+    void target?.close();
+  }
+}
+
+/** Explicit single-stream creation. Never use normal create/import as a fallback. */
+async function submitRecording(form: NewTaskForm, submission: Submission, hooks: SubmitHooks): Promise<Outcome> {
+  const { destination, groups, files, links, place, timing } = submission;
+  const item = groups[0]?.[0];
+  if (destination.kind !== "host" || item === undefined || groups.length !== 1 || groups[0]?.length !== 1 || files.length !== 0 || links.length !== 1) {
+    form.failure.set(t("recordHttpFlvHint"));
+    return { kind: "kept", left: links.map((link) => link.url) };
+  }
+  const release = beginSubmit([`host:${destination.hostId}`], [item.key]);
+  let target: TargetSession | null = null;
+  try {
+    target = await openInTime(destination.hostId);
+    if (hooks.signal.aborted) return { kind: "kept", left: [item.key] };
+    hooks.onSending();
+    const { taskId } = await answered(target.rpc.daemon.task.recordFlv({
+      request: { ...item.request, segments: 1, checksum: "" },
+      ...(place.route === null ? {} : { categoryRoute: place.route }),
+    }));
+    rememberPlace(target, place);
+    const timed = await applyTiming(target, { taskId, timing, changes: "applied" });
+    hooks.onResult(resultOn(destination.hostId, [item.key], []));
+    return { kind: "done", taskIds: [taskId], ...timed };
+  } catch (error) {
+    if (target !== null && isUnconfirmed(error)) {
+      // This endpoint has no idempotency key. Retrying automatically could record twice.
+      form.remove([item.key]);
+      return { kind: "recording-uncertain" };
+    }
+    const reason = error instanceof RpcError && (error.code === METHOD_NOT_FOUND_CODE || error.is("unsupported"))
+      ? t("recordHttpFlvUnsupported")
+      : submitReason(error, destination.hostId);
+    form.failure.set(reason);
+    hooks.onResult(resultOn(destination.hostId, [], [{ url: item.key, reason }]));
+    return { kind: "kept", left: [item.key] };
   } finally {
     release();
     void target?.close();

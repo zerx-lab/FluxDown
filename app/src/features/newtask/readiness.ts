@@ -72,6 +72,9 @@ export function underwayBlocker(form: NewTaskForm): Blocker | null {
 /** 目标主机收不了的内容，例如关掉了某种下载。连不上时配置还不知道，不判断。 */
 export function contentBlocker(form: NewTaskForm): Blocker | null {
   const destination = form.destination();
+  if (form.recordFlv() && !form.isEmpty() && (destination.kind !== "host" || form.links().length !== 1 || form.files().length > 0)) {
+    return { tone: "error", text: t("recordHttpFlvHint") };
+  }
   const config = form.defaults()?.config;
   if (destination.kind !== "host" || config === undefined) return null;
   const { hostId } = destination;
@@ -156,6 +159,9 @@ export function optionBlocker(form: NewTaskForm): string | null {
     if (checked.has(options)) continue;
     checked.add(options);
     const { checksum, headers, proxy } = optionErrors(options, true, config);
+    if (form.recordFlv() && (options.checksum.trim() !== "" || /^[ \t]*(?:if-)?range\s*:/im.test(options.headers))) {
+      return t("recordHttpFlvHint");
+    }
     const reason = headers ?? proxy ?? checksum;
     if (reason !== null) return links.length === 1 ? reason : t("appNewIssueLine", { text: shownName(link, null), reason });
   }

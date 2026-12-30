@@ -3,7 +3,7 @@ import type { Accessor, Signal } from "nsh";
 import { batch, computed, signal, untracked } from "nsh";
 import { type CaptureRequest, LOCAL_HOST_ID } from "../../bridge";
 import { type CategoryPickMode, eligibleRoute, matchedCategory, modeDir, routeSaveDir } from "../../shared/files";
-import { isHttpUrl } from "../../shared/links";
+import { isHttpUrl, recordingFileName } from "../../shared/links";
 import type { CategoryRouteDto, LinkProbeResult } from "../../shared/protocol";
 import type { NewTaskItem } from "../../shell";
 import { t } from "../../i18n";
@@ -26,6 +26,8 @@ export interface FormFile {
 
 /** 打开面板时填好的内容：草稿或外部唤起。没有给的项用默认值。 */
 export interface FormSeed extends LinkSeed {
+  /** 手动直播录制模式；绝不回退普通任务。 */
+  recordFlv?: boolean;
   /** 「下载到」：`host:<主机 id>`、`cloud:<设备 id>` 或 `link:<指纹>`；缺省为当前主机。 */
   destination?: readonly string[];
   /** 以下三项属于 `destination`，换了目标就不用。 */
@@ -84,6 +86,7 @@ export interface Place {
 export interface NewTaskForm extends FormLinks {
   /** 外部唤起的内容；用户自己打开面板时为 null。 */
   readonly capture: CaptureRequest | null;
+  readonly recordFlv: Signal<boolean>;
 
   /** 只有一个 http(s) 链接时，主机查到的文件名、大小与类型。 */
   readonly probe: Accessor<Lookup<LinkProbeResult>>;
@@ -150,6 +153,7 @@ const currentHost = (): readonly string[] => [`host:${untracked(() => session.ho
 
 /** 组件体内调用；`active` 为面板打开期间。 */
 export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null, active: () => boolean): NewTaskForm {
+  const recordFlv = signal(capture === null && initial.recordFlv === true);
   const files = signal<readonly FormFile[]>(initial.files ?? []);
   const chosen = signal<readonly string[]>(initial.destination ?? currentHost());
   const choices = signal<Readonly<Record<string, PlaceChoice>>>({
@@ -180,7 +184,7 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
       if (untracked(linkForm.text).trim() === "") textTrimmed.set(false);
     },
     onCommands: (commands) => scoped.addCommands(commands),
-  });
+  }, recordFlv);
   const { links } = linkForm;
   const scoped = useScopedOptions(initial, owners);
   const { options } = scoped;
@@ -227,7 +231,7 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
     () => {
       const [only, ...rest] = links();
       // 探测不带表单内容，答复的不是同一个文件。
-      return active() && only !== undefined && rest.length === 0 && only.form === null && isHttpUrl(only.url) && target.rpc() !== null
+      return !recordFlv() && active() && only !== undefined && rest.length === 0 && only.form === null && isHttpUrl(only.url) && target.rpc() !== null
         ? only.url
         : null;
     },
@@ -268,7 +272,7 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
     const gone = category?.kind === "category" && !known.categories.some((item) => item.id === category.id);
     const mode = category === null || gone ? known.category : category;
     const only = links().length === 1 ? links()[0] : undefined;
-    const name = only?.fileName || (probedFile(probe())?.fileName ?? "");
+    const name = recordFlv() ? recordingFileName(only?.fileName || null).output : only?.fileName || (probedFile(probe())?.fileName ?? "");
     const predicted = only === undefined ? null : routeSaveDir(known.route, name, only.url);
     const shown = saveDir ?? modeDir(mode, known.categories, known.saveDir, predicted);
     const route = eligibleRoute(known.route, mode, saveDir !== null, known.saveDir, known.saveDir);
@@ -286,6 +290,7 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
   return {
     ...linkForm,
     capture,
+    recordFlv,
     probe,
 
     files,
@@ -357,6 +362,7 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
     clear() {
       batch(() => {
         clearLinks();
+        recordFlv.set(false);
         files.set([]);
         chosen.set(currentHost());
         choices.set({});
@@ -370,6 +376,7 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
     snapshot: () =>
       untracked(() => ({
         ...snapshotLinks(),
+        ...(recordFlv() ? { recordFlv: true } : {}),
         destination: targetValues(),
         ...choice(),
         ...scoped.snapshot(),

@@ -14,7 +14,7 @@ import { isAwaited } from "./pending";
 export function filesQuery(form: NewTaskForm): string | null {
   const destination = form.destination();
   const [link, ...rest] = form.links();
-  if (destination.kind !== "host" || link === undefined || rest.length > 0 || form.files().length > 0) return null;
+  if (form.recordFlv() || destination.kind !== "host" || link === undefined || rest.length > 0 || form.files().length > 0) return null;
   if (!isHttpUrl(link.url) || link.form !== null) return null;
   // 外部唤起带来的链接已经指明了要下载什么。
   if (form.capture?.links.some(({ url }) => url === link.url)) return null;

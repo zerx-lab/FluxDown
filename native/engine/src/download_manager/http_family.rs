@@ -44,7 +44,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 /// Active workers own a reserved name. Paused workers need proof that the
 /// object at that name is still the one left by their previous run.
@@ -624,10 +623,10 @@ pub(super) async fn finalize_start_file_name(
     let save_path = std::path::PathBuf::from(&params.save_dir);
     // Overwrite authorizes the primary output, not an existing audio companion.
     // A manifest can declare separate audio even when audio_url is absent.
-    let companion_audio = !ctx.html_only && (params.audio_url.is_some() || is_hls || is_dash);
+    let companion_audio = !ctx.dedup_only && (params.audio_url.is_some() || is_hls || is_dash);
     let support = ask_support(ctx.protocol, params);
     let mut clear_skip = false;
-    if !ctx.html_only
+    if !ctx.dedup_only
         && let Some(candidate) = task_target_path(&params.save_dir, &params.file_name)
     {
         let existing = match tokio::fs::metadata(&candidate).await {
@@ -990,8 +989,9 @@ pub(super) struct HttpFamilyRun {
     pub(super) active_identity: Option<Arc<ActiveRequestIdentity>>,
     pub(super) protocol: DownloadProtocol,
     pub(super) verify_hls_source: bool,
-    pub(super) hls_discard: Option<CancellationToken>,
+    pub(super) recording: Option<crate::recording::Control>,
     pub(super) html_only: bool,
+    pub(super) record_flv: bool,
     pub(super) fresh_download: bool,
     /// `Some` = 从未起跑过：先跑启动序幕（探测/命名/文件已存在决策/dedup 预订）；
     /// `None` = 续传，名字已定，直接交给下载器。
@@ -1231,8 +1231,9 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
         active_identity,
         protocol,
         verify_hls_source,
-        mut hls_discard,
+        mut recording,
         html_only,
+        record_flv,
         fresh_download,
         mut prelude,
         reserved_set,
@@ -1263,7 +1264,7 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
     }
     // 拦截阶段的插件请求跟随任务出口（Prepare 用起跑出口；改道 / PAC 后再同步一次）。
     crate::intercept::sync_egress(&params);
-    if !html_only && !use_ed2k {
+    if !html_only && !record_flv && !use_ed2k {
         match crate::landed_output::find(&params).await {
             Ok(Some(landed)) => {
                 return TaskDonePhase::Finished(finish_landed(params, protocol, landed).await);
@@ -1276,6 +1277,7 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
     }
     // HTML saves replay the stored request, without resolver or Prepare patches.
     if !html_only
+        && !record_flv
         && !use_ed2k
         && let Err(message) = prepare_request(
             &mut params,
@@ -1327,7 +1329,7 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
             {
                 Ok(Some(root)) => hls_root = root,
                 Ok(None) => {
-                    hls_discard = None;
+                    recording = None;
                     if let Some(ctx) = &mut prelude {
                         ctx.protocol = DownloadProtocol::Http;
                     }
@@ -1410,8 +1412,15 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
             });
             let outcome = if protocol == DownloadProtocol::Ftp {
                 run_ftp_family(params).await
-            } else if let Some(discard) = &hls_discard {
-                match hls_downloader::run_hls_download_with_root(params, discard, hls_root).await {
+            } else if record_flv {
+                match &recording {
+                    Some(control) => crate::flv_downloader::run(params, control).await,
+                    None => WorkerOutcome::failed("missing FLV recording control"),
+                }
+            } else if protocol == DownloadProtocol::Hls
+                && let Some(control) = &recording
+            {
+                match hls_downloader::run_hls_download_with_root(params, control, hls_root).await {
                     Ok(outcome) => outcome,
                     Err(mut fallback_params) => {
                         if let Some(identity) = active_identity.as_deref() {
@@ -1439,8 +1448,12 @@ pub(super) async fn run_http_family(run: HttpFamilyRun) -> TaskDonePhase {
                     }
                 }
             } else if protocol == DownloadProtocol::Dash && !hls_http_fallback {
-                dash_downloader::run_dash_download_with_identity(params, active_identity.as_ref())
-                    .await
+                dash_downloader::run_dash_download_with_identity(
+                    params,
+                    active_identity.as_ref(),
+                    recording.as_ref(),
+                )
+                .await
             } else if use_ed2k {
                 #[cfg(feature = "ed2k")]
                 {

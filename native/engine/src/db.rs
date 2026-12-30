@@ -2,7 +2,10 @@ macro_rules! select_cleanup_tasks {
     ($where_clause:literal) => {
         concat!(
             "SELECT id, save_dir, file_name, url, status, downloaded_bytes,
-                    exists_decision, file_missing, http_partial_name, audio_partial_name, audio_output_name, ",
+                    exists_decision, file_missing, http_partial_name, audio_partial_name, audio_output_name,
+                    record_flv,
+                    (SELECT value FROM config WHERE key = 'hls_resume_' || tasks.id) AS main_resume,
+                    (SELECT value FROM config WHERE key = 'hls_audio_resume_' || tasks.id) AS audio_resume, ",
             resume_checkpoint_sql!("tasks.id"),
             " AS has_checkpoint FROM tasks ",
             $where_clause
@@ -61,6 +64,7 @@ mod plugins;
 mod progress;
 mod query;
 mod queues;
+mod recording;
 mod rss;
 mod schema;
 mod segments;
@@ -93,6 +97,7 @@ use query::TASK_COLUMNS;
 pub use queues::FissionSpec;
 pub use queues::GroupDirFacts;
 pub use queues::GroupSiblingSpec;
+pub(crate) use recording::RecordingChange;
 pub use segments::SegmentInfo;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -218,6 +223,7 @@ pub struct Db {
     activity_lock: Arc<tokio::sync::Mutex<()>>,
     // Serializes a verified link with download finalizers that replace existing files.
     pub(crate) reuse_publication: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) recording_claims: crate::recording_state::Claims,
     pub(crate) intermediate_outputs: Arc<crate::path_guard::IntermediateOutputs>,
     pub(crate) moving_outputs: Arc<crate::path_guard::IntermediateOutputs>,
     /// 引擎开始停机：可省的长收尾（转封装）立即放弃，让已发布的成品赶在退出前记成完成。
@@ -348,6 +354,7 @@ impl Db {
             activity_lock: Arc::new(tokio::sync::Mutex::new(())),
             event_order_gate: Arc::new(tokio::sync::Mutex::new(())),
             reuse_publication: Arc::default(),
+            recording_claims: Default::default(),
             intermediate_outputs: Arc::default(),
             moving_outputs: Arc::default(),
             closing: tokio_util::sync::CancellationToken::new(),

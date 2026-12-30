@@ -32,6 +32,9 @@ internal class RustHostSession(private val session: HostSession) : HostPort {
     override suspend fun createTask(request: CreateTaskRequest): String =
         guarded { session.createTask(request.toDto()) }
 
+    override suspend fun recordFlv(request: CreateTaskRequest): String =
+        guarded { session.recordFlv(request.toDto()) }
+
     override suspend fun redownloadTask(taskId: String, request: CreateTaskRequest): String =
         guarded { session.redownloadTask(taskId, request.toDto()) }
 

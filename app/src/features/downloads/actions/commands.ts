@@ -171,6 +171,7 @@ export async function toggleBoost(task: TaskDto): Promise<boolean> {
 
 /** 有文件或下到一半的数据会被删掉时先确认；都没有就直接开始。主机现在不会下载的先排除，并说明原因。 */
 export async function redownloadTasks(tasks: readonly TaskDto[]): Promise<boolean> {
+  if (tasks.some((task) => task.recordFlv)) return false;
   const host = session.current();
   const { ready, skipped } = split(tasks, taskBlock);
   if (ready.some((task) => hasFile(task) || hasPartial(task))) {

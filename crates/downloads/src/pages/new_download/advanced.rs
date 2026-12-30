@@ -352,7 +352,10 @@ impl NewDownloadView {
         let local = !self.offline;
         [
             (
-                local && !self.all_magnet() && self.segments(cx) != self.context.segments,
+                local
+                    && self.recording_url.is_none()
+                    && !self.all_magnet()
+                    && self.segments(cx) != self.context.segments,
                 &strings.threads,
             ),
             (
@@ -461,7 +464,7 @@ impl NewDownloadView {
     /// 连接（线程数 | 代理，全磁力时只有代理）→ 请求身份 → 校验和 → 开关组。
     fn render_connection(&self, cx: &mut Context<Self>) -> Div {
         let proxy = self.render_proxy(cx);
-        if self.all_magnet() {
+        if self.recording_url.is_some() || self.all_magnet() {
             return proxy;
         }
         let risk = threads_risk_callout(
@@ -544,7 +547,9 @@ impl NewDownloadView {
         }
         section.child(
             fields
-                .child(self.render_checksum(cx))
+                .when(self.recording_url.is_none(), |fields| {
+                    fields.child(self.render_checksum(cx))
+                })
                 .child(option_group(options, cx)),
         )
     }

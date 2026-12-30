@@ -281,6 +281,7 @@ private fun itemFor(t: Task, s: HostState, cache: DeriveCache, queuesById: Map<S
 
     val visual = t.visualState(qo != null)
     val fragmentProgress = rt?.hlsFragments?.fraction
+    val recording = rt?.isRecording(t.status) == true
     val (flow, flowState) = flowFor(t, visual, rt, fragmentProgress)
     val item = TaskItem(
         task = t,
@@ -296,7 +297,8 @@ private fun itemFor(t: Task, s: HostState, cache: DeriveCache, queuesById: Map<S
         flowState = flowState,
         progress = fragmentProgress ?: t.progress,
         hlsFragments = rt?.hlsFragments?.takeIf { fragmentProgress != null },
-        eta = if (visual == TaskVisualState.Downloading && fragmentProgress == null) {
+        isRecording = recording,
+        eta = if (!recording && visual == TaskVisualState.Downloading && fragmentProgress == null) {
             Format.etaSeconds(t.downloadedBytes, t.totalBytes, sd)
         } else null,
     )

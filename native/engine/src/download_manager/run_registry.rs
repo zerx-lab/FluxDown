@@ -15,8 +15,8 @@ use super::{ActiveRequestIdentity, SiteUserAgentRules};
 pub(super) struct ActiveRun {
     /// Cancellation token — call `.cancel()` to request graceful shutdown.
     pub(super) token: CancellationToken,
-    /// Only deletion cancels this worker's HLS finalization; pause still saves its recording.
-    pub(super) hls_discard: Option<CancellationToken>,
+    /// Generation-bound recording control: save, preserve or delete before cancelling reads.
+    pub(super) recording: Option<crate::recording::Control>,
     /// Monotonic spawn generation — used to ignore stale `TaskDone` signals.
     pub(super) generation: u64,
     /// `None` while the run is only a placeholder: nothing has been spawned yet.
@@ -39,7 +39,7 @@ pub(super) struct ActiveRun {
 pub(super) struct StoppingRun {
     pub(super) generation: u64,
     pub(super) handle: Option<JoinHandle<()>>,
-    pub(super) hls_discard: Option<CancellationToken>,
+    pub(super) recording: Option<crate::recording::Control>,
     pub(super) intent: StopIntent,
     pub(super) notify: bool,
     pub(super) resume_requested: bool,
@@ -53,7 +53,7 @@ pub(super) struct StoppingRun {
 impl StoppingRun {
     /// 暂停直播录制就是「停止并保存」：没保存成必须告诉用户，不能显示成普通暂停。
     pub(super) fn reports_failure(&self) -> bool {
-        self.hls_discard.is_some() && self.intent == StopIntent::Pause && !self.resume_requested
+        self.recording.is_some() && self.intent == StopIntent::Pause && !self.resume_requested
     }
 }
 
@@ -115,7 +115,7 @@ impl RunRegistry {
             task_id.to_owned(),
             ActiveRun {
                 token: run.token,
-                hls_discard: None,
+                recording: None,
                 generation: self.generation,
                 handle: None,
                 is_bt: run.is_bt,
@@ -134,12 +134,12 @@ impl RunRegistry {
         task_id: &str,
         generation: u64,
         handle: JoinHandle<()>,
-        hls_discard: Option<CancellationToken>,
+        recording: Option<crate::recording::Control>,
     ) -> bool {
         match self.active.get_mut(task_id) {
             Some(run) if run.generation == generation => {
                 run.handle = Some(handle);
-                run.hls_discard = hls_discard;
+                run.recording = recording;
                 true
             }
             _ => {
@@ -157,6 +157,13 @@ impl RunRegistry {
         resume_requested: bool,
     ) -> Option<Stopped> {
         let run = self.active.remove(task_id)?;
+        if let Some(control) = &run.recording {
+            if resume_requested {
+                control.preserve();
+            } else {
+                control.save();
+            }
+        }
         run.token.cancel();
         if run.handle.is_none() {
             return Some(Stopped::Idle);
@@ -166,7 +173,7 @@ impl RunRegistry {
             StoppingRun {
                 generation: run.generation,
                 handle: run.handle,
-                hls_discard: run.hls_discard,
+                recording: run.recording,
                 intent: StopIntent::Pause,
                 notify,
                 resume_requested,
@@ -200,15 +207,15 @@ impl RunRegistry {
     /// 等待超时须用 [`Self::restore_worker`] 放回。
     pub(super) fn discard(&mut self, task_id: &str) -> Option<JoinHandle<()>> {
         if let Some(run) = self.active.get_mut(task_id) {
-            if let Some(discard) = &run.hls_discard {
-                discard.cancel();
+            if let Some(discard) = &run.recording {
+                discard.delete();
             }
             run.token.cancel();
             return run.handle.take();
         }
         let run = self.stopping.get_mut(task_id)?;
-        if let Some(discard) = &run.hls_discard {
-            discard.cancel();
+        if let Some(discard) = &run.recording {
+            discard.delete();
         }
         run.resume_requested = false;
         run.handle.take()
@@ -392,13 +399,18 @@ impl RunRegistry {
     pub(super) fn shutdown(&mut self) -> Vec<JoinHandle<()>> {
         self.closed = true;
         let active = self.active.values_mut().filter_map(|run| {
+            if let Some(control) = &run.recording {
+                control.preserve();
+            }
             run.token.cancel();
             run.handle.take()
         });
-        let stopping = self
-            .stopping
-            .values_mut()
-            .filter_map(|run| run.handle.take());
+        let stopping = self.stopping.values_mut().filter_map(|run| {
+            if let Some(control) = &run.recording {
+                control.preserve();
+            }
+            run.handle.take()
+        });
         active.chain(stopping).collect()
     }
 
@@ -491,6 +503,37 @@ mod tests {
         assert_eq!(runs.occupancy(Some("other")), 1);
         assert!(runs.withdraw_resume("a"));
         assert_eq!(runs.occupancy(None), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_stop_reasons_are_latched_before_read_cancellation() -> Result<(), RunBusy> {
+        let mut runs = RunRegistry::default();
+        for id in ["save", "reconnect", "delete", "shutdown"] {
+            let generation = runs.begin(id, new_run("q"))?;
+            let control = crate::recording::Control::new(id);
+            let worker_control = control.clone();
+            runs.attach(id, generation, tokio::spawn(async {}), Some(control));
+            match id {
+                "save" => {
+                    assert_eq!(runs.stop(id, false, false), Some(Stopped::Flushing));
+                    assert!(worker_control.is_saving());
+                }
+                "reconnect" => {
+                    assert_eq!(runs.stop(id, false, true), Some(Stopped::Flushing));
+                    assert!(!worker_control.is_saving());
+                    assert!(worker_control.seal(true).is_err());
+                }
+                "delete" => {
+                    assert!(runs.discard(id).is_some());
+                    assert!(worker_control.is_deleted());
+                }
+                _ => {
+                    runs.shutdown();
+                    assert!(worker_control.seal(true).is_err());
+                }
+            }
+        }
         Ok(())
     }
 

@@ -268,7 +268,7 @@ async fn immediate_purge_keeps_task_still_in_active_tasks() {
         "live".to_string(),
         ActiveRun {
             awaiting_decision: false,
-            hls_discard: None,
+            recording: None,
             token: CancellationToken::new(),
             generation: 1,
             handle: None,

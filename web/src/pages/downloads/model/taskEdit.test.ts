@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   canChangeSegments,
   canChangeUrl,
+  canEditTaskProperties,
   canEditTaskProxy,
   canForceRecheck,
   canMoveStorage,
@@ -67,6 +68,21 @@ describe('browser recovery source', () => {
     expect(taskRecoverySource(snapshot, 'other', task.url)).toBeNull()
     expect(taskRecoverySource(snapshot, task.taskId, 'https://new.example/item')).toBeNull()
   })
+})
+
+test('HTTP-FLV protects an unfinished recording even without runtime samples; delivery unlocks only file edits', () => {
+  for (const state of ['pending', 'downloading', 'paused', 'failed', 'completed'] as const) {
+    const recording = { ...facts(state), dto: { recordFlv: true }, preparing: false }
+    expect(canEditTaskProperties(recording)).toBe(state === 'completed')
+    expect(canRename(recording)).toBe(state === 'completed')
+    expect(canChangeUrl(recording)).toBe(false)
+    expect(canChangeSegments(recording)).toBe(false)
+  }
+  const ordinary = { ...facts('paused', { url: 'https://example.test/live.flv' }), preparing: false }
+  expect(canEditTaskProperties(ordinary)).toBe(true)
+  expect(canRename(ordinary)).toBe(true)
+  expect(canChangeUrl(ordinary)).toBe(true)
+  expect(canChangeSegments(ordinary)).toBe(true)
 })
 
 describe('重命名可用性', () => {

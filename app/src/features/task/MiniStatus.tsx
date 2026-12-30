@@ -2,6 +2,7 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { fmt, t } from "../../i18n";
+import { isRecording } from "../../shared/downloads";
 import { usePageHost } from "../../shell";
 import { Card, FlowTrack, isLargeText, Text } from "../../ui";
 import { flowStateOf, hasProgress, miniText, progressOf } from "./model";
@@ -16,8 +17,8 @@ export function MiniStatus(props: { taskId: string; onPress: () => void }): JSX.
   return (
     <If when={shown()}>
       {(view) => {
-        const text = () => miniText(view(), runtime());
-        const left = () => (view().state === "downloading" ? view().etaSeconds : null);
+        const text = () => isRecording(view()) ? `${t("liveRecording")} · ${miniText(view(), runtime())}` : miniText(view(), runtime());
+        const left = () => (view().state === "downloading" && !isRecording(view()) ? view().etaSeconds : null);
         return (
           <Card onPress={() => props.onPress()} accessibilityLabel={text()} testID="task-mini">
             <View class="gap-1.5 px-4 py-2.5">

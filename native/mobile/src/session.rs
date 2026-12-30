@@ -225,11 +225,12 @@ impl HostSession {
     }
 
     async fn submit_create(
+        method: &str,
         caller: &dyn Caller,
         params: DaemonCreateTaskParams,
     ) -> Result<String, CallError> {
         let value = caller
-            .request(DAEMON_TASK_CREATE, Some(encode(&params, "create task")?))
+            .request(method, Some(encode(&params, "create task")?))
             .await?;
         Ok(decode::<CreatedTask>(value, "create task result")?.task_id)
     }
@@ -289,7 +290,9 @@ impl HostSession {
             TaskRestartFileOutcome::RestartedInPlace => Ok(task_id),
             TaskRestartFileOutcome::Recreated(replacement) => Ok(replacement),
             // An older host has only deleted the original.
-            TaskRestartFileOutcome::Recreate => Self::submit_create(caller, params).await,
+            TaskRestartFileOutcome::Recreate => {
+                Self::submit_create(DAEMON_TASK_CREATE, caller, params).await
+            }
         }
     }
 }
@@ -575,7 +578,24 @@ impl HostSession {
     pub async fn create_task(&self, request: CreateTaskRequestDto) -> Result<String, FluxError> {
         let route = self.routes.borrow().clone();
         let params = routed_create_params(request, route.as_ref());
-        Ok(Self::submit_create(self.ready_caller().await?.as_ref(), params).await?)
+        Ok(Self::submit_create(
+            DAEMON_TASK_CREATE,
+            self.ready_caller().await?.as_ref(),
+            params,
+        )
+        .await?)
+    }
+
+    /// Require recording support on the selected host, including on remote sessions.
+    pub async fn record_flv(&self, request: CreateTaskRequestDto) -> Result<String, FluxError> {
+        let route = self.routes.borrow().clone();
+        let params = routed_create_params(request, route.as_ref());
+        Ok(Self::submit_create(
+            fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV,
+            self.ready_caller().await?.as_ref(),
+            params,
+        )
+        .await?)
     }
 
     /// 重新下载：主机能原地重来就沿用原任务，否则删除后按 `request` 重建；返回任务 id。
@@ -994,6 +1014,48 @@ mod tests {
         req.unattended = true;
         assert!(super::routed_create_params(req, None).unattended);
         assert!(!routed("", None).unattended);
+    }
+
+    #[tokio::test]
+    async fn recording_requires_an_explicit_host_receipt() {
+        let (session, recorder, _link) = ready().await;
+        let method = fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV;
+        recorder.reply(method, Ok(json!({"taskId":"recording"})));
+        let url = "https://example.com/live";
+        assert_eq!(
+            session.record_flv(request(url)).await.expect("recording"),
+            "recording"
+        );
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, method);
+        assert_eq!(calls[0].1["request"]["url"], url);
+    }
+
+    #[tokio::test]
+    async fn recording_rejection_from_an_old_host_never_creates_an_ordinary_task() {
+        let (session, recorder, _link) = ready().await;
+        let method = fluxdown_protocol::method::DAEMON_TASK_RECORD_FLV;
+        recorder.reply(
+            method,
+            Err(FluxError::rpc(
+                ErrorCodeDto::Unsupported,
+                "method not found",
+            )),
+        );
+        let result = session
+            .record_flv(request("https://example.com/live"))
+            .await;
+        assert!(matches!(
+            result,
+            Err(FluxError::Rpc {
+                code: ErrorCodeDto::Unsupported,
+                ..
+            })
+        ));
+        let calls = recorder.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, method);
     }
 
     #[tokio::test]

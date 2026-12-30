@@ -2,7 +2,7 @@
 import type { JSX } from "nsh";
 import { computed, effect, untracked } from "nsh";
 import { fmt, t } from "../../i18n";
-import type { DownloadTaskView } from "../../shared/downloads";
+import { isRecording, type DownloadTaskView } from "../../shared/downloads";
 import type { TaskSpeedHistoryDto } from "../../shared/protocol";
 import { type PageHost, taskNotes, usePageActive, usePageHost } from "../../shell";
 import { animateNextUpdate } from "../../theme";
@@ -77,7 +77,7 @@ export function Hero(props: HeroProps): JSX.Element {
           name={current().name || t("appTaskNamePending")}
           kind={current().kind}
           badge={tileBadge(current())}
-          status={statusText(current())}
+          status={isRecording(current()) ? t("liveRecording") : statusText(current())}
           tone={statusTone(current())}
           note={note()}
           bottom={
@@ -122,7 +122,7 @@ function Progress(props: { view: DownloadTaskView }): JSX.Element {
       metric={heroMetric(props.view, runtime())}
       speed={running() ? (props.view.speed ?? 0) : null}
       amount={amountText(props.view, runtime())}
-      etaSeconds={running() ? props.view.etaSeconds : null}
+      etaSeconds={running() && !isRecording(props.view) ? props.view.etaSeconds : null}
       value={progress()}
       totalBytes={props.view.sizeBytes > 0 ? props.view.sizeBytes : undefined}
       segments={runtime()?.segments}

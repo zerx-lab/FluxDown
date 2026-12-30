@@ -175,7 +175,7 @@ async fn an_unsaved_recording_is_reported_after_the_database_recovers() -> TestR
         manager.set_max_auto_retries(3);
         let _frames = manager.take_progress_rx();
         if let Some(run) = manager.runs.active_mut(ID) {
-            run.hls_discard = Some(tokio_util::sync::CancellationToken::new());
+            run.recording = Some(crate::recording::Control::new(ID));
         }
         manager.pause_task(ID).await;
         sqlx::query("CREATE TRIGGER reject_status BEFORE UPDATE OF status ON tasks WHEN NEW.status = 4 BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END")
@@ -224,7 +224,7 @@ async fn a_recording_that_fails_to_save_on_pause_reports_why() -> TestResult {
         manager.set_max_auto_retries(3);
         let _frames = manager.take_progress_rx();
         if let Some(run) = manager.runs.active_mut(ID) {
-            run.hls_discard = Some(tokio_util::sync::CancellationToken::new());
+            run.recording = Some(crate::recording::Control::new(ID));
         }
         manager.pause_task(ID).await;
         if resumed {
@@ -1628,7 +1628,7 @@ async fn an_unsaved_recording_is_reported_even_during_shutdown() -> TestResult {
     let mut manager = running(&db).await;
     let _frames = manager.take_progress_rx();
     if let Some(run) = manager.runs.active_mut(ID) {
-        run.hls_discard = Some(tokio_util::sync::CancellationToken::new());
+        run.recording = Some(crate::recording::Control::new(ID));
     }
     manager.runs.stop(ID, false, false);
     db.update_task_status(ID, 2, "").await?;
@@ -1750,6 +1750,105 @@ async fn a_rejected_completion_write_is_retried() -> TestResult {
         injector.close().await;
         db.pool().close().await;
         std::fs::remove_dir_all(&dir)?;
+    }
+    Ok(())
+}
+
+/// 按发生顺序记下核对、终态帧与完成事件；完成事件到来时终态帧必须已在进度通道里。
+struct SettleOrder {
+    steps: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    frames: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<crate::job::ProgressUpdate>>>,
+}
+
+impl SettleOrder {
+    fn note(&self, step: &'static str) {
+        self.steps.lock().expect("steps").push(step);
+    }
+
+    fn drain_frames(&self) {
+        let mut frames = self.frames.lock().expect("frames");
+        while let Some(frame) = frames.as_mut().and_then(|frames| frames.try_recv().ok()) {
+            if frame.task_id == ID && frame.status == 3 {
+                self.note("frame");
+            }
+        }
+    }
+
+    fn steps(&self) -> Vec<&'static str> {
+        self.drain_frames();
+        self.steps.lock().expect("steps").clone()
+    }
+}
+
+impl crate::events::EventSink for SettleOrder {
+    fn emit(&self, event: crate::events::EngineEvent) {
+        use crate::events::EngineEvent;
+        self.drain_frames();
+        match event {
+            EngineEvent::TaskChanged(task) if task.status == 3 => self.note("changed"),
+            EngineEvent::TaskNotice(_) => self.note("notice"),
+            _ => {}
+        }
+    }
+}
+
+/// 来源标记和插件 onDone 会改变成品身份：录制的交付核对做完之前，终态帧、完成事件与
+/// 完成钩子都不得开始。正常结束与停止并保存走同一顺序。
+#[tokio::test]
+async fn recording_reconciliation_precedes_the_frame_and_completion_hooks() -> TestResult {
+    use crate::downloader::outcome::AfterCommit;
+    for stopped in [false, true] {
+        let db = Db::connect("sqlite::memory:").await?;
+        insert_task_at_status(&db, ID, "/tmp", "a.bin", 1).await;
+        let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::new(SettleOrder {
+            steps: steps.clone(),
+            frames: std::sync::Mutex::new(None),
+        });
+        let mut manager = super::sched_manager_with_sink(&db, 1, sink.clone());
+        *sink.frames.lock().expect("frames") = manager.take_progress_rx();
+        occupy_slot(&mut manager, ID, GENERATION, "", false);
+        if stopped {
+            manager.pause_task(ID).await;
+        }
+        steps.lock().expect("steps").clear();
+
+        let (started, reached) = tokio::sync::oneshot::channel::<()>();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut outcome = completed();
+        if let WorkerOutcome::Completed(done) = &mut outcome {
+            done.after_commit = Some(AfterCommit::recording(async move {
+                started.send(()).expect("announce reconciliation");
+                wait.await.expect("release reconciliation");
+                steps.lock().expect("steps").push("reconciled");
+            }));
+        }
+        {
+            let settling = finish(&mut manager, outcome);
+            tokio::pin!(settling);
+            tokio::select! {
+                () = &mut settling => return Err("settled before reconciliation".into()),
+                reached = reached => reached?,
+            }
+            // 核对未放行：再给收尾一段时间，它也不能越过去。
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut settling)
+                    .await
+                    .is_err(),
+                "stopped={stopped}"
+            );
+            assert_eq!(status(&db).await?.0, 3, "stopped={stopped}");
+            assert!(sink.steps().is_empty(), "stopped={stopped}");
+            release
+                .send(())
+                .map_err(|()| "reconciliation ended early")?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut settling).await?;
+        }
+        assert_eq!(
+            sink.steps(),
+            ["reconciled", "frame", "changed", "notice"],
+            "stopped={stopped}"
+        );
     }
     Ok(())
 }

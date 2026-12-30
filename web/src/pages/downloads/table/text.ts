@@ -2,7 +2,7 @@
 
 import type { FileSizeUnits } from '../../../lib/fileSizeUnits'
 import type { FileKind } from '../../../lib/icon-pack/pack'
-import { activeTransfers, formatBytes, isSeeding, MAX_ETA_SECS, sourceSite } from '../model/task'
+import { activeTransfers, formatBytes, isRecording, isSeeding, MAX_ETA_SECS, sourceSite } from '../model/task'
 import { localizeTaskError } from '../model/taskError'
 import type { DownloadTaskView, TaskState } from '../model/task'
 
@@ -63,8 +63,9 @@ export function formatEta(t: Translate, seconds: number): string {
  */
 export function taskStateLabel(
   t: Translate,
-  view: Pick<DownloadTaskView, 'state' | 'preparing' | 'source' | 'seedingStatus' | 'duplicateDownload'>,
+  view: Pick<DownloadTaskView, 'state' | 'preparing' | 'source' | 'seedingStatus' | 'duplicateDownload' | 'runtimeConnected' | 'runtime'>,
 ): string {
+  if (isRecording(view)) return t('liveRecording')
   // 做种中 / 排队做种覆盖「已完成」；停止做种的完成态保持普通已完成文案。
   if (isSeeding(view)) return t(view.seedingStatus === 8 ? 'seedingStatusQueued' : 'statusSeeding')
   return downloadStateLabel(t, view)
@@ -99,6 +100,7 @@ export function statusCodeLabel(t: Translate, status: number): string {
 export function statusLabel(t: Translate, view: DownloadTaskView, units?: FileSizeUnits): string {
   if (view.state !== 'downloading') return taskStateLabel(t, view)
   const speed = view.speed !== null && view.speed > 0 ? `${formatBytes(view.speed, units)}/s` : null
+  if (isRecording(view)) return speed ? `${t('liveRecording')} · ${speed}` : t('liveRecording')
   const eta = view.etaSeconds !== null && view.etaSeconds <= MAX_ETA_SECS ? formatEta(t, view.etaSeconds) : null
   if (speed && eta) return `${speed} · ${eta}`
   return speed ?? eta ?? t('statusDownloading')

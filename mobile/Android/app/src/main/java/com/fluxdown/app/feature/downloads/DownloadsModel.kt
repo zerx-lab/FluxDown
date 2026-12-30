@@ -106,6 +106,7 @@ data class TaskItem(
     val flowState: FlowStripState,
     val progress: Float?,
     val hlsFragments: HlsFragmentProgress?,
+    val isRecording: Boolean,
     val eta: Long?,
 ) : DownloadItem {
     override val id: String get() = task.taskId

@@ -1397,9 +1397,9 @@ impl DownloadManager {
                 return;
             }
         };
-        let Some(task) =
-            task.filter(|t| t.status == 4 && !requires_manual_resume(&t.error_message))
-        else {
+        let Some(task) = task.filter(|t| {
+            t.status == 4 && !t.record_flv && !requires_manual_resume(&t.error_message)
+        }) else {
             return;
         };
         if from_interceptor {

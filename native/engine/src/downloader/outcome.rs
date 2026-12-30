@@ -18,20 +18,32 @@ use crate::job::ProgressUpdate;
 pub(crate) struct AfterCommit {
     /// 成品路径的搬移租约：只需保持到状态 3 落库，不等清理结束。
     output_leases: Vec<Arc<Path>>,
+    before_notify: bool,
     /// `Mutex` 只为让持有它的结构保持 `Sync`，从不加锁。
     cleanup: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl AfterCommit {
-    #[cfg(feature = "bt")]
     pub(crate) fn new(
         output_leases: Vec<Arc<Path>>,
         cleanup: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
             output_leases,
+            before_notify: false,
             cleanup: Mutex::new(Box::pin(cleanup)),
         }
+    }
+
+    /// Recording receipts must be reconciled before completion hooks can move the output.
+    pub(crate) fn recording(cleanup: impl Future<Output = ()> + Send + 'static) -> Self {
+        let mut result = Self::new(Vec::new(), cleanup);
+        result.before_notify = true;
+        result
+    }
+
+    pub(crate) fn runs_before_notify(&self) -> bool {
+        self.before_notify
     }
 
     /// 状态 3 已落库：成品可以被哈希、改名或交给插件。
@@ -76,6 +88,8 @@ pub(crate) struct Failure {
     pub(crate) fully_downloaded: bool,
     /// 失败发生在哪条轨（仅 DASH 轨对）。
     pub(crate) failed_audio: Option<bool>,
+    /// Terminal transfer meter, when a protocol tracks received and durable bytes separately.
+    pub(crate) transfer_bytes: Option<i64>,
 }
 
 impl WorkerOutcome {
@@ -99,6 +113,7 @@ impl WorkerOutcome {
             message: message.into(),
             fully_downloaded: false,
             failed_audio: None,
+            transfer_bytes: None,
         })
     }
 
@@ -110,6 +125,7 @@ impl WorkerOutcome {
                 message: download_terminal_error_message(error),
                 fully_downloaded: matches!(error, DownloadError::ChecksumMismatch(_)),
                 failed_audio: None,
+                transfer_bytes: None,
             }),
         }
     }
@@ -208,7 +224,14 @@ impl WorkerOutcome {
         if let Err(error) = self.persist(db, task_id).await {
             crate::logger::report_error("download", "persist terminal status", &error);
         }
-        let (frame, after_commit) = self.into_frame(db, task_id).await;
+        let (frame, mut after_commit) = self.into_frame(db, task_id).await;
+        if after_commit
+            .as_ref()
+            .is_some_and(AfterCommit::runs_before_notify)
+            && let Some(cleanup) = after_commit.take()
+        {
+            cleanup.run().await;
+        }
         if let Some(frame) = frame {
             publish(progress_tx, *frame).await;
         }
@@ -235,6 +258,7 @@ impl Failure {
             downloaded_bytes,
             total_bytes,
             status: 4,
+            transfer_bytes: self.transfer_bytes,
             error_message: self.message,
             ..Default::default()
         })

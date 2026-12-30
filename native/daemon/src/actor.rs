@@ -76,6 +76,7 @@ pub struct NewTask {
     pub torrent_file_bytes: Vec<u8>,
     pub hint_file_size: i64,
     pub hls_hint: bool,
+    pub record_flv: bool,
     pub name_hint: String,
     pub name_is_hint: bool,
     pub browser_source: Option<fluxdown_protocol::daemon::BrowserSource>,
@@ -92,6 +93,7 @@ impl NewTask {
             torrent_file_bytes,
             hint_file_size: 0,
             hls_hint: false,
+            record_flv: false,
             name_hint: String::new(),
             name_is_hint: false,
             browser_source: None,
@@ -1571,6 +1573,7 @@ async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSp
         mut torrent_file_bytes,
         hint_file_size,
         hls_hint,
+        record_flv,
         name_hint,
         name_is_hint,
         browser_source,
@@ -1594,6 +1597,7 @@ async fn accept_new_task(engine: &mut Engine, task: NewTask) -> Result<NewTaskSp
         referrer: request.referrer,
         hint_file_size,
         hls_hint,
+        record_flv,
         name_hint,
         name_is_hint,
         browser_source: browser_source.and_then(|source| {
@@ -4348,7 +4352,7 @@ fn restart_file_error(error: fluxdown_engine::error::DownloadError) -> ActorErro
 fn boost_error(error: BoostError) -> ActorError {
     match error {
         BoostError::NotFound => ActorError::NotFound,
-        BoostError::Completed | BoostError::Ended => {
+        BoostError::Completed | BoostError::Ended | BoostError::Recording => {
             ActorError::TaskStateConflict(error.to_string())
         }
         BoostError::Db(error) => ActorError::Operation(format!("{error:#}")),

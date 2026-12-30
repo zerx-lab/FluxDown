@@ -22,6 +22,15 @@ describe("顶部", () => {
     expect(app.texts().some((text) => text.includes("%"))).toBe(false);
   });
 
+  test("录制没存好时不给改属性的入口，存好后恢复", async () => {
+    const { app, core } = await openTask("t-iso", (fake) => change(fake, "t-iso", { recordFlv: true }));
+    await app.waitFor("id:task-queue");
+    for (const id of ["task-limit", "task-schedule", "task-category", "task-tags", "task-link-edit"]) expect(app.shows(`id:${id}`)).toBe(false);
+    change(core, "t-iso", { status: TASK_STATUS.completed });
+    await app.waitFor("id:task-tags");
+    await app.waitFor("id:task-category");
+  });
+
   test("0 字节、没有扩展名的已完成任务", async () => {
     const { until } = await openTask("t-noext");
     await until("LICENSE");

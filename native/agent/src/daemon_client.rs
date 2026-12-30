@@ -491,7 +491,6 @@ impl DaemonClient {
             .await
             .map_err(application_error)
     }
-
     /// 同 [`Self::call`]，但失败时保留 daemon 返回的完整 JSON-RPC 错误对象（含 `message`）。
     pub async fn call_detailed<P: Serialize, R: DeserializeOwned>(
         &self,

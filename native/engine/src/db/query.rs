@@ -82,12 +82,13 @@ pub(super) fn task_from_row(row: &AnyRow) -> Result<TaskInfo, sqlx::Error> {
         properties: serde_json::from_str(row.try_get::<&str, _>("edit_properties")?)
             .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
         html_only: row.try_get::<i32, _>("html_only")? != 0,
+        record_flv: row.try_get::<i32, _>("record_flv")? != 0,
         hls_hint: row.try_get::<i32, _>("hls_hint")? != 0,
         request_method: row.try_get("request_method").unwrap_or_default(),
     })
 }
 
-pub(super) const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, src_peer_bytes, edit_properties, html_only, hls_hint, exists_decision, request_method, offline_failure_revision";
+pub(super) const TASK_COLUMNS: &str = "id, url, file_name, save_dir, status, downloaded_bytes, total_bytes, error_message, created_at, proxy_url, queue_id, checksum, ignore_tls_errors, file_missing, is_directory, completed_at, file_hash, segments, queue_order, uploaded_bytes, uploaded_at_completion, seeding_status, seeding_message, seeding_time_secs, seed_ratio_limit_milli, seed_post_ratio_limit_milli, seed_time_limit_minutes, seed_inactive_time_limit_minutes, seed_upload_limit_bps, bt_sequential, bt_first_last_pieces_first, bt_download_limit_bps, bt_super_seeding, referrer, group_id, rss_source_id, origin_url, auto_route, src_cdn_bytes, src_proxy_bytes, src_nic_bytes, src_peer_bytes, edit_properties, html_only, hls_hint, record_flv, exists_decision, request_method, offline_failure_revision";
 
 impl Db {
     /// 读取批量建任务的幂等记录；`None` = 该 `batch_id` 尚未提交过。
@@ -204,7 +205,7 @@ impl Db {
             "SELECT id, url, resolver_item,
                  CASE WHEN LOWER(SUBSTR(url, 1, 8)) = 'magnet:?' THEN origin_url ELSE '' END
                      AS resolved_from
-             FROM tasks WHERE status IN (0, 1, 2, 5) AND html_only = 0",
+             FROM tasks WHERE status IN (0, 1, 2, 5) AND html_only = 0 AND record_flv = 0",
         )
         .fetch_all(&self.pool)
         .await?;

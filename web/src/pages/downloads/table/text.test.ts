@@ -1,10 +1,30 @@
 import { describe, expect, test } from 'bun:test'
 import type { DownloadTaskView } from '../model/task'
-import { cardMeta, fileCellMeta, relaxedMeta, taskStateLabel } from './text'
+import { cardMeta, fileCellMeta, relaxedMeta, statusLabel, taskStateLabel } from './text'
 
 const t = (key: string) => key
 const view = (patch: Partial<DownloadTaskView>) =>
   ({ state: 'completed', kind: 'video', sizeBytes: 0, downloadedBytes: 0, speed: null, url: '', referrer: '', site: '', ...patch }) as DownloadTaskView
+
+test('list and detail use only active, connected, known recording samples', () => {
+  const active = view({ source: 'local', state: 'downloading', runtimeConnected: true, url: 'https://example.test/live.flv', etaSeconds: null })
+  for (const recording of ['hls', 'flv', 'dash']) {
+    const live = { ...active, runtime: { recording } as DownloadTaskView['runtime'] }
+    expect(taskStateLabel(t, live)).toBe('liveRecording')
+    expect(statusLabel(t, { ...live, speed: 1024, etaSeconds: 2 })).toBe('liveRecording · 1.0 KB/s')
+    expect(statusLabel(t, { ...live, state: 'pending', preparing: true })).toBe('liveRecording')
+    expect(statusLabel(t, { ...live, state: 'pending', preparing: false })).toBe('statusPending')
+    expect(taskStateLabel(t, { ...live, state: 'paused' })).toBe('statusPaused')
+    expect(statusLabel(t, { ...live, state: 'completed' })).toBe('statusCompleted')
+    expect(statusLabel(t, { ...live, runtimeConnected: false })).toBe('statusDownloading')
+    expect(taskStateLabel(t, { ...live, source: 'remote' })).toBe('statusDownloading')
+  }
+  for (const recording of [undefined, null, 'unknown', 'FLV']) {
+    const legacy = { ...active, runtime: { recording } as DownloadTaskView['runtime'] }
+    expect(taskStateLabel(t, legacy)).toBe('statusDownloading')
+    expect(statusLabel(t, legacy)).toBe('statusDownloading')
+  }
+})
 
 test('the detail status distinguishes reused downloads without overriding active states', () => {
   expect(taskStateLabel(t, view({ source: 'local', duplicateDownload: true }))).toBe('statusDuplicateDownload')

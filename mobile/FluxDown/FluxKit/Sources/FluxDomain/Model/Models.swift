@@ -100,6 +100,8 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
     public var btSuperSeeding: Bool
     /// 自动按内容去重复用现有文件；任务仍为已完成。
     public var duplicateDownload: Bool
+    /// Persistent recording intent prevents ordinary re-creation. Only runtime identifies a live recording.
+    public var recordFlv: Bool
     /// 捕获的非 GET 请求方法；空串表示重新下载无需原请求体。
     public var requestMethod: String
 
@@ -133,6 +135,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         seedUploadLimitBps: Int64 = 0,
         btSuperSeeding: Bool = false,
         duplicateDownload: Bool = false,
+        recordFlv: Bool = false,
         requestMethod: String = ""
     ) {
         self.taskId = taskId
@@ -164,6 +167,7 @@ public struct DownloadTask: Sendable, Hashable, Identifiable {
         self.seedUploadLimitBps = seedUploadLimitBps
         self.btSuperSeeding = btSuperSeeding
         self.duplicateDownload = duplicateDownload
+        self.recordFlv = recordFlv
         self.requestMethod = requestMethod
     }
 
@@ -275,6 +279,7 @@ public struct TaskRuntime: Sendable, Hashable {
     public var connectedPeers: UInt32?
     public var totalBytes: Int64
     public var segments: [Segment]
+    public var recording: String?
     public var hlsFragments: HlsFragmentProgress?
     /// nil 表示旧主机未提供（跟随调度队列）；空串表示只受全局限速。
     public var diagnosticLimiterQueueId: String?
@@ -286,6 +291,7 @@ public struct TaskRuntime: Sendable, Hashable {
         connectedPeers: UInt32?,
         totalBytes: Int64,
         segments: [Segment],
+        recording: String? = nil,
         hlsFragments: HlsFragmentProgress? = nil,
         diagnosticLimiterQueueId: String? = nil
     ) {
@@ -295,8 +301,13 @@ public struct TaskRuntime: Sendable, Hashable {
         self.connectedPeers = connectedPeers
         self.totalBytes = totalBytes
         self.segments = segments
+        self.recording = recording
         self.hlsFragments = hlsFragments
         self.diagnosticLimiterQueueId = diagnosticLimiterQueueId
+    }
+
+    public func isRecording(for status: TaskStatus) -> Bool {
+        status.isActive && (recording == "hls" || recording == "flv" || recording == "dash")
     }
 }
 

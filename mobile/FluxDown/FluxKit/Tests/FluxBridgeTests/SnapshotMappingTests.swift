@@ -46,12 +46,24 @@ struct SnapshotMappingTests {
         #expect(snapshot.taskTotal == 0)
     }
 
+    @Test func recordingMappingKeepsProtocolAndMissingValues() {
+        for value: String? in ["flv", "dash", "hls", "future", nil] {
+            let runtime = TaskRuntimeDto(
+                taskId: "stream", sampleSequence: 7, activeTransfers: 1, connectedPeers: nil,
+                totalBytes: 0, segments: [], recording: value, hlsFragments: nil, diagnosticLimiterQueueId: nil
+            ).domain
+            #expect(runtime.recording == value)
+            #expect(runtime.isRecording(for: .downloading) == (value != nil && value != "future"))
+            #expect(!runtime.isRecording(for: .failed))
+        }
+    }
+
     @MainActor
     @Test func globalOnlySnapshotAndLegacySampleUseDifferentQueueLimits() {
         var snapshot = dto(tasksLoading: false, taskTotal: 1)
         var sample = TaskRuntimeDto(
             taskId: "t", sampleSequence: 1, activeTransfers: 1, connectedPeers: nil,
-            totalBytes: 100, segments: [], hlsFragments: nil, diagnosticLimiterQueueId: ""
+            totalBytes: 100, segments: [], recording: nil, hlsFragments: nil, diagnosticLimiterQueueId: ""
         )
         snapshot.runtime = [sample]
         var state = snapshot.domain
@@ -96,7 +108,7 @@ struct SnapshotMappingTests {
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 1,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: true, btFirstLastPiecesFirst: false,
             btDownloadLimitBps: 3_000_000_000, seedUploadLimitBps: 51_200, btSuperSeeding: true,
-            duplicateDownload: false, requestMethod: ""
+            duplicateDownload: false, recordFlv: false, requestMethod: ""
         )
         let task = dto.domain
         #expect(task.isDirectory)
@@ -138,12 +150,17 @@ struct SnapshotMappingTests {
             sourceCdn: 0, sourceProxy: 0, sourceNic: 0, uploadedBytes: 0, seedingStatus: 0,
             seedingMessage: "", seedingTimeSecs: 0, btSequential: false, btFirstLastPiecesFirst: false,
             btDownloadLimitBps: 0, seedUploadLimitBps: 0, btSuperSeeding: false,
-            duplicateDownload: true, requestMethod: ""
+            duplicateDownload: true, recordFlv: false, requestMethod: ""
         )
         #expect(dto.domain.status == .completed)
         #expect(dto.domain.duplicateDownload)
         #expect(dto.domain.requestMethod.isEmpty)
         dto.duplicateDownload = false
+        #expect(!dto.domain.recordFlv)
+        dto.recordFlv = true
+        #expect(dto.domain.recordFlv)
+        #expect(dto.domain.requestMethod.isEmpty)
+        dto.recordFlv = false
         dto.requestMethod = "POST"
         #expect(!dto.domain.duplicateDownload)
         #expect(dto.domain.requestMethod == "POST")

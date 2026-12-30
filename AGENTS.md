@@ -23,6 +23,7 @@
 |用户决定细则、架构全图、顶层目录树、版本来源|`.omp/knowledge/README.md`|
 |桌面原生通知、开发包身份、激活与验证边界|`.omp/knowledge/desktop-notifications.md`|
 |状态码 / DB 表与字段语义、6 种协议、引擎子系统、插件系统、受管组件|`.omp/knowledge/engine.md`|
+|直播录制模式、停止与交付仲裁、逐轨恢复设计|`.omp/knowledge/live-recording.md`|
 |HTTP API 路由与鉴权、agent / cli / nmh / updater、headless env 与路由、本机端口、空闲静默|`.omp/knowledge/hosts-and-api.md`|
 |GPUI、原生 Android / iOS、主题兼容、云同步、扩展、用户脚本、Web SPA、官网|`.omp/knowledge/clients.md`|
 |日志系统、发布 / 打包流水线、仓库维护自动化、域名与站点、设计文档实现状态|`.omp/knowledge/ops.md`|

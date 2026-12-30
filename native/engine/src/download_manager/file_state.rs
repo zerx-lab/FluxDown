@@ -305,7 +305,10 @@ impl DownloadManager {
             .load_task_by_id(task_id)
             .await?
             .ok_or_else(unavailable)?;
-        if !matches!(task.status, 3 | 4) {
+        if !matches!(task.status, 3 | 4)
+            || task.record_flv
+            || self.db.recording_journal(task_id).await?.is_some()
+        {
             return Err(unavailable());
         }
         if self.redownload_worker_generation(task_id).is_some()
@@ -397,6 +400,15 @@ impl DownloadManager {
     ) -> Result<(), crate::error::DownloadError> {
         let unavailable =
             || crate::error::DownloadError::Other("Task output is not eligible for cleanup".into());
+        if self
+            .after_commits
+            .get(task_id)
+            .is_some_and(|done| !done.is_cancelled())
+            && self.db.recording_journal(task_id).await?.is_some()
+        {
+            return Err(unavailable());
+        }
+        crate::recording::journal::reconcile(&self.db, task_id).await?;
         // A relocation can publish its destination before the stored path is updated.
         if self.edit_jobs.is_running(task_id) || self.relocation_pending(task_id).await {
             return Err(unavailable());

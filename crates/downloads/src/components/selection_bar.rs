@@ -592,14 +592,17 @@ impl DownloadView {
             ));
         }
         if selection.any_active {
-            actions.push(self.icon_action(
-                "download-selection-pause",
-                self.strings.pause.clone(),
-                Icon::new(FluxIcon::Pause).size(icon_size),
-                false,
-                |this, _, cx| this.execute_toolbar(ToolbarCommand::Pause, cx),
-                cx,
-            ));
+            actions.push(
+                self.icon_action(
+                    "download-selection-pause",
+                    self.strings
+                        .pause_action_label(selection.only_recordings_active),
+                    Icon::new(FluxIcon::Pause).size(icon_size),
+                    false,
+                    |this, _, cx| this.execute_toolbar(ToolbarCommand::Pause, cx),
+                    cx,
+                ),
+            );
         }
         if selection.any_local {
             actions.push(self.icon_action_with_state(
