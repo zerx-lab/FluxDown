@@ -832,6 +832,7 @@ impl DownloadManager {
         self.forget_startup_resume(task_id).await;
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.browser_hosted_tasks.remove(task_id);
         self.scheduled_tasks.remove(task_id);
         #[cfg(feature = "plugins")]

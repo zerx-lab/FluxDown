@@ -3,6 +3,7 @@ mod deletion;
 mod failover;
 mod forget;
 mod hls_naming;
+mod hls_session;
 mod hls_source_change;
 mod launch;
 mod naming;

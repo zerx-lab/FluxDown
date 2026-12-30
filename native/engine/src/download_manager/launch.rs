@@ -26,10 +26,43 @@ use crate::file_exists::OverwritePolicy;
 use crate::job::DownloadParams;
 use crate::job::FrameSource;
 use crate::protocol_proxy::DownloadProtocol;
+use crate::request_spec::{RequestSpec, SessionCookies};
 use crate::speed_limiter::SpeedLimiter;
 
 mod resume;
 mod start;
+
+/// 未完成任务的 HLS 会话，以及它所依附的捕获 Cookie。
+pub(super) struct RetainedSession {
+    captured: String,
+    cookies: SessionCookies,
+}
+
+impl DownloadManager {
+    /// 取本任务的 HLS 会话。捕获的 Cookie 换过（用户修改、插件重新解析）就从空会话开始，
+    /// 旧账号的服务器 Cookie 不能盖住新凭据。
+    fn retained_session(&mut self, task_id: &str, spec: &RequestSpec) -> SessionCookies {
+        let captured = spec
+            .extra_headers
+            .iter()
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("cookie").then_some(value))
+            .unwrap_or(&spec.cookies);
+        if let Some(kept) = self.hls_sessions.get(task_id)
+            && kept.captured == *captured
+        {
+            return kept.cookies.clone();
+        }
+        let cookies = SessionCookies::default();
+        self.hls_sessions.insert(
+            task_id.to_owned(),
+            RetainedSession {
+                captured: captured.clone(),
+                cookies: cookies.clone(),
+            },
+        );
+        cookies
+    }
+}
 
 /// 一轮已登记、已认领（库里为「准备中」）的运行。
 struct RunSlot {
@@ -255,6 +288,7 @@ impl DownloadManager {
             plan.body,
         );
         spec.egress = router;
+        spec.retained_session = Some(self.retained_session(task_id, &spec));
         spec.site_request_headers = self.site_request_headers.clone();
         spec.explicit_user_agent = !plan.user_agent.trim().is_empty();
         spec.initial_captured_user_agent = plan.initial_captured_user_agent;

@@ -447,6 +447,7 @@ impl DownloadManager {
         self.forget(task_id);
         // 换上的是普通链接（库里的非 GET 方法已随换源清空）：旧表单事务不再适用。
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.queue.pending.reload_on_start(task_id);
         log_info!(
             "[manager] change_task_url {}: '{}' -> '{}'",

@@ -138,9 +138,12 @@ pub enum RequestBodyDecoded {
 pub struct RequestSpec {
     pub method: reqwest::Method,
     pub cookies: String,
-    /// 仅本次运行有效，和捕获的请求身份一起换代，不进入持久化快照。
+    /// HLS 任务的会话，和捕获的请求身份一起换代，不进入持久化快照。
     #[doc(hidden)]
     pub session_cookies: Option<SessionCookies>,
+    /// 同一任务上次运行留下的 HLS 会话；只有 HLS 下载会取用，其他协议忽略。
+    #[doc(hidden)]
+    pub retained_session: Option<SessionCookies>,
     pub referrer: String,
     pub extra_headers: std::collections::HashMap<String, String>,
     pub body: Option<RequestBodyDecoded>,

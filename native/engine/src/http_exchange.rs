@@ -470,9 +470,12 @@ impl DownloadSpec {
     }
 
     pub(crate) fn for_hls(mut base: RequestSpec) -> Self {
-        base.session_cookies = Some(crate::request_spec::SessionCookies::for_origins(
-            &base.origin_headers,
-        ));
+        base.session_cookies = Some(
+            base.retained_session
+                .take()
+                .unwrap_or_default()
+                .resume(&base.origin_headers),
+        );
         Self::new(base)
     }
 

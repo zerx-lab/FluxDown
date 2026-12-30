@@ -1,4 +1,4 @@
-//! HLS 会话只在本次运行内共享。非 Cookie 刷新保留会话，旧代迟到响应不得写入。
+//! HLS 会话只属于一个任务，暂停和重试后沿用，不落库。非 Cookie 刷新保留会话，旧代迟到响应不得写入。
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -67,11 +67,18 @@ impl SessionCookies {
     }
 
     pub(crate) fn for_origins(rules: &[super::OriginHeaders]) -> Self {
-        let mut session = Self::default();
+        Self::default().resume(rules)
+    }
+
+    /// 同一任务再次运行：沿用服务器下发的会话，拒绝上次运行的迟到写入。
+    /// 插件指定的精确来源凭据每次运行都重新给出，因此从空会话开始。
+    pub(crate) fn resume(mut self, rules: &[super::OriginHeaders]) -> Self {
+        self.advance();
+        self.scoped = None;
         for rule in rules {
-            session.reset_origin_cookie(&rule.origin, &rule.headers);
+            self.reset_origin_cookie(&rule.origin, &rule.headers);
         }
-        session
+        self
     }
 
     pub(crate) fn reset_origin_cookie(&mut self, origin: &str, headers: &HashMap<String, String>) {
@@ -418,6 +425,20 @@ mod tests {
             pairs.sort_unstable();
             assert_eq!(pairs, expected, "{url}");
         }
+    }
+
+    #[test]
+    fn resumed_session_keeps_server_cookies_and_rejects_the_previous_run() {
+        let url = Url::parse("https://video.test/live/index.m3u8").unwrap();
+        let set = |value: &str| HeaderMap::from_iter([(SET_COOKIE, value.parse().unwrap())]);
+        let first = SessionCookies::default().resume(&[]);
+        first.store(&url, &set("sid=one; Path=/"));
+        let second = first.clone().resume(&[]);
+        assert_eq!(second.header(&url, "", false), "sid=one");
+        first.store(&url, &set("sid=late; Path=/"));
+        assert_eq!(second.header(&url, "", false), "sid=one");
+        second.store(&url, &set("sid=two; Path=/"));
+        assert_eq!(second.header(&url, "", false), "sid=two");
     }
 
     #[test]

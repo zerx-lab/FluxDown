@@ -1150,6 +1150,7 @@ impl DownloadManager {
         let task_id = task.task_id.as_str();
         // Completed transactions must not retain request bodies that may carry credentials.
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.retry.forget(task_id);
         self.report_retry_pending();
         // 来源标记：插件 onDone 可能移动/改写文件，须在通知前打上。后台执行，

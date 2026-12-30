@@ -695,6 +695,7 @@ impl DownloadManager {
         drop((primary_lease, audio_lease));
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.queue.pending.reload_on_start(task_id);
         self.resume_restarted_task(task_id, video_bytes.unwrap_or(0))
             .await;
