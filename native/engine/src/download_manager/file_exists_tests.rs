@@ -449,15 +449,7 @@ async fn isolated_recording_allows_only_record_deletion() -> Result<(), Box<dyn 
                 .delete_tasks_batch(std::slice::from_ref(&id), true)
                 .await?;
             assert_eq!((result.deleted, result.failed), (0, 1));
-            let activity = fx
-                .db
-                .query_task_activity(&crate::model::TaskActivityQuery {
-                    task_id: id.clone(),
-                    ..Default::default()
-                })
-                .await?;
-            assert!(activity.entries.iter().any(|entry| entry.kind == "warning"
-                && entry.message.contains("remove only the task record")));
+            assert_recording_kept_warning(&fx, &id).await?;
             let result = fx
                 .mgr
                 .delete_tasks_batch(std::slice::from_ref(&id), false)
@@ -470,6 +462,7 @@ async fn isolated_recording_allows_only_record_deletion() -> Result<(), Box<dyn 
                 .await
                 .expect_err("unsafe deletion");
             assert!(error.to_string().contains("remove only the task record"));
+            assert_recording_kept_warning(&fx, &id).await?;
             fx.mgr.delete_task(&id, false).await?;
         }
         assert!(fx.db.load_task_by_id(&id).await?.is_none());
@@ -482,6 +475,25 @@ async fn isolated_recording_allows_only_record_deletion() -> Result<(), Box<dyn 
         );
         cleanup_flv_fixture(fx).await?;
     }
+    Ok(())
+}
+
+/// 客户端不显示服务端原文，保留录制文件的原因要能在任务动态里查到，且每次删除只记一条。
+async fn assert_recording_kept_warning(
+    fx: &Fixture,
+    task_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let activity = fx
+        .db
+        .query_task_activity(&crate::model::TaskActivityQuery {
+            task_id: task_id.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    let kept = activity.entries.iter().filter(|entry| {
+        entry.kind == "warning" && entry.message.contains("remove only the task record")
+    });
+    assert_eq!(kept.count(), 1);
     Ok(())
 }
 
@@ -576,17 +588,7 @@ async fn deleting_a_renumbered_recording_checks_its_content()
         }
         assert_eq!(fx.db.load_task_by_id(&id).await?.is_some(), replaced);
         if replaced {
-            if batch {
-                let activity = fx
-                    .db
-                    .query_task_activity(&crate::model::TaskActivityQuery {
-                        task_id: id.clone(),
-                        ..Default::default()
-                    })
-                    .await?;
-                assert!(activity.entries.iter().any(|entry| entry.kind == "warning"
-                    && entry.message.contains("remove only the task record")));
-            }
+            assert_recording_kept_warning(&fx, &id).await?;
             fx.mgr.delete_task(&id, false).await?;
             assert!(fx.db.load_task_by_id(&id).await?.is_none());
         }

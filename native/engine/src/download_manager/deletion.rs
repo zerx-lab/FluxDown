@@ -1070,7 +1070,13 @@ impl DownloadManager {
         delete_files: bool,
     ) -> Result<(), DeleteTaskError> {
         let result = self.delete_task_inner(task_id, delete_files).await;
-        if result.is_err() {
+        if let Err(error) = &result {
+            if let DeleteTaskError::Cleanup(
+                reason @ crate::error::DownloadError::RecordingUnconfirmed(_),
+            ) = error
+            {
+                self.warn_recording_kept(task_id, &reason.to_string()).await;
+            }
             self.settle_undeleted_task(task_id).await;
         }
         result
@@ -1312,10 +1318,11 @@ impl DownloadManager {
             if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
                 self.park_undeleted_worker(task_id, false).await;
                 self.drain_queue().await;
+                let message =
+                    format!("{error}; remove only the task record to keep all recording files");
+                self.warn_recording_kept(task_id, &message).await;
                 return Err(DeleteTaskError::Cleanup(
-                    crate::error::DownloadError::Other(format!(
-                        "{error}; remove only the task record to keep all recording files"
-                    )),
+                    crate::error::DownloadError::Other(message),
                 ));
             }
             false
@@ -2168,7 +2175,7 @@ impl DownloadManager {
         })
     }
 
-    /// 批量删除只回报保留了几个任务，原因写进该任务的动态。
+    /// 批量删除只回报保留了几个任务，单个删除在客户端只显示固定文案；原因写进该任务的动态。
     async fn warn_recording_kept(&self, task_id: &str, message: &str) {
         tracing::warn!(task_id, %message, "refused recording file deletion");
         if let Err(error) = crate::task_activity::record(
