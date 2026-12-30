@@ -5,6 +5,10 @@ use super::{DavResult, INVALID, MAX_DEPTH, MAX_URL};
 // Validate the wire form before URL parsing can erase dot segments, backslashes,
 // whitespace or an empty userinfo. A second decoding pass must not change a path.
 pub(super) fn component(raw: &str) -> DavResult<String> {
+    supported(decode(raw)?).ok_or(INVALID)
+}
+
+fn decode(raw: &str) -> DavResult<Vec<u8>> {
     let mut bytes = Vec::with_capacity(raw.len());
     let mut input = raw.bytes();
     while let Some(byte) = input.next() {
@@ -17,7 +21,11 @@ pub(super) fn component(raw: &str) -> DavResult<String> {
             bytes.push(byte);
         }
     }
-    let name = String::from_utf8(bytes).map_err(|_| INVALID)?;
+    Ok(bytes)
+}
+
+fn supported(bytes: Vec<u8>) -> Option<String> {
+    let name = String::from_utf8(bytes).ok()?;
     if matches!(name.as_str(), "" | "." | "..")
         || name.contains(['/', '\\', ':'])
         || name.chars().any(char::is_control)
@@ -26,9 +34,27 @@ pub(super) fn component(raw: &str) -> DavResult<String> {
             .windows(3)
             .any(|b| b[0] == b'%' && b[1].is_ascii_hexdigit() && b[2].is_ascii_hexdigit())
     {
+        return None;
+    }
+    Some(name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Child {
+    /// 被列出的目录自身。
+    Itself,
+    Named(String),
+    /// 服务器上的合法名字，但无法安全写进任务地址：调用方跳过它。
+    Unsupported,
+}
+
+/// 会指向其他目录的名字使整份列表不可信，其余不支持的名字只跳过自己。
+fn listed(raw: &str) -> DavResult<Child> {
+    let bytes = decode(raw)?;
+    if matches!(bytes.as_slice(), b"" | b"." | b"..") || bytes.contains(&b'/') {
         return Err(INVALID);
     }
-    Ok(name)
+    Ok(supported(bytes).map_or(Child::Unsupported, Child::Named))
 }
 
 fn raw_path(raw: &str) -> DavResult<&str> {
@@ -84,7 +110,7 @@ pub(super) fn file(root: &str, target: &str) -> DavResult<Url> {
 
 /// RFC 4918 href is an absolute URI or absolute path. Return only a validated
 /// basename; never follow or persist a URL supplied by the server.
-pub(super) fn child(parent: &Url, href: &str, directory: bool) -> DavResult<Option<String>> {
+pub(super) fn child(parent: &Url, href: &str, directory: bool) -> DavResult<Child> {
     let path = raw_path(href)?;
     if !href.starts_with('/') && Url::parse(href).map_err(|_| INVALID)?.origin() != parent.origin()
     {
@@ -100,7 +126,7 @@ pub(super) fn child(parent: &Url, href: &str, directory: bool) -> DavResult<Opti
             return Err(INVALID);
         }
     }
-    let name = parts.next().map(component).transpose()?;
+    let name = parts.next().map_or(Ok(Child::Itself), listed)?;
     if parts.next().is_some() {
         return Err(INVALID);
     }

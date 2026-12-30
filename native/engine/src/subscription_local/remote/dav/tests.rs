@@ -4,17 +4,19 @@ use super::*;
 fn href_is_exactly_self_or_one_safe_child() {
     let parent = path::http("davs://files.example/a%20b/").unwrap();
     assert_eq!(parent.scheme(), "https");
-    assert_eq!(path::child(&parent, "/a%20b", true).unwrap(), None);
+    assert_eq!(
+        path::child(&parent, "/a%20b", true).unwrap(),
+        path::Child::Itself
+    );
     let name = path::child(
         &parent,
         "https://files.example:443/a%20b/%E6%96%87%23%3F",
         false,
     )
-    .unwrap()
     .unwrap();
-    assert_eq!(name, "文#?");
+    assert_eq!(name, path::Child::Named("文#?".into()));
     assert_eq!(
-        path::append(&parent, &name, false).unwrap().path(),
+        path::append(&parent, "文#?", false).unwrap().path(),
         "/a%20b/%E6%96%87%23%3F"
     );
     for href in [
@@ -26,13 +28,8 @@ fn href_is_exactly_self_or_one_safe_child() {
         "file",
         "/a%20b/../a%20b/file",
         "/a%20b/%2E%2e",
-        "/a%20b/%252e%252E",
-        "/a%20b/%25%32F",
         "/a%20b/a%2fb",
-        "/a%20b/a%5Cb",
-        "/a%20b/a%00b",
         "/a%20b/a%zz",
-        "/a%20b/a%ff",
         "/a%20b//file",
         "/a%20b/file?x",
         "/a%20b/file#x",
@@ -40,6 +37,21 @@ fn href_is_exactly_self_or_one_safe_child() {
         "/a%20bc/file",
     ] {
         assert!(path::child(&parent, href, false).is_err(), "{href}");
+    }
+    for href in [
+        "/a%20b/%252e%252E",
+        "/a%20b/%25%32F",
+        "/a%20b/a%5Cb",
+        "/a%20b/a%00b",
+        "/a%20b/a%ff",
+        "/a%20b/backup-10:00.tar.gz",
+        "/a%20b/a%2520b",
+    ] {
+        assert_eq!(
+            path::child(&parent, href, false),
+            Ok(path::Child::Unsupported),
+            "{href}"
+        );
     }
 }
 
@@ -142,6 +154,8 @@ async fn nested_lookup_ignores_unreadable_sibling_but_rejects_changed_file() {
                 "/base/" if children => {
                     xml += &resource("/base/private/", "");
                     xml += &resource("/base/open/", "");
+                    // Listed first, so failing on it would hide everything below.
+                    xml += &resource("/base/backup-10:00.tar.gz", "v1");
                 }
                 "/base/private/" if scanned_private => {
                     reader

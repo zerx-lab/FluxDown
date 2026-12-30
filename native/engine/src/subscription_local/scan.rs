@@ -8,6 +8,12 @@ use crate::{
 use std::time::Duration;
 
 const CHANGING: &str = "subscription directory changed; retry after files settle";
+
+/// 扫描期间目录还在变化，稍后重试即可，不是来源故障。
+pub(crate) fn unsettled(error: &str) -> bool {
+    matches!(error, "unstable" | CHANGING)
+}
+
 async fn settle() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 }
@@ -120,6 +126,7 @@ async fn entries(
     };
     let mut seen = std::collections::HashSet::new();
     let mut found = std::collections::HashMap::new();
+    let mut skipped = 0usize;
     for file in files {
         if file.identity.is_empty() || file.revision.is_empty() {
             return Err(CHANGING.into());
@@ -127,9 +134,16 @@ async fn entries(
         if file.torrent && !cfg.allow_bt {
             continue;
         }
-        let lines = crate::drop_input::parse(file.bytes, file.torrent)?;
+        // 与目录投递一致：坏文件和坏行只跳过自己，不能挡住同目录的其他内容。
+        let Ok(lines) = crate::drop_input::parse(file.bytes, file.torrent) else {
+            skipped += 1;
+            continue;
+        };
         for line in lines {
-            let item = line.item?;
+            let Ok(item) = line.item else {
+                skipped += 1;
+                continue;
+            };
             if item.bt && !cfg.allow_bt {
                 continue;
             }
@@ -165,6 +179,10 @@ async fn entries(
                 ..Default::default()
             });
         }
+    }
+    if skipped > 0 {
+        // Names and lines may contain credentials; the count is enough to explain a gap.
+        tracing::warn!(skipped, "folder subscription skipped invalid entries");
     }
     db.folder(id, session).await?;
     Ok((feed, found))

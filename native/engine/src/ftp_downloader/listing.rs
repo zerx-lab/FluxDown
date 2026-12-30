@@ -162,10 +162,15 @@ pub(crate) fn validated_parent(mut parent: Url, file: &str, recursive: bool) -> 
     None
 }
 
+/// 会指向其他目录的名字：正常列表里不会出现，整份列表都不可信。
+pub(crate) fn traverses(name: &str) -> bool {
+    matches!(name, "" | "." | "..") || name.contains('/')
+}
+
 pub(crate) fn safe_component(name: &str) -> bool {
     !name.is_empty()
         && !matches!(name, "." | "..")
-        && !name.contains(['/', '\\', ':'])
+        && !name.contains(['/', '\\', ':', char::REPLACEMENT_CHARACTER])
         && !name.chars().any(char::is_control)
         && !name.as_bytes().windows(3).any(
             |bytes| matches!(bytes, [b'%', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()),
@@ -438,11 +443,14 @@ fn list_sync(
 }
 
 pub(crate) fn read_listing(data: impl Read, remaining: &mut usize) -> ListingResult<String> {
-    let mut listing = String::new();
+    let mut bytes = Vec::new();
     data.take(u64::try_from(*remaining + 1).map_err(|_| LIMIT)?)
-        .read_to_string(&mut listing)
+        .read_to_end(&mut bytes)
         .map_err(io_error)?;
-    *remaining = remaining.checked_sub(listing.len()).ok_or(LIMIT)?;
+    *remaining = remaining.checked_sub(bytes.len()).ok_or(LIMIT)?;
+    // A name in another encoding becomes a replacement character and is skipped
+    // by `safe_component`; it must not hide the rest of the directory.
+    let listing = String::from_utf8_lossy(&bytes).into_owned();
     if !listing.is_empty() && !listing.ends_with('\n') {
         return Err(INVALID_LIST);
     }
@@ -527,6 +535,7 @@ impl Listing {
     ) -> ListingResult<()> {
         let directory = directory.strip_suffix('/').unwrap_or(directory);
         let mut names = HashSet::new();
+        let mut skipped = 0usize;
         for line in listing.lines() {
             self.lines += 1;
             if self.lines > MAX_ENTRIES || line.len() > 8192 {
@@ -539,7 +548,15 @@ impl Listing {
             if !descend && !kind.eq_ignore_ascii_case("file") {
                 continue;
             }
-            if !safe_component(name) || !names.insert(name) {
+            if traverses(name) {
+                return Err(INVALID_LIST);
+            }
+            if !safe_component(name) {
+                // 服务器上的合法文件名，只是无法安全写进任务地址：跳过它，其余照常。
+                skipped += 1;
+                continue;
+            }
+            if !names.insert(name) {
                 return Err(INVALID_LIST);
             }
             let mut url = base.clone();
@@ -560,6 +577,9 @@ impl Listing {
             }
             self.entries
                 .push(file_entry(url, name, depth, directory, facts, &mut query)?);
+        }
+        if skipped > 0 {
+            tracing::warn!(skipped, "directory listing skipped unsupported names");
         }
         Ok(())
     }
@@ -664,10 +684,36 @@ mod tests {
         ] {
             assert!(directory_url(url).is_err());
         }
-        for name in ["..", "../a", "a\\b", "%2F", "C:evil", "a\rb", "a\0b", "/a"] {
+        for name in ["", ".", "..", "../a", "/a"] {
             let entry = format!("type=file;size=1;modify=20261220121212; {name}\r\n");
             assert!(parse(&entry).is_err());
         }
+    }
+
+    #[test]
+    fn unsupported_names_are_skipped_without_metadata_queries() -> ListingResult<()> {
+        for name in [
+            "a\\b",
+            "%2F",
+            "backup-10:00.tar.gz",
+            "a%20b",
+            "a\rb",
+            "a\0b",
+        ] {
+            // The bad entry has no facts: a query for it would fail the listing.
+            let entries = parse(&format!(
+                "type=file; {name}\r\ntype=file;size=1;modify=20261220121212; ok.bin\r\n"
+            ))?;
+            assert_eq!(entries.len(), 1, "{name}");
+            assert_eq!(entries[0].name, "ok.bin");
+        }
+        // Two GBK names decode to the same text; neither is a duplicate entry.
+        let listing = b"type=file; \xce\xc4\r\ntype=file; \xb5\xb5\r\ntype=file;size=1;modify=20261220121212; ok.bin\r\n";
+        let mut remaining = MAX_BYTES;
+        let text = read_listing(listing.as_slice(), &mut remaining)?;
+        assert_eq!(remaining, MAX_BYTES - listing.len());
+        assert_eq!(parse(&text)?.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -713,9 +759,7 @@ mod tests {
         };
         for line in [
             "type=dir; ..\r\n",
-            "type=dir; %2e.\r\n",
             "type=dir; foo/bar\r\n",
-            "type=dir; foo\\bar\r\n",
             "type=dir; foo\r\ntype=dir; foo\r\n",
             "type=dir; foo\r\ntype=file;size=1;modify=20261220121212; foo\r\n",
         ] {

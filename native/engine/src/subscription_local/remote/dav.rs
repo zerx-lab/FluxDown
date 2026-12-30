@@ -145,7 +145,7 @@ impl<'a> Session<'a> {
         let current = resources.pop().ok_or(CHANGED)?;
         if !resources.is_empty()
             || current.collection != collection
-            || path::child(url, &current.href, collection)?.is_some()
+            || path::child(url, &current.href, collection)? != path::Child::Itself
         {
             return Err(INVALID);
         }
@@ -258,22 +258,28 @@ pub(super) async fn list(req: &Request, recursive: bool) -> Result<Vec<Entry>, S
     let mut directories = 1;
     let mut entries = Vec::new();
     let mut count = 0;
+    let mut skipped = 0usize;
     while let Some((parent, depth)) = queue.pop_front() {
         let resources = session.properties(&parent, true).await?;
         let mut names = HashSet::new();
         let mut found_self = false;
         for resource in resources {
-            let Some(name) = path::child(&parent, &resource.href, resource.collection)? else {
+            let child = path::child(&parent, &resource.href, resource.collection)?;
+            if child == path::Child::Itself {
                 if found_self || !resource.collection {
                     return Err(INVALID.into());
                 }
                 found_self = true;
                 continue;
-            };
+            }
             count += 1;
             if count > MAX_ENTRIES {
                 return Err(LIMIT.into());
             }
+            let path::Child::Named(name) = child else {
+                skipped += 1;
+                continue;
+            };
             if !names.insert(name.clone()) {
                 return Err(INVALID.into());
             }
@@ -303,6 +309,9 @@ pub(super) async fn list(req: &Request, recursive: bool) -> Result<Vec<Entry>, S
         if !found_self {
             return Err(INVALID.into());
         }
+    }
+    if skipped > 0 {
+        tracing::warn!(skipped, "WebDAV listing skipped unsupported names");
     }
     Ok(entries)
 }

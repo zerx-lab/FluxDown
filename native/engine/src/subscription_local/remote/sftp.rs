@@ -91,6 +91,15 @@ fn component(name: &str) -> bool {
             .windows(3)
             .any(|s| s[0] == b'%' && s[1].is_ascii_hexdigit() && s[2].is_ascii_hexdigit())
 }
+
+/// 列表里的一个名字；无法写进任务地址的返回 `None` 跳过，会指向其他目录的整份拒绝。
+fn listed_name(raw: &[u8]) -> Result<Option<&str>> {
+    if raw.is_empty() || raw.contains(&b'/') {
+        return Err(INVALID.into());
+    }
+    Ok(std::str::from_utf8(raw).ok().filter(|name| component(name)))
+}
+
 fn decode_path(url: &Url) -> Result<String> {
     let mut decoded = Vec::with_capacity(url.path().len());
     let bytes = url.path().as_bytes();
@@ -405,6 +414,7 @@ async fn list_bounded(
     let mut entries = Vec::new();
     let mut count = 0;
     let mut bytes = 0;
+    let mut skipped = 0usize;
     while let Some((path, url, depth)) = queue.pop_front() {
         if !confined(sftp, &path).await?.is_dir() {
             return Err(INVALID.into());
@@ -429,18 +439,19 @@ async fn list_bounded(
             }
             let mut pending = Vec::with_capacity(batch.files.len());
             for item in batch.files {
-                let name = std::str::from_utf8(item.filename.as_bytes()).map_err(|_| INVALID)?;
+                let raw = item.filename.as_bytes();
                 count += 1;
-                bytes += name.len() + item.longname.len();
+                bytes += raw.len() + item.longname.len();
                 if count > MAX_ENTRIES || bytes > MAX_BYTES {
                     return Err(LIMIT.into());
                 }
-                if matches!(name, "." | "..") {
+                if matches!(raw, b"." | b"..") {
                     continue;
                 }
-                if !component(name) {
-                    return Err(INVALID.into());
-                }
+                let Some(name) = listed_name(raw)? else {
+                    skipped += 1;
+                    continue;
+                };
                 let child = format!("{path}/{name}");
                 bytes += path.len() + url.as_str().len();
                 if bytes > MAX_BYTES {
@@ -491,6 +502,9 @@ async fn list_bounded(
         if !confined(sftp, &path).await?.is_dir() {
             return Err(INVALID.into());
         }
+    }
+    if skipped > 0 {
+        tracing::warn!(skipped, "SFTP listing skipped unsupported names");
     }
     Ok(entries)
 }
@@ -615,6 +629,17 @@ mod tests {
         assert_eq!(eligible(&attrs), Ok(false));
         attrs.set_regular(true);
         assert_eq!(eligible(&attrs), Ok(true));
+    }
+
+    #[test]
+    fn unsupported_names_are_skipped_but_traversal_rejects_the_listing() {
+        for name in [&b"backup-10:00.tar.gz"[..], b"a%20b", b"a\\b", b"\xff.bin"] {
+            assert_eq!(listed_name(name), Ok(None));
+        }
+        assert_eq!(listed_name(b"ok.bin"), Ok(Some("ok.bin")));
+        for name in [&b""[..], b"a/b", b"/", b"../a"] {
+            assert!(listed_name(name).is_err());
+        }
     }
 
     #[tokio::test]
