@@ -52,12 +52,13 @@ fn verified_magnet(
     Ok(url)
 }
 
+/// 与手动添加同一口径：`:`、保留名和结尾的点只在 Windows 上不可用。
 fn safe_component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
-        && !name.ends_with(['.', ' '])
+        && !(cfg!(windows) && name.ends_with(['.', ' ']))
         && !name.contains(['/', '\\'])
-        && torrent_relative_path_is_safe(Path::new(name), true)
+        && torrent_relative_path_is_safe(Path::new(name), cfg!(windows))
 }
 
 pub(crate) fn inspect(bytes: &[u8], magnet: Option<&str>) -> Result<Metadata, String> {
@@ -416,11 +417,32 @@ mod tests {
     }
 
     #[test]
+    fn names_reserved_by_windows_are_refused_only_there() {
+        for name in ["Show: Part 1", "Agents.of.S.H.I.E.L.D.", "aux.c", "C:"] {
+            let len = name.len();
+            for info in [
+                format!(
+                    "d6:lengthi1e4:name{len}:{name}12:piece lengthi16384e6:pieces20:01234567890123456789e"
+                ),
+                format!(
+                    "d5:filesld6:lengthi1e4:pathl{len}:{name}eee4:name1:t12:piece lengthi16384e6:pieces20:01234567890123456789e"
+                ),
+            ] {
+                assert_eq!(
+                    inspect(&envelope(info.as_bytes()), None).is_err(),
+                    cfg!(windows),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejects_unsafe_components_and_links() {
         for (attr, path) in [
             ("", "2:.."),
             ("", "1:."),
-            ("", "2:C:"),
+            ("", "3:a/b"),
             ("", "0:"),
             ("4:attr1:l", "1:a"),
         ] {
