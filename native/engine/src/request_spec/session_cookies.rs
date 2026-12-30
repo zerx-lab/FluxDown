@@ -304,7 +304,8 @@ impl Jars {
             .filter(|pair| !pair.is_empty())
         {
             let name = pair.split('=').next().unwrap_or_default().trim();
-            if has_cookie_name(names, name) {
+            // 恢复后沿用的 Cookie 没有替换标记，也要按名去掉捕获的旧值。
+            if has_cookie_name(names, name) || has_cookie_name(fresh, name) {
                 continue;
             }
             if !merged.is_empty() {
@@ -367,6 +368,29 @@ mod tests {
         // 上次运行的迟到响应不能写进新会话。
         first.store(&url, &headers);
         assert_eq!(third.header(&url, "sid=b", false), "sid=b");
+    }
+
+    #[test]
+    fn resumed_session_never_sends_the_captured_value_next_to_its_rotation() {
+        for scheme in ["https", "http"] {
+            let url = Url::parse(&format!("{scheme}://media.example.test/list")).unwrap();
+            let first = SessionCookies::default().resume("sid=a", &[]);
+            let mut headers = HeaderMap::new();
+            headers.insert(SET_COOKIE, "sid=a2; Path=/".parse().unwrap());
+            first.store(&url, &headers);
+
+            let second = first.resume("sid=a", &[]);
+            headers.insert(SET_COOKIE, "x=1; Path=/".parse().unwrap());
+            second.store(&url, &headers);
+            // HTTPS 下发的普通 Cookie 会投影到明文分片，HTTP 学得的也可升级到 HTTPS。
+            for target in ["https", "http"] {
+                let target = Url::parse(&format!("{target}://media.example.test/part")).unwrap();
+                let value = second.header(&target, "sid=a", scheme == "http");
+                let mut pairs: Vec<_> = value.split(';').map(str::trim).collect();
+                pairs.sort_unstable();
+                assert_eq!(pairs, ["sid=a2", "x=1"], "{scheme} -> {target}");
+            }
+        }
     }
 
     #[test]
