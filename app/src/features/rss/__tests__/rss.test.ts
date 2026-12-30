@@ -188,7 +188,7 @@ describe("插件提供的订阅源", () => {
   test("插件已卸载的订阅源说明原因，可以改回内置抓取", async () => {
     const { app, fake, says } = await openRss({ sources: [source("a", { providerId: "gone" })], items: [] });
     await app.press("打开源");
-    await app.waitUntil(() => says("提供“gone”的插件"));
+    await app.waitUntil(() => says("提供「gone」的插件"));
     await app.press("id:rss-provider");
     await app.press("RSS / Atom / JSON Feed");
     await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_RSS_UPDATE_SOURCE).length === 1);

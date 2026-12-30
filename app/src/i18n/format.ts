@@ -21,6 +21,10 @@ setFileSizeUnitsSource(() =>
   prefs.get("appearance.file_size_units", "legacy") === "iec" ? "iec" : "legacy",
 );
 
+/** 数值与单位之间用不换行空格，窄屏折行时不会拆成两行。 */
+const NBSP = "\u00a0";
+const glue = (text: string): string => text.replaceAll(" ", NBSP);
+
 function split(text: string): Quantity {
   const [value = "", unit = ""] = text.split(" ");
   return { value, unit };
@@ -45,28 +49,28 @@ function speedParts(bytesPerSecond: number): Quantity {
 
 /** 已用时长：不足 1 分钟显示秒，不足 1 小时显示分钟，其余为一位小数的小时。 */
 function duration(seconds: number): string {
-  if (seconds < MINUTE) return t("etaSeconds", { n: Math.floor(seconds) });
-  if (seconds < HOUR) return t("etaMinutes", { n: Math.floor(seconds / MINUTE) });
-  return t("etaHours", { n: (seconds / HOUR).toFixed(1) });
+  if (seconds < MINUTE) return glue(t("etaSeconds", { n: Math.floor(seconds) }));
+  if (seconds < HOUR) return glue(t("etaMinutes", { n: Math.floor(seconds / MINUTE) }));
+  return glue(t("etaHours", { n: (seconds / HOUR).toFixed(1) }));
 }
 
 
 /** 按当前语言写日期。NSH 没有该语言的数据时会退回英文，改用 `YYYY-MM-DD`，不混入英文月份。 */
-function date(unixSeconds: number): string {
+function date(unixSeconds: number, withYear = true): string {
   const tag = language();
-  const format = new Intl.DateTimeFormat(tag, { year: "numeric", month: "short", day: "numeric" });
+  const format = new Intl.DateTimeFormat(tag, { year: withYear ? "numeric" : undefined, month: "short", day: "numeric" });
   const [primary = tag] = tag.split("-");
-  if (!format.resolvedOptions().locale.startsWith(primary)) return formatDateTime(unixSeconds).slice(0, 10);
+  if (!format.resolvedOptions().locale.startsWith(primary)) return formatDateTime(unixSeconds).slice(withYear ? 0 : 5, 10);
   return format.format(unixSeconds * 1000);
 }
 
 export const fmt = {
-  bytes: formatBytes,
+  bytes: (bytes: number): string => glue(formatBytes(bytes)),
   bytesParts: (bytes: number): Quantity => split(formatBytes(bytes)),
   /** 实时速度，单位跟随「速度单位」偏好；限速值与文件大小不用它。 */
   speed(bytesPerSecond: number): string {
     const { value, unit } = speedParts(bytesPerSecond);
-    return `${value} ${unit}`;
+    return `${value}${NBSP}${unit}`;
   },
   speedParts,
   duration,
@@ -74,7 +78,10 @@ export const fmt = {
   eta: (seconds: number): string => (seconds > DAY ? t("appEtaOverDay") : duration(seconds)),
   /** `YYYY-MM-DD HH:MM:SS`；没有时间时为 `—`。 */
   dateTime: formatDateTime,
-  date,
+  date: (unixSeconds: number): string => date(unixSeconds),
+  /** 列表行里的日期：今年的不写年份。 */
+  shortDate: (unixSeconds: number, now: Date = new Date()): string =>
+    date(unixSeconds, new Date(unixSeconds * 1000).getFullYear() !== now.getFullYear()),
   relative(unixSeconds: number, now: number = Date.now() / 1000): string {
     const elapsed = now - unixSeconds;
     if (elapsed >= RELATIVE_LIMIT) return date(unixSeconds);

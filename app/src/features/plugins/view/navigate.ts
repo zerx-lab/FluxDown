@@ -31,7 +31,11 @@ export function openTarget(target: string): void {
   else router.showFeeds();
 }
 
+/** 插件自己发过几条提示：命令的「已执行」不盖掉它们。 */
+export let pluginToasts = 0;
+
 export function showPluginToast(level: ToastLevel | string, text: string): void {
+  pluginToasts += 1;
   const tone = level === "success" || level === "warning" || level === "error" ? level : "neutral";
   toast.show({ text, tone });
 }

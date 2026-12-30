@@ -1,9 +1,9 @@
 // 测试用界面：根页列出要打开的任务，任务动作用真实的那一套。
 import { View } from "nsh";
-import { registerRoute, registerTab, router } from "../../../../shell";
+import { registerRoute, registerSheet, registerTab, router } from "../../../../shell";
 import { boot } from "../../../../shell/boot";
 import { session } from "../../../../store";
-import { Button, Page, Text } from "../../../../ui";
+import { Button, Page, Sheet, Text } from "../../../../ui";
 import { registerTaskActions } from "../../../downloads/actions";
 import { register } from "../..";
 
@@ -28,6 +28,7 @@ registerRoute("queues", () => (
     <Text>与任务无关</Text>
   </Page>
 ));
+registerSheet("deleteTasks", (props) => <Sheet {...props.sheet} title="确认删除这些任务" />, { hostScoped: true });
 registerTaskActions();
 register();
 

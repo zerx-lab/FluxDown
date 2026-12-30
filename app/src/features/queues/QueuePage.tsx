@@ -1,9 +1,9 @@
 // 一个队列：启停、等待顺序、限制、定时、新任务的默认值。改动立即生效，只有定时要一起保存。
 import type { JSX } from "nsh";
-import { effect, untracked, View } from "nsh";
+import { effect, signal, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import type { QueueDto } from "../../shared/protocol";
-import { HostScoped, router, useClosePage, usePageState } from "../../shell";
+import { HostScoped, OfflineNotice, offlineReason, router, useClosePage, usePageHost, usePageState } from "../../shell";
 import { daemonField, session } from "../../store";
 import { type ActionEntry, Button, EmptyState, Page, Row, Section, Skeleton, StatusDot } from "../../ui";
 import { deleteQueue, setRunning } from "./actions";
@@ -29,19 +29,25 @@ export function QueuePage(props: { params: { queueId: string } }): JSX.Element {
 
 function Queue(props: { queueId: string; hostId: string; onRemoved: () => void }): JSX.Element {
   const { queueId, hostId, onRemoved } = untracked(() => ({ ...props }));
+  const host = usePageHost();
   const editor = createQueueEditor(queueId, hostId);
   const { queue } = editor;
   const schedule = useScheduleDraft(editor, queueId, hostId);
-  const menu = (): ActionEntry[] => [
-    {
-      id: "rename",
-      label: t("renameTask"),
-      icon: "pencil",
-      onSelect: () => router.present({ name: "queueName", queueId }),
-    },
-    "divider",
-    { id: "delete", label: t("deleteQueueAction"), icon: "trash-2", destructive: true, onSelect: () => void remove() },
-  ];
+  const menu = (): ActionEntry[] => {
+    const offline = offlineReason(host)?.title;
+    const blocked = { disabled: offline !== undefined, detail: offline };
+    return [
+      {
+        id: "rename",
+        label: t("renameTask"),
+        icon: "pencil",
+        ...blocked,
+        onSelect: () => router.present({ name: "queueName", queueId }),
+      },
+      "divider",
+      { id: "delete", label: t("deleteQueueAction"), icon: "trash-2", destructive: true, ...blocked, onSelect: () => void remove() },
+    ];
+  };
   const remove = async () => {
     const current = untracked(queue);
     if (current === undefined || !(await deleteQueue(current))) return;
@@ -51,14 +57,15 @@ function Queue(props: { queueId: string; hostId: string; onRemoved: () => void }
 
   return (
     <Page
-      title={queue() === undefined ? t("sidebarQueues") : labelOf(queue()!)}
+      title={queue() === undefined ? t("setShowSidebarQueues") : labelOf(queue()!)}
       variant="pushed"
       actions={
-        queue() !== undefined && !isBuiltin(queueId) && !session.readonly()
+        queue() !== undefined && !isBuiltin(queueId)
           ? [{ id: "queue-menu", icon: "ellipsis", label: t("detailActionMore"), menu: menu() }]
           : undefined
       }
     >
+      <OfflineNotice />
       <If when={queue()} else={<Missing leaving={session.hostId() !== hostId} />}>
         {(current) => (
           <View class="gap-6">
@@ -86,6 +93,13 @@ function StateSection(props: { queue: QueueDto }): JSX.Element {
     if (isMain(props.queue.queueId)) return t("mainQueueAlwaysRunningHint");
     return t(props.queue.isRunning ? "appQueueStopHint" : "appQueueStoppedHint");
   };
+  const busy = signal(false);
+  const toggle = async () => {
+    if (untracked(busy)) return;
+    busy.set(true);
+    await setRunning(props.queue.queueId, !props.queue.isRunning);
+    busy.set(false);
+  };
   return (
     <Section>
       <Row
@@ -99,8 +113,9 @@ function StateSection(props: { queue: QueueDto }): JSX.Element {
               variant={props.queue.isRunning ? "secondary" : "primary"}
               icon={props.queue.isRunning ? "pause" : "play"}
               label={t(props.queue.isRunning ? "stopQueueAction" : "startQueueAction")}
+              busy={busy()}
               disabled={session.readonly()}
-              onPress={() => void setRunning(props.queue.queueId, !props.queue.isRunning)}
+              onPress={() => void toggle()}
               testID="queue-toggle"
             />
           </If>

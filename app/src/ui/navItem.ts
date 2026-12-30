@@ -12,6 +12,8 @@ export interface NavItem {
 }
 
 export interface NavProgress {
+  /** 属于哪个导航项；底部栏把细线画在它的文字下面。 */
+  key: string;
   /** 0-1；null = 总量未知。 */
   value: number | null;
   /** 画面上的文字，如「3 个任务 · 12.4 MB/s」。只有 iOS 的传输胶囊写出来，其余只画细线。 */

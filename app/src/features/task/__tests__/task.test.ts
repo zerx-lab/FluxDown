@@ -11,9 +11,21 @@ describe("顶部", () => {
   test("进度随推送更新", async () => {
     const { app, core, until } = await openTask("t-iso");
     await until("ubuntu-26.04-desktop-arm64.iso");
-    await until("2.1 GB / 4.6 GB");
+    await until("2.1\u00a0GB / 4.6\u00a0GB");
     core.advance(60_000);
-    await app.waitUntil(() => !app.texts().some((text) => text.includes("2.1 GB / 4.6 GB")));
+    await app.waitUntil(() => !app.texts().some((text) => text.includes("2.1\u00a0GB / 4.6\u00a0GB")));
+  });
+
+  test("断线后写明正在重连，进度留在断开前，不再写剩余时间", async () => {
+    const { app, core, says, until } = await openTask("t-iso", (host) => change(host, "t-iso", { downloadedBytes: 512, totalBytes: 1024 }));
+    core.daemon(core.progress("t-iso", { status: TASK_STATUS.downloading, downloadedBytes: 512, totalBytes: 1024, speed: 1 }));
+    await until("50%");
+    await until("剩余");
+    core.disconnect();
+    await until("与「本机」的连接断开了，正在重连");
+    expect(says("剩余")).toBe(false);
+    expect(app.count("text:重新连接后可用")).toBe(0);
+    expect(app.shows("text:50%")).toBe(true);
   });
 
   test("大小未知时写已下载的大小，不写百分比", async () => {
@@ -34,7 +46,7 @@ describe("顶部", () => {
   test("0 字节、没有扩展名的已完成任务", async () => {
     const { until } = await openTask("t-noext");
     await until("LICENSE");
-    await until("0 B");
+    await until("0\u00a0B");
   });
 
   test("已完成的任务写出平均、峰值与用时；旧主机没有记录就不写", async () => {
@@ -43,7 +55,7 @@ describe("顶部", () => {
       const { app, says, until } = await openTask("t-photo", (core) => core.respond(METHOD.DAEMON_TASK_SPEED_HISTORY, () => answer));
       if (answer !== null) await until("平均速度");
       await app.wait(200);
-      expect([says("平均速度"), says("2.0 MB/s"), says("3.0 MB/s")]).toEqual(Array(3).fill(answer !== null));
+      expect([says("平均速度"), says("2.0\u00a0MB/s"), says("3.0\u00a0MB/s")]).toEqual(Array(3).fill(answer !== null));
     }
   });
 
@@ -54,12 +66,15 @@ describe("顶部", () => {
     const { app, until } = await openTask("t-paused", (core) =>
       core.respond(METHOD.DAEMON_TASK_SPEED_HISTORY, () => ({ ...LONG_RECORD, taskId: "t-paused" })),
     );
-    await until("最高 60.0 MB/s");
+    const caption = () => app.texts("id:task-curve-caption").join("");
+    await app.waitFor("id:task-curve-caption");
+    // 峰值在「速度」一节里写过了，图下不再写。
+    expect(caption()).toBe("速度曲线");
     await app.drag("id:task-curve", { x: 40 });
-    await until("最高 60.0 MB/s");
+    await app.waitUntil(() => caption() === "速度曲线");
     await app.dragAndHold("id:task-curve", { x: 40 });
     await until("开始后");
-    expect(app.texts("id:task-curve-caption").join("")).toMatch(/^开始后 \d+ 秒 · \d+\.0 MB\/s$/);
+    expect(app.texts("id:task-curve-caption").join("")).toMatch(/^开始后 \d+\u00a0秒 · \d+\.0\u00a0MB\/s$/);
   });
 
   test("失败时先说原因：头部不画曲线，移到「速度」一节", async () => {
@@ -148,6 +163,38 @@ describe("重新下载", () => {
     answer();
     await app.waitUntil(() => !says("任务详情"));
   });
+
+  test("失败横幅的「重新下载」请求期间不能再按一次", async () => {
+    const { app, fake } = await openTask("t-failed", (core) =>
+      change(core, "t-failed", { errorMessage: "checksum mismatch: expected 1f, got 2e", downloadedBytes: 0 }),
+    );
+    const answer = fake.hold(CALL);
+    await app.press("role:button[重新下载]");
+    await app.waitUntil(() => !app.enabled("role:button[重新下载]"));
+    expect(fake.argsOf(CALL)).toHaveLength(1);
+    answer();
+  });
+});
+
+test("清理空间：没勾选时删除按不下去，勾选后点关闭不弹确认，点删除按钮才弹", async () => {
+  const { app, says, until } = await openTask("t-failed", (core) =>
+    change(core, "t-failed", { errorMessage: "io error: No space left on device (os error 28)" }),
+  );
+  const pick = async () => {
+    await app.press("role:button[清理空间]");
+    await app.waitFor("id:free-space-sheet");
+    expect(app.accessibility("role:button[选择要删除的下载]")?.disabled).toBe(true);
+    await app.press("text:aurora-over-tromso.jpg");
+    await until("删除 1 个");
+    return app.texts().find((text) => text.startsWith("删除 1 个"))!;
+  };
+  await pick();
+  await app.press("id:free-space-sheet >> role:button[关闭]");
+  await app.waitFor("id:free-space-sheet", { state: "gone" });
+  await app.wait(600);
+  expect(says("确认删除这些任务")).toBe(false);
+  await app.press(await pick());
+  await until("确认删除这些任务");
 });
 
 describe("核对哈希", () => {
@@ -382,5 +429,42 @@ describe("日志", () => {
     broken = false;
     await app.press("role:button[重试]");
     await until("记录 1");
+  });
+
+  /** 打开完整日志，手里只有最近一页。 */
+  async function openFullLog() {
+    const entries = Array.from({ length: PAGE * 2 + 50 }, (_, index) => entry(index + 1));
+    const screen = await openTask("t-iso", (core) => journal(core, entries));
+    await screen.app.press("id:task-tab-log");
+    await screen.app.press("id:task-log-all");
+    await screen.until(`记录 ${entries.length}`);
+    return { ...screen, entries };
+  }
+
+  test("复制日志取齐更早的页；取不到时说明，什么也不复制", async () => {
+    const { app, fake, until, entries } = await openFullLog();
+    fake.fail(METHOD.DAEMON_TASK_ACTIVITY, new BridgeError("timeout", "timeout"));
+    await app.press("id:log-copy");
+    await until("没有取到全部日志");
+    expect(fake.argsOf("clipboard.write")).toHaveLength(0);
+    await app.press("id:log-copy");
+    await app.waitUntil(() => fake.argsOf("clipboard.write").length === 1);
+    const [{ text }] = fake.argsOf<{ text: string }>("clipboard.write");
+    const lines = text.split("\n");
+    expect(lines).toHaveLength(entries.length);
+    expect(lines[0]).toMatch(/记录 1$/);
+  });
+
+  test("更早的记录取不到时停下转圈，点重试接着取", async () => {
+    const { app, fake, says, until } = await openFullLog();
+    const queries = () => fake.argsOf(METHOD.DAEMON_TASK_ACTIVITY).length;
+    fake.fail(METHOD.DAEMON_TASK_ACTIVITY, new BridgeError("timeout", "timeout"), Number.POSITIVE_INFINITY);
+    await app.scroll("id:log-list", -100_000);
+    await until("无法加载活动记录");
+    expect(says("正在加载")).toBe(false);
+    const failed = queries();
+    fake.heal(METHOD.DAEMON_TASK_ACTIVITY);
+    await app.press("role:button[重试]");
+    await app.waitUntil(() => queries() > failed && !says("无法加载活动记录"));
   });
 });

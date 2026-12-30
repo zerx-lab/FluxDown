@@ -99,8 +99,8 @@ export function FeedPage(): JSX.Element {
       tag={<HostTag />}
       banner={<HostBanner />}
       actions={[
-        ...(rssSources().length > 0 ? [{ id: "rss-more", icon: "ellipsis", label: t("detailActionMore"), menu: menu() } as const] : []),
         { id: "rss-manage", icon: "settings-2", label: t("appRssManage"), onPress: () => router.open({ name: "rssSources" }) },
+        ...(rssSources().length > 0 ? [{ id: "rss-more", icon: "ellipsis", label: t("detailActionMore"), menu: menu() } as const] : []),
       ]}
       selection={
         picked() && {

@@ -56,6 +56,7 @@ function DefaultFolder(): JSX.Element {
   };
   const recording = () => settings.value(SAVE_DIR_HISTORY_ENABLED_PREF) !== false;
   const recent = () => readSaveDirHistory(settings.value(SAVE_DIR_HISTORY_PREF)).filter((path) => path !== dir());
+  const forgetError = () => saveError(host, SAVE_DIR_HISTORY_PREF) ?? saveError(host, CATEGORY_SAVE_DIR_HISTORY_PREF);
 
   const forget = async () => {
     animateNextUpdate();
@@ -98,7 +99,7 @@ function DefaultFolder(): JSX.Element {
         </SettingItem>
         <SubpageRow page="categories" description={t("setSubCategoriesDesc")} />
       </Section>
-      <If when={recording() && recent().length > 0}>
+      <If when={recording() && (recent().length > 0 || forgetError() !== null)}>
         <Section
           title={t("saveDirRecent")}
           description={t("appHostSetRecentDesc")}
@@ -113,6 +114,7 @@ function DefaultFolder(): JSX.Element {
             />
           }
         >
+          <If when={forgetError()}>{(message) => <Row title={t("appHostSetNotSaved")} error={message()} />}</If>
           <Each of={recent()}>
             {(path) => (
               <Row

@@ -82,6 +82,51 @@ describe("队列页", () => {
     await app.waitFor("id:queue-name", { state: "gone" });
   });
 
+  test("切换主机完成时新建面板随旧主机关闭，不会建到新主机上", async () => {
+    const { app, fake } = await openQueues();
+    const connect = fake.hold("session.open");
+    await app.press("换主机");
+    await app.press("打开队列");
+    await app.waitFor("id:queue-create");
+    await app.press("id:queue-create");
+    await app.waitFor("id:queue-name");
+    connect();
+    await app.waitFor("id:queue-name", { state: "gone", timeout: 5000 });
+    expect(fake.argsOf("daemon.queue.create")).toHaveLength(0);
+  });
+
+  test("队列名写到一半就返回：先问，选继续编辑后内容还在", async () => {
+    const { app, fake } = await openQueues();
+    const asked: string[] = [];
+    app.onDialog((dialog) => {
+      asked.push(dialog.message ?? "");
+      return "继续编辑";
+    });
+    await app.press("打开队列");
+    await app.waitFor("id:queue-create");
+    await app.press("id:queue-create");
+    await app.waitFor("id:queue-name");
+    await app.type("id:queue-name", "周末");
+    await app.back();
+    await app.waitUntil(() => asked.length === 1);
+    expect(asked[0]).toContain("填写的内容不会保留");
+    await app.submit("id:queue-name");
+    await app.waitFor("id:queue-order");
+    expect(fake.argsOf<{ name: string }>("daemon.queue.create")[0].name).toBe("周末");
+  });
+
+  test("启停请求没有回来之前不能再按一次", async () => {
+    const { app, hold } = await openQueues();
+    const start = hold("daemon.queue.start");
+    await app.press("打开夜间");
+    await app.waitFor("id:queue-toggle");
+    await app.press("id:queue-toggle");
+    await app.waitUntil(start.arrived);
+    expect(app.enabled("id:queue-toggle")).toBe(false);
+    start.release();
+    await app.waitUntil(() => app.enabled("id:queue-toggle"));
+  });
+
   test("并发从 0 起调，0 说明仍受主机合计约束", async () => {
     const { app, says, queues } = await openQueues();
     await app.press("打开夜间");
@@ -255,6 +300,8 @@ describe("队列页", () => {
     await app.waitFor("id:queue-toggle");
     fake.core().disconnect();
     await app.waitUntil(() => !app.enabled("id:queue-toggle"));
+    await app.waitUntil(() => app.texts().some((text) => text.includes("连上之后才能修改")));
+    expect(app.shows("id:queue-menu")).toBe(true);
     expect(app.shows("甲.bin")).toBe(true);
     expect(app.shows("label:排序 甲.bin")).toBe(false);
   });

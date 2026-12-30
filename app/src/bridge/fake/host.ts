@@ -143,7 +143,7 @@ export function createFakeHost(overrides: FakeHostOverrides = {}): FakeHost {
     if (found === undefined) {
       const saveDir = hostId === LOCAL_HOST_ID ? storageOf(params.platform).downloads : "/volume1/downloads";
       found = new FakeCore(hostId, { now, flavor: params.flavor, saveDir });
-      if (overrides.autoplay) found.recordSpeed();
+      if (overrides.autoplay) found.serveDetails();
       cores.set(hostId, found);
     }
     return found;

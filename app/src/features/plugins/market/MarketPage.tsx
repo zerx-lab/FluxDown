@@ -1,6 +1,6 @@
 // 设置 › 插件 › 插件市场：列表、搜索、排序、收藏与专属插件（DESIGN §17.3）。装在页面所属的主机上。
 import type { JSX } from "nsh";
-import { computed, signal, View } from "nsh";
+import { computed, signal, untracked, View } from "nsh";
 import { fmt, type MessageKey, t } from "../../../i18n";
 import {
   arrangeMarket,
@@ -107,7 +107,13 @@ export function MarketPage(): JSX.Element {
       </View>
       <MissingComponents names={missing()} />
       <Each of={notices()} key={([identity]) => identity}>
-        {(item) => <Banner tone="info" title={item()[1].notice ?? ""} />}
+        {(item) => (
+          <Banner
+            tone="info"
+            title={item()[1].notice ?? ""}
+            actions={[{ label: t("appPluginOpenPage"), onPress: () => router.push({ name: "plugin", identity: untracked(() => item()[0]) }) }]}
+          />
+        )}
       </Each>
 
       <If when={privateView() !== "hidden"}>
@@ -216,6 +222,7 @@ function MarketRow(props: { market: HostMarket; entry: MarketEntryDto }): JSX.El
   const action = () => marketAction(props.entry, installed(), host.data.hello()?.serviceVersion ?? "");
   const busy = () => props.market.installing().has(id());
   const failure = () => props.market.failure(id());
+  props.market.showsFailure(id, usePageActive());
   const exclusive = () => props.entry.channel === "private";
   const open = () => router.present({ name: "marketPlugin", pluginId: id(), private: exclusive(), step: "detail" });
   const act = () => (action() === "update" ? props.market.requestUpdate(props.entry) : open());

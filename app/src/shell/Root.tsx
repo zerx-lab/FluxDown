@@ -151,6 +151,7 @@ function overallProgress(): NavProgress | null {
   if (count === 0) return null;
   const speed = fmt.speed(downloadBps);
   return {
+    key: "downloads",
     value: totalBytes ? Math.min(1, downloadedBytes / totalBytes) : null,
     text: `${t("appPanelCount", { n: count })} · ${speed}`,
     label: t("appNavTransfers", { n: count, speed }),

@@ -1,6 +1,6 @@
 // 识别结果：一个链接看名字、大小与站点；多个链接列出前几条，其余在完整清单里。
 import type { JSX } from "nsh";
-import { signal, untracked } from "nsh";
+import { effect, signal, untracked } from "nsh";
 import { fmt, t } from "../../../i18n";
 import { browserAvailable } from "../../../shell";
 import { animateNextUpdate } from "../../../theme";
@@ -10,7 +10,7 @@ import { isPlaylistUrl, useSettled } from "../lookups";
 import type { LineIssue } from "../recognize";
 import { AllLinksSheet } from "./AllLinksSheet";
 import type { Duplicates } from "./duplicates";
-import { FileRow, LinkRow } from "./LinkRow";
+import { createRenaming, FileRow, LinkRow } from "./LinkRow";
 import { isPage, issueText } from "./text";
 
 /** 面板里直接列出的条数；更多的进完整清单，不一次建出几千行。 */
@@ -30,7 +30,13 @@ export interface ResultsSectionProps {
 
 export function ResultsSection(props: ResultsSectionProps): JSX.Element {
   const listing = signal(false);
+  const renaming = createRenaming();
   const links = () => props.form.links();
+  // 链接删掉后改名也作废：表单里的名字已经清除，再粘贴同一条时不能接着显示旧的。
+  effect(() => {
+    const editing = renaming.current();
+    if (editing !== null && !links().some(({ url }) => url === editing.url)) renaming.current.set(null);
+  });
   const files = () => props.form.files();
   const total = () => links().length + files().length;
   const only = () => (total() === 1 ? links()[0] : undefined);
@@ -77,7 +83,9 @@ export function ResultsSection(props: ResultsSectionProps): JSX.Element {
                 {(file) => <FileRow form={props.form} file={file()} size={file().item.size === null ? "" : fmt.bytes(file().item.size ?? 0)} />}
               </Each>
               <Each of={links().slice(0, Math.max(0, PREVIEW - files().length))} key={(link) => link.url}>
-                {(link) => <LinkRow form={props.form} link={link()} note={known().has(link().url) ? t("appNewInList") : undefined} />}
+                {(link) => (
+                  <LinkRow form={props.form} link={link()} renaming={renaming} note={known().has(link().url) ? t("appNewInList") : undefined} />
+                )}
               </Each>
               <If when={total() > PREVIEW}>
                 <Row title={t("appNewShowAll", { n: total() })} icon="list" onPress={() => listing.set(true)} testID="new-show-all" />
@@ -88,7 +96,7 @@ export function ResultsSection(props: ResultsSectionProps): JSX.Element {
       >
         {(link) => (
           <Section testID="new-results">
-            <LinkRow form={props.form} link={link()} probe={props.form.probe()} />
+            <LinkRow form={props.form} link={link()} renaming={renaming} probe={props.form.probe()} />
             <If when={canBrowse() && isPage(link(), props.form.probe())}>
               <Row
                 title={t("appWebOpenHere")}

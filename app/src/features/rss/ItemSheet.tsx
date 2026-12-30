@@ -1,17 +1,18 @@
 // 一个条目的详情：完整标题、状态与原因、图片、来源页。
 import type { JSX } from "nsh";
-import { Image, resource, untracked, View } from "nsh";
+import { Image, resource, signal, untracked, View } from "nsh";
+import { native } from "../../bridge";
 import { fmt, t } from "../../i18n";
 import type { RssItemDto } from "../../shared/protocol";
 import { RpcError } from "../../shared/reducer";
 import { sourceDisplayName } from "../../shared/rss";
-import { browserAvailable, openPage, pageIcon, router, type SheetControl, type Sheets, usePageHost } from "../../shell";
+import { browserAvailable, OfflineNotice, openPage, pageIcon, router, type SheetControl, type Sheets, usePageHost } from "../../shell";
 import { session } from "../../store";
 import { Button, Card, EmptyState, Row, Sheet, Skeleton, Text } from "../../ui";
-import { copyText, itemBusy, itemProblem, loadImage, runItems } from "./actions";
+import { itemBusy, itemProblem, loadImage, runItems } from "./actions";
 import { findItem, followItems, rssSource } from "./feed";
 import { isPending } from "./model";
-import { episodeText, hasTask, statusOf, titleText } from "./text";
+import { episodeText, hasTask, hostFailure, statusOf, titleText } from "./text";
 
 const MAX_IMAGES = 4;
 
@@ -22,6 +23,7 @@ export function ItemSheet(props: { params: Sheets["rssItem"]; sheet: SheetContro
 
   return (
     <Sheet {...props.sheet} title={t("appRssItem")} footer={<If when={item()}>{(current) => <Actions item={current()} onClose={props.sheet.onClose} />}</If>}>
+      <OfflineNotice />
       <If when={item()} else={<EmptyState icon="rss" title={t("appRssItemGone")} />}>
         {(current) => <Details item={current()} onClose={props.sheet.onClose} />}
       </If>
@@ -37,6 +39,16 @@ function Details(props: { item: RssItemDto; onClose: () => void }): JSX.Element 
     // 在应用里打开时面板会盖住网页。
     if (untracked(browserAvailable)) props.onClose();
     void openPage(props.item.link);
+  };
+  // 面板打开时提示条不出现，复制的结果写在这一行。
+  const copied = signal<{ error: string | null } | null>(null);
+  const copy = async () => {
+    try {
+      await native.clipboard.write({ text: untracked(() => props.item.link) });
+      copied.set({ error: null });
+    } catch (error) {
+      copied.set({ error: hostFailure(error) });
+    }
   };
   return (
     <>
@@ -62,7 +74,15 @@ function Details(props: { item: RssItemDto; onClose: () => void }): JSX.Element 
             onPress={openSource}
             testID="rss-item-page"
           />
-          <Row title={t("detailActionCopyLink")} icon="copy" accessory="none" onPress={() => void copyText(props.item.link)} />
+          <Row
+            title={t("detailActionCopyLink")}
+            icon="copy"
+            accessory="none"
+            value={copied()?.error === null ? t("mobileRssCopied") : undefined}
+            error={copied()?.error}
+            onPress={() => void copy()}
+            testID="rss-item-copy"
+          />
         </Card>
       </If>
     </>

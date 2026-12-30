@@ -175,7 +175,7 @@ type PermissionName = "notifications" | "allFiles" | "localNetwork" | "batteryUn
 "clipboard.write"     { text, sensitive?: boolean } → null
 ```
 
-- `clipboard.read` 只在剪贴板里有文字或链接时才读内容；先看类型，复制的是图片时不触发系统的读取提示，返回 `null`。
+- `clipboard.read` 只在剪贴板里有文字或链接时才读内容；先看类型，复制的是图片时不触发系统的读取提示，返回 `null`。iOS 上有文字但用户不允许读取时报 `unavailable`，`text` 说明可以改用输入框的粘贴，不当成剪贴板为空。
 - iOS 由程序读剪贴板时系统会询问是否允许，所以粘贴按钮用外壳注册的原生组件 `fluxdown.paste`（`UIPasteControl`），用户点它不再询问。属性 `background`、`foreground`（颜色）、`radius`、`display`（`"full"` 图标加文字，缺省；`"icon"` 只有图标）；组件事件 `reading {}`（点下按钮，开始读取）与 `paste { text: string | null }`（读到了，没有文字或链接时为 `null`）；从别的设备复制来的内容，两者之间会隔一会儿。按钮文字由系统给出。Android 没有这个组件，用普通按钮加 `clipboard.read`。
 
 ### 3.7 唤起
@@ -318,7 +318,7 @@ interface BrowserResource {
 组件事件 openTab     { url, foreground: boolean }                        // 网页迟迟不来时（约 400 ms）先发，此时还不知道是网页还是文件
 组件事件 close       { blank: boolean }                                  // 请界面关掉这个标签页；blank = 从未显示过网页，只触发了下载
 组件事件 longPress   { link: string | null; image: string | null; media: string | null; text: string | null }
-组件事件 external    { id, url, appLabel: string | null, mainFrame: boolean } // mainFrame = false：由内嵌的框架发起，多为广告
+组件事件 external    { id, url, appLabel: string | null, mainFrame: boolean, byUser: boolean } // mainFrame = false：由内嵌的框架发起，多为广告；byUser：这次跳转由点按引起，拒绝过也照样询问
 组件事件 scroll      { direction: "up" | "down" | "end" }                // 只在方向变化时发；`down` 只算手指、滚轮或按键引起的滚动
 组件事件 fullscreen  { on: boolean }
 组件事件 findResult  { index: number; count: number }                    // 计数完成时发，index 从 0 起

@@ -76,6 +76,7 @@ export function ClientRuleSheet(props: { params: Sheets["guardClientRule"]; shee
     <Sheet
       {...props.sheet}
       title={title()}
+      description={t("appGuardScope", { host: host.name() })}
       footer={
         <Button block label={t("webhookSaveEndpoint")} busy={busy()} disabled={host.data.readonly()} onPress={() => void save()} testID="guard-rule-save" />
       }
@@ -104,7 +105,7 @@ export function ClientRuleSheet(props: { params: Sheets["guardClientRule"]; shee
         </Card>
         <If when={draft().action === "ban"}>
           <NumberField
-            label={t("btGuardClientRuleBanMinutes")}
+            label={t("appGuardRuleBanLength")}
             value={draft().banMinutes}
             onChange={(value) => patch({ banMinutes: value ?? 0 })}
             min={1}

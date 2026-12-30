@@ -4,7 +4,7 @@ import { computed, effect, untracked } from "nsh";
 import { fmt, t } from "../../i18n";
 import { isRecording, type DownloadTaskView } from "../../shared/downloads";
 import type { TaskSpeedHistoryDto } from "../../shared/protocol";
-import { type PageHost, taskNotes, usePageActive, usePageHost } from "../../shell";
+import { offlineReason, type PageHost, taskNotes, usePageActive, usePageHost } from "../../shell";
 import { animateNextUpdate } from "../../theme";
 import { Stats, Text } from "../../ui";
 import { blockedReason } from "./ActionBar";
@@ -67,6 +67,9 @@ export function Hero(props: HeroProps): JSX.Element {
     ].join(" · ");
   });
   const blocked = computed(() => {
+    // 断线时按钮都不能用，写明是哪台主机、是不是正在重连，不只说「重新连接后可用」。
+    const offline = offlineReason(host);
+    if (offline !== null) return offline.title;
     const dto = host.data.task(props.taskId);
     return dto === undefined ? null : blockedReason(dto);
   });
@@ -85,7 +88,7 @@ export function Hero(props: HeroProps): JSX.Element {
               when={state() === "downloading"}
               else={
                 <If when={state() === "failed" ? null : props.record}>
-                  {(record) => <RecordCurve record={record()} plain={state() === "completed"} />}
+                  {(record) => <RecordCurve record={record()} />}
                 </If>
               }
             >
@@ -121,8 +124,9 @@ function Progress(props: { view: DownloadTaskView }): JSX.Element {
       id={props.view.taskId}
       metric={heroMetric(props.view, runtime())}
       speed={running() ? (props.view.speed ?? 0) : null}
+      stale={data.readonly()}
       amount={amountText(props.view, runtime())}
-      etaSeconds={running() && !isRecording(props.view) ? props.view.etaSeconds : null}
+      etaSeconds={running() && !isRecording(props.view) && !data.readonly() ? props.view.etaSeconds : null}
       value={progress()}
       totalBytes={props.view.sizeBytes > 0 ? props.view.sizeBytes : undefined}
       segments={runtime()?.segments}

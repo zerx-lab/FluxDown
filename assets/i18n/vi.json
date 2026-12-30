@@ -3485,7 +3485,7 @@
   "mobileChecksumInvalid": "Mã băm phải gồm 32, 40, 64 hoặc 128 ký tự thập lục phân",
   "mobileCollapse": "Thu gọn",
   "mobileExpand": "Mở rộng",
-  "mobileDiscard": "Bỏ qua",
+  "mobileDiscard": "Loại bỏ",
   "mobileDiscardMessage": "Các liên kết và tùy chọn bạn đã nhập sẽ không được lưu.",
   "mobileDiscardTitle": "Bỏ qua tải xuống này?",
   "mobileDownloadStartedN": "Đã bắt đầu {n} lượt tải xuống",

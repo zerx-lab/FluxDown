@@ -7,6 +7,7 @@ import { effect, keyboardFrame, platform, safeArea, Scroll, type Signal, signal,
 import { Sheet as BaseSheet, type SheetDetent } from "nsh/base";
 import { BarActions } from "./BarActions";
 import { IconButton } from "./Button";
+import { InSheet } from "./containers";
 import { isCramped, isLandscape } from "./env";
 import { SystemSheet } from "./ios/Sheet";
 import { hairline } from "./marks";
@@ -57,7 +58,20 @@ const PANEL_WIDTH = 640;
 const HALF: SheetDetent = { fraction: 0.5 };
 const FULL: SheetDetent = "large";
 
-export const Sheet: (props: SheetProps) => JSX.Element = platform.os === "ios" ? SystemSheet : DrawnSheet;
+const PlatformSheet = platform.os === "ios" ? SystemSheet : DrawnSheet;
+
+const openSheets = signal(0);
+/** 有面板开着，不论由谁打开。提示条在面板底下，要等它们关掉。 */
+export const isSheetOpen = (): boolean => openSheets() > 0;
+
+export function Sheet(props: SheetProps): JSX.Element {
+  effect(() => {
+    if (!props.open) return;
+    openSheets.update((count) => count + 1);
+    return () => openSheets.update((count) => count - 1);
+  });
+  return PlatformSheet(props);
+}
 
 function DrawnSheet(props: SheetProps): JSX.Element {
   const dismissible = () => props.dismissible !== false;
@@ -153,7 +167,7 @@ function SheetBody(props: { sheet: SheetProps; fixed: boolean; hasFooter: boolea
         else={
           // 列表自己避让安全区；操作区在侧边时它不知道，这里代劳。
           <View class={height()} style={{ paddingBottom: props.hasFooter ? clear() : 0 }}>
-            {props.sheet.children}
+            <InSheet.Provider value={false}>{props.sheet.children}</InSheet.Provider>
           </View>
         }
       >
@@ -162,7 +176,7 @@ function SheetBody(props: { sheet: SheetProps; fixed: boolean; hasFooter: boolea
             <SheetHeading sheet={props.sheet} />
           </If>
           <View class={props.sheet.padded === false ? "" : "gap-4 px-4"} style={{ paddingBottom: 16 + clear() }}>
-            {props.sheet.children}
+            <InSheet.Provider value={props.sheet.padded !== false}>{props.sheet.children}</InSheet.Provider>
           </View>
         </Scroll>
       </If>

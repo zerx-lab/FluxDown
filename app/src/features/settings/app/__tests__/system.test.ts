@@ -33,7 +33,7 @@ describe("应用更新", () => {
     fake.emit("update.changed", available());
     await until("你跳过了这个版本");
     expect(app.shows("跳过此版本")).toBe(false);
-    expect(app.shows("下载更新 (64.0 MB)")).toBe(true);
+    expect(app.shows("下载更新 (64.0\u00a0MB)")).toBe(true);
     await app.back();
     await app.back();
     await app.waitUntil(() => !dotted(shell));
@@ -44,15 +44,15 @@ describe("应用更新", () => {
     fake.emit("update.changed", available());
     await app.setNetworkState({ kind: "cellular", expensive: true });
     app.onDialog(() => "取消");
-    await app.press("下载更新 (64.0 MB)");
+    await app.press("下载更新 (64.0\u00a0MB)");
     await app.waitUntil(() => app.dialogs().length === 1);
     expect(fake.argsOf("update.download")).toHaveLength(0);
 
-    app.onDialog(() => "下载更新 (64.0 MB)");
-    await app.press("下载更新 (64.0 MB)");
+    app.onDialog(() => "下载更新 (64.0\u00a0MB)");
+    await app.press("下载更新 (64.0\u00a0MB)");
     await app.waitUntil(() => fake.argsOf("update.download").length === 1);
     fake.emit("update.changed", available({ phase: "downloading", downloadedBytes: 16 * 1024 * 1024 }));
-    await until("16.0 MB / 64.0 MB");
+    await until("16.0\u00a0MB / 64.0\u00a0MB");
     expect(says("跳过此版本")).toBe(false);
     await app.press("取消");
     await app.waitUntil(() => fake.argsOf("update.cancel").length === 1);

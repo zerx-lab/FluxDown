@@ -15,6 +15,7 @@ import { METHOD, SEEDING_STATUS, TASK_STATUS } from "../../shared/protocol";
 import { applyAgentEvents } from "../../shared/reducer";
 import { BridgeError } from "../error";
 import type { ImportUpdate, WireError, WireItem } from "../types";
+import { sampleBtFiles, sampleBtStatus } from "./btSamples";
 import { installCreating, PROBED_SIZE } from "./creating";
 import { sampleRssItems } from "./rssSamples";
 import { MIB, sampleHello, sampleRuntime, sampleSnapshot, sampleSpeedHistory } from "./samples";
@@ -159,8 +160,10 @@ export class FakeCore {
     return task;
   }
 
-  /** 开始提供速度记录。有了它曲线会一直滚动，测试等不到画面静止，所以只给演示用。 */
-  recordSpeed(): void {
+  /** 开始提供详情里的速度记录与做种样例，只给演示用：曲线会一直滚动，测试等不到画面静止；种子的应答由各测试自己给。 */
+  serveDetails(): void {
+    this.respond(METHOD.DAEMON_TASK_BT_FILES, () => sampleBtFiles());
+    this.respond(METHOD.DAEMON_TASK_BT_STATUS, () => sampleBtStatus(Date.now()));
     this.respond(METHOD.DAEMON_TASK_SPEED_HISTORY, (params) => {
       const { taskId } = params as TaskSpeedHistoryQuery;
       return sampleSpeedHistory(this.task(taskId), this.speeds.get(taskId) ?? DEFAULT_SPEED);

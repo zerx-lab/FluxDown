@@ -4,7 +4,7 @@ import { effect, signal, untracked, View } from "nsh";
 import { native } from "../../../bridge";
 import { fmt, t } from "../../../i18n";
 import type { PluginArchiveRulesDto, PluginDto } from "../../../shared/protocol";
-import { toast, usePageActive, usePageHost } from "../../../shell";
+import { reasonOf, toast, usePageActive, usePageHost } from "../../../shell";
 import { Button, Row, Section, Text } from "../../../ui";
 
 const when = (ms: number) => fmt.dateTime(Math.floor(ms / 1000));
@@ -15,7 +15,8 @@ export function PluginArchiveRules(props: { plugin: PluginDto }): JSX.Element {
   const identity = untracked(() => props.plugin.identity);
   const status = signal<PluginArchiveRulesDto | null>(null);
   const busy = signal(false);
-  const outcome = signal<"success" | "error" | null>(null);
+  /** 读状态或检查更新的结果；读成功不用说。 */
+  const outcome = signal<{ failed: boolean; text: string } | null>(null);
   let latest = 0;
 
   const load = async (refresh: boolean) => {
@@ -26,9 +27,11 @@ export function PluginArchiveRules(props: { plugin: PluginDto }): JSX.Element {
       const next = await host.rpc.daemon.plugin.archiveRules({ identity, refresh });
       if (mine !== latest) return;
       status.set(next);
-      if (refresh) outcome.set("success");
-    } catch {
-      if (mine === latest) outcome.set("error");
+      if (refresh) outcome.set({ failed: false, text: untracked(() => t("pluginArchiveRulesRefreshSuccess")) });
+    } catch (error) {
+      if (mine !== latest) return;
+      const key = refresh ? "pluginOpUpdateFailed" : "appPluginArchiveRulesReadFailed";
+      outcome.set({ failed: true, text: untracked(() => t(key, { message: reasonOf(error, host.name()) })) });
     } finally {
       if (mine === latest) busy.set(false);
     }
@@ -84,8 +87,8 @@ export function PluginArchiveRules(props: { plugin: PluginDto }): JSX.Element {
         />
         <If when={outcome()}>
           {(result) => (
-            <Text variant="meta" tone={result() === "error" ? "destructive" : "muted"}>
-              {t(result() === "error" ? "pluginArchiveRulesRefreshError" : "pluginArchiveRulesRefreshSuccess")}
+            <Text variant="meta" tone={result().failed ? "destructive" : "muted"}>
+              {result().text}
             </Text>
           )}
         </If>

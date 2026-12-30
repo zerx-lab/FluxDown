@@ -69,6 +69,7 @@ public enum TextKey: String, CaseIterable, Sendable {
     case mobileNoBrowser
     case mobileNoSettingsApp
     case appAuthUnavailable
+    case appClipboardBlocked
     case accountAvatarInvalid
     case appPhotoUnavailable
     case appQrTooLong

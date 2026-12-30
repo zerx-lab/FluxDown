@@ -5,6 +5,7 @@ import { cleanup, computed, context, effect, safeArea, safeAreaInsets, Scroll, s
 import { createNavStack, Dialog, NavPage, NavStack, type SheetDetent } from "nsh/base";
 import { BarActions } from "../BarActions";
 import { FloatingActions } from "../Button";
+import { InSheet } from "../containers";
 import { isCramped, isLandscape } from "../env";
 import type { SheetCloseReason, SheetProps } from "../Sheet";
 import { SheetAsks } from "../SheetAsks";
@@ -229,7 +230,7 @@ function SheetBody(props: { sheet: SheetProps; covered: boolean; onHeight: (heig
   });
   return (
     // 深色的半屏玻璃会透出后面的内容，次要文字的对比度只剩约 2:1；垫上这层后在 4.5:1 以上。
-    <View class="flex-1 flex-row dark:bg-raised/75" style={{ paddingLeft: insets().left, paddingRight: insets().right }}>
+    <View class="flex-1 flex-row dark:bg-raised/95" style={{ paddingLeft: insets().left, paddingRight: insets().right }}>
       <View class="min-w-0 flex-1" testID={props.sheet.testID}>
         <If
           when={scrolls()}
@@ -237,7 +238,7 @@ function SheetBody(props: { sheet: SheetProps; covered: boolean; onHeight: (heig
             <View class="min-h-0 flex-1" style={{ paddingTop: top() }}>
               <Lead sheet={props.sheet} class="px-4 pb-3" />
               <View class="min-h-0 flex-1" style={{ paddingBottom: aboveKeyboard(covered()) }}>
-                {props.sheet.children}
+                <InSheet.Provider value={false}>{props.sheet.children}</InSheet.Provider>
               </View>
             </View>
           }
@@ -252,7 +253,9 @@ function SheetBody(props: { sheet: SheetProps; covered: boolean; onHeight: (heig
           >
             <View onLayout={({ bounds }) => contentHeight.set(bounds.size.height)}>
               <Lead sheet={props.sheet} class="px-4 pb-4" />
-              <View class={props.sheet.padded === false ? "" : "gap-4 px-4"}>{props.sheet.children}</View>
+              <View class={props.sheet.padded === false ? "" : "gap-4 px-4"}>
+                <InSheet.Provider value={props.sheet.padded !== false}>{props.sheet.children}</InSheet.Provider>
+              </View>
             </View>
           </Scroll>
         </If>

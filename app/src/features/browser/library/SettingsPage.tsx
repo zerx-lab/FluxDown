@@ -42,9 +42,11 @@ export function BrowserSettingsPage(): JSX.Element {
 /** 默认浏览器与桌面图标。用户可能在系统设置里改，每次回到这一页都重新读。 */
 function SystemEntry(): JSX.Element {
   const entry = signal<BrowserEntry | null>(null);
-  const failure = signal<string | null>(null);
+  /** 读当前状态失败也写在这一行。 */
+  const browserFailure = signal<string | null>(null);
+  const iconFailure = signal<string | null>(null);
   const active = usePageActive();
-  const follow = async (change: () => Promise<BrowserEntry>) => {
+  const follow = async (failure: typeof browserFailure, change: () => Promise<BrowserEntry>) => {
     failure.set(null);
     try {
       entry.set(await change());
@@ -53,7 +55,7 @@ function SystemEntry(): JSX.Element {
     }
   };
   effect(() => {
-    if (active() && appVisible()) untracked(() => void follow(native.browser.entry));
+    if (active() && appVisible()) untracked(() => void follow(browserFailure, native.browser.entry));
   });
   return (
     <Section title={t("appBrowserSystem")}>
@@ -63,8 +65,8 @@ function SystemEntry(): JSX.Element {
           description={entry()?.isDefault ? t("appBrowserIsDefault") : t("appBrowserDefaultDetail")}
           accessory={entry()?.isDefault ? "check" : "chevron"}
           readOnly={entry()?.isDefault === true}
-          onPress={() => void follow(native.browser.requestDefault)}
-          error={failure()}
+          onPress={() => void follow(browserFailure, native.browser.requestDefault)}
+          error={browserFailure()}
           testID={DEFAULT_BROWSER}
         />
       </SettingItem>
@@ -72,8 +74,9 @@ function SystemEntry(): JSX.Element {
         <Row
           title={t("appBrowserIcon")}
           description={t("appBrowserIconDetail")}
-          toggle={{ checked: entry()?.icon === true, onChange: (on) => void follow(() => native.browser.setIcon({ on })) }}
+          toggle={{ checked: entry()?.icon === true, onChange: (on) => void follow(iconFailure, () => native.browser.setIcon({ on })) }}
           readOnly={entry() === null}
+          error={iconFailure()}
           testID={BROWSER_ICON}
         />
       </SettingItem>

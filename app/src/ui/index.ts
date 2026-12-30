@@ -8,6 +8,7 @@ export {
   type ButtonVariant,
   FloatingActions,
   IconButton,
+  IconButtonGroup,
   type IconButtonProps,
   RoundButton,
   type RoundButtonProps,
@@ -43,6 +44,8 @@ export { CommitNumber, type CommitNumberProps, type CommitNumberRef, CommitText,
 export type { FieldDraft, UseFieldDraft } from "./draft";
 export { Field, type FieldKind, type FieldProps, SearchField, type SearchFieldProps, TextArea, type TextAreaProps } from "./Field";
 export { type FieldNote, useFieldNote } from "./FieldFrame";
+export { FooterNote, type FooterNoteProps } from "./FooterNote";
+export { revealTyping } from "./revealTyping";
 export { NumberField, type NumberFieldProps, type NumberUnit } from "./NumberField";
 export { OtpField, type OtpFieldProps } from "./OtpField";
 export { TimeRow, type TimeRowProps } from "./TimeRow";
@@ -87,9 +90,10 @@ export { Row, type RowAction, type RowProps, type RowToggle } from "./Row";
 // 浮层
 export { type ConfirmAction, ConfirmPanel, type ConfirmPanelProps } from "./ConfirmPanel";
 export { glassFloating } from "./glass";
+export { readableGlass } from "./ios/controlsButton";
 export { ActionMenu, type ActionMenuProps, ContextMenu, type ContextMenuProps } from "./menus";
 export { type SelectOption, SelectSheet, type SelectSheetProps } from "./SelectSheet";
-export { Sheet, type SheetCloseReason, type SheetProps } from "./Sheet";
+export { isSheetOpen, Sheet, type SheetCloseReason, type SheetProps } from "./Sheet";
 export { Toast, type ToastContent, type ToastProps } from "./Toast";
 
 // 传输

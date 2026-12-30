@@ -4,6 +4,14 @@ import { armedSide } from "../swipe";
 const start = () => open("./fixtures/rows.tsx", { height: 1000, clock: {} });
 const x = (app: App, name: string) => app.layout(`id:swipe-${name}`)?.x;
 
+test("尾部控件太长时移到文字下面，说明占满一行；短的仍在右侧", async () => {
+  const app = await start();
+  const box = (id: string) => app.layout(`id:${id}`)!;
+  expect(box("end-short").x).toBeGreaterThanOrEqual(box("row-short").x + box("row-short").width - 1);
+  expect(box("end-long").y).toBeGreaterThanOrEqual(box("row-long").y + box("row-long").height - 1);
+  expect(box("row-long").width).toBeGreaterThan(box("row-short").width);
+});
+
 describe("SwipeRow", () => {
   test("右滑越过触发点松手才执行，且只执行一次", async () => {
     const app = await start();

@@ -78,6 +78,8 @@ function App() {
         }
         testID="row-parts"
       />
+      <Row title="尾部短" description={"说明".repeat(12)} trailing={<View testID="end-short" class="h-9 w-24" />} testID="row-short" />
+      <Row title="尾部长" description={"说明".repeat(12)} trailing={<View testID="end-long" class="h-9 w-64 max-w-full" />} testID="row-long" />
       <ReorderList items={order()} keyOf={(item) => item} labelOf={(item) => item} onReorder={(items) => order.set(items)}>
         {(item) => <Row title={item()} />}
       </ReorderList>

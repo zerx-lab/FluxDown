@@ -2,7 +2,7 @@
 import type { Accessor, JSX } from "nsh";
 import { effect, signal, untracked } from "nsh";
 import type { CloudUser } from "../../shared/protocol";
-import { OfflineNotice, type SheetControl, usePageHost } from "../../shell";
+import { OfflineNotice, type SheetControl, usePageHost, useUnsaved } from "../../shell";
 import { Button, Sheet } from "../../ui";
 import { accountBlocked, type Form } from "./form";
 import { FormError } from "./parts";
@@ -34,6 +34,10 @@ export interface AccountSheetProps {
   onSubmit: () => void;
   destructive?: boolean;
   disabled?: boolean;
+  /** 填过还没提交的内容；关闭或换主机前先问。密码仍只留在内存里。 */
+  dirty?: boolean;
+  /** 提交不经过 `form` 的面板自己给出忙碌状态。 */
+  busy?: boolean;
   /** 已完成、正在收起。 */
   settled?: boolean;
   testID: string;
@@ -43,6 +47,10 @@ export interface AccountSheetProps {
 export function AccountSheet(props: AccountSheetProps): JSX.Element {
   const host = usePageHost();
   const blocked = accountBlocked(host);
+  useUnsaved(
+    () => props.dirty === true && props.form.running() !== "submit",
+    () => props.title,
+  );
   return (
     <Sheet
       {...props.sheet}
@@ -53,7 +61,7 @@ export function AccountSheet(props: AccountSheetProps): JSX.Element {
           block
           variant={props.destructive ? "destructive" : "primary"}
           label={props.action}
-          busy={props.form.running() === "submit"}
+          busy={props.busy || props.form.running() === "submit"}
           disabled={blocked() || props.disabled || (props.form.running() !== null && props.form.running() !== "submit")}
           onPress={() => props.onSubmit()}
           testID={`${props.testID}-submit`}

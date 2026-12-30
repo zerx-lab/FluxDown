@@ -1,9 +1,9 @@
-// 页面底部的操作区：右侧一个主按钮，左侧几个圆形次按钮，都取自任务动作登记表；其余在「更多」菜单。
+// 页面底部的操作区：右侧一个主按钮，左侧几个次按钮合成一组，都取自任务动作登记表；其余在「更多」菜单。
 import type { JSX } from "nsh";
-import { computed, platform, signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import type { TaskDto } from "../../shared/protocol";
 import { type TaskActionEntry, taskAction, taskActions, usePageHost } from "../../shell";
-import { Button, type IconName, isLargeText, RoundButton } from "../../ui";
+import { Button, IconButton, IconButtonGroup, type IconName, isLargeText } from "../../ui";
 
 interface Shown {
   id: string;
@@ -62,15 +62,14 @@ export function ActionBar(props: { taskId: string }): JSX.Element {
       running.set(null);
     }
   };
-  // 实底的操作区占满一行；浮动的只占右侧。大字号下主按钮独占一行，文字不被截断。
-  const mainSize = () => (isLargeText() ? "self-stretch" : platform.os === "ios" ? "min-w-36" : "min-w-0 flex-1");
 
   return (
     <If when={shown()[0]}>
       {(main) => (
         // 读屏先读主按钮。
         <View class={isLargeText() ? "gap-3" : "flex-row-reverse items-center justify-between gap-3"} style={THROUGH}>
-          <View class={mainSize()}>
+          {/* 大字号下主按钮独占一行，文字不被截断。 */}
+          <View class={isLargeText() ? "self-stretch" : "min-w-36"}>
             <Button
               block
               hero
@@ -84,22 +83,24 @@ export function ActionBar(props: { taskId: string }): JSX.Element {
               testID="task-main-action"
             />
           </View>
-          <View class="flex-row gap-3" style={THROUGH}>
-            <Each of={shown().slice(1)} key={(item) => item.id}>
-              {(item) => (
-                <RoundButton
-                  size={48}
-                  tone="muted"
-                  icon={item().icon}
-                  label={item().label}
-                  busy={running() === item().id}
-                  disabled={item().disabled}
-                  onPress={() => void run(item().id)}
-                  testID={`task-action-${item().id}`}
-                />
-              )}
-            </Each>
-          </View>
+          <If when={shown().length > 1}>
+            <View class="flex-row" style={THROUGH}>
+              <IconButtonGroup>
+                <Each of={shown().slice(1)} key={(item) => item.id}>
+                  {(item) => (
+                    <IconButton
+                      icon={item().icon}
+                      label={item().label}
+                      busy={running() === item().id}
+                      disabled={item().disabled}
+                      onPress={() => void run(item().id)}
+                      testID={`task-action-${item().id}`}
+                    />
+                  )}
+                </Each>
+              </IconButtonGroup>
+            </View>
+          </If>
         </View>
       )}
     </If>

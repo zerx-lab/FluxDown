@@ -134,6 +134,8 @@ export function createLens(options: LensOptions) {
     get center() {
       return center();
     },
+    /** 这一项的中点；还没量好时为 null。 */
+    centerOf: (key: string): number | null => slots()[key]?.center ?? null,
     /** 各项都量好了，可以按位置画。 */
     placed: () => row().length > 0 && row().length === options.keys().length,
     /** 各项宽度不同时取平均。 */

@@ -121,7 +121,7 @@ export function Field(props: FieldProps): JSX.Element {
           accessibilityDescribedBy={line()}
           accessibilityState={{ invalid: Boolean(props.error) }}
           testID={props.testID}
-          class={`${INPUT} self-stretch py-3 ${props.kind === "code" ? "font-mono" : ""}`}
+          class={`${INPUT} self-stretch py-3 ${props.kind === "code" && props.value !== "" ? "font-mono" : ""}`}
         />
         <If when={props.clearable && props.value !== "" && !props.disabled && !props.readOnly}>
           <IconButton
@@ -279,7 +279,7 @@ export function TextArea(props: TextAreaProps): JSX.Element {
             accessibilityDescribedBy={line()}
             accessibilityState={{ invalid: Boolean(props.error) }}
             testID={props.testID}
-            class={`${INPUT} px-3 py-3 ${plain() ? "" : "font-mono"}`}
+            class={`${INPUT} px-3 py-3 ${plain() || props.value === "" ? "" : "font-mono"}`}
             style={{ minHeight: minHeight(), maxHeight: heightOf(props.maxRows ?? 10) }}
           />
         </If>

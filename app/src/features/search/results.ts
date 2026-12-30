@@ -16,7 +16,9 @@ export type Entry =
   | { kind: "command"; key: string; hit: CommandCandidate }
   | { kind: "recent"; key: string; text: string }
   | { kind: "more"; key: string; count: string }
-  | { kind: "note"; key: string; text: string };
+  | { kind: "note"; key: string; text: string }
+  /** 任务表没有载入、主机又连不上：写明原因，免得被当成没有这个任务。 */
+  | { kind: "unreached"; key: string };
 
 export interface Found {
   /** 比 `TASK_LIMIT` 多一个时说明还有更多。 */
@@ -27,9 +29,13 @@ export interface Found {
 
 const commandRows = (hits: readonly CommandCandidate[]): Entry[] => hits.map((hit) => ({ kind: "command", key: `command:${hit.key}`, hit }));
 
-export function resultEntries(found: Found, options: { host: string; expanded: boolean; loading: boolean }): Entry[] {
+export function resultEntries(
+  found: Found,
+  options: { host: string; expanded: boolean; loading: boolean; unreached: boolean },
+): Entry[] {
   const entries: Entry[] = [];
   const { tasks, settings, commands } = found;
+  if (options.unreached) entries.push({ kind: "unreached", key: "unreached" });
   if (tasks.length > 0) {
     const capped = tasks.length > TASK_LIMIT;
     const folded = !options.expanded && tasks.length > TASKS_FOLDED;
@@ -43,7 +49,7 @@ export function resultEntries(found: Found, options: { host: string; expanded: b
     for (const hit of settings) entries.push({ kind: "setting", key: `setting:${hit.key}`, hit });
   }
   if (commands.length > 0) entries.push({ kind: "header", key: "commands", title: t("appSearchActions") }, ...commandRows(commands));
-  if (options.loading) entries.push({ kind: "note", key: "loading", text: t("appSearchTasksLoading") });
+  if (options.loading && !options.unreached) entries.push({ kind: "note", key: "loading", text: t("appSearchTasksLoading") });
   return entries;
 }
 

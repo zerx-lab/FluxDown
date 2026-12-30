@@ -11,7 +11,7 @@ const answers = signal<readonly string[]>([]);
 /** 网页在同一刻要求了三次；框开着时，测试发的组件事件要等它关了才送到，只能在这里连着发。 */
 function askThreeTimes(): void {
   for (const [id, appLabel] of [["x1", "微信"], ["x2", "微信"], ["x3", "应用商店"]] as const) {
-    askExternal("tab", { id, url: "weixin://dl/business/", appLabel, mainFrame: true }, (allow) => {
+    askExternal("tab", { id, url: "weixin://dl/business/", appLabel, mainFrame: true, byUser: false }, (allow) => {
       answers.update((list) => [...list, `${id} ${allow ? "打开" : "不打开"}`]);
     });
   }

@@ -51,6 +51,25 @@ describe("登录", () => {
     ]);
   });
 
+  test("注册填到一半关闭面板：先问，提示里不带填写的内容；继续编辑则内容还在", async () => {
+    const { app } = await openAccount();
+    await app.press("打开登录");
+    await app.waitFor("id:signin-register");
+    await app.press("id:signin-register");
+    await app.waitFor("id:signin-email");
+    await app.type("id:signin-email", "zero@example.com");
+    await app.type("id:signin-password", "secret-pass");
+    const asked: string[] = [];
+    app.onDialog((dialog) => {
+      asked.push(`${dialog.title} ${dialog.message}`);
+      return "继续编辑";
+    });
+    await app.back();
+    await app.waitUntil(() => asked.length === 1);
+    expect(asked[0]!.includes("secret-pass") || asked[0]!.includes("zero@example.com")).toBe(false);
+    expect(app.shows("id:signin-password")).toBe(true);
+  });
+
   test("新设备要验证码：带着密码提交；密码与验证码不进偏好和日志", async () => {
     const { app, fake, says } = await openAccount();
     fake.core().respond("agent.auth.login", () => ({ status: "deviceVerificationRequired", ttlSeconds: 600, willReplaceDevices: true }));
@@ -92,6 +111,30 @@ describe("登录失效", () => {
     expect(says("这里填写的内容会保留")).toBe(false);
   });
 
+  test("叠在账户面板上的登录面板：关闭前先问，继续编辑则内容还在", async () => {
+    const { app, revoke, says } = await openAccount({ session: signedIn() });
+    const asked: string[] = [];
+    app.onDialog((dialog) => {
+      if (dialog.message?.includes("密码已被修改")) return "登录";
+      asked.push(dialog.message ?? "");
+      return "继续编辑";
+    });
+    await app.press("打开账户");
+    await app.waitFor("id:account-nickname");
+    await app.press("id:account-nickname");
+    await app.waitFor("id:nickname-field");
+    revoke("passwordChanged");
+    await app.waitUntil(() => says("这里填写的内容会保留"));
+    // 系统确认框在下一步操作里才会得到回答。
+    await app.wait(50);
+    await app.waitFor("id:signin-password");
+    await app.type("id:signin-password", "secret-pass");
+    await app.back();
+    await app.waitUntil(() => asked.length === 1);
+    expect(asked[0]).not.toContain("secret-pass");
+    expect(app.shows("id:signin-password")).toBe(true);
+  });
+
   test("自己退出不提示失效；确认框写明影响哪台机器", async () => {
     const { app, fake, says } = await openAccount({ session: signedIn() });
     const seen: string[] = [];
@@ -102,7 +145,7 @@ describe("登录失效", () => {
     await app.press("打开账户");
     await app.waitFor("id:account-sign-out");
     await app.press("id:account-sign-out");
-    await app.waitFor("id:account-sign-in");
+    await app.waitFor("role:button[登录]");
     expect(fake.argsOf("agent.auth.logout")).toHaveLength(1);
     expect(seen).toHaveLength(1);
     expect(seen[0]).toContain("局域网配对的设备都会保留");
@@ -126,8 +169,24 @@ describe("账户页", () => {
     await app.press("id:delete-account-submit");
     await app.waitUntil(() => says("当前密码错误"));
     await app.press("id:delete-account-submit");
-    await app.waitFor("id:account-sign-in");
+    await app.waitFor("role:button[登录]");
     expect(fake.argsOf("agent.profile.deleteAccount")[1]).toEqual({ currentPassword: "wrong-pass" });
+  });
+
+  test("Origin ID 随机生成失败后，重试会重新生成", async () => {
+    const { app, fake } = await openAccount({ session: signedIn() });
+    fake.core().respond("agent.profile.randomOriginId", () => ({ originId: 654321 }));
+    fake.core().respond("agent.profile.checkOriginId", () => ({ available: true }));
+    fake.fail("agent.profile.randomOriginId", new BridgeError("timeout", "no answer", null));
+    await app.press("打开账户");
+    await app.waitFor("id:account-origin-id");
+    await app.press("id:account-origin-id");
+    await app.waitFor("id:origin-id-field");
+    await app.press("label:随机推荐一个");
+    await app.waitFor("id:origin-id-retry");
+    await app.press("id:origin-id-retry");
+    await app.waitUntil(() => app.value("id:origin-id-field") === "654321");
+    expect(fake.argsOf("agent.profile.randomOriginId")).toHaveLength(2);
   });
 
   test("头像：两指放大后复位，再用按钮移动，按源图比例提交裁剪框", async () => {

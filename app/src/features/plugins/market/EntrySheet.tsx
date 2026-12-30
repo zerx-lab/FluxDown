@@ -1,7 +1,7 @@
 // 市场条目的详情面板：说明、版本、权限、网站、更新内容，安装与更新在这里确认（DESIGN §17.3）。
 // 更新只在有新增权限时换成确认步骤，只列新增的。
 import type { JSX } from "nsh";
-import { computed, signal, untracked, View } from "nsh";
+import { cleanup, computed, signal, untracked, View } from "nsh";
 import { fmt, type MessageKey, t } from "../../../i18n";
 import {
   hostsToConfirm,
@@ -15,7 +15,17 @@ import {
   yankedLabelKey,
 } from "../../../shared/plugins";
 import type { MarketEntryDto, PluginDto } from "../../../shared/protocol";
-import { OfflineNotice, openOutside, type PageHost, type SheetControl, type Sheets, usePageHost } from "../../../shell";
+import {
+  OfflineNotice,
+  openOutside,
+  type PageHost,
+  router,
+  type SheetControl,
+  type Sheets,
+  toast,
+  usePageActive,
+  usePageHost,
+} from "../../../shell";
 import { Banner, Button, Checkbox, EmptyState, Row, Section, Sheet, Spinner, Text } from "../../../ui";
 import { PermissionList, RiskBadge } from "../manage/permissions";
 import { findPlugin } from "../manage/state";
@@ -213,6 +223,12 @@ function Detail(props: { view: View_; leave: () => void }): JSX.Element {
   const { market } = untracked(() => props.view);
   const entry = () => props.view.entry;
   const id = () => entry().pluginId;
+  market.showsFailure(id, usePageActive());
+  const openPlugin = () => {
+    const identity = untracked(id);
+    props.leave();
+    router.push({ name: "plugin", identity });
+  };
   const outcome = () => market.outcome(id());
   const update = () =>
     props.view.installed !== undefined &&
@@ -240,7 +256,9 @@ function Detail(props: { view: View_; leave: () => void }): JSX.Element {
         {(result) => (
           <>
             <MissingComponents names={result().missing} leave={props.leave} />
-            <If when={result().notice}>{(notice) => <Banner tone="info" title={notice()} />}</If>
+            <If when={result().notice}>
+              {(notice) => <Banner tone="info" title={notice()} actions={[{ label: t("appPluginOpenPage"), onPress: openPlugin }]} />}
+            </If>
           </>
         )}
       </If>
@@ -306,6 +324,19 @@ function Changes(props: { view: View_ }): JSX.Element {
 }
 
 function Favorite(props: { market: HostMarket; pluginId: string }): JSX.Element {
+  const host = usePageHost();
+  const failed = signal(false);
+  let gone = false;
+  cleanup(() => {
+    gone = true;
+  });
+  const toggle = async () => {
+    failed.set(false);
+    if (await props.market.toggleFavorite(untracked(() => props.pluginId))) return;
+    // 面板已经关掉，这一行看不到了。
+    if (gone) toast.show({ text: t("marketFavoriteFailed"), tone: "error" });
+    else failed.set(true);
+  };
   const usable = () => props.market.signedIn() && !props.market.favorites().failed;
   const count = () => props.market.favorites().counts[props.pluginId] ?? 0;
   const note = () => {
@@ -320,10 +351,11 @@ function Favorite(props: { market: HostMarket; pluginId: string }): JSX.Element 
         description={note()}
         toggle={{
           checked: props.market.favorites().mine.includes(props.pluginId),
-          onChange: () => void props.market.toggleFavorite(props.pluginId),
+          onChange: () => void toggle(),
         }}
         busy={props.market.favoriting().has(props.pluginId)}
-        readOnly={!usable()}
+        readOnly={!usable() || host.data.readonly()}
+        error={failed() ? t("marketFavoriteFailed") : null}
         testID="market-favorite"
       />
     </Section>

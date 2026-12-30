@@ -5,12 +5,15 @@ import { LOCAL_HOST_ID } from "../../bridge";
 import { t } from "../../i18n";
 import type { QueueDto, TaskDto } from "../../shared/protocol";
 import { MAIN_QUEUE_ID } from "../../shared/protocol";
-import { confirm, reasonOf, toast } from "../../shell";
-import { daemonField, hosts, queueCount, session, settings, task } from "../../store";
+import { confirm, type PageHost, reasonOf, toast } from "../../shell";
+import { daemonField, hosts, queueCount, session, settings } from "../../store";
 import { lastOrder, orderKey, type PendingOrder, type PendingOrders, queueOf } from "./model";
 import { hostName, labelOf } from "./text";
 
-const listed = (): readonly QueueDto[] => untracked(() => daemonField("queues") ?? []);
+/** 随主机走的面板传它打开时的主机，写操作只发给那一台。 */
+type QueueHost = Pick<PageHost, "hostId" | "data" | "rpc">;
+
+const listed = (host: QueueHost): readonly QueueDto[] => untracked(() => host.data.daemonField("queues") ?? []);
 
 /** 新建下载默认放入的队列；没有设置或已被删除时是主队列。 */
 export function defaultQueueId(): string {
@@ -19,10 +22,10 @@ export function defaultQueueId(): string {
 }
 
 /** 名称不能用的原因；`except` 是正在改名的队列。 */
-export function nameProblem(name: string, except?: string): string | null {
+export function nameProblem(host: QueueHost, name: string, except?: string): string | null {
   const wanted = name.trim();
   if (wanted === "") return t("queueNameRequired");
-  const taken = listed().some((queue) => queue.queueId !== except && labelOf(queue) === wanted);
+  const taken = listed(host).some((queue) => queue.queueId !== except && labelOf(queue) === wanted);
   return taken ? t("appQueueNameTaken") : null;
 }
 
@@ -32,9 +35,9 @@ const SNAPSHOT_WAIT_MS = 2000;
 const SNAPSHOT_POLL_MS = 50;
 
 /** 新建队列并返回 id；快照里已有它，可以直接打开。失败时拒绝。 */
-export async function createQueue(name: string): Promise<string> {
-  const { queue: rpc } = session.rpc.daemon;
-  const before = new Set(listed().map((queue) => queue.queueId));
+export async function createQueue(host: QueueHost, name: string): Promise<string> {
+  const { queue: rpc } = host.rpc.daemon;
+  const before = new Set(listed(host).map((queue) => queue.queueId));
   await rpc.create({
     name: name.trim(),
     speedLimitKbps: 0,
@@ -48,7 +51,7 @@ export async function createQueue(name: string): Promise<string> {
   const created = (await rpc.list()).find((queue) => !before.has(queue.queueId) && queue.name === name.trim());
   if (created === undefined) throw new QueueNotCreated();
   const deadline = Date.now() + SNAPSHOT_WAIT_MS;
-  while (!listed().some((queue) => queue.queueId === created.queueId) && Date.now() < deadline) {
+  while (!listed(host).some((queue) => queue.queueId === created.queueId) && Date.now() < deadline) {
     // NSH 的类型库没有 `Promise.withResolvers`。
     await new Promise((resolve) => setTimeout(resolve, SNAPSHOT_POLL_MS));
   }
@@ -113,14 +116,17 @@ export interface MoveResult {
 const MOVE_LANES = 6;
 
 /** 逐个移动（协议没有批量方法）；已在目标队列或已不存在的任务跳过。不拒绝。 */
-export async function moveTasks(taskIds: readonly string[], queueId: string): Promise<MoveResult> {
-  const { queue: rpc } = session.rpc.daemon;
+export async function moveTasks(host: QueueHost, taskIds: readonly string[], queueId: string): Promise<MoveResult> {
+  const { queue: rpc } = host.rpc.daemon;
   const moving = untracked(() =>
-    taskIds.map(task).filter((current) => current !== undefined && queueOf(current) !== queueId) as TaskDto[],
+    taskIds
+      .map((taskId) => host.data.peekTask(taskId))
+      .filter((current) => current !== undefined && queueOf(current) !== queueId) as TaskDto[],
   );
   // 主机把移入的任务接在队尾，但旧主机不推送新的顺序号。只对已在目标队列的任务有效，没有移成的不受影响。
-  const last = untracked(() => lastOrder(daemonField("tasks") ?? [], queueId, pendingOrders()));
+  const last = untracked(() => lastOrder(host.data.daemonField("tasks") ?? [], queueId, pendingOrders()));
   addOrders(
+    host.hostId,
     moving.map((item, index) => [
       orderKey(queueId, item.taskId),
       { before: item.queueOrder, order: last + 1 + index, manual: false },
@@ -159,8 +165,10 @@ export const pendingOrders = (): PendingOrders => {
   return hostId === session.hostId() ? orders : NO_ORDERS;
 };
 
-function addOrders(entries: Iterable<[key: string, entry: PendingOrder]>): void {
-  untracked(() => submitted.set({ hostId: session.hostId(), orders: new Map([...pendingOrders(), ...entries]) }));
+function addOrders(hostId: string, entries: Iterable<[key: string, entry: PendingOrder]>): void {
+  untracked(() => {
+    if (session.hostId() === hostId) submitted.set({ hostId, orders: new Map([...pendingOrders(), ...entries]) });
+  });
 }
 
 /** 提交完整的新顺序：先在界面生效，失败时恢复原来的顺序并拒绝。 */
@@ -172,7 +180,7 @@ export async function saveOrder(queueId: string, tasks: readonly TaskDto[]): Pro
     orderKey(queueId, item.taskId),
     { before: item.queueOrder, order: index + 1, manual: true },
   ]);
-  addOrders(entries);
+  addOrders(hostId, entries);
   try {
     await rpc.reorder({ queueId, taskIds: tasks.map((item) => item.taskId) });
   } catch (error) {

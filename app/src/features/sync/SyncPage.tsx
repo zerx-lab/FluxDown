@@ -41,16 +41,12 @@ export function SyncPage(): JSX.Element {
 function SignedOut(): JSX.Element {
   const { data } = useSync().host;
   return (
-    <>
-      <EmptyState icon="cloud" title={t("appSyncSignedOut")} message={t("appSyncSignedOutMessage")} />
-      <Button
-        block
-        label={t("accountLogin")}
-        disabled={data.readonly()}
-        onPress={() => router.present({ name: "signIn" })}
-        testID="sync-sign-in"
-      />
-    </>
+    <EmptyState
+      icon="cloud"
+      title={t("appSyncSignedOut")}
+      message={t("appSyncSignedOutMessage")}
+      actions={[{ label: t("accountLogin"), disabled: data.readonly(), onPress: () => router.present({ name: "signIn" }) }]}
+    />
   );
 }
 

@@ -1,7 +1,7 @@
 // 设置 › 插件 › 站点默认插件：多个插件命中同一网站时记住的选择。`automatic` 条目是无人值守下载自动选的，
 // 普通下载仍会询问，可在这里确认。进入页面、插件表变化、每次改动后重新读取。
 import type { JSX } from "nsh";
-import { computed, effect, signal, untracked, View } from "nsh";
+import { batch, computed, effect, signal, untracked, View } from "nsh";
 import { t } from "../../../i18n";
 import { pluginDisplayName } from "../../../shared/plugins";
 import type { PluginSiteDefaultDto } from "../../../shared/protocol";
@@ -16,8 +16,9 @@ export function SitesPage(): JSX.Element {
   const entries = signal<readonly PluginSiteDefaultDto[] | null>(null);
   const error = signal<string | null>(null);
   const saving = signal<string | null>(null);
-  /** 打开着哪个网站的选择面板。 */
+  /** 选择面板是哪个网站的；关闭后留到退场结束，免得标题和选项先消失。 */
   const editing = usePageState<string | null>("site", () => null);
+  const open = usePageState("site-open", () => false);
   const plugins = () => installedPlugins(host.data);
   const nameOf = (identity: string) => pluginDisplayName(plugins(), identity);
   let generation = 0;
@@ -50,7 +51,9 @@ export function SitesPage(): JSX.Element {
     await refresh();
     saving.set(null);
   };
-  const current = computed(() => entries()?.find((entry) => entry.site === editing()));
+  const live = computed(() => entries()?.find((entry) => entry.site === editing()));
+  /** 移除后重读可能赶在退场结束前回来：面板继续显示最后那一条。 */
+  const current = computed<PluginSiteDefaultDto | undefined>((last) => live() ?? (last?.site === editing() ? last : undefined));
 
   return (
     <Page title={t("pluginSiteDefaultsTitle")} variant="pushed">
@@ -93,7 +96,12 @@ export function SitesPage(): JSX.Element {
                 accessory="menu"
                 busy={saving() === entry().site}
                 disabled={saving() !== null}
-                onPress={() => editing.set(entry().site)}
+                onPress={() =>
+                  batch(() => {
+                    editing.set(entry().site);
+                    open.set(true);
+                  })
+                }
                 testID={`site-${entry().site}`}
               />
             )}
@@ -102,8 +110,9 @@ export function SitesPage(): JSX.Element {
       </If>
 
       <Sheet
-        open={current() !== undefined}
-        onClose={() => editing.set(null)}
+        open={open() && live() !== undefined}
+        onClose={() => open.set(false)}
+        onExited={() => editing.set(null)}
         title={editing() ?? ""}
         padded={false}
         testID="site-sheet"
@@ -116,7 +125,7 @@ export function SitesPage(): JSX.Element {
               readOnly={host.data.readonly() || saving() !== null}
               onPress={() => {
                 const entry = untracked(current);
-                editing.set(null);
+                open.set(false);
                 if (entry !== undefined && identity() !== entry.identity) void save(entry.site, identity());
               }}
               testID={`site-candidate-${identity()}`}
@@ -133,7 +142,7 @@ export function SitesPage(): JSX.Element {
             readOnly={host.data.readonly() || saving() !== null}
             onPress={() => {
               const entry = untracked(current);
-              editing.set(null);
+              open.set(false);
               if (entry !== undefined) void save(entry.site, entry.identity);
             }}
             testID="site-confirm"
@@ -147,7 +156,7 @@ export function SitesPage(): JSX.Element {
           readOnly={host.data.readonly() || saving() !== null}
           onPress={() => {
             const site = untracked(editing);
-            editing.set(null);
+            open.set(false);
             if (site !== null) void save(site, null);
           }}
           testID="site-remove"

@@ -41,6 +41,21 @@ describe("通知渠道", () => {
     ]);
   });
 
+  test("邮件：还没加完的收件地址不会在保存时悄悄丢掉", async () => {
+    const { app, fake, says } = await openSync({ push: { catalog, overview: cloud } });
+    fake.core().respond("agent.cloudNotify.createChannel", () => ({}));
+    await app.press("打开推送");
+    await app.waitFor("id:push-add-email");
+    await app.press("id:push-add-email");
+    await app.waitFor("id:push-email-add");
+    await app.press("id:push-email-add");
+    await app.waitFor("id:push-email-address");
+    await app.type("id:push-email-address", "team@example.com");
+    await app.press("id:push-channel-save");
+    await app.waitUntil(() => says("这个地址还没有添加"));
+    expect(fake.argsOf("agent.cloudNotify.createChannel")).toHaveLength(0);
+  });
+
   test("Telegram：有效期已过但云端说已绑定，仍算连接成功", async () => {
     const { app, fake } = await openSync({ push: { catalog, overview: cloud } });
     const core = fake.core();

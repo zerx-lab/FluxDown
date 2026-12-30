@@ -6,7 +6,7 @@ import { isCancelled, native } from "../../bridge";
 import { t } from "../../i18n";
 import { canEditOriginId } from "../../shared/account";
 import type { AgentSessionDto } from "../../shared/protocol";
-import { router, toast, usePageHost } from "../../shell";
+import { confirm, router, toast, usePageHost } from "../../shell";
 import { type ActionEntry, ActionMenu, Button, IconButton, Row, Section, Text } from "../../ui";
 import { Avatar } from "./Avatar";
 import { avatarErrorText } from "./AvatarCropSheet";
@@ -38,11 +38,19 @@ export function ProfileSection(props: { session: AgentSessionDto }): JSX.Element
       const image = await native.image.pickAvatar();
       if (!hostLeft(host, t("accountAvatarChange"))) router.present({ name: "avatarCrop", image });
     }, avatarErrorText);
-  const clear = () =>
-    guarded(
+  const clear = async () => {
+    const chosen = await confirm({
+      title: t("appAccountAvatarRemoveTitle"),
+      message: t("appAccountAvatarRemoveMessage"),
+      actions: [{ id: "remove", label: t("accountAvatarRemove"), destructive: true }],
+    });
+    // 确认框开着时可能换了主机。
+    if (chosen === null || hostLeft(host, t("accountAvatarRemove"))) return;
+    await guarded(
       async () => void (await host.rpc.agent.profile.clearAvatar()),
       (error) => lateFailureText(host, t("accountAvatarRemove"), error, avatarErrorText(error)),
     );
+  };
 
   const avatarActions = (): ActionEntry[] => [
     { id: "change", label: t("accountAvatarChange"), icon: "image", onSelect: () => void pick() },
@@ -96,7 +104,6 @@ export function ProfileSection(props: { session: AgentSessionDto }): JSX.Element
       </View>
       <Row
         title={t("appAccountNickname")}
-        value={user().nickname}
         readOnly={host.data.readonly()}
         onPress={() => router.present({ name: "accountNickname" })}
         testID="account-nickname"

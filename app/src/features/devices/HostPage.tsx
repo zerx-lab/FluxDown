@@ -111,8 +111,12 @@ function Status(props: { host: HostEntry; link: HostLink }): JSX.Element {
   return (
     <View class="gap-4">
       <View class="flex-row flex-wrap items-center gap-2" accessibilityLiveRegion="polite" testID="host-status">
-        <StatusDot status={CONNECTION_TONES[connection()]} />
-        <Text weight="medium">{connectionText(id(), connection())}</Text>
+        <View class="max-w-full flex-row items-center gap-2">
+          <StatusDot status={CONNECTION_TONES[connection()]} />
+          <Text weight="medium" class="min-w-0 shrink">
+            {connectionText(id(), connection())}
+          </Text>
+        </View>
         <If when={current()}>
           <Text variant="meta" tone="muted">
             {t("mobileHostCurrent")}

@@ -151,7 +151,7 @@ describe("同步范围", () => {
   test("未登录：说明能同步什么并给出登录", async () => {
     const { app, says } = await openSync({ session: null });
     await app.press("打开同步");
-    await app.waitFor("id:sync-sign-in");
+    await app.waitFor("role:button[登录]");
     expect(says("外观、下载、网络、分类")).toBe(true);
     await app.waitFor("id:sync-enabled", { state: "gone" });
   });

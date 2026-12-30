@@ -1,6 +1,6 @@
 // 设备页「主机」分组里的未完成配对：正在后台配对的，和「已配对，待连接」的。
 import type { JSX } from "nsh";
-import { cleanup, computed, effect, untracked } from "nsh";
+import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { Haptics } from "nsh/mobile";
 import { t } from "../../i18n";
 import { confirm, router, toast, usePageActive } from "../../shell";
@@ -74,7 +74,15 @@ function PendingRow(props: { record: PairingRecord }): JSX.Element {
   const refused = () => saveRefused(props.record.fingerprint);
   /** 那个地址上是别的设备，要换地址。 */
   const misdirected = () => saveMisdirected(props.record.fingerprint);
+  /** 解除请求要等对方答复几秒。 */
+  const removing = signal(false);
+  const remove = async () => {
+    if (untracked(removing)) return;
+    await unpair(untracked(() => props.record), () => removing.set(true));
+    removing.set(false);
+  };
   const retry = async () => {
+    if (untracked(removing)) return;
     Haptics.impact("light");
     if ((await saveHost(untracked(() => props.record))) === null) Haptics.notification("error");
   };
@@ -84,7 +92,7 @@ function PendingRow(props: { record: PairingRecord }): JSX.Element {
       description={attempt()?.busy ? t("mobileHostConnConnecting") : refused() || misdirected() ? undefined : t("appPairPending")}
       error={reason() === null ? null : saveErrorText(reason(), props.record.name)}
       icon="link"
-      busy={attempt()?.busy}
+      busy={attempt()?.busy || removing()}
       accessory="none"
       onPress={() => (refused() || misdirected() ? findAgain(props.record) : void retry())}
       accessibilityHint={refused() ? t("mobileHostRepair") : misdirected() ? t("appPairFindAgain") : t("mobileRetry")}
@@ -100,7 +108,7 @@ function PendingRow(props: { record: PairingRecord }): JSX.Element {
                   { id: "address", label: t("appPairFindAgain"), icon: "search" as const, onSelect: () => findAgain(props.record) },
                 ]),
             "divider" as const,
-            { id: "remove", label: t("linkedDeviceRemove"), icon: "trash-2", destructive: true, onSelect: () => void unpair(props.record) },
+            { id: "remove", label: t("linkedDeviceRemove"), icon: "trash-2", destructive: true, onSelect: () => void remove() },
           ]}
         />
       }
@@ -115,13 +123,14 @@ function findAgain({ fingerprint }: PairingRecord): void {
   else router.present({ name: "pairing", fingerprint });
 }
 
-async function unpair({ fingerprint, name }: PairingRecord): Promise<void> {
+async function unpair({ fingerprint, name }: PairingRecord, started: () => void): Promise<void> {
   const choice = await confirm({
     title: t("appUnpairTitle", { device: name }),
     message: t("linkedDeviceRemoveDesc", { name }),
     actions: [{ id: "remove", label: t("linkedDeviceRemove"), destructive: true }],
   });
   if (choice === null) return;
+  started();
   try {
     const local = await openLocal();
     try {

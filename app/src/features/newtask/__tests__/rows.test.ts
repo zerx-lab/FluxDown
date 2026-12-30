@@ -80,7 +80,7 @@ describe("大小与查不到的原因", () => {
 
   test("来源给出大小时显示它，不再说无法获取", async () => {
     const row = await captured(5 * 1024 * 1024, undefined);
-    expect(row).toMatch(/5(\.0+)? MB/);
+    expect(row).toMatch(/5(\.0+)?\u00a0MB/);
     expect(row).not.toContain(UNAVAILABLE);
   });
 
@@ -89,7 +89,7 @@ describe("大小与查不到的原因", () => {
     await opened.app.host.send("capture", sampleCapture({ id: "c1", links: [{ url: LINK, fileName: null, size: 5 * 1024 * 1024 }] }));
     await opened.app.waitFor("id:new-link");
     await settle(opened);
-    expect(opened.app.texts("id:new-link").join()).toMatch(/7(\.0+)? MB/);
+    expect(opened.app.texts("id:new-link").join()).toMatch(/7(\.0+)?\u00a0MB/);
   });
 
   for (const [status, text] of [

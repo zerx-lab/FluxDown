@@ -17,8 +17,8 @@ declare module "../../shell/routes" {
 export function register(): void {
   registerRoute("queues", QueuesPage);
   registerRoute("queue", QueuePage);
-  registerSheet("moveToQueue", MoveToQueueSheet);
-  registerSheet("queueName", QueueNameSheet);
+  registerSheet("moveToQueue", MoveToQueueSheet, { hostScoped: true });
+  registerSheet("queueName", QueueNameSheet, { hostScoped: true });
   registerCommand({
     id: "queues.manage",
     title: () => t("manageQueueAction"),

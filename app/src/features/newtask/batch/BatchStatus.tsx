@@ -227,7 +227,7 @@ function Missed(props: { run: Run; onReturn: () => void; onDiscard: () => void }
     <>
       <Banner
         tone="warning"
-        title={t("appBatchMissed", { n: props.run.links.length })}
+        title={t("appBatchMissedOn", { n: props.run.links.length, host: hosts.name(props.run.hostId) })}
         message={missedMessage(props.run)}
         detail={listOf(props.run)}
       />

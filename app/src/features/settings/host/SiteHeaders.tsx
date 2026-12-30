@@ -15,7 +15,7 @@ import {
 import { router, type SheetControl, usePageHost } from "../../../shell";
 import { settings as current, type SettingsAccess } from "../../../store";
 import { animateNextUpdate } from "../../../theme/motion";
-import { Banner, Button, Field, Row, Section, TextArea } from "../../../ui";
+import { Banner, EmptyState, Field, Row, Section, TextArea } from "../../../ui";
 import { hasLoginHeader } from "../../task/rules";
 import { HostSettingsPage } from "../services/rows";
 import { EditorSheet } from "./EditorSheet";
@@ -42,43 +42,43 @@ export const siteHeadersValue = (): string => {
   return count === 0 ? t("setValueUnset") : t("setValueSites", { n: count });
 };
 
+const add = () => router.present({ name: "siteHeaders" });
+
 export function SiteHeadersPage(): JSX.Element {
   const host = usePageHost();
   const { settings } = host;
   const stored = () => headersOf(settings);
   return (
-    <HostSettingsPage title={t("setSubSiteHeaders")}>
-      <Section
-        description={t("appHostSetHeadersDesc")}
-        action={
-          <Button
-            label={t("proxyRulesAdd")}
-            variant="ghost"
-            size="sm"
-            disabled={host.data.readonly() || stored() === null}
-            onPress={() => router.present({ name: "siteHeaders" })}
-            testID="site-headers-add"
-          />
-        }
-      >
-        <If when={stored() === null}>
-          <Row title={t("setSubSiteHeaders")} error={t("appHostSetListUnreadable")} />
-        </If>
-        <If when={stored()?.length === 0}>
-          <Row title={t("proxyRulesEmptyTitle")} />
-        </If>
-        <Each of={stored() ?? []} key={(rule) => rule.origin}>
-          {(rule) => (
-            <Row
-              title={rule().origin}
-              description={Object.keys(rule().headers).join(", ")}
-              readOnly={host.data.readonly()}
-              onPress={() => router.present({ name: "siteHeaders", origin: rule().origin })}
-              testID={`site-headers-${rule().origin}`}
-            />
-          )}
-        </Each>
-      </Section>
+    <HostSettingsPage
+      title={t("setSubSiteHeaders")}
+      actions={[{ id: "site-headers-add", icon: "plus", label: t("proxyRulesAdd"), disabled: host.data.readonly() || stored() === null, onPress: add }]}
+    >
+      <If when={stored() === null}>
+        <Banner tone="error" title={t("appHostSetListUnreadable")} />
+      </If>
+      <If when={stored()?.length === 0}>
+        <EmptyState
+          icon="globe"
+          title={t("proxyRulesEmptyTitle")}
+          message={t("appHostSetHeadersDesc")}
+          actions={[{ label: t("proxyRulesAdd"), onPress: add, disabled: host.data.readonly() }]}
+        />
+      </If>
+      <If when={(stored() ?? []).length > 0}>
+        <Section description={t("appHostSetHeadersDesc")}>
+          <Each of={stored() ?? []} key={(rule) => rule.origin}>
+            {(rule) => (
+              <Row
+                title={rule().origin}
+                description={Object.keys(rule().headers).join(", ")}
+                readOnly={host.data.readonly()}
+                onPress={() => router.present({ name: "siteHeaders", origin: rule().origin })}
+                testID={`site-headers-${rule().origin}`}
+              />
+            )}
+          </Each>
+        </Section>
+      </If>
     </HostSettingsPage>
   );
 }

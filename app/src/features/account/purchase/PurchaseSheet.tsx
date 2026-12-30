@@ -1,11 +1,11 @@
 // 选套餐与扫码付款。微信不识别从相册选取的付款码，所以引导用另一台设备扫，并能把二维码发过去。
 import type { JSX } from "nsh";
-import { effect, Image, signal, View } from "nsh";
-import { native } from "../../../bridge";
+import { effect, Image, signal, untracked, View } from "nsh";
+import { isCancelled, native } from "../../../bridge";
 import { t } from "../../../i18n";
 import { cardPlans, formatCountdown, formatMinor, lifetimePlans, payableMinor, isSubscriptionPlan } from "../../../shared/billing";
 import type { CloudOrder } from "../../../shared/protocol";
-import { OfflineNotice, type SheetControl, usePageHost } from "../../../shell";
+import { OfflineNotice, reasonOf, type SheetControl, usePageHost } from "../../../shell";
 import { Banner, Button, EmptyState, Field, Section, Sheet, Skeleton, Text } from "../../../ui";
 import { trackUser } from "../AccountSheet";
 import { accountBlocked } from "../form";
@@ -171,28 +171,38 @@ function Select(props: { flow: PurchaseFlow }): JSX.Element {
 
 function Paying(props: { order: CloudOrder; remaining: number }): JSX.Element {
   const image = signal<string | null>(null);
-  const failed = signal(false);
+  const drawFailure = signal<string | null>(null);
+  const shareFailure = signal<string | null>(null);
   const sharing = signal(false);
   const code = () => props.order.codeUrl;
-  effect(() => {
-    const text = code();
+  const draw = () => {
+    const text = untracked(code);
+    drawFailure.set(null);
     if (!text) {
-      failed.set(true);
+      drawFailure.set(t("appPurchaseQrFailed"));
       return;
     }
     native.qr.encode({ text }).then(
       ({ dataUrl }) => image.set(dataUrl),
-      () => failed.set(true),
+      (error: unknown) => drawFailure.set(reasonOf(error)),
     );
+  };
+  effect(() => {
+    code();
+    untracked(() => {
+      shareFailure.set(null);
+      draw();
+    });
   });
   const share = async () => {
     const text = code();
     if (!text || sharing()) return;
     sharing.set(true);
+    shareFailure.set(null);
     try {
       await native.qr.share({ text, name: t("appPurchaseQrName") });
-    } catch {
-      failed.set(true);
+    } catch (error) {
+      if (!isCancelled(error)) shareFailure.set(reasonOf(error));
     } finally {
       sharing.set(false);
     }
@@ -205,19 +215,34 @@ function Paying(props: { order: CloudOrder; remaining: number }): JSX.Element {
         </Text>
         <Text tone="muted">{props.order.planName}</Text>
       </View>
-      <View class="overflow-hidden rounded-control" style={{ width: QR_SIZE, height: QR_SIZE }}>
-        <If when={image()} else={<Skeleton width={QR_SIZE} height={QR_SIZE} />}>
-          {(src) => <Image src={src()} style={{ width: QR_SIZE, height: QR_SIZE }} accessibilityLabel={t("appPurchaseQrName")} testID="purchase-qr" />}
-        </If>
-      </View>
+      <If
+        when={drawFailure()}
+        else={
+          <View class="overflow-hidden rounded-control" style={{ width: QR_SIZE, height: QR_SIZE }}>
+            <If when={image()} else={<Skeleton width={QR_SIZE} height={QR_SIZE} />}>
+              {(src) => <Image src={src()} style={{ width: QR_SIZE, height: QR_SIZE }} accessibilityLabel={t("appPurchaseQrName")} testID="purchase-qr" />}
+            </If>
+          </View>
+        }
+      >
+        {(reason) => (
+          <EmptyState
+            icon="qr-code"
+            title={t("appApiQrFailed")}
+            message={reason()}
+            // 订单没有付款码时重画没有用，只能重新选择套餐。
+            actions={code() ? [{ label: t("mobileRetry"), onPress: draw }] : undefined}
+          />
+        )}
+      </If>
       <View class="items-center gap-1">
         <Text align="center">{t("appPurchaseScan")}</Text>
         <Text variant="meta" tone="muted" numeric align="center">
           {t("appPurchaseTimeLeft", { time: formatCountdown(props.remaining) })}
         </Text>
       </View>
-      <If when={failed()}>
-        <Banner tone="error" title={t("appPurchaseQrFailed")} />
+      <If when={shareFailure()}>
+        {(reason) => <Banner tone="error" title={t("appShareFailed")} message={reason()} />}
       </If>
       <Button variant="secondary" icon="share-2" label={t("appPurchaseShare")} busy={sharing()} onPress={() => void share()} testID="purchase-share" />
       <Text variant="caption" tone="muted" selectable>

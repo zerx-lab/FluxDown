@@ -4,8 +4,7 @@ import { View } from "nsh";
 import { fmt, t } from "../../../i18n";
 import { reasonOf } from "../../../shell";
 import { session } from "../../../store";
-import { Banner, Card, Icon, Row, Skeleton, Text } from "../../../ui";
-import { copyText } from "../../group/actions";
+import { Banner, Card, Icon, Skeleton, Text } from "../../../ui";
 import type { Poll } from "./poll";
 
 /** 第一次响应之前的占位、取不到时的原因与重试。有数据后失败只加一行说明，不清空。 */
@@ -75,18 +74,5 @@ function Rate(props: { icon: "arrow-down" | "arrow-up"; value: number }): JSX.El
         {props.value > 0 ? fmt.speed(props.value) : "—"}
       </Text>
     </View>
-  );
-}
-
-/** 点一下复制的只读字段。 */
-export function CopyRow(props: { title: string; value: string }): JSX.Element {
-  return (
-    <Row
-      title={props.title}
-      description={props.value}
-      accessory="copy"
-      accessibilityHint={t("webCopy")}
-      onPress={() => void copyText(props.value)}
-    />
   );
 }

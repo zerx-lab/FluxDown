@@ -1,7 +1,7 @@
 // 失败的任务：原因、能做什么与对应的按钮。「重试」是下方的主按钮，这里不重复；
 // 换链接、改请求头、改线程数直接在横幅下面展开，不用去别的分段里找。
 import type { JSX } from "nsh";
-import { computed, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { t } from "../../i18n";
 import { isReplaceableUrl, sourcePageUrl } from "../../shared/downloads";
 import { TASK_STATUS, type TaskEditCapabilities } from "../../shared/protocol";
@@ -34,6 +34,7 @@ function Explained(props: { taskId: string; message: string }): JSX.Element {
   );
   const failure = computed(() => explainFailure(props.message, card()));
   const folder = useFolderChange(() => props.taskId);
+  const redownloading = signal(false);
 
   const locked = () => {
     const dto = data.task(props.taskId);
@@ -68,7 +69,19 @@ function Explained(props: { taskId: string; message: string }): JSX.Element {
       const dto = data.task(props.taskId);
       const action = taskAction("redownload");
       if (dto === undefined || action?.state([dto]) !== "ready") return null;
-      return { label: t("redownloadTask"), icon: "rotate-ccw", disabled: data.readonly(), onPress: () => void action.run([dto]) };
+      const run = async () => {
+        if (redownloading()) return;
+        redownloading.set(true);
+        await action.run([dto]);
+        redownloading.set(false);
+      };
+      return {
+        label: t("redownloadTask"),
+        icon: "rotate-ccw",
+        busy: redownloading(),
+        disabled: data.readonly(),
+        onPress: () => void run(),
+      };
     },
     source: () => {
       const dto = data.task(props.taskId);

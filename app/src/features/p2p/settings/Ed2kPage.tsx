@@ -10,15 +10,12 @@ import { ListSetting } from "./lists";
 import { SubscriptionRow } from "./subscription";
 
 export function Ed2kPage(): JSX.Element {
-  const host = usePageHost();
   return (
     <HostSettingsPage title={t("setPageEd2k")}>
       <Section title={t("setSecFindFiles")}>
         <SubpageRow page="ed2kServers" />
         <ToggleSetting name="ed2k_enable_kad" title={t("setEd2kEnableKad")} description={t("setEd2kEnableKadDesc")} />
-        <If when={host.settings.flag("ed2k_enable_kad")}>
-          <SubpageRow page="ed2kNodes" />
-        </If>
+        <SubpageRow page="ed2kNodes" />
       </Section>
       <Section title={t("setSecConnection")}>
         <NumberSetting

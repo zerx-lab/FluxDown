@@ -22,7 +22,7 @@ function amount({ downloadedBytes, sizeBytes }: DownloadTaskView): string {
   if (downloadedBytes <= 0) return fmt.bytes(sizeBytes);
   const done = fmt.bytesParts(downloadedBytes);
   const total = fmt.bytesParts(sizeBytes);
-  return `${done.unit === total.unit ? done.value : `${done.value} ${done.unit}`} / ${total.value} ${total.unit}`;
+  return `${done.unit === total.unit ? done.value : fmt.bytes(downloadedBytes)} / ${fmt.bytes(sizeBytes)}`;
 }
 
 /** 0–1；大小未知时按分片数，都没有时为 `null`。 */
@@ -42,7 +42,8 @@ export function transferLine(view: DownloadTaskView, runtime: TaskRuntimeDto | u
   return join([
     size,
     view.speed === null ? null : fmt.speed(view.speed),
-    view.etaSeconds === null ? null : fmt.eta(view.etaSeconds),
+    // 断线后速度停在最后一次的数值，剩余时间已经不准。
+    view.etaSeconds === null || session.readonly() ? null : fmt.eta(view.etaSeconds),
   ]);
 }
 
@@ -51,7 +52,7 @@ export function finishedAt(seconds: number, datedHeaders: boolean, now: Date = n
   if (seconds <= 0) return "";
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000;
   const clockFrom = datedHeaders ? today - DAY : today;
-  return seconds >= clockFrom ? fmt.dateTime(seconds).slice(11, 16) : fmt.date(seconds);
+  return seconds >= clockFrom ? fmt.dateTime(seconds).slice(11, 16) : fmt.shortDate(seconds, now);
 }
 
 /** 失败的原因，与详情页同一套说法。列表里不查存储卡：每行问一次太贵，卡的状态在详情页说明。 */

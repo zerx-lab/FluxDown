@@ -2,9 +2,10 @@
 import type { JSX } from "nsh";
 import { cleanup, signal, untracked } from "nsh";
 import { Haptics } from "nsh/mobile";
+import { native } from "../../../bridge";
 import { t } from "../../../i18n";
 import { ACCESS_KEY_MAX_LEN, ACCESS_KEY_MIN_LEN, type AccessKeyIssue, validateAccessKey } from "../../../shared/settings";
-import { confirm, type SheetControl, type Sheets, toast } from "../../../shell";
+import { confirm, reasonOf, type SheetControl, type Sheets, toast } from "../../../shell";
 import { hosts } from "../../../store";
 import { Banner, type BannerProps, Button, Field, Sheet, Text } from "../../../ui";
 import { type ChangeResult, changeKey, copySecret, newKey, saveKeyHere } from "./gateway";
@@ -29,6 +30,9 @@ export function KeySheet(props: { params: Sheets["apiKey"]; sheet: SheetControl 
   const issue = signal<AccessKeyIssue | null>(null);
   const saving = signal(false);
   const result = signal<ChangeResult | null>(null);
+  // 面板开着时提示条不显示，复制的结果写在面板里。
+  const copied = signal(false);
+  const copyFailure = signal<string | null>(null);
   const done = () => result()?.kind === "changed";
   const halfway = () => result()?.kind === "unsaved";
   /** 主机可能已经只认这个密钥，不能再改成别的。 */
@@ -38,6 +42,22 @@ export function KeySheet(props: { params: Sheets["apiKey"]; sheet: SheetControl 
     draft.set(value);
     issue.set(null);
     result.set(null);
+    copied.set(false);
+    copyFailure.set(null);
+  };
+  const copy = async (key: string) => {
+    if (left) {
+      await copySecret(key);
+      return;
+    }
+    copyFailure.set(null);
+    try {
+      await native.clipboard.write({ text: key, sensitive: true });
+      Haptics.selection();
+      copied.set(true);
+    } catch (error) {
+      copyFailure.set(reasonOf(error));
+    }
   };
   const submit = async () => {
     if (untracked(saving)) return;
@@ -60,7 +80,7 @@ export function KeySheet(props: { params: Sheets["apiKey"]; sheet: SheetControl 
       message: `${reason}\n${t(kind === "unsaved" ? "appApiKeyUnsavedHint" : "appApiKeyUnknownHint")}`,
       actions: [{ id: "copy", label: t("appApiKeyCopyNew") }],
     });
-    if (answer !== null) await copySecret(key);
+    if (answer !== null) await copy(key);
   };
 
   const banner = (): BannerProps | null => {
@@ -124,7 +144,14 @@ export function KeySheet(props: { params: Sheets["apiKey"]; sheet: SheetControl 
       <If when={!fixed()}>
         <Button variant="secondary" icon="shuffle" label={t("appApiKeyRandom")} disabled={saving()} onPress={() => edit(newKey())} testID="api-key-random" />
       </If>
-      <Button variant="secondary" icon="copy" label={t("appApiKeyCopyNew")} onPress={() => void copySecret(untracked(draft).trim())} testID="api-key-copy-new" />
+      <If when={copyFailure()}>{(reason) => <Banner tone="error" title={t("appCopyFailed")} message={reason()} />}</If>
+      <Button
+        variant="secondary"
+        icon={copied() ? "check" : "copy"}
+        label={t(copied() ? "fileHashCopied" : "appApiKeyCopyNew")}
+        onPress={() => void copy(untracked(draft).trim())}
+        testID="api-key-copy-new"
+      />
       <If when={result() === null}>
         <Text variant="meta" tone="muted">{t("appApiKeyChangeImpact")}</Text>
       </If>

@@ -160,7 +160,7 @@ describe("搜索设置", () => {
 
     await app.type("id:settings-search", "匿名");
     await app.waitFor("id:settings-results");
-    await app.press("应用 > 通用");
+    await app.press("应用 › 通用");
     await app.waitUntil(() => onScreen(shell, "setting-analytics_enabled"));
     expect(nodeOf(shell, "setting-glow")).toBeDefined();
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "nsh/test";
-import { BridgeError, type HostCalls } from "../../../bridge";
+import { BridgeError, type HostCalls, LOCAL_HOST_ID } from "../../../bridge";
 import type { LinkApproveParams, LinkControlCredentialParams, LinkDeviceParams, LinkPairFinishParams } from "../../../shared/protocol";
 import { parseEndpoint } from "../endpoint";
 import { linked, type Opened, openPairing, PEER, setLinked } from "./harness";
@@ -514,6 +514,17 @@ describe("收到的请求", () => {
     expiresAtUnixMs: 0,
     ttlMs: 60_000,
   };
+
+  test("换主机时收起请求面板，换回来重新弹出并写对主机", async () => {
+    const opened = await openPairing({ hosts: [{ id: "nas", name: "书房 NAS", endpoint: "192.168.1.20:17800", linkFingerprint: null }] });
+    opened.core.replace({ ...opened.core.snapshot, linkPairingRequests: [request] });
+    await opened.app.waitFor("id:request-sheet");
+    await opened.app.host.send("test.switchHost", "nas");
+    await opened.app.waitFor("id:request-sheet", { state: "gone" });
+    await opened.app.host.send("test.switchHost", LOCAL_HOST_ID);
+    await opened.app.waitFor("id:request-accept");
+    expect(opened.says("请求与「本机」配对")).toBe(true);
+  });
 
   test("弹出核对界面，写明完全控制；可以拒绝", async () => {
     const opened = await openPairing();

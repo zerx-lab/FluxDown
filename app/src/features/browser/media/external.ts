@@ -4,7 +4,7 @@ import { confirm } from "../../../shell";
 import type { ExternalRequest } from "../component";
 import { siteOfTab } from "./handoff";
 
-/** 拒绝之后这么久内，同一个标签页里的同一个发起者再要求打开应用时直接拒绝。 */
+/** 拒绝之后这么久内，同一个标签页里的同一个发起者不经点按再要求打开应用时直接拒绝。 */
 const QUIET_MS = 30_000;
 
 /** 被拒绝的发起者，以及直接拒绝到什么时候。 */
@@ -16,10 +16,10 @@ let asking: { tabId: string; text: string; answer: (allow: boolean) => void } | 
 /** `answer` 必定调用一次。 */
 export function askExternal(tabId: string, request: ExternalRequest, answer: (allow: boolean) => void): void {
   const site = siteOfTab(tabId);
-  // 拒绝了网页里的广告，不能连用户随后自己点的链接也拒绝。
+  // 只挡网页自己反复发起的：用户点的链接（包括误点了取消之后再点）照样询问。
   const asker = JSON.stringify([tabId, site, request.mainFrame]);
   for (const [key, until] of refused) if (until <= Date.now()) refused.delete(key);
-  if (refused.has(asker)) {
+  if (!request.byUser && refused.has(asker)) {
     answer(false);
     return;
   }

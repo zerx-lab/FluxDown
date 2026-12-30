@@ -7,7 +7,8 @@ import { NavPage } from "nsh/base";
 import { BackHandler } from "nsh/mobile";
 import { settle } from "../theme/motion";
 import { BarActions } from "./BarActions";
-import { Button, IconButton } from "./Button";
+import { Button, FloatingActions, IconButton } from "./Button";
+import { FooterNotes } from "./FooterNote";
 import { bottomSafeArea, DOCK_HEIGHT, DOCK_MARGIN, dockInset, dockOffset, hasRail, isCramped, keyboardHeight, keyboardPadding } from "./env";
 import { GlassBed } from "./glass";
 import { SystemPage } from "./ios/Page";
@@ -15,6 +16,7 @@ import { hairline } from "./marks";
 import { PAGE_COLUMN, PAGE_MARGIN, PageHostContext, type PageProps, type PageSelection } from "./pageHost";
 import { coveredBy, createScroller, followTop, PageFrameContext, SCROLL_REPORT_MS } from "./pageScroll";
 import { slot } from "./slot";
+import { createYielding } from "./revealTyping";
 import { uiStrings } from "./strings";
 import { Text } from "./Text";
 
@@ -77,12 +79,13 @@ function PageBody(props: { page: PageProps }): JSX.Element {
   const typing = computed<boolean>((was = false) => focused() || (was && keyboardHeight() > 0));
   // 矮窗口里给输入框让位：标题栏随内容滚动，底部操作区先收起。
   const cramped = () => typing() && isCramped();
-  const footerHidden = () => cramped() || (props.page.footerYields === true && typing() && keyboardHeight() > 0);
+  const yielding = createYielding(typing);
+  const footerHidden = () => cramped() || (props.page.footerYields === true && yielding());
   const barFixed = () => !cramped() || Boolean(props.page.selection);
   const actionsWidth = signal(0);
   const instead = slot(() => host?.instead?.());
   const pinned = slot(() => props.page.pinned);
-  const footer = slot(() => (instead.filled() ? undefined : props.page.footer));
+  const hasFooter = signal(false);
   const variant = () => props.page.variant ?? "root";
   const isRoot = () => variant() === "root";
   const fade = (from: number, to: number) => scroller.value.interpolate({ inputRange: [from, to], outputRange: [0, 1] });
@@ -93,15 +96,17 @@ function PageBody(props: { page: PageProps }): JSX.Element {
   const onScroll = () => (variant() === "pushed" && props.page.compactTitle !== undefined ? cover : undefined);
   const hasDock = () => props.page.dock ?? host?.dock ?? false;
   const embedded = () => props.page.embedded ?? host?.embedded ?? false;
-  /** 多选的操作条接替底部栏：同一个位置、同一种玻璃，内容从下面滚过。 */
-  const floats = () => footer.filled() && hasDock() && !hasRail() && Boolean(props.page.selection);
+  /** 多选的操作条接替底部栏时是同一个位置、同一种玻璃的长条，没有底部栏时是页底实底；其余的操作区是浮着的玻璃按钮。 */
+  const footerLook = (): FooterLook => (!props.page.selection ? "buttons" : hasDock() && !hasRail() ? "bar" : "solid");
+  /** 操作区盖住内容末尾的高度；实底的，以及正在输入时，排在内容下面，不盖。 */
   const footerHeight = signal(0);
+  const footerNotes = signal(0);
+  const footerCover = () => (footerLook() === "solid" || typing() || footerHidden() ? 0 : footerHeight());
   const bottomInset = () => {
-    if (floats()) return footerHeight() + 24;
-    if (footer.filled()) return 24;
+    if (hasFooter()) return footerCover() + 24;
     return hasDock() ? dockInset() + 12 : bottomSafeArea() + 24;
   };
-  const scrollbarInset = () => ({ top: topInset(), bottom: floats() ? footerHeight() : hasDock() ? dockInset() : 0 });
+  const scrollbarInset = () => ({ top: topInset(), bottom: hasFooter() ? footerCover() : hasDock() ? dockInset() : 0 });
 
   const Actions = () => (
     <View class="-mr-3 shrink-0 flex-row items-center" onLayout={({ bounds }) => actionsWidth.set(Math.max(0, bounds.size.width - 12))}>
@@ -159,7 +164,7 @@ function PageBody(props: { page: PageProps }): JSX.Element {
           // 有侧栏时左缘由它避让；双栏内由 `SplitPane` 避让。
           paddingLeft: embedded() || hasRail() ? 0 : safeArea().left,
           paddingRight: embedded() ? 0 : safeArea().right,
-          paddingBottom: footer.filled() || (typing() && variant() !== "bare") ? keyboardPadding() : 0,
+          paddingBottom: hasFooter() || (typing() && variant() !== "bare") ? keyboardPadding() : 0,
         }}
         onFocusIn={() => focused.set(true)}
         onFocusOut={() => focused.set(false)}
@@ -224,25 +229,72 @@ function PageBody(props: { page: PageProps }): JSX.Element {
             </View>
           </If>
         </View>
-        <If when={footer.filled()}>
-          <Footer hidden={footerHidden()} height={footerHeight} floats={floats()}>
-            {footer.view()}
-          </Footer>
-        </If>
+        <FloatingActions.Provider value={footerLook() === "buttons"}>
+          <FooterNotes.Provider value={footerNotes}>
+            <FooterSlot
+              page={props.page}
+              empty={instead.filled()}
+              shown={hasFooter}
+              hidden={footerHidden()}
+              typing={typing()}
+              height={footerHeight}
+              noted={footerNotes() > 0}
+              look={footerLook()}
+            />
+          </FooterNotes.Provider>
+        </FloatingActions.Provider>
       </View>
     </PageFrameContext.Provider>
   );
 }
 
+type FooterLook = "buttons" | "bar" | "solid";
+
+/** 渐隐从操作区上方多高处开始。 */
+const EDGE_RISE = 16;
+
+/**
+ * 滚到操作区后面的内容渐隐成页面底色，按钮上的字才看得清；作用同 iOS 的滚动边缘效果。
+ * 只有玻璃按钮时渐隐得慢，看得见内容从后面滚过；有文字时在文字上沿之前就要全部隐去，不然两层字叠在一起。
+ */
+function scrollEdge(noted: boolean, height: number): string {
+  if (!noted) return "linear-gradient(to top, #000 40%, transparent)";
+  const solid = 1 - (EDGE_RISE + 12) / (height + EDGE_RISE);
+  return `linear-gradient(to top, #000 ${Math.round(solid * 100)}%, transparent)`;
+}
+
+interface FooterProps {
+  hidden: boolean;
+  /** 正在页面里输入：玻璃按钮排到内容下面，不然滚动视图会让输入框停在它们后面。 */
+  typing: boolean;
+  look: FooterLook;
+  height: Signal<number>;
+  /** 按钮上方有没有文字。 */
+  noted: boolean;
+}
+
+/** 内容在这里新建，里面的按钮才读得到 `FloatingActions`；有没有内容告诉页面，由它留出位置。 */
+function FooterSlot(props: FooterProps & { page: PageProps; empty: boolean; shown: Signal<boolean> }): JSX.Element {
+  const footer = slot(() => (props.empty ? undefined : props.page.footer));
+  effect(() => props.shown.set(footer.filled()));
+  return (
+    <If when={footer.filled()}>
+      <Footer hidden={props.hidden} typing={props.typing} height={props.height} noted={props.noted} look={props.look}>
+        {footer.view()}
+      </Footer>
+    </If>
+  );
+}
+
 /** 收起时只是不显示，里面的状态还在。 */
-function Footer(props: { hidden: boolean; floats: boolean; height: Signal<number>; children: JSX.Element }): JSX.Element {
+function Footer(props: FooterProps & { children: JSX.Element }): JSX.Element {
   const host = PageHostContext();
   effect(() => host?.onFooter(props.hidden ? 0 : props.height()));
   cleanup(() => host?.onFooter(0));
   /** 浮着的操作条进场：底部栏同时往下离开。 */
   const presence = createAnimatedValue(0);
   effect(() => {
-    if (props.floats) void settle(presence, 1);
+    if (props.look === "bar") void settle(presence, 1);
     else presence.set(0);
   });
   const Solid = () => (
@@ -258,8 +310,28 @@ function Footer(props: { hidden: boolean; floats: boolean; height: Signal<number
       <View class={`gap-2 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>{props.children}</View>
     </View>
   );
+  const Buttons = () => (
+    <View
+      class={props.typing ? "" : "absolute bottom-0 left-0 right-0"}
+      style={{
+        display: props.hidden ? "none" : "flex",
+        flexDirection: "column",
+        paddingBottom: props.typing && keyboardHeight() > 0 ? 12 : dockOffset(),
+        pointerEvents: "box-none",
+      }}
+      onLayout={({ bounds }) => props.height.set(bounds.size.height)}
+    >
+      <View
+        class="absolute bottom-0 left-0 right-0 bg-background"
+        style={{ top: -EDGE_RISE, maskImage: scrollEdge(props.noted, props.height()), pointerEvents: "none" }}
+      />
+      <View class={`gap-2 pt-3 ${PAGE_COLUMN} ${PAGE_MARGIN}`} style={{ pointerEvents: "box-none" }}>
+        {props.children}
+      </View>
+    </View>
+  );
   return (
-    <If when={props.floats} else={<Solid />}>
+    <If when={props.look === "bar"} else={<If when={props.look === "buttons"} else={<Solid />}>{() => <Buttons />}</If>}>
       <View
         class="absolute bottom-0 left-0 right-0 items-center"
         style={{

@@ -202,7 +202,7 @@ function SpeedRecord(props: { record: TaskSpeedHistoryDto; curve: boolean }): JS
         <Stats items={recordStats(props.record)} />
       </View>
       <If when={props.curve}>
-        <RecordCurve record={props.record} plain />
+        <RecordCurve record={props.record} />
       </If>
     </Section>
   );

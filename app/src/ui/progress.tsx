@@ -1,4 +1,4 @@
-// 普通进度线：更新、导出、容量等非传输场景，以及底部栏上沿的总进度。
+// 普通进度线：更新、导出、容量等非传输场景，以及底部栏里的总进度。
 import type { JSX } from "nsh";
 import { Canvas, createAnimatedValue, effect, lifecycle, reduceMotion, View } from "nsh";
 

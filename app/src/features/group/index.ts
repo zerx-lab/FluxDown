@@ -6,5 +6,5 @@ import { GroupPage } from "./GroupPage";
 /** 登记本域的页面与扩展点。 */
 export function register(): void {
   registerRoute("group", GroupPage);
-  registerSheet("deleteGroup", DeleteGroupSheet);
+  registerSheet("deleteGroup", DeleteGroupSheet, { hostScoped: true });
 }

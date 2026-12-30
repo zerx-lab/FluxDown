@@ -20,6 +20,8 @@ const LENS_GROWTH = 0.3;
 const SHADOW_ROOM = 32;
 /** 透镜下的图标与文字放大多少。 */
 const FACE_GROWTH = 0.12;
+/** 总进度细线的宽度。 */
+const PROGRESS_WIDTH = 32;
 
 export function GlassDock(props: DockProps): JSX.Element {
   const hidden = () => props.visible === false || props.pushed === true || keyboardHeight() > 0;
@@ -59,14 +61,6 @@ export function GlassDock(props: DockProps): JSX.Element {
           onPanEnd={lens.endDrag}
         >
           <GlassBed class="rounded-full" />
-          {/* 两端是半圆，细线只画在平直的一段上沿。 */}
-          <If when={props.progress}>
-            {(progress) => (
-              <View class="absolute top-0" style={{ left: DOCK_HEIGHT / 2, right: DOCK_HEIGHT / 2, pointerEvents: "none" }}>
-                <ProgressLine value={progress().value} accessibilityLabel={progress().label} height={2} />
-              </View>
-            )}
-          </If>
           {/* 只在动的时候存在。 */}
           <If when={lens.shown()}>
             <View
@@ -133,6 +127,16 @@ export function GlassDock(props: DockProps): JSX.Element {
               }}
             </Each>
           </Tabs>
+          <If when={props.progress}>
+            {(progress) => (
+              <View
+                class="absolute bottom-1"
+                style={{ left: (lens.centerOf(progress().key) ?? 0) - PROGRESS_WIDTH / 2, width: PROGRESS_WIDTH, pointerEvents: "none" }}
+              >
+                <ProgressLine value={progress().value} accessibilityLabel={progress().label} height={2} />
+              </View>
+            )}
+          </If>
         </View>
         <NewButton nav={props} />
       </View>

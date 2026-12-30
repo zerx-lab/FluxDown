@@ -35,10 +35,10 @@ describe("原位编辑", () => {
     const { app, until } = await openTask("t-iso", (core) => change(core, "t-iso", { properties: limited }), {
       params: { prefs: { "mobile.speed_unit": "bits" } },
     });
-    await until("2.0 MB/s");
+    await until("2.0\u00a0MB/s");
     await app.press("id:task-more");
     await app.press("role:menuitem[下载限速]");
-    await app.waitFor("role:button[限制为 2.0 MB/s]");
+    await app.waitFor("role:button[限制为 2.0\u00a0MB/s]");
   });
 
   test("有计划的任务写明何时开始，可以取消计划", async () => {

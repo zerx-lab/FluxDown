@@ -43,14 +43,19 @@ export function GroupPage(props: { params: Routes["syncGroup"] }): JSX.Element {
 }
 
 function Missing(): JSX.Element {
-  const { scope, syncing } = useSync();
+  const { host, scope, syncing } = useSync();
   return (
     <If when={!syncing() || scope.data() !== null || scope.error() !== null} else={<Skeleton height={240} />}>
       <EmptyState
         icon="cloud-off"
         title={t(syncing() ? "appSyncScopeFailed" : "cloudSyncStatusDisabled")}
         message={scope.error() ?? undefined}
-        actions={[{ label: t("back"), onPress: () => router.pop() }]}
+        actions={[
+          ...(scope.error() === null
+            ? []
+            : [{ label: t("mobileRetry"), disabled: host.data.readonly(), onPress: () => void scope.reload() }]),
+          { label: t("back"), onPress: () => router.pop() },
+        ]}
       />
     </If>
   );

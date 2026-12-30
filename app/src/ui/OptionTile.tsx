@@ -53,7 +53,14 @@ export function OptionTile(props: OptionTileProps): JSX.Element {
           {props.title}
         </Text>
       </View>
-      <Text weight="medium" tone={props.readOnly ? "muted" : props.changed ? "primary" : "default"} lines={2} numeric>
+      {/* 只有一个词时换行会从词中间断开，改为缩小到一行。 */}
+      <Text
+        weight="medium"
+        tone={props.readOnly ? "muted" : props.changed ? "primary" : "default"}
+        lines={props.value.includes(" ") ? 2 : 1}
+        fit={props.value.includes(" ") ? undefined : 0.75}
+        numeric
+      >
         {props.value}
       </Text>
       <If when={props.error}>{(error) => <ErrorLine text={error()} />}</If>

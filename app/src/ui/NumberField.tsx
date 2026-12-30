@@ -119,7 +119,7 @@ export function NumberField(props: NumberFieldProps): JSX.Element {
           }
         >
           <ActionMenu
-            trigger={<UnitButton unit={current().unit.label} disabled={props.disabled === true} />}
+            trigger={<UnitButton field={props.label} unit={current().unit.label} disabled={props.disabled === true} />}
             items={units().map((unit) => ({
               id: unit.key,
               label: unit.label,
@@ -133,8 +133,9 @@ export function NumberField(props: NumberFieldProps): JSX.Element {
   );
 }
 
-function UnitButton(props: { unit: string; disabled: boolean }): JSX.Element {
-  const label = () => `${uiStrings().unit} ${props.unit}`;
+function UnitButton(props: { field: string; unit: string; disabled: boolean }): JSX.Element {
+  // 一页常有上传、下载两个限速，读屏要听得出是哪一个的单位。
+  const label = () => `${props.field} ${uiStrings().unit} ${props.unit}`;
   describeTrigger(() => ({ label: label(), disabled: props.disabled }));
   return (
     <BaseButton

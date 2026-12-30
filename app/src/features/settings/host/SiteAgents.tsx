@@ -12,7 +12,7 @@ import {
 import { router, type SheetControl, usePageHost } from "../../../shell";
 import { settings as current, type SettingsAccess } from "../../../store";
 import { animateNextUpdate } from "../../../theme/motion";
-import { Button, Field, IconButton, ReorderList, Row, Section, SelectSheet } from "../../../ui";
+import { Banner, EmptyState, Field, IconButton, ReorderList, Row, Section, SelectSheet } from "../../../ui";
 import { HostSettingsPage } from "../services/rows";
 import { EditorSheet } from "./EditorSheet";
 import { placed, useEditableList } from "./lists";
@@ -28,6 +28,8 @@ export const siteAgentsValue = (): string => {
   return count === 0 ? t("setValueUnset") : t("setValueRules", { n: count });
 };
 
+const add = () => router.present({ name: "siteAgent" });
+
 export function SiteAgentsPage(): JSX.Element {
   const host = usePageHost();
   const { settings } = host;
@@ -40,24 +42,26 @@ export function SiteAgentsPage(): JSX.Element {
     );
   };
   return (
-    <HostSettingsPage title={t("setSubSiteUaTitle")}>
-      <Section
-        description={t("appHostSetAgentRulesDesc")}
-        action={
-          <Button
-            label={t("proxyRulesAdd")}
-            variant="ghost"
-            size="sm"
-            disabled={host.data.readonly() || broken()}
-            onPress={() => router.present({ name: "siteAgent" })}
-            testID="site-agent-add"
-          />
-        }
-      >
-        <If when={list.error() ?? (broken() ? t("appHostSetListUnreadable") : null)}>
-          {(message) => <Row title={t("appHostSetNotSaved")} error={message()} />}
-        </If>
-        <If when={list.items().length > 0} else={<Row title={t("proxyRulesEmptyTitle")} />}>
+    <HostSettingsPage
+      title={t("setSubSiteUaTitle")}
+      actions={[{ id: "site-agent-add", icon: "plus", label: t("proxyRulesAdd"), disabled: host.data.readonly() || broken(), onPress: add }]}
+    >
+      <If when={broken()}>
+        <Banner tone="error" title={t("appHostSetListUnreadable")} />
+      </If>
+      <If when={list.error()}>
+        {(message) => <Banner tone="error" title={t("appHostSetNotSaved")} message={message()} />}
+      </If>
+      <If when={!broken() && list.items().length === 0}>
+        <EmptyState
+          icon="globe"
+          title={t("proxyRulesEmptyTitle")}
+          message={t("appHostSetAgentRulesDesc")}
+          actions={[{ label: t("proxyRulesAdd"), onPress: add, disabled: host.data.readonly() }]}
+        />
+      </If>
+      <If when={list.items().length > 0}>
+        <Section description={t("appHostSetAgentRulesDesc")}>
           <ReorderList
             items={list.items()}
             keyOf={agentKey}
@@ -75,8 +79,8 @@ export function SiteAgentsPage(): JSX.Element {
               />
             )}
           </ReorderList>
-        </If>
-      </Section>
+        </Section>
+      </If>
     </HostSettingsPage>
   );
 }

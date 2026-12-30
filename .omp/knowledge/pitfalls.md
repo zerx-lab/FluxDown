@@ -616,6 +616,15 @@
 - **面板里的 `Scroll` / `List` 要写 `keyboardShouldPersistTaps="handled"`**：默认是 `never`，下面的输入框还有焦点时点按只算收键盘，键盘已经收起也照样吞掉，一行怎么点都没反应。无头测试的 `press` 不模拟这一点，要在设备上从「新建下载」打开面板试 → `app/src/shell/FolderSheet.tsx`。
 - **Android 选保存目录不能用系统选择器（SAF）**：从 Android 11 起它不让选「Download」与各存储的根目录，已有「所有文件访问」也一样，用户只看到「无法使用此文件夹」；选到的目录换算成路径后，引擎写入仍要这项权限。改为用外壳的 `files.listDirectories` 逐级浏览，没有权限时就地申请 → `app/src/shell/FolderSheet.tsx`、`app/src/shell/folderLevel.ts`。
 
+- **Android 的 `regular` 玻璃在深色下会发白**：材质总往白色混，轨道被冲成亮灰，着色按钮发暗。深色用 `clear`，着色按钮再铺 90% 的强调色 → `app/src/ui/glass.tsx::adaptiveGlass`、`drawnGlassLook`。
+- **`token()` 给出的是 `#rrggbbaa`**：直接在后面拼透明度会得到无效颜色，NSH 只在日志里提示 `invalid value for style`，界面上着色不生效。先截前 7 位 → `app/src/ui/ios/controlsButton.ts::readableGlass`。
+- **iOS 上 `glassEffect` 会盖住同一个视图的描边**：`borderWidth` 写了也看不见，加厚成白色的玻璃在白卡片上没有轮廓。用 `boxShadow` 分层 → `app/src/ui/ios/controlsButton.ts::readableGlass`。
+- **`items-center` 里的文字按最长的单词撑宽**：德语、俄语长词会超出 320 宽的屏幕，父级限宽也不管用。文字自己加 `max-w-full` → `app/src/ui/containers.tsx::EmptyState`、`app/src/ui/Stats.tsx`。
+- **Android 上可选中的文字会和长按菜单抢手势**：带 `selectable` 的文字放进能长按的行，长按时菜单与系统的文字选择条一起出现，盖住菜单标题。行内文字不给 `selectable` → `app/src/ui/FieldFrame.tsx::ErrorLine`。
+- **外接键盘不会弹出软键盘**：只靠 `keyboardHeight()` 判断「正在输入」会漏掉 iPad 与接了键盘的手机，编辑区的按钮被底部操作区盖住。没出现过软键盘时按焦点算 → `app/src/ui/revealTyping.ts::createYielding`。
+- **iOS 滚回顶部不能给很远的负偏移**：`scrollTo({ y: -100000 })` 会停在顶端，但之后挂上的 `<List viewport="parent">` 仍按这个位置算可见的行，一行都不画，手指滚一下才出现（无头测试复现不了）。给准确的顶端 `-topInset` → `app/src/ui/ios/Page.tsx`。
+- **iOS 模拟器装不了 ovnfs 副本里的开发宿主**：`simctl install` 报 `Failed to create promise`，安装服务读不到 ovnfs 挂载的路径。要在模拟器上跑时把源码拷到普通目录。
+
 ## FluxCloud（同级仓）
 
 - **Postgres `ON CONFLICT … DO UPDATE SET col = col + n` 的列名必须带表名，SQLite 单测测不出**：裸列名在 PG 与 `EXCLUDED` 歧义（`column reference "visits" is ambiguous`），SQLite 照常通过；合作链接来源统计上线后每次上报 500、计数恒为 0（且 500 前已占 30 分钟计数窗口，之后的访问只回落地页不计数，表象是「访问了数字不变」）。sea-query 写 `Expr::col((Entity, Column)).add(n)`，不写 `Expr::col(Column)`；新增或改动 upsert 自增必须跑对应 `postgres_*` 冒烟（`FLUXCLOUD_TEST_PG_URL=… cargo test -p fluxcloud-server postgres_ -- --ignored`）→ `FluxCloud/server/crates/server/src/site_traffic.rs::bump_daily`、回归 `postgres_traffic_concurrent_hits_are_counted_exactly`。线上排查：cloud 日志只写「数据库错误」，真实 SQL 错误看 PG 容器日志（`docker logs 1Panel-postgresql-UnJJ`）。

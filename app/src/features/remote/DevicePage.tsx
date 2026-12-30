@@ -1,6 +1,6 @@
 // 设备页：能不能下发、发过去的任务、它是谁、怎样移除。
 import type { JSX } from "nsh";
-import { effect, untracked, View } from "nsh";
+import { effect, type Signal, signal, untracked, View } from "nsh";
 import { bridge } from "../../bridge";
 import { fmt, t } from "../../i18n";
 import { parseTimestampSecs } from "../../shared/downloads";
@@ -57,20 +57,24 @@ export function DevicePage(props: { params: Routes["device"] }): JSX.Element {
   );
 }
 
+/** 正在移除：请求要等对方答复几秒，期间不能再点。 */
+type Removing = Signal<"unpair" | "delete" | null>;
+
 function Content(props: { phone: Phone; device: Device; target: string; onRemoved: () => void }): JSX.Element {
+  const removing: Removing = signal(null);
   return (
     <View class="gap-6">
-      <Status phone={props.phone} device={props.device} target={props.target} onRemoved={props.onRemoved} />
+      <Status phone={props.phone} device={props.device} target={props.target} removing={removing} onRemoved={props.onRemoved} />
       <If when={props.device.target !== null}>
         <Tasks phone={props.phone} device={props.device} target={props.target} />
       </If>
       <Info device={props.device} />
-      <Manage phone={props.phone} device={props.device} target={props.target} onRemoved={props.onRemoved} />
+      <Manage phone={props.phone} device={props.device} target={props.target} removing={removing} onRemoved={props.onRemoved} />
     </View>
   );
 }
 
-function Status(props: { phone: Phone; device: Device; target: string; onRemoved: () => void }): JSX.Element {
+function Status(props: { phone: Phone; device: Device; target: string; removing: Removing; onRemoved: () => void }): JSX.Element {
   const online = () => props.device.target?.online ?? null;
   const ways = () =>
     [props.device.cloud === undefined ? "" : t("appDeviceViaAccount"), props.device.target?.linkFingerprint == null ? "" : t("appDeviceViaLan")]
@@ -81,7 +85,10 @@ function Status(props: { phone: Phone; device: Device; target: string; onRemoved
     props.device.cloud !== undefined && online() === null && props.phone.data()?.readonly() === false;
   const revoked = () => (props.device.link?.revoked === true ? props.device.link : undefined);
   const forget = async (link: NonNullable<Device["link"]>) => {
-    if (await unpair(props.phone, props.device.name, link)) props.onRemoved();
+    const { removing } = props;
+    if (untracked(removing) !== null) return;
+    if (await unpair(props.phone, props.device.name, link, () => removing.set("unpair"))) props.onRemoved();
+    removing.set(null);
   };
   return (
     <If
@@ -130,7 +137,7 @@ function Status(props: { phone: Phone; device: Device; target: string; onRemoved
           message={t("linkedDeviceRevokedDesc")}
           actions={[
             { label: t("mobileHostRepair"), onPress: () => router.present({ name: "pairing", fingerprint: link().fingerprint }) },
-            { label: t("appDeviceForget"), onPress: () => void forget(link()) },
+            { label: t("appDeviceForget"), busy: props.removing() === "unpair", onPress: () => void forget(link()) },
           ]}
         />
       )}
@@ -197,19 +204,23 @@ function Info(props: { device: Device }): JSX.Element {
   );
 }
 
-function Manage(props: { phone: Phone; device: Device; target: string; onRemoved: () => void }): JSX.Element {
+function Manage(props: { phone: Phone; device: Device; target: string; removing: Removing; onRemoved: () => void }): JSX.Element {
   const link = () => (props.device.link?.revoked === false ? props.device.link : undefined);
   const host = () => (link() === undefined ? undefined : savedHost(link()!.fingerprint));
   const readonly = () => props.phone.data()?.readonly() !== false;
   // 设备一移除这一段就卸载，先取出来。
-  const onRemoved = untracked(() => props.onRemoved);
+  const { onRemoved, removing } = untracked(() => ({ onRemoved: props.onRemoved, removing: props.removing }));
 
   const onUnpair = async (paired: NonNullable<Device["link"]>) => {
+    if (untracked(removing) !== null) return;
     const only = props.device.cloud === undefined;
-    if ((await unpair(props.phone, props.device.name, paired)) && only) onRemoved();
+    if ((await unpair(props.phone, props.device.name, paired, () => removing.set("unpair"))) && only) onRemoved();
+    removing.set(null);
   };
   const onDelete = async (cloud: NonNullable<Device["cloud"]>) => {
-    if (await deleteCloud(props.phone, props.device.name, cloud, link() !== undefined)) onRemoved();
+    if (untracked(removing) !== null) return;
+    if (await deleteCloud(props.phone, props.device.name, cloud, link() !== undefined, () => removing.set("delete"))) onRemoved();
+    removing.set(null);
   };
 
   return (
@@ -247,6 +258,7 @@ function Manage(props: { phone: Phone; device: Device; target: string; onRemoved
               tone="destructive"
               accessory="none"
               readOnly={readonly()}
+              busy={removing() === "unpair"}
               onPress={() => void onUnpair(paired())}
               testID="device-unpair"
             />
@@ -261,6 +273,7 @@ function Manage(props: { phone: Phone; device: Device; target: string; onRemoved
               tone="destructive"
               accessory="none"
               readOnly={readonly()}
+              busy={removing() === "delete"}
               onPress={() => void onDelete(cloud())}
               testID="device-delete"
             />

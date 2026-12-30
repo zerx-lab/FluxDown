@@ -64,6 +64,8 @@ export interface ExternalRequest {
   appLabel: string | null;
   /** 为 false 时是网页里嵌入的内容（广告、播放器）要求的，不是这个网站自己。 */
   mainFrame: boolean;
+  /** 由用户的点按引起，不是网页自己发起的。 */
+  byUser: boolean;
 }
 
 export interface PageEvents {

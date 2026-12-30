@@ -201,6 +201,47 @@ test("一条站点 User-Agent 规则：必填项空着不写入，补全后写�
   ]);
 });
 
+test("代理端口改完直接点测试：测的是框里的新值", async () => {
+  const { app, fake } = await openHost({
+    page: "proxyServer",
+    config: { proxy_mode: "manual", proxy_host: "10.0.0.2", proxy_port: "1080" },
+  });
+  fake.core().respond("daemon.config.proxyTest", () => ({ latencyMs: 12 }));
+  await app.waitFor("id:setting-proxy_port");
+  await app.clear("id:setting-proxy_port");
+  await app.type("id:setting-proxy_port", "7891");
+  await app.press("id:proxy-test");
+  await app.waitUntil(() => fake.argsOf("daemon.config.proxyTest").length === 1);
+  expect(fake.argsOf("daemon.config.proxyTest")[0]).toMatchObject({ port: "7891" });
+});
+
+test("添加已经存过的网站凭据：先确认替换，取消就不写入", async () => {
+  const { app, fake } = await openHost({ page: "siteAuth" });
+  const saved = { site: "https://example.com", user: "old" };
+  fake.core().respond("daemon.siteAuth.list", () => [saved]);
+  fake.core().respond("daemon.siteAuth.get", () => ({ ...saved, pass: "secret" }));
+  fake.core().respond("daemon.siteAuth.save", () => saved);
+  let answer = "取消";
+  const asked: string[] = [];
+  app.onDialog((dialog) => {
+    asked.push(dialog.title ?? "");
+    return answer;
+  });
+  await app.press("id:site-auth-add");
+  await app.waitFor("id:site-auth-password");
+  await app.type("id:site-auth-site", "example.com");
+  await app.type("id:site-auth-user", "me");
+  await app.type("id:site-auth-password", "hunter2");
+  await app.press("id:editor-save");
+  await app.waitUntil(() => asked.length === 1);
+  expect(asked[0]).toContain("https://example.com");
+  expect(fake.argsOf("daemon.siteAuth.save")).toHaveLength(0);
+
+  answer = "替换";
+  await app.press("id:editor-save");
+  await app.waitUntil(() => fake.argsOf("daemon.siteAuth.save").length === 1);
+});
+
 test("站点请求头里的登录信息：列表与重开的面板都不露出，遮着保存不改动它", async () => {
   const origin = "https://files.example.net";
   const row = `id:site-headers-${origin}`;

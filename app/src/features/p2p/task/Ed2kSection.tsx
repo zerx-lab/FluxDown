@@ -30,7 +30,8 @@ import { session, taskView } from "../../../store";
 import { Disclosure, EmptyState, Row, Section, SelectSheet, StatusDot, type StatusTone } from "../../../ui";
 import { attempt } from "../../group/actions";
 import { stableOrder } from "./order";
-import { CopyRow, PollStatus, Rates } from "./parts";
+import { CopyRow } from "../../devices/CopyRow";
+import { PollStatus, Rates } from "./parts";
 import { type Poll, usePoll } from "./poll";
 
 const DOT: Record<Ed2kPeerRow["state"], StatusTone> = {

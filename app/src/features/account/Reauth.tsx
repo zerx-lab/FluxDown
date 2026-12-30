@@ -41,5 +41,5 @@ function StackedSignIn(props: { onExited: () => void }): JSX.Element {
     onClose: () => open.set(false),
     onExited: () => props.onExited(),
   };
-  return <SignInSheet sheet={control} />;
+  return <SignInSheet sheet={control} stacked />;
 }

@@ -5,7 +5,7 @@ import { t } from "../../../i18n";
 import type { SiteAuthEntryDto } from "../../../shared/protocol";
 import { confirm, reasonOf, router, type SheetControl, usePageHost } from "../../../shell";
 import { animateNextUpdate } from "../../../theme/motion";
-import { EmptyState, Field, Row, SearchField, Section, Skeleton } from "../../../ui";
+import { Banner, EmptyState, Field, Row, SearchField, Section, Skeleton } from "../../../ui";
 import { HostSettingsPage } from "../services/rows";
 import { EditorSheet } from "./EditorSheet";
 import { useSaver } from "./saver";
@@ -22,6 +22,7 @@ export function SiteCredentialsPage(): JSX.Element {
   const { siteAuth } = host.rpc.daemon;
   const entries = signal<readonly SiteAuthEntryDto[] | null>(null);
   const error = signal<string | null>(null);
+  const clearError = signal<string | null>(null);
   const query = signal("");
   let latest = 0;
   const load = async () => {
@@ -52,12 +53,13 @@ export function SiteCredentialsPage(): JSX.Element {
       actions: [{ id: "clear", label: t("settingsSiteAuthClearAll"), destructive: true }],
     });
     if (choice !== "clear") return;
+    clearError.set(null);
     try {
       const rest = await siteAuth.clear();
       animateNextUpdate();
       entries.set(rest);
     } catch (reason) {
-      error.set(reasonOf(reason, host.name()));
+      clearError.set(reasonOf(reason, host.name()));
       saver.tellIfGone(t("settingsSiteAuthTitle"), reasonOf(reason, host.name()));
     }
   };
@@ -82,6 +84,9 @@ export function SiteCredentialsPage(): JSX.Element {
     >
       <If when={(entries()?.length ?? 0) > SEARCH_ABOVE}>
         <SearchField value={query()} onChange={(value) => query.set(value)} placeholder={t("settingsSiteAuthSearchHint")} />
+      </If>
+      <If when={clearError()}>
+        {(message) => <Banner tone="error" title={t("appHostSetAuthClearFailed")} message={message()} />}
       </If>
       <If when={error()}>
         {(message) => (
@@ -142,6 +147,16 @@ export function SiteCredentialSheet(props: { params: { site?: string; user?: str
     let pass = untracked(password);
     if (target === "" || name === "" || (pass === "" && !editing)) return false;
     if (pass === "") pass = (await siteAuth.get({ site: savedSite }))?.pass ?? "";
+    // 同一网站只存一条；由主机按它的归一化规则查，添加时撞上已有的先确认。
+    const existing = editing ? null : await siteAuth.get({ site: target });
+    if (existing !== null) {
+      const choice = await confirm({
+        title: t("appHostSetAuthReplaceTitle", { site: existing.site }),
+        message: t("appHostSetAuthReplaceDesc", { user: existing.user }),
+        actions: [{ id: "replace", label: t("appHostSetAuthReplace"), destructive: true }],
+      });
+      if (choice === null) return false;
+    }
     await siteAuth.save({ site: target, user: name, pass });
     if (!editing) animateNextUpdate();
     version.update((count) => count + 1);

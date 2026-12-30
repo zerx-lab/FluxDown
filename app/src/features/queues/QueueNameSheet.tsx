@@ -3,26 +3,29 @@ import type { JSX } from "nsh";
 import { signal, untracked } from "nsh";
 import { Haptics } from "nsh/mobile";
 import { t } from "../../i18n";
-import { router, type SheetControl, type Sheets, toast } from "../../shell";
-import { daemonField, session } from "../../store";
+import { router, type SheetControl, type Sheets, toast, usePageHost, useUnsaved } from "../../shell";
+import { session } from "../../store";
 import { Button, Field, Sheet } from "../../ui";
 import { createFailureText, createQueue, nameProblem } from "./actions";
 import { createQueueEditor } from "./editor";
-import { hostName } from "./text";
 
 export function QueueNameSheet(props: { params: Sheets["queueName"]; sheet: SheetControl }): JSX.Element {
+  const host = usePageHost();
   const { queueId } = untracked(() => props.params);
-  const original = untracked(() => daemonField("queues")?.find((queue) => queue.queueId === queueId)?.name ?? "");
-  const hostId = untracked(() => session.hostId());
-  const editor = queueId === undefined ? null : createQueueEditor(queueId, hostId);
+  const original = untracked(() => host.data.daemonField("queues")?.find((queue) => queue.queueId === queueId)?.name ?? "");
+  const editor = queueId === undefined ? null : createQueueEditor(queueId, host.hostId);
   const name = signal(original);
   const error = signal<string | null>(null);
   const busy = signal(false);
+  useUnsaved(
+    () => !busy() && name().trim() !== original.trim(),
+    () => t("queueNameLabel"),
+  );
 
   const submit = async () => {
     if (busy()) return;
     const wanted = name().trim();
-    const problem = nameProblem(wanted, queueId);
+    const problem = nameProblem(host, wanted, queueId);
     error.set(problem);
     if (problem !== null) return;
     if (editor !== null && wanted === original) {
@@ -30,11 +33,11 @@ export function QueueNameSheet(props: { params: Sheets["queueName"]; sheet: Shee
       return;
     }
     busy.set(true);
-    const host = hostName();
+    const hostName = untracked(host.name);
     try {
       if (editor === null) {
-        const created = await createQueue(wanted);
-        const here = untracked(() => props.sheet.open && session.hostId() === hostId);
+        const created = await createQueue(host, wanted);
+        const here = untracked(() => props.sheet.open && session.hostId() === host.hostId);
         props.sheet.onClose();
         // 期间被通知等带到别处时不跳页。
         if (here) router.push({ name: "queue", queueId: created });
@@ -46,7 +49,7 @@ export function QueueNameSheet(props: { params: Sheets["queueName"]; sheet: Shee
       }
     } catch (failure) {
       Haptics.notification("error");
-      const reason = createFailureText(failure, host);
+      const reason = createFailureText(failure, hostName);
       error.set(reason);
       if (!untracked(() => props.sheet.open)) toast.show({ tone: "error", text: reason });
     } finally {
@@ -64,7 +67,7 @@ export function QueueNameSheet(props: { params: Sheets["queueName"]; sheet: Shee
           block
           label={editor === null ? t("createQueueAction") : t("queueSaveAction")}
           busy={busy()}
-          disabled={session.readonly()}
+          disabled={host.data.readonly()}
           onPress={() => void submit()}
         />
       }

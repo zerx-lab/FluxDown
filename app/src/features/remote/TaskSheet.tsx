@@ -7,8 +7,9 @@ import { buildRemoteView, copyableShareUrl, parseTimestampSecs } from "../../sha
 import type { RemoteTaskDto } from "../../shared/protocol";
 import { folderName, type SheetControl, type Sheets } from "../../shell";
 import { Banner, Button, FlowTrack, Row, Section, Sheet, Text } from "../../ui";
+import { CopyRow } from "../devices/CopyRow";
 import { usePhone } from "../devices/phone";
-import { copyText, flowState } from "../group/actions";
+import { flowState } from "../group/actions";
 import { linkShown } from "../task/name";
 import { actionsFor, blockedReason, commandSending, commandText, failureToast, type RemoteAction, runAction, taskName } from "./commands";
 import { type Device, findDevice, tasksOf } from "./device";
@@ -119,17 +120,7 @@ function Details(props: { device: Device; task: RemoteTaskDto; reason: string | 
         <If when={created() > 0}>
           <Row title={t("appRemoteSentAt")} value={fmt.dateTime(created())} />
         </If>
-        <If when={link()}>
-          {(url) => (
-            <Row
-              title={t("detailActionCopyLink")}
-              description={url()}
-              icon="copy"
-              accessory="none"
-              onPress={() => void copyText(url())}
-            />
-          )}
-        </If>
+        <If when={link()}>{(url) => <CopyRow title={t("detailActionCopyLink")} value={url()} />}</If>
       </Section>
     </View>
   );

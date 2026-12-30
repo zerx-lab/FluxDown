@@ -2,7 +2,7 @@
 import type { JSX } from "nsh";
 import { View } from "nsh";
 import { t } from "../../i18n";
-import { activeComputed, HostScoped, router } from "../../shell";
+import { activeComputed, HostScoped, OfflineNotice, router } from "../../shell";
 import { daemonField, hosts, queueCount, session } from "../../store";
 import { Page, Row, Section, Skeleton, StatusDot } from "../../ui";
 import { DefaultQueueRow } from "./DefaultQueueRow";
@@ -21,12 +21,13 @@ function Queues(): JSX.Element {
   });
   return (
     <Page
-      title={t("sidebarQueues")}
+      title={t("setShowSidebarQueues")}
       variant="pushed"
       actions={[
         { id: "queue-create", icon: "plus", label: t("createQueueAction"), disabled: session.readonly(), onPress: () => router.present({ name: "queueName" }) },
       ]}
     >
+      <OfflineNotice />
       <Section title={t("appQueueOn", { host: hosts.name(session.hostId()) })}>
         <If when={queues()} else={<Placeholder />}>
           {(listed) => (

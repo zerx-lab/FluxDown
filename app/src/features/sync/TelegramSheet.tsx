@@ -6,7 +6,7 @@ import { native } from "../../bridge";
 import { t, translate } from "../../i18n";
 import type { CloudNotifyTelegramBindDto } from "../../shared/protocol";
 import type { SheetControl } from "../../shell";
-import { toast, usePageHost } from "../../shell";
+import { OfflineNotice, toast, usePageHost } from "../../shell";
 import { Banner, Button, Sheet, Spinner, Text } from "../../ui";
 import { createEdits } from "./data";
 import { pushErrorText } from "./push";
@@ -79,7 +79,7 @@ export function TelegramSheet(props: { sheet: SheetControl }): JSX.Element {
   return (
     <Sheet
       {...props.sheet}
-      title={t("cloudNotifyConnectTitle", { kind: translate("cloudNotifyKindTelegram") })}
+      title={t("appPushConnect", { kind: translate("cloudNotifyKindTelegram") })}
       description={t("appPushTelegramStep")}
       footer={
         <If
@@ -120,12 +120,14 @@ export function TelegramSheet(props: { sheet: SheetControl }): JSX.Element {
       }
       testID="push-telegram"
     >
+      <OfflineNotice />
       <If when={edits.error("start")}>{(error) => <Banner tone="error" title={t("appPushTelegramFailed")} message={error()} />}</If>
       <If when={edits.error("open")}>{(error) => <Banner tone="error" title={t("appPushTelegramOpenFailed")} message={error()} />}</If>
       <If when={expired()}>
         <Banner tone="warning" title={t("cloudNotifyTelegramExpired")} />
       </If>
-      <If when={!expired() && edits.error("start") === null}>
+      {/* 断线时不在查询，不能一直转圈。 */}
+      <If when={!expired() && edits.error("start") === null && !host.data.readonly()}>
         <View class="flex-row items-center gap-3">
           <Spinner size={20} tone="muted" accessibilityLabel={null} />
           <Text tone="muted" class="shrink">

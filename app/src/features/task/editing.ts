@@ -212,6 +212,8 @@ export interface Saver {
   busy: () => boolean;
   /** 上一次没有保存的原因。 */
   error: () => string | null;
+  /** 原因说的是 Cookie 那一项。 */
+  cookieError: () => boolean;
   /** 别处改过同一项，等用户选用哪一份。 */
   conflict: () => boolean;
   save: () => void;
@@ -229,6 +231,7 @@ export function useSaver({ submit, reset, done, ...options }: SaverOptions): Sav
   return {
     busy: saving.busy,
     error: () => (conflict() ? t("appTaskConflictAsk") : (saving.failure()?.reason ?? null)),
+    cookieError: () => saving.failure()?.cookie === true,
     conflict,
     save: () => void run(false),
     useMine: () => void run(true),

@@ -5,7 +5,7 @@ import { duration } from "../theme/tokens";
 import { ICONS, type IconName } from "./icons.gen";
 import { TONES, type TextTone } from "./Text";
 
-export type IconSize = 14 | 16 | 20 | 22 | 24 | 32;
+export type IconSize = 14 | 16 | 20 | 22 | 24 | 32 | 40;
 
 export interface IconProps {
   name: IconName;

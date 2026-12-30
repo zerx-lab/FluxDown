@@ -33,7 +33,7 @@ function App() {
     onNew: () => log.set("新建"),
     newMenu: [{ id: "paste", label: "粘贴并下载", icon: "clipboard-paste", onSelect: () => log.set("粘贴并下载") }],
     progress: transferring()
-      ? { value: 0.4, text: "3 个任务 · 12.4 MB/s", label: "3 个任务，12.4 MB/s", onPress: () => log.set("回到下载页") }
+      ? { key: "downloads", value: 0.4, text: "3 个任务 · 12.4 MB/s", label: "3 个任务，12.4 MB/s", onPress: () => log.set("回到下载页") }
       : null,
     accessibilityLabel: "主导航",
   });

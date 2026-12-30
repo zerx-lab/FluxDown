@@ -4,6 +4,7 @@ import { Banner, EmptyState, Section } from "../../containers";
 import { Button } from "../../Button";
 import { Row } from "../../Row";
 import { SectionHeader } from "../../SectionHeader";
+import { Stats } from "../../Stats";
 import { Toast } from "../../Toast";
 
 /** 德语里真实会出现的长度。 */
@@ -28,6 +29,14 @@ function App() {
           <View testID="empty">
             <EmptyState title="Leer-Titel" actions={[{ label: `Leer ${LONG}`, icon: "clipboard-paste", onPress: nothing }, { label: "Filter zurücksetzen", onPress: nothing }]} />
           </View>
+          <EmptyState title="Benachrichtigungseinstellungen" message="Geschwindigkeitsbegrenzungsregeln" />
+          <Stats
+            items={[
+              { key: "average", label: "Durchschnittsgeschwindigkeit", value: "3.8 MB/s" },
+              { key: "peak", label: "Höchstgeschwindigkeit", value: "4.9 MB/s" },
+              { key: "time", label: "Dauer", value: "11 s" },
+            ]}
+          />
           <View testID="section">
             <Section title="Abschnitt-Titel" action={<Button variant="ghost" size="sm" label={`Abschnitt ${LONG}`} />}>
               <Row title="Zeile" />

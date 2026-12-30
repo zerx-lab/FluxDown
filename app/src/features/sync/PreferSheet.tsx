@@ -5,7 +5,7 @@ import { computed, signal, untracked, View } from "nsh";
 import { fmt, t } from "../../i18n";
 import type { SyncPrefer, SyncScopeItemDto } from "../../shared/protocol";
 import { findScopeItem } from "../../shared/sync";
-import type { SheetControl, Sheets } from "../../shell";
+import { OfflineNotice, type SheetControl, type Sheets } from "../../shell";
 import { animateNextUpdate } from "../../theme";
 import { Banner, Button, Card, Row, Segmented, type SegmentedOption, Sheet, Text } from "../../ui";
 import { credentialSource, credentialsRisk } from "./actions";
@@ -74,6 +74,7 @@ export function PreferSheet(props: { params: Sheets["syncPrefer"]; sheet: SheetC
       }
       testID="sync-prefer"
     >
+      <OfflineNotice />
       <Segmented
         options={options()}
         selected={choice()}

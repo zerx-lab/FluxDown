@@ -8,6 +8,7 @@ import { FloatingGlassBed, isTranslucent } from "./glass";
 import { Icon } from "./Icon";
 import type { IconName } from "./icons.gen";
 import { EDGE } from "./ios/TabDockFrame";
+import { readableGlass } from "./ios/controlsButton";
 import { hairline } from "./marks";
 import { Text, type TextTone } from "./Text";
 
@@ -89,7 +90,7 @@ export function Toast(props: ToastProps): JSX.Element {
               else void settle(drag, 0, velocity.y);
             }}
             style={{
-              ...(isGlass ? { glassEffect: "regular" } : { borderWidth: isTranslucent ? 0 : hairline() }),
+              ...(isGlass ? readableGlass() : { borderWidth: isTranslucent ? 0 : hairline() }),
               opacity: presence,
               translate: [0, presence.interpolate({ inputRange: [0, 1], outputRange: [RISE, 0] }).add(drag)],
             }}
@@ -115,8 +116,10 @@ export function Toast(props: ToastProps): JSX.Element {
                   size="sm"
                   label={action().label}
                   onPress={() => {
-                    action().onPress();
+                    // 动作可能接着提示别的事，先收起这一条。
+                    const { onPress } = action();
                     props.onDismiss();
+                    onPress();
                   }}
                 />
               )}

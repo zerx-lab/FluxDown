@@ -29,7 +29,7 @@ export function register(): void {
   registerSheet("deleteTasks", DeleteTasksSheet, { hostScoped: true });
   registerSheet("downloadFilters", FilterSheet);
   registerTaskActions();
-  registerHostCommand("pauseAll", () => t("pauseAll"), "pause", pauseAll);
+  registerHostCommand("pauseAll", () => t("pauseAll"), "pause", () => pauseAll({ announce: true }));
   registerHostCommand("resumeAll", () => t("resumeAll"), "play", resumeAll);
   registerHostCommand("clearFinished", () => t("mobileClearFinishedTitle"), "eraser", clearFinished);
   applyOpenStatus();

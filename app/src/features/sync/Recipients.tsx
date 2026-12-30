@@ -20,8 +20,24 @@ import { Button, Card, Field, IconButton, OtpField, Row, Text } from "../../ui";
 import { createEdits } from "./data";
 import { pushErrorText } from "./push";
 
-export function Recipients(props: { list: Signal<string[]>; accountEmail: string; disabled: boolean }): JSX.Element {
+export interface RecipientsProps {
+  list: Signal<string[]>;
+  /** 正在添加的地址；面板据此算作未保存的内容。 */
+  draft: Signal<string>;
+  /** 保存时这个地址还没加进列表，在输入框下说明。 */
+  unfinished: Signal<boolean>;
+  accountEmail: string;
+  disabled: boolean;
+}
+
+export function Recipients(props: RecipientsProps): JSX.Element {
   const adding = signal(false);
+  const close = () => {
+    animateNextUpdate();
+    props.draft.set("");
+    props.unfinished.set(false);
+    adding.set(false);
+  };
   const change = (next: string[]) => {
     animateNextUpdate();
     props.list.set(next);
@@ -71,16 +87,15 @@ export function Recipients(props: { list: Signal<string[]>; accountEmail: string
         >
           <NewAddress
             list={props.list()}
+            address={props.draft}
+            unfinished={props.unfinished}
             accountEmail={props.accountEmail}
             disabled={props.disabled}
             onAdd={(address) => {
               change(addEmail(untracked(props.list), address, untracked(() => props.accountEmail)));
-              adding.set(false);
+              close();
             }}
-            onCancel={() => {
-              animateNextUpdate();
-              adding.set(false);
-            }}
+            onCancel={close}
           />
         </If>
       </If>
@@ -98,6 +113,8 @@ function Limit(): JSX.Element {
 
 interface NewAddressProps {
   list: readonly string[];
+  address: Signal<string>;
+  unfinished: Signal<boolean>;
   accountEmail: string;
   disabled: boolean;
   onAdd: (address: string) => void;
@@ -114,7 +131,7 @@ interface Sent {
 function NewAddress(props: NewAddressProps): JSX.Element {
   const host = usePageHost();
   const edits = createEdits(host, { describe: pushErrorText(host) });
-  const address = signal("");
+  const address = props.address;
   const code = signal("");
   const left = signal(false);
   const sent = signal<Sent | null>(null);
@@ -140,6 +157,7 @@ function NewAddress(props: NewAddressProps): JSX.Element {
 
   const send = () =>
     edits.load("send", async () => {
+      props.unfinished.set(false);
       const to = untracked(address).trim();
       const result = await host.rpc.agent.cloudNotify.sendEmailCode({ address: to });
       code.set("");
@@ -163,12 +181,15 @@ function NewAddress(props: NewAddressProps): JSX.Element {
       <Field
         label={t("cloudNotifyEmailAddress")}
         value={address()}
-        onChange={(value) => address.set(value)}
+        onChange={(value) => {
+          props.unfinished.set(false);
+          address.set(value);
+        }}
         kind="email"
         autoComplete="email"
         autoFocus
         hint={accountAddress() ? undefined : t("cloudNotifyEmailVerifyHint")}
-        error={problem() ?? edits.error("send")}
+        error={props.unfinished() ? t("appPushEmailUnfinished") : (problem() ?? edits.error("send"))}
         disabled={props.disabled || edits.busy("verify")}
         onBlur={() => left.set(true)}
         testID="push-email-address"

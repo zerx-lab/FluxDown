@@ -38,10 +38,10 @@ export function Chip(props: ChipProps): JSX.Element {
       hitSlop={{ top: 6, bottom: 6 }}
       accessibilityLabel={props.onRemove ? (props.removeLabel ?? props.label) : props.count === undefined ? props.label : `${props.label} ${props.count}`}
       testID={props.testID}
-      class={`min-h-9 shrink-0 flex-row items-center gap-1.5 rounded-full bg-muted px-3.5 py-1.5 text-foreground ${PRESS} active:bg-border selected:bg-primary-soft selected:text-primary disabled:opacity-40`}
+      class={`min-h-9 max-w-full shrink-0 flex-row items-center gap-1.5 rounded-full bg-muted px-3.5 py-1.5 text-foreground ${PRESS} active:bg-border selected:bg-primary-soft selected:text-primary disabled:opacity-40`}
     >
       <If when={props.icon}>{(name) => <Icon name={name()} size={16} />}</If>
-      <Text variant="meta" weight="medium" tone="inherit" lines={1}>
+      <Text variant="meta" weight="medium" tone="inherit" lines={1} class="min-w-0 shrink">
         {props.label}
       </Text>
       <If when={props.count !== undefined}>

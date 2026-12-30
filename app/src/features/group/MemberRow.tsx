@@ -25,7 +25,7 @@ export function memberDetail(view: DownloadTaskView): string {
     case "downloading":
       parts.push(sizeText(view));
       if (view.speed) parts.push(fmt.speed(view.speed));
-      if (view.etaSeconds !== null) parts.push(fmt.eta(view.etaSeconds));
+      if (view.etaSeconds !== null && !session.readonly()) parts.push(fmt.eta(view.etaSeconds));
       break;
     case "pending":
       parts.push(pendingText(view), sizeText(view));

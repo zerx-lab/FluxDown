@@ -2,6 +2,7 @@
 // 划走是稍后再选；「取消」放弃这个任务，连同已暂存的数据一起删除。
 import type { JSX } from "nsh";
 import { cleanup, signal, untracked, View } from "nsh";
+import { LOCAL_HOST_ID } from "../../../bridge";
 import { fmt, t } from "../../../i18n";
 import { btSelectionCanConfirm, btSelectionName, btSelectionSaveDir } from "../../../shared/files";
 import { confirm, type SelectionRequest, type SheetControl, toast } from "../../../shell";
@@ -88,6 +89,8 @@ export function BtSheet(props: { requests: readonly SelectionRequest<"bt">[]; sh
       scroll={false}
       padded={false}
       title={t(editing() ? "appBtDetails" : "btFileSelectTitle")}
+      // 「名称与保存位置」那一页的目录标题里已经写了主机。
+      description={!editing() && session.hostId() !== LOCAL_HOST_ID ? t("appBtHost", { host: hosts.name(session.hostId()) }) : undefined}
       leading={editing() ? { id: "bt-back", icon: "arrow-left", label: t("back"), onPress: () => editing.set(false) } : undefined}
       footer={
         editing() ? (

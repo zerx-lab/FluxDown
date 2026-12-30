@@ -4,7 +4,7 @@ import { effect, signal, untracked } from "nsh";
 import { Haptics } from "nsh/mobile";
 import { LOCAL_HOST_ID } from "../../bridge";
 import { t } from "../../i18n";
-import { hostErrorText, offlineReason, type SheetControl, type Sheets, toast } from "../../shell";
+import { hostErrorText, offlineReason, type SheetControl, type Sheets, toast, useUnsaved } from "../../shell";
 import { hosts } from "../../store";
 import { Button, Field, Sheet } from "../../ui";
 import { useHostLink } from "../devices/link";
@@ -22,13 +22,22 @@ export function RenameSheet(props: { params: Sheets["renameDevice"]; sheet: Shee
   const failure = signal<string | null>(null);
   const saving = signal(false);
 
+  /** 打开时的名称。 */
+  let stored = "";
   // 设备数据到了才知道原来的名称；之后以输入为准。
   effect(() => {
     const current = device();
-    if (current && untracked(name) === null) name.set(cloud()?.name ?? current.link?.customName ?? "");
+    if (current && untracked(name) === null) {
+      stored = cloud()?.name ?? current.link?.customName ?? "";
+      name.set(stored);
+    }
   });
 
   const value = () => (name() ?? "").trim();
+  useUnsaved(
+    () => !saving() && name() !== null && value() !== stored.trim(),
+    () => t("accountDeviceRenameTitle"),
+  );
   // 与主机一样按字符计，表情等算一个。
   const invalid = () => [...value()].length > MAX || /\p{Cc}/u.test(value()) || (cloud() !== undefined && value() === "");
   /** 留空时显示的名称；已有备注时，协议不给出对方原来的名称。 */

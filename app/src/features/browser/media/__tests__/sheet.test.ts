@@ -53,9 +53,9 @@ describe("内容", () => {
   test("每项写类型、清晰度、时长、大小与来源域名", async () => {
     const { app } = await openResources([FILM, SONG, GUIDE]);
     expect(rows(app).map(({ label }) => label)).toEqual([
-      "aurora-night.mp4, 视频 · 1080p · 1.5 小时 · 900.0 MB · cdn.example.com",
-      "theme-song.mp3, 音频 · 3 分钟 · 8.0 MB · cdn.example.com",
-      "guide.pdf, PDF · 2.0 MB · files.example.com",
+      "aurora-night.mp4, 视频 · 1080p · 1.5\u00a0小时 · 900.0\u00a0MB · cdn.example.com",
+      "theme-song.mp3, 音频 · 3\u00a0分钟 · 8.0\u00a0MB · cdn.example.com",
+      "guide.pdf, PDF · 2.0\u00a0MB · files.example.com",
     ]);
   });
 
@@ -191,7 +191,7 @@ describe("载入中逐批出现", () => {
     expect(row(app, "guide.pdf")?.checked).toBe(true);
     // 补上大小也不动。
     await discover(app, [{ ...GUIDE, size: 3 * MB }]);
-    expect(row(app, "guide.pdf")).toEqual({ label: "guide.pdf, PDF · 3.0 MB · files.example.com", checked: true });
+    expect(row(app, "guide.pdf")).toEqual({ label: "guide.pdf, PDF · 3.0\u00a0MB · files.example.com", checked: true });
   });
 
   test("面板开着时换了网页：清空，不留下旧网页的勾选", async () => {

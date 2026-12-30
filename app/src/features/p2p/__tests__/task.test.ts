@@ -355,7 +355,7 @@ describe("连接", () => {
 describe("做种", () => {
   test("速度按 Mbps 显示时，限速仍按字节写，与输入框一致", async () => {
     const { until } = await openSection("做种", (core) => patchTask(core, { seedUploadLimitBps: 2 * 1024 * 1024 }), IN_BITS);
-    await until("2.0 MB/s");
+    await until("2.0\u00a0MB/s");
   });
 
   test("停止做种，行内补充句写出分享率", async () => {

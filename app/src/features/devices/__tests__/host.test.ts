@@ -34,7 +34,7 @@ describe("主机页", () => {
     const info = block(shell, "host-connection");
     expect(info).toContain("192.168.1.20:17800");
     expect(info).toContain("访问密钥");
-    expect(info).toContain("5.0 GB");
+    expect(info).toContain("5.0\u00a0GB");
     expect(block(shell, "host-features")).toContain("API 服务可以使用");
     expect(block(shell, "host-features")).toContain("云同步这台主机没有");
   });
@@ -287,6 +287,23 @@ describe("改名与移除", () => {
     await app.press("id:host-rename-save");
     await app.waitFor("role:header[客厅 NAS]");
     expect(changes(fake)).toEqual([{ id: "nas", name: "客厅 NAS" }]);
+  });
+
+  test("改名没保存就返回：先问，继续编辑时输入还在", async () => {
+    const { app } = await openHost("打开 NAS");
+    await app.press("id:host-rename");
+    await app.waitFor("id:host-rename-name");
+    await app.clear("id:host-rename-name");
+    await app.type("id:host-rename-name", "客厅");
+    const titles: string[] = [];
+    app.onDialog((dialog) => {
+      titles.push(dialog.title ?? "");
+      return "继续编辑";
+    });
+    await app.back();
+    await app.waitUntil(() => titles.length === 1);
+    expect(titles[0]).toBe("放弃没保存的内容？");
+    expect(app.value("id:host-rename-name")).toBe("客厅");
   });
 
   test("移除前写明后果；取消就什么都不做", async () => {

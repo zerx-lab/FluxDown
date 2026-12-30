@@ -11,6 +11,7 @@ import {
 } from "../../../shared/settings";
 import { confirm, HostTag, offlineReason, reasonOf, router, toast, usePageHost, usePageState } from "../../../shell";
 import { type ActionEntry, ActionMenu, Button, IconButton, Page, Row, SearchField, SelectableRow } from "../../../ui";
+import { copyText } from "../../group/actions";
 import { enumText } from "../task/guard";
 import { useFeed } from "./feed";
 import { FeedList, FilterButton } from "./FeedList";
@@ -205,7 +206,7 @@ function EntryRow(props: EntryRowProps): JSX.Element {
   const menu = (): ActionEntry[] => {
     const why = offlineReason(host)?.title;
     const entries: ActionEntry[] = [
-      { id: "copy", label: t("appGuardCopyAddress"), icon: "copy", onSelect: () => void native.clipboard.write({ text: props.entry.cidr }) },
+      { id: "copy", label: t("appGuardCopyAddress"), icon: "copy", onSelect: () => void copyText(props.entry.cidr) },
     ];
     if (canWhitelistEntry(props.entry)) entries.push({ id: "allow", label: t("btGuardAllowEntry"), icon: "shield-check", disabled: locked(), detail: why, onSelect: props.onAllow });
     entries.push(

@@ -4,7 +4,7 @@ import { signal, untracked, View } from "nsh";
 import { t } from "../../../i18n";
 import { isValidTaskProxyUrl } from "../../../shared/downloads";
 import { displayEndpoint } from "../../../shared/settings";
-import { usePageDraft, usePageHost, usePageState } from "../../../shell";
+import { type PageDraft, usePageDraft, usePageHost, usePageState } from "../../../shell";
 import { Field, type FieldKind, IconButton } from "../../../ui";
 import { SettingItem } from "../app/focus";
 import type { SettingRowProps } from "../services/rows";
@@ -104,16 +104,21 @@ export function CheckedText(props: CheckedTextProps): JSX.Element {
   return <CheckedTextBox {...props} draft={draft} />;
 }
 
+/** 一个密码键还没保存的输入；空的不写入。配合 `SecretText` 使用。 */
+export function useSecretDraft(name: string, title: string): PageDraft<string> {
+  const saver = useSaver();
+  return usePageDraft<string>(`draft:${name}`, (value) => {
+    if (value !== "") void saver.set(name, title, value);
+  });
+}
+
 /** 已保存的密码不放进输入框，只能替换或清除。 */
-export function SecretText(props: SettingRowProps): JSX.Element {
+export function SecretText(props: SettingRowProps & { draft: PageDraft<string> }): JSX.Element {
   const host = usePageHost();
   const { settings } = host;
   const saver = useSaver();
   const saved = () => settings.text(props.name) !== "";
-  const draft = usePageDraft<string>(`draft:${props.name}`, (value) => {
-    if (value !== "") void saver.set(props.name, props.title, value);
-  });
-  const typed = () => draft.value() ?? "";
+  const typed = () => props.draft.value() ?? "";
   return (
     <SettingItem id={props.name}>
       <View class="px-4 py-3">
@@ -125,10 +130,10 @@ export function SecretText(props: SettingRowProps): JSX.Element {
           value={typed()}
           error={saveError(host, props.name)}
           readOnly={host.data.readonly()}
-          onChange={(value) => draft.set(value)}
+          onChange={(value) => props.draft.set(value)}
           returnKey="done"
-          onSubmit={() => draft.commit()}
-          onBlur={() => draft.commit()}
+          onSubmit={() => props.draft.commit()}
+          onBlur={() => props.draft.commit()}
           trailing={
             <If when={saved() && typed() === "" && !host.data.readonly()}>
               <IconButton

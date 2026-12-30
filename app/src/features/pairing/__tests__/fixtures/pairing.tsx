@@ -1,7 +1,8 @@
 // 测试用界面：真实的壳层加配对与设备域。
-import type { JSX } from "nsh";
+import { host, type JSX } from "nsh";
 import { registerRoute, registerSettingsPage, registerTab, router, UPDATE_PAGE } from "../../../../shell";
 import { boot } from "../../../../shell/boot";
+import { session } from "../../../../store";
 import { Button, Page, Section } from "../../../../ui";
 import { register as registerRemote } from "../../../remote";
 import { register } from "../..";
@@ -38,4 +39,6 @@ registerSettingsPage({
 });
 register();
 registerRemote();
+// 面板盖着页面时按不到页面上的按钮，换主机由测试发来。
+host.on("test.switchHost", (hostId) => void session.switchTo(String(hostId)));
 void boot();

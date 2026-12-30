@@ -317,7 +317,7 @@ export function RequestEditor(props: TaskEditorProps): JSX.Element {
         conceal={hasLoginHeader(openedHeaders()) ? t("appTaskHeadersConcealed") : undefined}
         value={headers.value()}
         onChange={(value) => headers.set(value)}
-        error={saver.error()}
+        error={saver.cookieError() ? null : saver.error()}
         testID="task-headers"
       />
       <Field
@@ -329,6 +329,7 @@ export function RequestEditor(props: TaskEditorProps): JSX.Element {
         value={cookies.value() ?? ""}
         // 删光或只剩空白等于不改，清除只由下面的按钮触发。
         onChange={(value) => cookies.set(value.trim() === "" ? null : value)}
+        error={saver.cookieError() ? saver.error() : null}
         testID="task-cookie"
       />
       <If when={configured()}>

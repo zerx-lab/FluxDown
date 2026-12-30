@@ -5,7 +5,7 @@ import { t, translate } from "../../i18n";
 import type { RssValidateRequest, RssValidateResponse } from "../../shared/protocol";
 import type { SourceForm } from "../../shared/rss";
 import { BUILTIN_PROVIDER_ID, buildSourceInput, filterRuleOf, initialSourceForm, previewRule, sameValidateRequest, validateRequestIssue, validateRequestOf } from "../../shared/rss";
-import { PasteButton, reasonOf, router, type SheetControl, type Sheets, toast, usePageHost, usePageLeave, useUnsaved } from "../../shell";
+import { OfflineNotice, PasteButton, reasonOf, router, type SheetControl, type Sheets, toast, usePageHost, usePageLeave, useUnsaved } from "../../shell";
 import { session } from "../../store";
 import { Banner, Button, Card, Disclosure, Field, Row, Section, Sheet, Text } from "../../ui";
 import { reportFailure } from "./actions";
@@ -33,7 +33,10 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
   const initial: SourceForm = { ...initialSourceForm(null), url: given };
   const form = signal(initial);
   const checked = signal<Checked | null>(null);
+  /** 抓取没成功的原因，写在地址下面。 */
   const failure = signal<string | null>(null);
+  /** 订阅没保存的原因，写在按钮旁：表单很长，写在上面可能看不到。 */
+  const unsaved = signal<string | null>(null);
   const urlError = signal<string | null>(null);
   const configError = signal<string | null>(null);
   const working = signal<"check" | "subscribe" | null>(null);
@@ -54,6 +57,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
     if ("url" in patch) urlError.set(null);
     if ("providerId" in patch || "providerConfig" in patch) configError.set(null);
     failure.set(null);
+    unsaved.set(null);
   };
 
   const check = async () => {
@@ -80,11 +84,11 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
     const title = untracked(preview)?.feedTitle ?? null;
     const built = buildSourceInput(untracked(form), null, title);
     if (!built.ok) {
-      failure.set(translate(built.key));
+      unsaved.set(translate(built.key));
       return;
     }
     working.set("subscribe");
-    failure.set(null);
+    unsaved.set(null);
     try {
       const { sourceId } = await host.rpc.daemon.rss.createSource(built.input);
       props.sheet.onClose();
@@ -94,7 +98,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
       });
     } catch (error) {
       if (left) reportFailure(error, host);
-      else failure.set(hostFailure(error, host));
+      else unsaved.set(hostFailure(error, host));
     } finally {
       working.set(null);
     }
@@ -114,6 +118,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
             <Button block label={t("appRssCheck")} busy={busy()} disabled={session.readonly()} onPress={() => void check()} testID="rss-check" />
           }
         >
+          <If when={unsaved()}>{(reason) => <Banner tone="error" title={t("appRssNotSaved")} message={reason()} />}</If>
           <Button
             block
             label={t("rssWizardSubscribe")}
@@ -125,6 +130,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
         </If>
       }
     >
+      <OfflineNotice />
       <ProviderPart
         saved={false}
         form={form()}
@@ -150,7 +156,7 @@ export function AddSourceSheet(props: { params: Sheets["addRssSource"]; sheet: S
         testID="rss-new-url"
       />
       <If when={failure()}>
-        {(reason) => <Banner tone="error" title={t(preview() ? "appRssNotSaved" : "rssEmptyError")} message={preview() ? reason() : `${reason()}\n${t("appRssFailureHelp")}`} />}
+        {(reason) => <Banner tone="error" title={t("rssEmptyError")} message={`${reason()}\n${t("appRssFailureHelp")}`} />}
       </If>
       <Disclosure title={t("appRssAccess")} open={advanced()} onOpenChange={(open) => advanced.set(open)} testID="rss-new-access">
         <Field label={t("rssCookiesLabel")} kind="code" placeholder={t("rssCookiesHint")} value={form().cookies} onChange={(cookies) => change({ cookies })} readOnly={busy()} testID="rss-new-cookies" />

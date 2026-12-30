@@ -187,7 +187,7 @@ function PlacementSheet(props: { open: boolean; form: NewTaskForm; onClose: () =
           </Each>
         </Section>
       </If>
-      <Section title={t("sidebarQueues")}>
+      <Section title={t("setShowSidebarQueues")}>
         <Each of={byPosition(props.form.defaults()?.queues ?? [])} key={(queue) => queue.queueId}>
           {(queue) => (
             <ChoiceRow

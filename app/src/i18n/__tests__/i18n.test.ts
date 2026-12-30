@@ -47,7 +47,7 @@ describe("手机与应用的语言不同", () => {
       expect(fmt.date(NOON)).toBe("2026年12月24日");
       expect(fmt.relative(NOON - 30 * 86_400, NOON)).toBe("2026年11月24日");
       expect(fmt.dateTime(NOON)).toBe("2026-12-24 12:00:00");
-      expect([fmt.bytes(1536), fmt.speed(1536), fmt.duration(5400)]).toEqual(["1.5 KB", "1.5 KB/s", "1.5 小时"]);
+      expect([fmt.bytes(1536), fmt.speed(1536), fmt.duration(5400)]).toEqual(["1.5\u00a0KB", "1.5\u00a0KB/s", "1.5\u00a0小时"]);
     } finally {
       setLocale(null);
     }
@@ -82,31 +82,31 @@ describe("文字", () => {
 describe("数值与时间", () => {
   test("速度单位跟随偏好，文件大小不变", async () => {
     await prefs.set("mobile.speed_unit", "bits");
-    expect(fmt.speed(1_000_000)).toBe("8 Mbps");
-    expect(fmt.speed(187_500)).toBe("1.5 Mbps");
-    expect(fmt.speed(0)).toBe("0 bps");
-    expect(fmt.bytes(1_048_576)).toBe("1.0 MB");
+    expect(fmt.speed(1_000_000)).toBe("8\u00a0Mbps");
+    expect(fmt.speed(187_500)).toBe("1.5\u00a0Mbps");
+    expect(fmt.speed(0)).toBe("0\u00a0bps");
+    expect(fmt.bytes(1_048_576)).toBe("1.0\u00a0MB");
 
     await prefs.set("mobile.speed_unit", "bytes");
-    expect(fmt.speed(1_048_576)).toBe("1.0 MB/s");
+    expect(fmt.speed(1_048_576)).toBe("1.0\u00a0MB/s");
     expect(fmt.speedParts(0)).toEqual({ value: "0", unit: "B/s" });
 
     await prefs.set("appearance.file_size_units", "iec");
-    expect(fmt.speed(1_048_576)).toBe("1.0 MiB/s");
+    expect(fmt.speed(1_048_576)).toBe("1.0\u00a0MiB/s");
     await prefs.set("appearance.file_size_units", null);
   });
 
   test("时长按秒、分、时分档", async () => {
     await use("zh");
-    expect(fmt.duration(59.9)).toBe("59 秒");
-    expect(fmt.duration(60)).toBe("1 分钟");
-    expect(fmt.duration(5400)).toBe("1.5 小时");
-    expect(fmt.duration(3 * 86_400)).toBe("72.0 小时");
+    expect(fmt.duration(59.9)).toBe("59\u00a0秒");
+    expect(fmt.duration(60)).toBe("1\u00a0分钟");
+    expect(fmt.duration(5400)).toBe("1.5\u00a0小时");
+    expect(fmt.duration(3 * 86_400)).toBe("72.0\u00a0小时");
   });
 
   test("剩余时间超过一天不再写具体数值", async () => {
     await use("zh");
-    expect(fmt.eta(5400)).toBe("1.5 小时");
+    expect(fmt.eta(5400)).toBe("1.5\u00a0小时");
     expect(fmt.eta(86_401)).toBe("超过 1 天");
   });
 

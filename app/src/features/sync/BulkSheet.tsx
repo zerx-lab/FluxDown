@@ -6,7 +6,7 @@ import { t, translate } from "../../i18n";
 import type { SyncBulkPlanDto } from "../../shared/protocol";
 import { BULK_ACTION_KEYS } from "../../shared/sync";
 import type { SheetControl, Sheets } from "../../shell";
-import { toast } from "../../shell";
+import { OfflineNotice, toast } from "../../shell";
 import { Badge, Banner, Button, Card, Row, Sheet, Skeleton, Text } from "../../ui";
 import { createEdits, useSync } from "./data";
 import { named } from "./labels";
@@ -58,6 +58,7 @@ export function BulkSheet(props: { params: Sheets["syncBulk"]; sheet: SheetContr
       }
       testID="sync-bulk"
     >
+      <OfflineNotice />
       <If when={edits.error("load")}>
         {(error) => (
           <Banner

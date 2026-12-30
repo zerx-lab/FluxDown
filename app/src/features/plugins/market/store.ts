@@ -1,13 +1,12 @@
 // 一台主机上的插件市场：目录、专属插件、收藏与安装中的状态。按主机会话各存一份：离开页面再回来，
 // 安装中的仍在转、失败原因仍在项上；换主机后是另一份，结果不会写到新主机的页面上。
-import { type Accessor, batch, effect, signal, untracked } from "nsh";
+import { type Accessor, batch, cleanup, effect, signal, untracked } from "nsh";
 import { BridgeError } from "../../../bridge";
 import { toRpcError } from "../../../bridge/error";
-import { language, t, translate } from "../../../i18n";
+import { language, t } from "../../../i18n";
 import {
   availableUpdate,
   beginPrivateLoad,
-  conflictNotice,
   type ConsentSet,
   failedPrivateLoad,
   hostsToConfirm,
@@ -27,6 +26,7 @@ import type { InstalledPlugin, MarketEntryDto, PluginDto } from "../../../shared
 import { RpcError } from "../../../shared/reducer";
 import { type PageHost, router, toast } from "../../../shell";
 import { session } from "../../../store";
+import { phoneConflictNotice } from "../manage/actions";
 import { pluginFailureText } from "../manage/errors";
 import { findPlugin, pageScriptSites, pluginName } from "../manage/state";
 
@@ -170,8 +170,19 @@ export class HostMarket {
     void this.loadPrivate(true);
   }
 
-  async toggleFavorite(pluginId: string): Promise<void> {
-    if (untracked(this.favoriting).has(pluginId)) return;
+  /** 正写着某个插件安装失败原因的地方。 */
+  private readonly reasonPlaces = new Set<{ pluginId: Accessor<string>; visible: Accessor<boolean> }>();
+
+  /** 组件体内调用：这里写着该插件的失败原因，看得见时失败不另弹提示。 */
+  showsFailure(pluginId: Accessor<string>, visible: Accessor<boolean>): void {
+    const place = { pluginId, visible };
+    this.reasonPlaces.add(place);
+    cleanup(() => this.reasonPlaces.delete(place));
+  }
+
+  /** 返回是否成功；原因由发起的那一行写。 */
+  async toggleFavorite(pluginId: string): Promise<boolean> {
+    if (untracked(this.favoriting).has(pluginId)) return true;
     const favorited = !untracked(this.favorites).mine.includes(pluginId);
     this.favoriting.set(new Set(untracked(this.favoriting)).add(pluginId));
     try {
@@ -183,8 +194,9 @@ export class HostMarket {
         mine: result.favorited ? [pluginId, ...rest] : rest,
         counts: { ...now.counts, [pluginId]: result.count },
       });
+      return true;
     } catch {
-      toast.show({ text: t("marketFavoriteFailed"), tone: "error" });
+      return false;
     } finally {
       this.favoriting.set(without(untracked(this.favoriting), pluginId));
     }
@@ -239,7 +251,8 @@ export class HostMarket {
         t(updating ? "pluginOpUpdateFailed" : "pluginOpInstallFailed", { message: pluginFailureText(error, where) }),
       );
       this.failures.set(new Map(untracked(this.failures)).set(id, message));
-      toast.show({ text: `${where} · ${name}: ${message}`, tone: "error" });
+      const written = untracked(() => [...this.reasonPlaces].some((place) => place.pluginId() === id && place.visible()));
+      if (!written) toast.show({ text: `${where} · ${name}: ${message}`, tone: "error" });
       return false;
     } finally {
       this.busy.set(without(untracked(this.busy), id));
@@ -279,7 +292,7 @@ export class HostMarket {
       this.askConsent(plugin.identity);
     }
     const defaults = await rpc.daemon.plugin.siteDefaults().catch(() => []);
-    this.note(result.identity, result.missingComponents, conflictNotice(plugins, defaults, result.identity, translate));
+    this.note(result.identity, result.missingComponents, phoneConflictNotice(plugins, defaults, result.identity));
   }
 
   private note(identity: string, missing: readonly string[], notice: string | null): void {

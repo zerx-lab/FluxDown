@@ -326,6 +326,21 @@ describe("移除", () => {
     expect(opened.fake.argsOf("agent.link.remove")).toEqual([{ fingerprint: "7f3a91c2" }]);
   });
 
+  test("对方已解除、主机还保存着：删除记录前先说明主机会移除，取消则两样都留着", async () => {
+    const opened = await openPairing({
+      fixture,
+      hosts: [{ id: "h1", name: "客厅主机", endpoint: "http://192.168.1.9:17800", linkFingerprint: "7f3a91c2" }],
+      agent: { linkedDevices: [linked({ fingerprint: "7f3a91c2", revoked: true })] },
+    });
+    const dialogs = answer(opened, "取消");
+    await opened.app.press("打开直连设备");
+    await opened.app.press("role:button[删除记录]");
+    await opened.app.waitUntil(() => dialogs.length === 1);
+    expect(dialogs[0]?.message).toContain("「客厅主机」也会从主机列表移除");
+    expect(opened.fake.argsOf("agent.link.remove")).toEqual([]);
+    expect(opened.fake.argsOf("hosts.remove")).toEqual([]);
+  });
+
   test("当前主机是别的机器时，失败原因里写的仍是本机", async () => {
     const opened = await openPairing({
       fixture,
@@ -352,6 +367,7 @@ describe("移除", () => {
     const release = opened.fake.hold("agent.link.remove");
     await opened.app.press("id:device-unpair");
     await opened.app.waitUntil(() => opened.fake.argsOf("agent.link.remove").length === 1);
+    expect(opened.app.enabled("id:device-unpair")).toBe(false);
     await opened.app.back();
     await opened.app.press("打开云设备");
     await opened.app.waitFor("id:device-delete");
