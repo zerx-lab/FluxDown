@@ -74,14 +74,15 @@ pub(crate) fn create_scratch(path: &Path) -> io::Result<std::fs::File> {
         .write(true)
         .create_new(true)
         .open(path.join(SCRATCH_OWNER))?;
-    lock_marker(&marker)?;
+    lock_if_supported(&marker)?;
     Ok(marker)
 }
 
 /// 只有别的进程占着才算失败：Android 的共享存储与部分网络盘不支持文件锁，那里靠
-/// `engine.lock` 保证只有一个引擎，靠 [`workspace_lock`] 保证同一任务不并行。
-fn lock_marker(marker: &std::fs::File) -> io::Result<()> {
-    unless_contended(fs2::FileExt::try_lock_exclusive(marker))
+/// `engine.lock` 保证只有一个引擎，靠 [`workspace_lock`]（封装）与运行登记（录制）保证
+/// 同一任务不并行。
+pub(crate) fn lock_if_supported(file: &std::fs::File) -> io::Result<()> {
+    unless_contended(fs2::FileExt::try_lock_exclusive(file))
 }
 
 fn unless_contended(locked: io::Result<()>) -> io::Result<()> {
@@ -138,7 +139,7 @@ pub(crate) fn reclaim_scratch(path: &Path, expected: &PersistentFileVersion) -> 
         return Ok(());
     }
     // A second process may still be using the same workspace.
-    lock_marker(&marker)?;
+    lock_if_supported(&marker)?;
     remove_owned_scratch(path, &marker)
 }
 

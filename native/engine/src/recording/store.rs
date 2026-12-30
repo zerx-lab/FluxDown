@@ -581,7 +581,7 @@ fn open_prefix(
         .write(true)
         .create_new(initial.is_none())
         .open(path)?;
-    fs2::FileExt::try_lock_exclusive(&file)?;
+    crate::remux_scratch::lock_if_supported(&file)?;
     let metadata = file.metadata()?;
     #[cfg(unix)]
     if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
