@@ -5,9 +5,9 @@ import { t } from "../../i18n";
 import type { RssItemDto } from "../../shared/protocol";
 import type { RssFilterRule, RssPreviewRow, SourceForm } from "../../shared/rss";
 import { filterRuleOf, previewRule } from "../../shared/rss";
-import { reasonOf, useClosePage, usePageHost, usePageState, useUnsaved } from "../../shell";
+import { OfflineNotice, reasonOf, useClosePage, usePageHost, usePageState, useUnsaved } from "../../shell";
 import { session } from "../../store";
-import { Button, Card, EmptyState, Page, PAGE_COLUMN, PAGE_MARGIN, SectionHeader, Skeleton, Text, usePageScroll } from "../../ui";
+import { Button, Card, EmptyState, FooterNote, Page, PAGE_COLUMN, PAGE_MARGIN, SectionHeader, Skeleton, Text, usePageScroll } from "../../ui";
 import { type SourceEditor, type SourcePatch, useSourceEditor } from "./editor";
 import { followItems, retryItems, sourceItems } from "./feed";
 import { RuleFields, RuleToggles, sizeRangeError } from "./FormRows";
@@ -54,11 +54,7 @@ export function RulesPage(props: { params: { sourceId: string } }): JSX.Element 
       footer={
         <>
           <If when={rows().length > 0}>
-            <View accessibilityLiveRegion="polite" accessible accessibilityLabel={matchText(rows())}>
-              <Text weight="medium" align="center" numeric testID="rss-match">
-                {matchText(rows())}
-              </Text>
-            </View>
+            <FooterNote testID="rss-match">{matchText(rows())}</FooterNote>
           </If>
           <Button
             block
@@ -95,12 +91,13 @@ function RuleList(props: {
         <>
           {page.header()}
           <View class={`gap-6 pb-4 pt-4 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>
+            <OfflineNotice />
             <Text variant="meta" tone="muted">
               {t("appRssRulesScope")}
             </Text>
             <RuleFields form={props.form} onChange={props.onChange} error={props.editor.error} />
             <Card>
-              <RuleToggles form={props.form} onChange={props.onChange} />
+              <RuleToggles form={props.form} onChange={props.onChange} error={props.editor.error} />
             </Card>
           </View>
           <View class={PAGE_COLUMN}>

@@ -8,7 +8,7 @@ import type { ExternalRequest } from "../../component";
 import { openWeb } from "./harness";
 
 const ask = (app: App, id: string, patch: Partial<ExternalRequest> = {}): Promise<void> =>
-  app.nativeEvent(WEB, "external", { id, url: "weixin://dl/business/?ticket=abc", appLabel: "微信", mainFrame: true, ...patch });
+  app.nativeEvent(WEB, "external", { id, url: "weixin://dl/business/?ticket=abc", appLabel: "微信", mainFrame: true, byUser: false, ...patch });
 
 /** 外壳收到的答复。 */
 const answers = (app: App): unknown[] =>
@@ -35,7 +35,7 @@ test("说不出应用名时写出地址，不带参数", async () => {
   expect(app.dialogs()[0]?.message).not.toContain("ticket");
 });
 
-test("拒绝后同一网站短时间内再要求：直接拒绝，不再弹；过后或换了网站会再问", async () => {
+test("拒绝后同一网站短时间内不经点按再要求：直接拒绝；用户点的、过后或换了网站的会再问", async () => {
   const { app } = await openWeb();
   await ask(app, "x1");
   await answered(app, 1);
@@ -47,14 +47,17 @@ test("拒绝后同一网站短时间内再要求：直接拒绝，不再弹；�
     { id: "x2", allow: false },
     { id: "x3", allow: false },
   ]);
-  await navigate(app, { url: "https://shop.example.net/item/1" });
-  await ask(app, "x4");
+  await ask(app, "x4", { byUser: true });
   await answered(app, 4);
   expect(app.dialogs()).toHaveLength(2);
-  await app.clock?.runFor(31_000);
+  await navigate(app, { url: "https://shop.example.net/item/1" });
   await ask(app, "x5");
   await answered(app, 5);
   expect(app.dialogs()).toHaveLength(3);
+  await app.clock?.runFor(31_000);
+  await ask(app, "x6");
+  await answered(app, 6);
+  expect(app.dialogs()).toHaveLength(4);
 });
 
 test("嵌入的内容要求的：不写成是这个网站；拒绝它之后，网站自己的链接照样会问", async () => {

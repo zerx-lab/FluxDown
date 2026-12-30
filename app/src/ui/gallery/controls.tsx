@@ -169,7 +169,7 @@ function Buttons(): JSX.Element {
         </View>
         <View class="flex-row flex-wrap items-center gap-3">
           <RoundButton icon="pause" label="暂停" />
-          <RoundButton icon="play" label="继续" tone="muted" size={48} />
+          <RoundButton icon="play" label="继续" tone="muted" />
           <RoundButton icon="plus" label="新建下载" tone="primary" size={56} />
           <RoundButton icon="pause" label="正在暂停" busy />
         </View>

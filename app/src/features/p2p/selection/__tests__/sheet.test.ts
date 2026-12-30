@@ -48,7 +48,7 @@ describe("BT 文件选择", () => {
     const { app, says } = shell;
     expect(says("下载 4 个文件")).toBe(true);
     await pressRow(shell, "E02.mkv");
-    expect(says("下载 3 个文件（4.0 MB）")).toBe(true);
+    expect(says("下载 3 个文件（4.0\u00a0MB）")).toBe(true);
     await app.press(CONFIRM);
     expect(answers(shell)).toEqual([{ kind: "bt", indices: [0, 2, 5] }]);
     await app.waitFor("id:bt-files", { state: "gone" });
@@ -214,7 +214,7 @@ describe("种子导入", () => {
       },
     });
     await app.press("导入种子");
-    await until("挑选 2，创建 1，失败 b.torrent=无法读取“b.torrent”。");
+    await until("挑选 2，创建 1，失败 b.torrent=无法读取「b.torrent」。");
     expect(submitted).toEqual([
       { sessionId: "s1", tokens: ["a", "b"], saveDir: "/d", queueId: "main", startPaused: true },
     ]);

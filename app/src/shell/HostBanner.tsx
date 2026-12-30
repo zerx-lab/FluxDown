@@ -22,13 +22,18 @@ export function HostBanner(): JSX.Element {
  * `HostScoped` 里的二级页连不上时自动换成它。没有骨架、读到的又只有默认值的页，连接期间自己放它。
  */
 export function HostUnreached(): JSX.Element {
+  const name = () => hosts.name(session.hostId());
   return (
-    <EmptyState
-      icon="cloud-off"
-      title={t("appHostNeverConnected", { name: hosts.name(session.hostId()) })}
-      message={hostProblem()?.message ?? t("mobileHostConnConnecting")}
-      actions={hostProblem()?.actions}
-    />
+    <If when={hostProblem()} else={<EmptyState title={t("appNewConnecting", { host: name() })} />}>
+      {(problem) => (
+        <EmptyState
+          icon="cloud-off"
+          title={t("appHostNeverConnected", { name: name() })}
+          message={problem().message}
+          actions={problem().actions}
+        />
+      )}
+    </If>
   );
 }
 

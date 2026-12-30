@@ -1,6 +1,6 @@
 // 新增或编辑一个推送目标。写到一半的设置不能生效，所以这一页要按「保存」；测试用的是正在编辑的内容。
 import type { JSX } from "nsh";
-import { signal, untracked } from "nsh";
+import { effect, signal, untracked } from "nsh";
 import { Haptics } from "nsh/mobile";
 import { t, translate } from "../../../i18n";
 import type { WebhookPresetDto } from "../../../shared/protocol";
@@ -68,15 +68,24 @@ function Editor(props: { endpointId: string | null }): JSX.Element {
   const original = usePageState<EndpointDraft>("original", () => draftOf(endpoints(host).find((entry) => entry.id === endpointId)));
   const draft = usePageState<EndpointDraft>("draft", () => untracked(original));
   const catalog = usePageState<Catalog>("catalog", () => NO_CATALOG);
+  const catalogError = signal<string | null>(null);
   const edits = createEdits(host, { describe: (error) => reasonOf(error, host.name()) });
   const tested = signal<TestReport | null>(null);
   const testing = signal(false);
   const urlTouched = signal(!isNew);
 
   // 预设与占位符由主机的引擎给出；取不到时仍能按自定义格式填写。
-  if (untracked(catalog).presets.length === 0) {
-    host.rpc.daemon.webhook.get().then(({ presets, variables }) => catalog.set({ presets, variables }), () => {});
-  }
+  const loadCatalog = () => {
+    catalogError.set(null);
+    host.rpc.daemon.webhook.get().then(
+      ({ presets, variables }) => catalog.set({ presets, variables }),
+      (error) => catalogError.set(reasonOf(error, host.name())),
+    );
+  };
+  // 连上（含重新连上）时还没读到就读。
+  effect(() => {
+    if (!host.data.readonly() && untracked(catalog).presets.length === 0) untracked(loadCatalog);
+  });
 
   const change = (patch: Partial<EndpointDraft>) => {
     draft.update((all) => ({ ...all, ...patch }));
@@ -141,6 +150,8 @@ function Editor(props: { endpointId: string | null }): JSX.Element {
       <TargetFields
         draft={draft()}
         catalog={catalog()}
+        catalogError={catalogError()}
+        onRetryCatalog={loadCatalog}
         preset={preset()}
         urlError={urlTouched() && urlIssue() !== null ? translate(urlIssue() as string) : null}
         onUrlBlur={() => urlTouched.set(true)}
@@ -194,15 +205,39 @@ interface FieldsProps {
   onChange: (patch: Partial<EndpointDraft>) => void;
 }
 
-function TargetFields(props: FieldsProps & { catalog: Catalog; preset: WebhookPresetDto | undefined; urlError: string | null; onUrlBlur: () => void }): JSX.Element {
+interface TargetProps extends FieldsProps {
+  catalog: Catalog;
+  catalogError: string | null;
+  onRetryCatalog: () => void;
+  preset: WebhookPresetDto | undefined;
+  urlError: string | null;
+  onUrlBlur: () => void;
+}
+
+function TargetFields(props: TargetProps): JSX.Element {
+  const host = usePageHost();
   const choosing = signal(false);
   return (
     <>
       <Card>
         <Row
           title={t("webhookFieldPreset")}
-          value={props.preset?.label ?? props.draft.preset}
+          // 预设没读到时只有内部编号，不显示。
+          value={props.preset?.label ?? (props.catalog.presets.length === 0 ? undefined : props.draft.preset)}
           accessory="menu"
+          error={props.catalogError}
+          trailing={
+            <If when={props.catalogError}>
+              <Button
+                size="sm"
+                variant="ghost"
+                label={t("mobileRetry")}
+                disabled={host.data.readonly()}
+                onPress={() => props.onRetryCatalog()}
+                testID="webhook-preset-retry"
+              />
+            </If>
+          }
           readOnly={props.catalog.presets.length === 0}
           onPress={() => choosing.set(true)}
           testID="webhook-preset"

@@ -459,6 +459,20 @@ describe("全部恢复与全部暂停", () => {
     await screen.until("没有正在下载或等待的任务");
   });
 
+  test("从搜索里全部暂停：列表不在眼前，写明停下了几个", async () => {
+    const screen = await openDownloads({
+      before: (core) =>
+        setTasks(core, [
+          numbered(0, { status: TASK_STATUS.downloading, completedAt: "" }),
+          numbered(1, { status: TASK_STATUS.pending, completedAt: "" }),
+          paused(2),
+        ]),
+    });
+    screen.core.respond("daemon.task.pauseAll", () => OK);
+    await screen.app.host.send("test.command", "pauseAll");
+    await screen.until("已暂停 2 个任务");
+  });
+
   /** 三个已暂停；四个停下的做种里，引擎只恢复用户停下、文件还在的两个。 */
   const stopped = (index: number, patch: Partial<TaskDto> = {}): TaskDto =>
     numbered(index, { url: MAGNET, seedingStatus: SEEDING_STATUS.userStopped, ...patch });

@@ -1,4 +1,4 @@
-// 文件类型图标：列表里 32 见方、不加底色；详情页头部是 64 的着色图标块（DESIGN §2.4）。
+// 文件类型图标：列表里 32 见方、不加底色；详情页头部是 64 的着色图标块，图形 40（DESIGN §2.4）。
 import type { JSX } from "nsh";
 import { colorScheme, computed, createMotion, Image, untracked, View } from "nsh";
 import { type FileKind, fileKindOf, iconVariant } from "../shared/files";
@@ -13,7 +13,7 @@ export interface FileIconProps {
   /** 大类，缺省由扩展名推出；多文件任务传 `directory`。 */
   kind?: FileKind;
   /** 边长，默认 32。 */
-  size?: 20 | 24 | 32;
+  size?: 20 | 24 | 32 | 40;
   /** 单色图标用文件大类的颜色；默认是次文字色。 */
   colored?: boolean;
 }
@@ -83,7 +83,7 @@ export function FileTile(props: FileTileProps): JSX.Element {
   return (
     <View class="shrink-0" accessibilityElementsHidden>
       <View class={`size-16 items-center justify-center rounded-control ${KIND_COLORS[props.kind ?? fileKindOf(props.name)].tile}`}>
-        <FileIcon name={props.name} kind={props.kind} colored />
+        <FileIcon name={props.name} kind={props.kind} size={40} colored />
       </View>
       <Each of={props.badge === undefined ? [] : [props.badge]} key={(badge) => badge}>
         {(badge) => {

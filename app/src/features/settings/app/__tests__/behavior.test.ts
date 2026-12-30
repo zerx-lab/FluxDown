@@ -241,7 +241,7 @@ describe("完成后复制", () => {
     });
     await until("所选文件夹的空间不足");
     expect(says("a.zip")).toBe(false);
-    expect(says("已复制 1.0 MB / 4.0 MB")).toBe(true);
+    expect(says("已复制 1.0\u00a0MB / 4.0\u00a0MB")).toBe(true);
     await app.press("id:export-retry-all");
     await app.waitUntil(() => fake.argsOf("export.retry").length === 2);
     expect(fake.argsOf("export.retry")).toEqual([{ taskId: "c" }, { taskId: "d" }]);

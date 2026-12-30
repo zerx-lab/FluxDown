@@ -763,15 +763,15 @@ impl ClientBuilder {
                     }
 
                     // Allow user to have installed a runtime default.
-                    // If not, we use ring.
+                    // If not, we use aws-lc-rs (post-quantum key exchange by default).
                     let provider = rustls::crypto::CryptoProvider::get_default()
                         .map(|arc| arc.clone())
                         .unwrap_or_else(|| {
-                            #[cfg(not(feature = "__rustls-ring"))]
+                            #[cfg(not(feature = "__rustls-aws-lc-rs"))]
                             panic!("No provider set");
 
-                            #[cfg(feature = "__rustls-ring")]
-                            Arc::new(rustls::crypto::ring::default_provider())
+                            #[cfg(feature = "__rustls-aws-lc-rs")]
+                            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
                         });
 
                     // Build TLS config

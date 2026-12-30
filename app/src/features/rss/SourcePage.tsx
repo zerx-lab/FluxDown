@@ -4,7 +4,7 @@ import { signal, untracked } from "nsh";
 import { fmt, t } from "../../i18n";
 import type { RssSourceDto } from "../../shared/protocol";
 import { filterRuleOf, sourceDisplayName } from "../../shared/rss";
-import { router, useClosePage, usePageHost } from "../../shell";
+import { OfflineNotice, router, useClosePage, usePageHost } from "../../shell";
 import { daemonField, session } from "../../store";
 import { Banner, Button, Card, CommitNumber, CommitText, EmptyState, Page, Row, Section, Skeleton } from "../../ui";
 import { deleteSource, ignoreAllNew, isRefreshing, refreshSources, settleBacklog } from "./actions";
@@ -28,6 +28,7 @@ export function SourcePage(props: { params: { sourceId: string } }): JSX.Element
   };
   return (
     <Page title={name()} variant="pushed">
+      <OfflineNotice />
       <If when={editor.source()} else={<Missing />}>
         {(source) => (
           <>
@@ -232,8 +233,15 @@ function ConnectionPart(props: PartProps): JSX.Element {
 function DangerPart(props: PartProps): JSX.Element {
   const host = usePageHost();
   const closePage = useClosePage();
+  const removing = signal(false);
   const remove = async () => {
-    if (await deleteSource(host, untracked(() => props.source))) closePage();
+    if (untracked(removing)) return;
+    removing.set(true);
+    try {
+      if (await deleteSource(host, untracked(() => props.source))) closePage();
+    } finally {
+      removing.set(false);
+    }
   };
   return (
     <Card>
@@ -247,7 +255,7 @@ function DangerPart(props: PartProps): JSX.Element {
           testID="rss-ignore-all"
         />
       </If>
-      <Row title={t("rssDeleteSource")} icon="trash-2" tone="destructive" accessory="none" readOnly={session.readonly()} onPress={() => void remove()} testID="rss-delete" />
+      <Row title={t("rssDeleteSource")} icon="trash-2" tone="destructive" accessory="none" busy={removing()} readOnly={session.readonly()} onPress={() => void remove()} testID="rss-delete" />
     </Card>
   );
 }

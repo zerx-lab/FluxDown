@@ -34,7 +34,7 @@ test("点按打开；「更多」与长按是同一组动作，可以分享", as
 
 test("分享时文件已经不在，写明原因", async () => {
   const { app, fake, until } = await openSection("文件", listed);
-  const reason = "“a.iso”不存在，可能已被移动或删除。";
+  const reason = "「a.iso」不存在，可能已被移动或删除。";
   fake.fail("files.share", new BridgeError("notFound", "file not found", undefined, reason));
   await app.waitFor("id:bt-more-f:0");
   await app.press("id:bt-more-f:0");

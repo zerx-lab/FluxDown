@@ -1,6 +1,8 @@
-// Android 自绘浮层的玻璃底。iOS 的浮层用系统玻璃，不用它。
+// Android 自绘浮层与浮动按钮的玻璃。iOS 用系统玻璃，不用它。
 import type { JSX } from "nsh";
-import { cleanup, computed, platform, signal, View } from "nsh";
+import { cleanup, colorScheme, computed, platform, signal, token, View } from "nsh";
+import type { ButtonVariant } from "./Button";
+import { type ButtonLook, GLASS_INK } from "./ios/controlsButton";
 
 const api = platform.os === "android" ? Number.parseFloat(platform.version) : 0;
 
@@ -15,6 +17,23 @@ export const isTranslucent = MATERIAL !== "solid";
  * 没有玻璃材质时是实底，靠投影与栏分开。
  */
 export const LENS = MATERIAL === "solid" ? "bg-raised" : "border border-raised bg-raised/85 dark:border-foreground/20 dark:bg-foreground/20";
+
+/** Android 的 `regular` 总往白色混，深色下把底色冲成亮灰，改用 `clear`；iOS 的 `regular` 自己会适应深色。 */
+export const adaptiveGlass = (): "regular" | "clear" => (platform.os === "android" && colorScheme() === "dark" ? "clear" : "regular");
+
+/**
+ * 浮动操作区里的按钮。主按钮与危险按钮给材质着色，没有材质的系统是实底；其余与停用的铺 `GlassBed`。
+ * 深色下给材质着色会发暗，改为在 `clear` 上铺接近不透明的强调色。
+ * 读取主题，要在绑定里调用。
+ */
+export function drawnGlassLook(variant: ButtonVariant, disabled: boolean): ButtonLook {
+  if (disabled) return { classes: "text-muted-foreground/60 shadow-glass", bed: true };
+  const ink = `${GLASS_INK[variant]} shadow-glass`;
+  if (variant !== "primary" && variant !== "destructive") return { classes: ink, bed: true };
+  if (MATERIAL !== "glass") return { classes: `${ink} ${variant === "primary" ? "bg-primary" : "bg-destructive"}` };
+  if (adaptiveGlass() === "regular") return { classes: ink, style: { glassEffect: "regular", glassTintColor: token(variant) } };
+  return { classes: `${ink} ${variant === "primary" ? "bg-primary/90" : "bg-destructive/90"}`, style: { glassEffect: "clear" } };
+}
 
 const floating = signal(0);
 

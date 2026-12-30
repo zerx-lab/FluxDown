@@ -21,26 +21,34 @@ async function attempt(call: () => Promise<unknown>): Promise<boolean> {
   }
 }
 
-/** 同一份配对也是管理这台主机的凭据：解除后主机打不开，一并移除。完成时返回 true。 */
-export async function unpair(phone: Phone, name: string, { fingerprint, revoked }: LinkDeviceInfo): Promise<boolean> {
+/** 同一份配对也是管理这台主机的凭据：解除后主机打不开，一并移除。完成时返回 true；`started` 在确认之后、发出请求前调用。 */
+export async function unpair(
+  phone: Phone,
+  name: string,
+  { fingerprint, revoked }: LinkDeviceInfo,
+  started: () => void,
+): Promise<boolean> {
   const rpc = untracked(() => phone.rpc());
   if (rpc === null) return false;
   const host = untracked(() => savedHost(fingerprint));
-  if (!revoked) {
+  const alsoRemoved = host === undefined ? [] : [t("appUnpairHost", { host: host.name })];
+  // 对方已经解除的记录删掉没有别的后果；保存着的主机会跟着移除时仍要先说。
+  if (!revoked || host !== undefined) {
     const choice = await confirm({
-      title: t("appUnpairTitle", { device: name }),
-      message: [t("linkedDeviceRemoveDesc", { name }), ...(host === undefined ? [] : [t("appUnpairHost", { host: host.name })])].join("\n"),
-      actions: [{ id: "remove", label: t("linkedDeviceRemove"), destructive: true }],
+      title: revoked && host !== undefined ? t("mobileHostRemoveTitle", { name: host.name }) : t("appUnpairTitle", { device: name }),
+      message: [...(revoked ? [] : [t("linkedDeviceRemoveDesc", { name })]), ...alsoRemoved].join("\n"),
+      actions: [{ id: "remove", label: t(revoked ? "appDeviceForget" : "linkedDeviceRemove"), destructive: true }],
     });
     if (choice === null) return false;
   }
+  started();
   if (!(await attempt(() => rpc.agent.link.remove({ fingerprint })))) return false;
   dropRecord(fingerprint);
   if (host !== undefined) await attempt(() => hosts.remove(host.id));
   return true;
 }
 
-export async function deleteCloud(phone: Phone, name: string, device: CloudDevice, paired: boolean): Promise<boolean> {
+export async function deleteCloud(phone: Phone, name: string, device: CloudDevice, paired: boolean, started: () => void): Promise<boolean> {
   const rpc = untracked(() => phone.rpc());
   if (rpc === null) return false;
   const choice = await confirm({
@@ -48,7 +56,9 @@ export async function deleteCloud(phone: Phone, name: string, device: CloudDevic
     message: [t("appCloudDeleteMessage", { device: name }), ...(paired ? [t("appCloudDeletePaired")] : [])].join("\n"),
     actions: [{ id: "delete", label: t("accountDeviceDeleteAction"), destructive: true }],
   });
-  return choice !== null && attempt(() => rpc.agent.device.delete({ id: device.id }));
+  if (choice === null) return false;
+  started();
+  return attempt(() => rpc.agent.device.delete({ id: device.id }));
 }
 
 export const reconnectCloud = async (phone: Phone): Promise<void> => {

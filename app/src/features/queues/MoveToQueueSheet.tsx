@@ -4,21 +4,21 @@ import { computed, signal, untracked } from "nsh";
 import { Haptics } from "nsh/mobile";
 import { t } from "../../i18n";
 import type { QueueDto } from "../../shared/protocol";
-import { reasonOf, type SheetControl, type Sheets, toast } from "../../shell";
-import { daemonField, session, task } from "../../store";
+import { reasonOf, type SheetControl, type Sheets, toast, usePageHost, useUnsaved } from "../../shell";
 import { Badge, Banner, Button, Field, Row, Section, Sheet, Text } from "../../ui";
 import { createFailureText, createQueue, type MoveResult, moveTasks, nameProblem } from "./actions";
 import { byPosition, queueOf } from "./model";
-import { hostName, labelOf, summaryOf } from "./text";
+import { labelOf, summaryOf } from "./text";
 
 export function MoveToQueueSheet(props: { params: Sheets["moveToQueue"]; sheet: SheetControl }): JSX.Element {
+  const host = usePageHost();
   const { taskIds } = untracked(() => props.params);
-  const queues = computed(() => byPosition(daemonField("queues") ?? []));
+  const queues = computed(() => byPosition(host.data.daemonField("queues") ?? []));
   /** 所选任务现在各在哪个队列；打开期间被删除的不算。 */
   const here = computed(() => {
     const counts = new Map<string, number>();
     for (const taskId of taskIds) {
-      const current = task(taskId);
+      const current = host.data.task(taskId);
       if (current !== undefined) counts.set(queueOf(current), (counts.get(queueOf(current)) ?? 0) + 1);
     }
     return counts;
@@ -30,16 +30,20 @@ export function MoveToQueueSheet(props: { params: Sheets["moveToQueue"]; sheet: 
   const creating = signal(false);
   const name = signal("");
   const nameError = signal<string | null>(null);
+  useUnsaved(
+    () => creating() && moving() === null && total() > 0 && name().trim() !== "",
+    () => t("queueNameLabel"),
+  );
 
   const move = async (ids: readonly string[], queueId: string) => {
     moving.set(queueId);
     failed.set(null);
-    const host = hostName();
-    const result = await moveTasks(ids, queueId);
+    const hostName = untracked(host.name);
+    const result = await moveTasks(host, ids, queueId);
     moving.set(null);
     if (result.failed.length > 0) {
       Haptics.notification("error");
-      failed.set({ result, queueId, host });
+      failed.set({ result, queueId, host: hostName });
       if (!untracked(() => props.sheet.open)) toast.show({ tone: "error", text: t("appQueueMoveFailed", { n: result.failed.length }) });
       return;
     }
@@ -55,17 +59,17 @@ export function MoveToQueueSheet(props: { params: Sheets["moveToQueue"]; sheet: 
 
   const createAndMove = async () => {
     if (moving() !== null) return;
-    const problem = nameProblem(name());
+    const problem = nameProblem(host, name());
     nameError.set(problem);
     if (problem !== null) return;
     moving.set("");
-    const host = hostName();
+    const hostName = untracked(host.name);
     let created: string;
     try {
-      created = await createQueue(name());
+      created = await createQueue(host, name());
     } catch (error) {
       Haptics.notification("error");
-      const reason = createFailureText(error, host);
+      const reason = createFailureText(error, hostName);
       nameError.set(reason);
       if (!untracked(() => props.sheet.open)) toast.show({ tone: "error", text: reason });
       moving.set(null);
@@ -90,7 +94,7 @@ export function MoveToQueueSheet(props: { params: Sheets["moveToQueue"]; sheet: 
       description={total() > 1 ? t("nTasks", { n: total() }) : undefined}
       footer={
         creating() ? (
-          <Button block label={t("appQueueCreateAndMove")} busy={moving() === ""} disabled={session.readonly()} onPress={() => void createAndMove()} />
+          <Button block label={t("appQueueCreateAndMove")} busy={moving() === ""} disabled={host.data.readonly()} onPress={() => void createAndMove()} />
         ) : undefined
       }
     >
@@ -114,7 +118,7 @@ export function MoveToQueueSheet(props: { params: Sheets["moveToQueue"]; sheet: 
                 trailing={<If when={badge(queue())}>{(label) => <Badge label={label()} tone="primary" />}</If>}
                 accessory="none"
                 busy={moving() === queue().queueId}
-                readOnly={session.readonly() || moving() !== null || everyone(queue())}
+                readOnly={host.data.readonly() || moving() !== null || everyone(queue())}
                 onPress={() => void move(taskIds, queue().queueId)}
                 testID={`move-to-${queue().queueId}`}
               />
@@ -126,7 +130,7 @@ export function MoveToQueueSheet(props: { params: Sheets["moveToQueue"]; sheet: 
               icon="plus"
               tone="primary"
               accessory="none"
-              readOnly={session.readonly() || moving() !== null}
+              readOnly={host.data.readonly() || moving() !== null}
               onPress={() => creating.set(true)}
               testID="move-create"
             />

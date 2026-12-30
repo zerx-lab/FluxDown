@@ -1,13 +1,15 @@
 // 批量调整文件：点按或沿左侧划过连续选择，再一次设好优先级。
 import type { JSX } from "nsh";
-import { computed, List, signal, untracked, View } from "nsh";
+import { cleanup, computed, List, signal, untracked, View } from "nsh";
 import { fmt, t, translate } from "../../../i18n";
 import { PRIORITY_LEVELS, priorityLabelKey, type PriorityLevel, priorityLevel, targetLevel } from "../../../shared/downloads";
 import { type BtDirectory, btSelectionStats, btSetMany, btTreeView } from "../../../shared/files";
 import type { BtFilesDto } from "../../../shared/protocol";
+import { toast } from "../../../shell";
 import { session } from "../../../store";
 import {
   ActionMenu,
+  Banner,
   Button,
   EmptyState,
   FileIcon,
@@ -18,7 +20,7 @@ import {
   Sheet,
 } from "../../../ui";
 import { checkOf, type FilesByIndex, indexSelection } from "./fileIndex";
-import { setPriority } from "./files";
+import { changePriority, type Refusal } from "./files";
 import type { Poll } from "./poll";
 
 const NONE: ReadonlySet<number> = new Set();
@@ -34,6 +36,13 @@ export function AdjustSheet(props: {
 }): JSX.Element {
   const selected = signal<ReadonlySet<number>>(NONE);
   const query = signal("");
+  const busy = signal(false);
+  const refused = signal<Refusal | null>(null);
+  // 换主机会重建整页：之后回来的原因只能用提示条说。
+  let gone = false;
+  cleanup(() => {
+    gone = true;
+  });
   const files = () => props.poll.data()?.files ?? [];
   // 没有选中时不必扫描，面板关着也就没有开销。
   const stats = computed(() => {
@@ -44,7 +53,15 @@ export function AdjustSheet(props: {
   const level = computed(() => (selected().size === 0 ? null : targetLevel(files(), selected())));
 
   const apply = async (level: PriorityLevel) => {
-    if (await setPriority(props.poll, props.taskId, selected(), level)) props.onClose();
+    if (untracked(busy)) return;
+    busy.set(true);
+    refused.set(null);
+    const failed = await changePriority(props.poll, props.taskId, untracked(selected), level);
+    busy.set(false);
+    if (failed === null) props.onClose();
+    else if (!gone && untracked(() => props.open)) refused.set(failed);
+    // 等答复时面板已经关掉。
+    else toast.show(failed);
   };
   return (
     <Sheet
@@ -53,6 +70,7 @@ export function AdjustSheet(props: {
       onExited={() => {
         selected.set(NONE);
         query.set("");
+        refused.set(null);
       }}
       title={t("appPeerAdjustTitle")}
       description={
@@ -65,17 +83,20 @@ export function AdjustSheet(props: {
         <SearchField value={query()} onChange={(value) => query.set(value)} placeholder={t("btFileSearchPlaceholder")} />
       }
       footer={
-        <ActionMenu
-          title={t("btFileColumnPriority")}
-          placement="top"
-          items={PRIORITY_LEVELS.map((item) => ({
-            id: item,
-            label: translate(priorityLabelKey(item)),
-            checked: level() === item,
-            onSelect: () => void apply(item),
-          }))}
-          trigger={<Button block label={t("appPeerSetPriority")} disabled={stats().count === 0 || session.readonly()} />}
-        />
+        <View class="gap-2">
+          <If when={refused()}>{(shown) => <Banner tone={shown().tone} title={shown().text} />}</If>
+          <ActionMenu
+            title={t("btFileColumnPriority")}
+            placement="top"
+            items={PRIORITY_LEVELS.map((item) => ({
+              id: item,
+              label: translate(priorityLabelKey(item)),
+              checked: level() === item,
+              onSelect: () => void apply(item),
+            }))}
+            trigger={<Button block label={t("appPeerSetPriority")} busy={busy()} disabled={stats().count === 0 || session.readonly()} />}
+          />
+        </View>
       }
       testID="bt-adjust"
     >

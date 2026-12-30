@@ -1,9 +1,9 @@
 // 输入控件共用的外框：标签、输入区、说明或错误。
 import type { JSX, ViewRef } from "nsh";
-import { context, effect, reduceMotion, signal, untracked, View, windowSize } from "nsh";
-import { keyboardHeight } from "./env";
+import { context, effect, reduceMotion, signal, untracked, View } from "nsh";
 import { Icon } from "./Icon";
 import { trackTyping } from "./ios/menusKeyboard";
+import { revealTyping } from "./revealTyping";
 import { Text } from "./Text";
 
 export interface FieldFrameProps {
@@ -50,14 +50,17 @@ export function InputBox(props: InputBoxProps): JSX.Element {
   );
 }
 
-/** 错误行：图标加文字，出现时读屏播报。 */
-export function ErrorLine(props: { text: string }): JSX.Element {
+/**
+ * 错误行：图标加文字，出现时读屏播报。
+ * `selectable`：长按可选中文字。放在能点或能长按的行里不要给：Android 长按时会同时弹出菜单与文字选择条。
+ */
+export function ErrorLine(props: { text: string; selectable?: boolean }): JSX.Element {
   return (
     <View class="flex-row items-start gap-1.5" accessible accessibilityLiveRegion="polite" accessibilityLabel={props.text}>
       <View class="pt-0.5">
         <Icon name="circle-alert" size={16} tone="destructive" />
       </View>
-      <Text variant="meta" tone="destructive" class="shrink" selectable>
+      <Text variant="meta" tone="destructive" class="shrink" selectable={props.selectable}>
         {props.text}
       </Text>
     </View>
@@ -91,12 +94,8 @@ export function FieldFrame(props: FieldFrameProps & FieldFrameSlots): JSX.Elemen
   const reveal = (animated: boolean) => {
     if (focused) frame?.reveal({ vertical: "nearest", animated });
   };
-  effect(() => {
-    keyboardHeight();
-    windowSize();
-    // 键盘与旋转有系统动画，直接到位。
-    reveal(false);
-  });
+  // 键盘与旋转有系统动画，直接到位。
+  revealTyping(() => reveal(false));
   return (
     <View
       ref={(view) => {
@@ -151,7 +150,7 @@ export function FieldFrame(props: FieldFrameProps & FieldFrameSlots): JSX.Elemen
         >
           {(error) => (
             <View class="pt-1.5">
-              <ErrorLine text={error()} />
+               <ErrorLine text={error()} selectable />
             </View>
           )}
         </If>

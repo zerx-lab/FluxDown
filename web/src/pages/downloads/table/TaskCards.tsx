@@ -78,7 +78,7 @@ const TaskCard = memo(function TaskCard({ t, view, depth, conflict, selected, an
           {anySelected || selected ? (
             <Checkbox checked={selected} aria-label={view.name} className="pointer-events-none" />
           ) : (
-            <KindGlyph view={view} />
+            <KindGlyph view={view} density="comfortable" />
           )}
         </button>
         <div className="min-w-0 flex-1 cursor-pointer py-2" onClick={() => onTap(view)}>

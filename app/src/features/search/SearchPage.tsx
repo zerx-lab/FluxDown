@@ -5,7 +5,18 @@ import { Haptics } from "nsh/mobile";
 import { fmt, language, t, translate } from "../../i18n";
 import type { DownloadTaskView, RowKey } from "../../shared/downloads";
 import { downloadStateLabel, matchesQuery } from "../../shared/downloads";
-import { commandEntries, reasonOf, router, settingsPages, taskNotes, toast, usePageActive, usePageState } from "../../shell";
+import {
+  commandEntries,
+  HostBanner,
+  hostProblem,
+  reasonOf,
+  router,
+  settingsPages,
+  taskNotes,
+  toast,
+  usePageActive,
+  usePageState,
+} from "../../shell";
 import { agentField, daemonField, downloads, hosts, recentSearches, session } from "../../store";
 import { Button, EmptyState, FileIcon, IconButton, Page, PAGE_COLUMN, PAGE_MARGIN, SearchField, SectionHeader, Text, usePageScroll } from "../../ui";
 import { settingPlace } from "../settings/place";
@@ -90,6 +101,7 @@ export function SearchPage(props: { params: { query?: string } }): JSX.Element {
         host: hosts.name(session.hostId()),
         expanded: expanded(),
         loading: session.phase() === "connecting" || session.phase() === "syncing",
+        unreached: session.current().data.hello() === null && hostProblem() !== null,
       },
     );
   });
@@ -277,6 +289,11 @@ function Results(props: {
                 <Button variant="ghost" size="sm" label={t("mobileSearchShowAllTasks", { n: more().count })} onPress={() => props.onExpand()} testID="search-more" />
               </View>
             )}
+          </If>
+          <If when={as(entry(), "unreached")}>
+            <View class={`pt-2 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>
+              <HostBanner />
+            </View>
           </If>
           <If when={as(entry(), "note")}>
             {(note) => (

@@ -66,6 +66,7 @@
 | **DASH / 音视频轨合并** | `is_dash_url` 或有 `audio_url` | `run_dash_download` | `dash_downloader.rs` |
 | **ED2K（仅下载）** | `ed2k::link::is_ed2k_url` | `ed2k::run_ed2k_download` | `ed2k/`（mod,link,proto,hash,server,peer,client,status,server_subscription,upnp,kad/） |
 
+- **TLS provider 统一用 aws-lc-rs**：engine / agent / 移动端 / `third_party/reqwest` 都显式取 `rustls::crypto::aws_lc_rs`，默认首选 X25519MLKEM768，服务器不支持时协商传统曲线；rustls 0.23.48 起弃用 ring provider（无后量子算法）。依赖图里仍有 ring（NSH、FluxLink 等第三方），两个 provider 并存时 `ClientConfig::builder()` 会 panic，自有代码一律用 `builder_with_provider`。回归 `native/engine/tests/engine/tls_client_hello.rs`。
 - **HTTPS 下载兼容旧 TLS 套件**：下载 client 默认用 rustls；仅源站握手出现 EOF 或密码套件协商失败时，用静态链接的 OpenSSL 在同一路由新建连接。无域名名单；最低 TLS 1.2，现代套件优先，额外允许 ECDHE + AES-CBC SHA-256/384，证书链与域名继续校验。仅握手可切换，HTTP（含 POST）尚未发送。`third_party/reqwest` 以 crates.io 0.12.28 为基线补连接层；升级需保留直连、HTTP CONNECT、SOCKS 的握手边界及原 DNS / 网卡 / 代理设置。非下载 client 和显式忽略证书错误的任务不启用此回退。
 
 - **HLS 定名**：排队和稍后下载只给 URL 占位名。无显式名的首跑由 `download_manager::finalize_start_file_name` 在分类和预订之前取得有效根清单的文件名（复用 `naming::extract_filename`），`hls_downloader/root.rs` 将同一份解析结果与请求身份交回下载器。用户 / 扩展 / 插件定名和续传已认领的路径保持优先。

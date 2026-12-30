@@ -2,7 +2,7 @@
 import type { JSX } from "nsh";
 import { signal, untracked } from "nsh";
 import { t } from "../../i18n";
-import { reasonOf, type SheetControl, type Sheets } from "../../shell";
+import { reasonOf, type SheetControl, type Sheets, useUnsaved } from "../../shell";
 import { hosts } from "../../store";
 import { Button, Field, Sheet } from "../../ui";
 
@@ -10,10 +10,15 @@ const MAX = 64;
 
 export function RenameHostSheet(props: { params: Sheets["renameHost"]; sheet: SheetControl }): JSX.Element {
   const { hostId } = untracked(() => props.params);
-  const name = signal(untracked(() => hosts.name(hostId)));
+  const stored = untracked(() => hosts.name(hostId));
+  const name = signal(stored);
   const failure = signal<string | null>(null);
   const saving = signal(false);
   const valid = () => name().trim() !== "";
+  useUnsaved(
+    () => !saving() && name().trim() !== stored,
+    () => t("linkedDeviceRename"),
+  );
 
   const save = async () => {
     if (!untracked(valid) || untracked(saving)) return;

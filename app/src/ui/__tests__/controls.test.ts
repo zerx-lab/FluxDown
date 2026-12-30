@@ -9,8 +9,10 @@ describe("按钮", () => {
     expect(app.texts()).toContain("glass");
   });
 
-  test("Android 不看操作区，两处同样是实底", async () => {
+  test("Android 没有玻璃材质的系统上，浮动的主按钮是实底，按得到", async () => {
     const app = await open("./fixtures/controls.tsx", { platform: "android" });
-    expect(app.viewStyle("id:glass-primary")).toEqual(app.viewStyle("id:solid"));
+    expect(app.viewStyle("id:glass-primary")?.backgroundColor).toBe("#2563ebff");
+    await app.press("id:glass-primary");
+    expect(app.texts()).toContain("glass");
   });
 });

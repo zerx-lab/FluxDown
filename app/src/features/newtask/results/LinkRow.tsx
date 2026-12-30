@@ -1,5 +1,5 @@
 // 识别出的一条链接：点按就地改名，多条时可以移除。提交期间都不能改。
-import type { JSX } from "nsh";
+import type { JSX, Signal } from "nsh";
 import { signal, untracked, View } from "nsh";
 import { t } from "../../../i18n";
 import { recordingFileName } from "../../../shared/links";
@@ -13,9 +13,46 @@ import type { Lookup } from "../lookups";
 import { hasRequestContext } from "../options/model";
 import { detailOf, fileNameOf, isStream, shownName } from "./text";
 
+interface TypedName {
+  parts: NameParts;
+  /** 动手改之前的扩展名。 */
+  extension: string;
+  /** 动手改之前的自动名称；那时已经改过名的为 null。 */
+  automatic: string | null;
+}
+
+/**
+ * 正在就地改名的那一条与它打到一半的内容，一份清单一个。按链接记，不记在行里：
+ * `List` 会把滚出去的行拿去显示别的链接。
+ */
+export interface Renaming {
+  current: Signal<{ url: string; typed: TypedName | null } | null>;
+  start: (url: string) => void;
+  /** 只有点出来的那一次自动聚焦：滚回来重建的输入框不抢键盘。 */
+  takeFocus: () => boolean;
+}
+
+export function createRenaming(): Renaming {
+  const current: Renaming["current"] = signal(null);
+  let focus = false;
+  return {
+    current,
+    start(url) {
+      focus = true;
+      current.set({ url, typed: null });
+    },
+    takeFocus() {
+      const taken = focus;
+      focus = false;
+      return taken;
+    },
+  };
+}
+
 export interface LinkRowProps {
   form: NewTaskForm;
   link: FormLink;
+  renaming: Renaming;
   /** 表单里只有这一条时给出：显示大小，尾部是改名而不是移除。 */
   probe?: Lookup<LinkProbeResult>;
   /** 已经在下载列表里等补充说明，接在第二行后面。 */
@@ -24,21 +61,20 @@ export interface LinkRowProps {
 }
 
 export function LinkRow(props: LinkRowProps): JSX.Element {
-  const editing = signal(false);
   const probe = () => props.probe ?? null;
   const name = () => (props.form.recordFlv() ? savedName(props.form, props.link, null) : shownName(props.link, probe()));
   const detail = () => {
     const signedIn = hasRequestContext(props.form.optionsOf(props.link.url));
     return [detailOf(props.link, probe(), signedIn), props.note ?? ""].filter((part) => part !== "").join(" · ");
   };
-  const edit = () => editing.set(true);
+  const edit = () => props.renaming.start(props.link.url);
   const remove = () => {
     animateNextUpdate();
     props.form.remove([props.link.url]);
   };
   return (
     <If
-      when={editing()}
+      when={props.renaming.current()?.url === props.link.url}
       else={
         <Row
           leading={<FileIcon name={name()} kind={isStream(props.link, probe()) ? "video" : undefined} />}
@@ -78,7 +114,7 @@ export function LinkRow(props: LinkRowProps): JSX.Element {
         />
       }
     >
-      <NameEditor form={props.form} link={props.link} probe={probe()} placeholder={name()} onDone={() => editing.set(false)} />
+      <NameEditor form={props.form} link={props.link} renaming={props.renaming} probe={probe()} placeholder={name()} />
     </If>
   );
 }
@@ -90,35 +126,29 @@ const savedName = (form: NewTaskForm, link: FormLink, probe: Lookup<LinkProbeRes
 interface NameEditorProps {
   form: NewTaskForm;
   link: FormLink;
+  renaming: Renaming;
   probe: Lookup<LinkProbeResult> | null;
   /** 没有文件名时，输入框里提示的文字。 */
   placeholder: string;
-  onDone: () => void;
-}
-
-interface TypedName {
-  parts: NameParts;
-  /** 动手改之前的扩展名。 */
-  extension: string;
-  /** 动手改之前的自动名称；那时已经改过名的为 null。 */
-  automatic: string | null;
 }
 
 /** 每敲一个字都写进表单：不管接着点开始、稍后还是关掉面板，都不会丢。 */
 function NameEditor(props: NameEditorProps): JSX.Element {
-  const typed = signal<TypedName | null>(null);
+  const focus = untracked(() => props.renaming.takeFocus());
+  const typed = () => props.renaming.current()?.typed ?? null;
+  const done = () => props.renaming.current.set(null);
   // 还没动手时跟着自动名称走，主机可能刚查到更准的。
   const parts = () => typed()?.parts ?? splitFileName(savedName(props.form, props.link, props.probe));
   const type = (change: Partial<NameParts>) => {
     const next = { ...parts(), ...change };
     const before = typed() ?? { extension: parts().extension, automatic: props.link.renamed ? null : savedName(props.form, props.link, props.probe) };
-    typed.set({ ...before, parts: next });
+    props.renaming.current.set({ url: props.link.url, typed: { ...before, parts: next } });
     const name = joinFileName(next);
     // 改回原样就不算改过，仍由主机决定。
     props.form.rename(props.link.url, name === before.automatic ? "" : name);
   };
   const restore = () => {
-    typed.set(null);
+    props.renaming.current.set({ url: props.link.url, typed: null });
     props.form.rename(props.link.url, "");
   };
   const extensionChanged = () => {
@@ -133,9 +163,9 @@ function NameEditor(props: NameEditorProps): JSX.Element {
         onChange={(stem) => type({ stem })}
         placeholder={props.placeholder}
         clearable
-        autoFocus
+        autoFocus={focus}
         readOnly={props.form.busy()}
-        onSubmit={props.onDone}
+        onSubmit={done}
         hint={t("appNewRenameAuto")}
         testID="new-name"
       />
@@ -146,7 +176,7 @@ function NameEditor(props: NameEditorProps): JSX.Element {
         onChange={(extension) => type({ extension })}
         placeholder={t("appTaskNoExtension")}
         readOnly={props.form.busy()}
-        onSubmit={props.onDone}
+        onSubmit={done}
         hint={extensionChanged() ? t("appTaskExtensionHint") : undefined}
         testID="new-extension"
       />
@@ -162,7 +192,7 @@ function NameEditor(props: NameEditorProps): JSX.Element {
             testID="new-name-restore"
           />
         </If>
-        <Button variant="ghost" size="sm" label={t("mobileViewDone")} onPress={props.onDone} testID="new-name-done" />
+        <Button variant="ghost" size="sm" label={t("mobileViewDone")} onPress={done} testID="new-name-done" />
       </View>
     </View>
   );

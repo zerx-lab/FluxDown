@@ -64,7 +64,7 @@ export function BatchNotice(props: BatchNoticeProps): JSX.Element {
       case "missed":
         return {
           tone: "warning",
-          title: t("appBatchMissed", { n: links.length }),
+          title: t("appBatchMissedOn", { n: links.length, host }),
           message: missedMessage(run),
           detail: listOf(run),
           actions: [

@@ -20,6 +20,7 @@ export async function openTarget(target: OpenTarget): Promise<void> {
   const request = latest;
   const isLatest = () => request === latest;
   expectSelection(target.target === "selection" ? target : null);
+  const before = untracked(currentSheet);
   if ("hostId" in target && !(await reachHost(target.hostId, isLatest))) {
     if (isLatest()) expectSelection(null);
     return;
@@ -27,7 +28,8 @@ export async function openTarget(target: OpenTarget): Promise<void> {
   // 面板由 `watchSelections` 弹出。
   if (target.target === "selection") router.setTab("downloads");
   // 打开着的面板会盖住要看的内容；新建下载关闭时自动存草稿。
-  else leaveSheet(untracked(currentSheet), () => show(target));
+  // 换过去之后才弹出的不关：它是新主机在等用户答复，如配对请求。
+  else leaveSheet(untracked(currentSheet) === before ? before : null, () => show(target));
 }
 
 async function reachHost(hostId: string, current: () => boolean): Promise<boolean> {

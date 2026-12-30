@@ -29,7 +29,7 @@ export interface PageProps {
   contentKey?: string;
   /** 固定在底部的操作区；键盘弹出时停在键盘上方，矮窗口里正在输入时先收起，给输入框让位。 */
   footer?: JSX.Element;
-  /** 内容里有原位编辑时给 true：键盘弹出就收起操作区，不论窗口多高，不盖住编辑区自己的按钮。 */
+  /** 内容里有原位编辑时给 true：正在输入就收起操作区，不论窗口多高、是不是外接键盘，不盖住编辑区自己的按钮。 */
   footerYields?: boolean;
   /** 多选中给出：标题栏换成标题、「全选」与「完成」，系统返回先退出多选。操作条放 `footer`。 */
   selection?: PageSelection | null;

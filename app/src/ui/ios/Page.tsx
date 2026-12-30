@@ -9,10 +9,11 @@ import { dockInset, hasRail, isCramped, isWide, keyboardHeight } from "../env";
 import { PAGE_COLUMN, PAGE_MARGIN, PageHostContext, type PageProps } from "../pageHost";
 import { coveredBy, createScroller, followTop, PageFrameContext, SCROLL_REPORT_MS } from "../pageScroll";
 import { slot } from "../slot";
+import { createYielding } from "../revealTyping";
 import { uiStrings } from "../strings";
 import type { BarAction } from "../types";
 import { useHeaderItems } from "./headerItems";
-import { createLargeTitle, FAR_ABOVE, type LargeTitle } from "./largeTitle";
+import { createLargeTitle, type LargeTitle } from "./largeTitle";
 import { aboveKeyboard } from "./menusKeyboard";
 import { DockFloat } from "./TabDock";
 
@@ -143,7 +144,8 @@ function PageBody(props: {
   const scroller = createScroller(host?.scroll, {
     scrollToTop: (view, animated) => {
       if (props.largeTitle) props.largeTitle.scrollToTop(view, animated);
-      else view.scrollTo({ y: -FAR_ABOVE, animated });
+      // 要给准确的顶端：给得更远虽然也停在顶端，之后挂上的列表却按那个位置算可见的行，一行都不画。
+      else view.scrollTo({ y: -untracked(topInset), animated });
     },
     onDragStart: () => props.largeTitle?.cancel(),
     onRest: (offset) => props.largeTitle?.onRest(offset),
@@ -157,6 +159,7 @@ function PageBody(props: {
   // 正在这一页里输入；面板里的输入不算。换到另一个输入框时会先失去焦点，等键盘收起才算输完。
   const focused = signal(false);
   const typing = computed<boolean>((was = false) => focused() || (was && keyboardHeight() > 0));
+  const yielding = createYielding(typing);
   const typingPinned = signal(false);
   const instead = slot(() => host?.instead?.());
   const pinned = slot(() => props.page.pinned);
@@ -276,8 +279,8 @@ function PageBody(props: {
             <Footer
               page={props.page}
               empty={instead.filled()}
-              // 矮窗口里给输入框让位；有原位编辑的页，键盘弹出就让。
-              hidden={typing() && (isCramped() || (props.page.footerYields === true && keyboardHeight() > 0))}
+              // 矮窗口里给输入框让位；有原位编辑的页，正在输入就让。
+              hidden={(typing() && isCramped()) || (props.page.footerYields === true && yielding())}
               scroll={scroller.view()}
               height={footerHeight}
               bottom={insets().bottom}

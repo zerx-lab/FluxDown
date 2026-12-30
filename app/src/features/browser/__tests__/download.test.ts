@@ -38,7 +38,7 @@ describe("网页触发下载", () => {
   test("面板已填好文件名与大小；任务带上来源与登录状态，开始后停在原来的网页", async () => {
     const shell = await clickAttachment();
     const { app, fake, until } = shell;
-    await until("240.0 MB");
+    await until("240.0\u00a0MB");
     expect(app.texts("id:new-link").join()).toContain("app-release.apk");
     await app.press("id:new-start-button");
     await app.waitFor("id:new-task-sheet", { state: "gone" });

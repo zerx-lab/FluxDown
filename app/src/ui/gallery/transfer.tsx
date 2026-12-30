@@ -82,7 +82,7 @@ export function TransferGallery(): JSX.Element {
         </View>
       </Section>
 
-      <Section title="详情页的流线" description="高 14 的玻璃管，只在详情页头部用。" plain testID="gallery-bar">
+      <Section title="详情页的流线" description="高 16 的玻璃管，只在详情页头部用。" plain testID="gallery-bar">
         <Card padding="md">
           <Text variant="meta" tone="muted">
             8 段

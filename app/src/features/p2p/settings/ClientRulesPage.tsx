@@ -6,7 +6,7 @@ import { t } from "../../../i18n";
 import type { BtGuardClientRuleDto } from "../../../shared/protocol";
 import { type ClientRule, CLIENT_RULES_KEY, createClientRulesWriter, encodeClientRules, MAX_CLIENT_RULES, parseClientRules } from "../../../shared/settings";
 import { confirm, reasonOf, router, usePageHost } from "../../../shell";
-import { ActionMenu, Banner, Button, EmptyState, IconButton, ReorderList, Row, Section } from "../../../ui";
+import { ActionMenu, Banner, EmptyState, IconButton, ReorderList, Row, Section } from "../../../ui";
 import { HostSettingsPage } from "../../settings/services/rows";
 import { saveError } from "../../settings/services/text";
 import { enumText } from "../task/guard";
@@ -59,20 +59,26 @@ export function ClientRulesPage(): JSX.Element {
   return (
     <HostSettingsPage
       title={t("btGuardClientRules")}
-      footer={
-        <Button
-          block
-          icon="plus"
-          label={full() ? t("appGuardRuleLimit", { n: MAX_CLIENT_RULES }) : t("btGuardClientRuleAdd")}
-          disabled={host.data.readonly() || full()}
-          onPress={() => edit(null)}
-          testID="guard-rule-add"
-        />
-      }
+      actions={[
+        { id: "guard-rule-add", icon: "plus", label: t("btGuardClientRuleAdd"), disabled: host.data.readonly() || full(), onPress: () => edit(null) },
+      ]}
     >
       <If when={problem()}>{(text) => <Banner tone="error" title={t("appBtSaveFailed")} message={text()} />}</If>
-      <Section description={t("btGuardClientRulesDesc")}>
-        <If when={rules().length > 0} else={<EmptyState icon="shield-check" title={t("btGuardClientRulesEmpty")} />}>
+      <If
+        when={rules().length > 0}
+        else={
+          <EmptyState
+            icon="shield-check"
+            title={t("btGuardClientRulesEmpty")}
+            message={t("btGuardClientRulesDesc")}
+            actions={[{ label: t("btGuardClientRuleAdd"), disabled: host.data.readonly(), onPress: () => edit(null) }]}
+          />
+        }
+      >
+        <Section
+          description={t("btGuardClientRulesDesc")}
+          footer={full() ? t("appGuardRuleLimit", { n: MAX_CLIENT_RULES }) : undefined}
+        >
           <ReorderList items={rules()} keyOf={(rule) => rule.id} labelOf={ruleTitle} onReorder={reorder} disabled={host.data.readonly()}>
             {(rule) => (
               <Row
@@ -95,8 +101,8 @@ export function ClientRulesPage(): JSX.Element {
               />
             )}
           </ReorderList>
-        </If>
-      </Section>
+        </Section>
+      </If>
       <CloudRules rules={state.data()?.cloudRules ?? []} inactive={!host.settings.flag("bt_guard_cloud_enabled") || state.data()?.cloud.stale === true} />
     </HostSettingsPage>
   );

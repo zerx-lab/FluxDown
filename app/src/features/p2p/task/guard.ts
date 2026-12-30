@@ -15,9 +15,8 @@ import {
   type PeerGuardCommand,
   type PeerGuardView,
 } from "../../../shared/settings";
-import { confirm, toast } from "../../../shell";
+import { confirm, reasonOf, toast } from "../../../shell";
 import { hosts, session } from "../../../store";
-import { attempt } from "../../group/actions";
 
 const EVENT_ROWS = 20;
 
@@ -39,15 +38,22 @@ export const flagText = (view: PeerGuardView): string =>
     ? `${t("btGuardPeerSuspicion")} ${enumText("btGuardSuspicion", view.suspicion)}`
     : actionText(view);
 
-export async function runCommand(group: string, command: PeerGuardCommand): Promise<boolean> {
-  if (!(await attempt(() => session.rpc.daemon.bt.guard.entries.add(peerCommandParams(group, command))))) return false;
+/** `report` 收到没有成功的原因，由调用处写在行内。 */
+export async function runCommand(group: string, command: PeerGuardCommand, report: (reason: string) => void): Promise<boolean> {
+  const host = hosts.name(session.hostId());
+  try {
+    await session.rpc.daemon.bt.guard.entries.add(peerCommandParams(group, command));
+  } catch (error) {
+    report(reasonOf(error, host));
+    return false;
+  }
   const done = { ban: "btGuardPeerBanned", throttle: "btGuardPeerThrottled", allow: "btGuardPeerAllowed" } as const;
   toast.show({ text: t(done[command.kind], { group }) });
   return true;
 }
 
 /** 按客户端名称封禁：影响这台主机的全部任务，先确认。 */
-export async function banClient(peer: Pick<PeerRow, "client">): Promise<boolean> {
+export async function banClient(peer: Pick<PeerRow, "client">, report: (reason: string) => void): Promise<boolean> {
   // 确认期间可能换了主机：规则只写进确认框上写的那一台。
   const { hostId, settings } = session.current();
   const host = hosts.name(hostId);
@@ -64,9 +70,14 @@ export async function banClient(peer: Pick<PeerRow, "client">): Promise<boolean>
     actions: [{ id: "ban", label: t("appPeerBanClientAction"), destructive: true }],
   });
   if (choice === null) return false;
-  const saved = await attempt(() => settings.writer(createClientRulesWriter).upsertClientRule(draft, true), host);
-  if (saved) toast.show({ text: t("appPeerBanClientDone", { client: draft.value }) });
-  return saved;
+  try {
+    await settings.writer(createClientRulesWriter).upsertClientRule(draft, true);
+  } catch (error) {
+    report(reasonOf(error, host));
+    return false;
+  }
+  toast.show({ text: t("appPeerBanClientDone", { client: draft.value }) });
+  return true;
 }
 
 export interface Evidence {

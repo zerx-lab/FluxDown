@@ -35,7 +35,7 @@ describe("NumberField", () => {
   test("显示合适的单位，输入按当前单位换算，离开时只提交一次", async () => {
     const app = await start();
     expect(app.value("id:speed")).toBe("8");
-    expect(app.shows("role:button[单位 MB/s]")).toBe(true);
+    expect(app.shows("role:button[限速 单位 MB/s]")).toBe(true);
     await fill(app, "id:speed", "10");
     expect(app.texts()).toContain(`限速 ${10 * MB.factor}`);
     expect(app.texts()).toContain("提交 []");
@@ -48,7 +48,7 @@ describe("NumberField", () => {
   test("换单位保留输入的数字", async () => {
     const app = await start("android");
     await fill(app, "id:speed", "10");
-    await app.press("role:button[单位 MB/s]");
+    await app.press("role:button[限速 单位 MB/s]");
     await app.press("KB/s");
     await app.waitUntil(() => app.texts().includes(`限速 ${10 * KB.factor}`));
     expect(app.value("id:speed")).toBe("10");
@@ -58,19 +58,19 @@ describe("NumberField", () => {
     const app = await start();
     const unit = systemMenu(app);
     await fill(app, "id:speed", "10");
-    expect(unit.props().accessibilityLabel).toBe("单位 MB/s");
+    expect(unit.props().accessibilityLabel).toBe("限速 单位 MB/s");
     await unit.select("kb");
     expect(app.texts()).toContain(`限速 ${10 * KB.factor}`);
-    expect(unit.props().accessibilityLabel).toBe("单位 KB/s");
+    expect(unit.props().accessibilityLabel).toBe("限速 单位 KB/s");
   });
 
   test("输入中途不因数值相等而换单位", async () => {
     const app = await start("android");
-    await app.press("role:button[单位 MB/s]");
+    await app.press("role:button[限速 单位 MB/s]");
     await app.press("KB/s");
     await fill(app, "id:speed", "1024");
     expect(app.value("id:speed")).toBe("1024");
-    expect(app.shows("role:button[单位 KB/s]")).toBe(true);
+    expect(app.shows("role:button[限速 单位 KB/s]")).toBe(true);
   });
 
   test("外部改动后按新值重选单位；清空是 null 而不是 0", async () => {
@@ -78,7 +78,7 @@ describe("NumberField", () => {
     await fill(app, "id:speed", "10");
     await app.press("外部改成 512 KB/s");
     expect(app.value("id:speed")).toBe("512");
-    expect(app.shows("role:button[单位 KB/s]")).toBe(true);
+    expect(app.shows("role:button[限速 单位 KB/s]")).toBe(true);
     await app.clear("id:speed");
     expect(app.texts()).toContain("限速 null");
   });

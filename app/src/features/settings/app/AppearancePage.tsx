@@ -28,18 +28,22 @@ const MODES: Record<ColorScheme, () => string> = {
 /** 设置首页右侧显示的当前值。 */
 export const themeValue = (): string => MODES[appearance.colorScheme()]();
 
-/** 「系统」图标与自定义图标包只有电脑上有，手机上用「简约」代替。 */
-const PACKS = ["builtin:lucide", "builtin:material", "builtin:catppuccin", "builtin:thunder"] as const;
+/** 「系统」图标只有电脑上有，手机上用「简约」代替；不认识的图标包用默认的，与 `setFileIconPack` 一致。 */
+const PACKS = ["builtin:zerx-color", "builtin:lucide", "builtin:material", "builtin:catppuccin", "builtin:thunder"] as const;
 type Pack = (typeof PACKS)[number];
 
 const packOptions = (): ListOption<Pack>[] => [
+  { id: "builtin:zerx-color", label: t("fileIconPackZerx") },
   { id: "builtin:lucide", label: t("fileIconPackLucide") },
   { id: "builtin:material", label: t("fileIconPackMaterial") },
   { id: "builtin:catppuccin", label: t("fileIconPackCatppuccin") },
   { id: "builtin:thunder", label: t("fileIconPackThunder") },
 ];
 
-const shownPack = (): Pack => PACKS.find((pack) => pack === appearance.fileIconPack()) ?? "builtin:lucide";
+const shownPack = (): Pack => {
+  const chosen = appearance.fileIconPack();
+  return PACKS.find((pack) => pack === chosen) ?? (chosen === "builtin:system" ? "builtin:lucide" : "builtin:zerx-color");
+};
 
 export function AppearancePage(): JSX.Element {
   return (

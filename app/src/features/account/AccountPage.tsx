@@ -5,7 +5,7 @@ import { LOCAL_HOST_ID } from "../../bridge";
 import { t } from "../../i18n";
 import type { AgentSessionDto } from "../../shared/protocol";
 import { HostScoped, OfflineNotice, router, toast, usePageActive, usePageHost } from "../../shell";
-import { Banner, Button, EmptyState, Page, Section, Skeleton } from "../../ui";
+import { Banner, EmptyState, Page, Section, Skeleton } from "../../ui";
 import { CloudSection, DevicesSection, LeaveSection, SecuritySection } from "./AccountSections";
 import { ended, endedText } from "./expiry";
 import { accountErrorText, isCurrentHost } from "./form";
@@ -87,13 +87,7 @@ function SignedOut(): JSX.Element {
         icon="user-round"
         title={host.hostId === LOCAL_HOST_ID ? t("appAccountSignedOut") : t("appAccountSignedOutOn", { host: host.name() })}
         message={t("accountHeroSubtitle")}
-      />
-      <Button
-        block
-        label={t("accountLogin")}
-        disabled={host.data.readonly()}
-        onPress={() => router.present({ name: "signIn" })}
-        testID="account-sign-in"
+        actions={[{ label: t("accountLogin"), disabled: host.data.readonly(), onPress: () => router.present({ name: "signIn" }) }]}
       />
     </>
   );

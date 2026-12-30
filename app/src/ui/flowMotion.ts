@@ -18,7 +18,7 @@ export interface FlowTrackProps {
   /** 协议里的分段，原样传入；每次采样传新数组。 */
   segments?: readonly FlowSegment[];
   state: FlowState;
-  /** `line` 行内细线（默认）；`bar` 高 14 的玻璃管，只用在详情页头部；`slim` 是它的矮版，用在分段下面的那条进度。 */
+  /** `line` 行内细线（默认）；`bar` 高 16 的玻璃管，只用在详情页头部；`slim` 稍粗的线，用在分段下面的那条进度。 */
   variant?: "line" | "slim" | "bar";
   /** 读屏名称，如「<文件名> 的进度」；百分比自动读出。 */
   accessibilityLabel: string;

@@ -9,11 +9,11 @@ import { RpcError } from "../../../shared/reducer";
 import { enabledRuleCount, manualEndpoint, parseProxyRules, PROXY_RULES_KEY } from "../../../shared/settings";
 import { type PageHost, reasonOf, settingsParts, usePageHost } from "../../../shell";
 import { settings as current, type SettingsAccess } from "../../../store";
-import { Row, Section, type SelectOption } from "../../../ui";
+import { Button, Row, Section, type SelectOption } from "../../../ui";
 import { SubpageRow } from "../PageRow";
 import { ChoiceSetting, HostSettingsPage, TextSetting } from "../services/rows";
 import { hostHas } from "./hostKeys";
-import { CheckedText, ProtocolProxy, SecretText } from "./texts";
+import { CheckedTextBox, ProtocolProxy, SecretText, useSecretDraft, useTextDraft } from "./texts";
 
 /** 各协议单独的代理键；另外两个协议由登记它们的页面提供。 */
 export const PROTOCOLS = [
@@ -94,10 +94,17 @@ function SystemProxy(): JSX.Element {
   const host = usePageHost();
   const found = signal<SystemProxyDto | null>(null);
   const error = signal<string | null>(null);
-  host.rpc.daemon.config.systemProxy().then(
-    (result) => found.set(result),
-    (reason) => error.set(reasonOf(reason, host.name())),
-  );
+  const load = () => {
+    error.set(null);
+    host.rpc.daemon.config.systemProxy().then(
+      (result) => found.set(result),
+      (reason) => error.set(reasonOf(reason, host.name())),
+    );
+  };
+  // 连上（含重新连上）就读一次。
+  effect(() => {
+    if (!host.data.readonly()) untracked(load);
+  });
   const status = () => {
     const proxy = found();
     if (proxy === null) return error() === null ? t("proxySystemDetecting") : undefined;
@@ -107,7 +114,17 @@ function SystemProxy(): JSX.Element {
   };
   return (
     <>
-      <Row title={t("appHostSetSystemProxy")} description={status()} error={error()} testID="system-proxy" />
+      <Row
+        title={t("appHostSetSystemProxy")}
+        description={status()}
+        error={error()}
+        trailing={
+          <If when={error()}>
+            <Button size="sm" variant="ghost" label={t("mobileRetry")} disabled={host.data.readonly()} onPress={load} testID="system-proxy-retry" />
+          </If>
+        }
+        testID="system-proxy"
+      />
       <If when={found()?.detected}>
         <ConnectionTest
           request={() => {
@@ -137,6 +154,15 @@ const checkPort = (value: string): string | null => {
 
 export function ProxyServerPage(): JSX.Element {
   const { settings } = usePageHost();
+  const address = useTextDraft({ name: "proxy_host", title: t("proxyHost"), check: checkHost });
+  const port = useTextDraft({ name: "proxy_port", title: t("proxyPort"), check: checkPort });
+  const username = useTextDraft({ name: "proxy_username", title: t("proxyUsername") });
+  const password = useSecretDraft("proxy_password", t("proxyPassword"));
+  /** 键盘还开着就点测试时，框里的内容还没写入；有不合法的就不测。 */
+  const commitDrafts = () => {
+    for (const draft of [address, port, username, password]) draft.commit();
+    return untracked(() => address.issue() === null && port.issue() === null);
+  };
   return (
     <HostSettingsPage title={t("setSubProxyServer")}>
       <Section description={t("setSubProxyServerNote")}>
@@ -145,10 +171,10 @@ export function ProxyServerPage(): JSX.Element {
           title={t("proxyType")}
           options={(daemonConfigField("proxy_type")?.options ?? []).map((key) => ({ key, label: key.toUpperCase() }))}
         />
-        <CheckedText name="proxy_host" title={t("proxyHost")} kind="url" placeholder={t("proxyHostPlaceholder")} check={checkHost} />
-        <CheckedText name="proxy_port" title={t("proxyPort")} kind="number" placeholder={t("proxyPortPlaceholder")} check={checkPort} />
-        <CheckedText name="proxy_username" title={t("proxyUsername")} kind="code" placeholder={t("proxyUsernamePlaceholder")} />
-        <SecretText name="proxy_password" title={t("proxyPassword")} />
+        <CheckedTextBox name="proxy_host" title={t("proxyHost")} kind="url" placeholder={t("proxyHostPlaceholder")} draft={address} />
+        <CheckedTextBox name="proxy_port" title={t("proxyPort")} kind="number" placeholder={t("proxyPortPlaceholder")} draft={port} />
+        <CheckedTextBox name="proxy_username" title={t("proxyUsername")} kind="code" placeholder={t("proxyUsernamePlaceholder")} draft={username} />
+        <SecretText name="proxy_password" title={t("proxyPassword")} draft={password} />
         <TextSetting
           name="proxy_no_list"
           title={t("setProxyNoList")}
@@ -157,7 +183,8 @@ export function ProxyServerPage(): JSX.Element {
           kind="code"
         />
         <ConnectionTest
-          disabled={endpointOf(settings) === ""}
+          disabled={manualEndpoint(settings.text("proxy_type"), address.shown(), port.shown()) === ""}
+          prepare={commitDrafts}
           request={() =>
             untracked(() => ({
               proxyType: settings.text("proxy_type"),
@@ -173,7 +200,12 @@ export function ProxyServerPage(): JSX.Element {
   );
 }
 
-function ConnectionTest(props: { request: () => ProxyTestRequest; disabled?: boolean }): JSX.Element {
+function ConnectionTest(props: {
+  request: () => ProxyTestRequest;
+  disabled?: boolean;
+  /** 测试前写入页面上还没提交的内容；返回 false 时不测。 */
+  prepare?: () => boolean;
+}): JSX.Element {
   const host = usePageHost();
   const { settings, rpc } = host;
   const busy = signal(false);
@@ -186,6 +218,7 @@ function ConnectionTest(props: { request: () => ProxyTestRequest; disabled?: boo
     untracked(() => result.set(null));
   });
   const run = async () => {
+    if (props.prepare?.() === false) return;
     busy.set(true);
     result.set(null);
     try {

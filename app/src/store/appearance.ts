@@ -20,7 +20,7 @@ const MODE_KEY = "appearance.theme_mode";
 const PACK_KEY = "appearance.file_icon_pack";
 /** 只存本机：每台设备的壁纸不同，不推给主机。 */
 const WALLPAPER_KEY = "appearance.dynamic_color";
-const DEFAULT_PACK = "builtin:system";
+const DEFAULT_PACK = "builtin:zerx-color";
 
 export const COLOR_SCHEMES = ["system", "light", "dark"] as const;
 export type ColorScheme = (typeof COLOR_SCHEMES)[number];
@@ -106,7 +106,7 @@ export class Appearance {
     return (this.followsWallpaper() ? this.wallpaper() : null) ?? this.accent();
   }
 
-  /** 图标包引用，例如 `builtin:system`。 */
+  /** 图标包引用，例如 `builtin:zerx-color`。 */
   fileIconPack(): string {
     return this.prefs.get(PACK_KEY, DEFAULT_PACK);
   }

@@ -5,7 +5,7 @@ import { Haptics } from "nsh/mobile";
 import { t, translate } from "../../i18n";
 import { canSaveChannel, CLOUD_EVENTS, DEFAULT_CLOUD_EVENTS, initialEmailList, kindMeta } from "../../shared/webhooks";
 import type { SheetControl, Sheets } from "../../shell";
-import { confirm, usePageHost, useUnsaved } from "../../shell";
+import { confirm, OfflineNotice, usePageHost, useUnsaved } from "../../shell";
 import { Banner, Button, Card, Field, Row, Sheet, Text } from "../../ui";
 import { createEdits } from "./data";
 import { overview, pushErrorText, sendTest } from "./push";
@@ -29,12 +29,21 @@ export function ChannelSheet(props: { params: Sheets["pushChannel"]; sheet: Shee
   const tested = signal(false);
   const gone = channelId !== null && channel === null;
   const locked = () => host.data.readonly() || edits.pending();
-  const title = () => t(channel === null ? "cloudNotifyConnectTitle" : "cloudNotifyEditTitle", { kind: kindName });
+  const title = () => t(channel === null ? "appPushConnect" : "appPushEdit", { kind: kindName });
   const content = () => JSON.stringify([name().trim(), [...events()].sort(), addresses()]);
   const original = untracked(content);
-  useUnsaved(() => !gone && !edits.busy("save") && !edits.busy("remove") && content() !== original, title);
+  /** 正在添加、还没加进列表的收件地址。 */
+  const adding = signal("");
+  const unfinished = signal(false);
+  const dirty = () => content() !== original || adding().trim() !== "";
+  useUnsaved(() => !gone && !edits.busy("save") && !edits.busy("remove") && dirty(), title);
 
   const save = async () => {
+    if (untracked(adding).trim() !== "") {
+      unfinished.set(true);
+      Haptics.notification("error");
+      return;
+    }
     const ok = await edits.run("save", () => {
       const body = untracked(() => ({
         name: name().trim(),
@@ -84,6 +93,7 @@ export function ChannelSheet(props: { params: Sheets["pushChannel"]; sheet: Shee
       }
       testID="push-channel"
     >
+      <OfflineNotice />
       <If when={gone}>
         <Banner tone="warning" title={t("appPushChannelGone")} />
       </If>
@@ -97,7 +107,13 @@ export function ChannelSheet(props: { params: Sheets["pushChannel"]; sheet: Shee
         testID="push-channel-name"
       />
       <If when={kind === "email"}>
-        <Recipients list={addresses} accountEmail={accountEmail} disabled={edits.busy("save")} />
+        <Recipients
+          list={addresses}
+          draft={adding}
+          unfinished={unfinished}
+          accountEmail={accountEmail}
+          disabled={edits.busy("save")}
+        />
       </If>
       <View class="gap-2 self-stretch">
         <Text variant="meta" weight="medium">
@@ -125,12 +141,13 @@ export function ChannelSheet(props: { params: Sheets["pushChannel"]; sheet: Shee
         <Card>
           <Row
             title={t("cloudNotifyTest")}
-            description={tested() ? t("cloudNotifyTestOk") : undefined}
+            // 测试发的是已保存的内容。
+            description={dirty() ? t("appPushTestSaveFirst") : tested() ? t("cloudNotifyTestOk") : undefined}
             icon="bell-ring"
             accessory="none"
-            readOnly={locked() && !edits.busy("test")}
+            readOnly={dirty() || (locked() && !edits.busy("test"))}
             busy={edits.busy("test")}
-            error={edits.error("test")}
+            error={dirty() ? null : edits.error("test")}
             onPress={() => void test()}
             testID="push-channel-test"
           />

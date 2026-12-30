@@ -803,6 +803,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           input={(ref) => {
             input = ref;
           }}
+          onEdit={() => hint.set(null)}
           onPaste={(text) => {
             hint.set(null);
             fill(text);

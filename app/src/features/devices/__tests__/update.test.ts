@@ -33,7 +33,7 @@ describe("更新协议相同的主机（#1469）", () => {
     const { app, fake, until } = shell;
     const core = fake.core("nas");
     setUpdate(core, { downloadedBytes: 20 * MIB });
-    await until("20.0 MB / 80.0 MB");
+    await until("20.0\u00a0MB / 80.0\u00a0MB");
     setUpdate(core, { phase: "installing", downloadedBytes: 80 * MIB });
     await until("正在安装，装好后主机会重启。");
     expect(app.shows("role:button[取消]")).toBe(false);

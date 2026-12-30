@@ -14,8 +14,8 @@ internal class ExternalApps(private val page: BrowserPage) {
 
     private var pending: Pending? = null
 
-    /** [mainFrame]：由网页自己发起，不是内嵌的框架（多为广告）。 */
-    fun ask(url: String, mainFrame: Boolean) {
+    /** [mainFrame]：由网页自己发起，不是内嵌的框架（多为广告）。[byUser]：这次跳转由点按引起。 */
+    fun ask(url: String, mainFrame: Boolean, byUser: Boolean) {
         val parsed = parse(url) ?: return
         val fallback = parsed.getStringExtra(FALLBACK)?.takeIf(BrowserLinks::isWebPage)
         val intent = restricted(parsed) ?: return
@@ -24,7 +24,7 @@ internal class ExternalApps(private val page: BrowserPage) {
         // Android 11 起看不到没有声明过的应用，名称可能取不到，启动仍然有效。
         val manager = page.activity.packageManager
         val label = intent.resolveActivity(manager)?.let { manager.getActivityInfo(it, 0).loadLabel(manager).toString() }
-        page.askExternal(request.id, intent.dataString ?: url, label, mainFrame)
+        page.askExternal(request.id, intent.dataString ?: url, label, mainFrame, byUser)
     }
 
     fun answer(id: String, allow: Boolean) {

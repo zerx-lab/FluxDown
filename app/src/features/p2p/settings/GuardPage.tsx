@@ -43,7 +43,7 @@ function StatusSection(props: { state: Poll<BtGuardStateDto> }): JSX.Element {
   const status = () => {
     if (off(host)) return t("btGuardStatusDisabled");
     const now = data();
-    if (now === null) return t("btGuardLoading");
+    if (now === null) return props.state.error() === null ? t("btGuardLoading") : undefined;
     return now.sessionActive ? t("btGuardSessionOn") : t("btGuardSessionOff");
   };
   return (
@@ -54,18 +54,16 @@ function StatusSection(props: { state: Poll<BtGuardStateDto> }): JSX.Element {
       <Section footer={status()}>
         <ToggleSetting name="bt_guard_enabled" title={t("setBtGuardEnabled")} />
       </Section>
-      <Section title={t("btGuardSectionStats")}>
-        <If when={data()}>
-          {(now) => (
-            <>
-              <Row title={t("btGuardStatObserved")} value={String(now().stats.todayObserved)} />
-              <Row title={t("btGuardStatEnforced")} value={String(now().stats.todayEnforced)} />
-              <Row title={t("btGuardStatBlocked")} value={String(now().stats.todayBlockedConnections)} />
-              <Row title={t("btGuardStatRefusedBytes")} value={fmt.bytes(now().stats.todayRefusedBytes)} />
-            </>
-          )}
-        </If>
-      </Section>
+      <If when={data()}>
+        {(now) => (
+          <Section title={t("btGuardSectionStats")}>
+            <Row title={t("btGuardStatObserved")} value={String(now().stats.todayObserved)} />
+            <Row title={t("btGuardStatEnforced")} value={String(now().stats.todayEnforced)} />
+            <Row title={t("btGuardStatBlocked")} value={String(now().stats.todayBlockedConnections)} />
+            <Row title={t("btGuardStatRefusedBytes")} value={fmt.bytes(now().stats.todayRefusedBytes)} />
+          </Section>
+        )}
+      </If>
     </>
   );
 }
@@ -242,7 +240,8 @@ function ReportSection(): JSX.Element {
     <Section title={t("btGuardSectionReport")}>
       <SettingItem id={REPORT_KEY}>
         <Row
-          title={t("setBtGuardReportEnabled")} description={t("setBtGuardReportEnabledDesc")}
+          title={t("setBtGuardReportEnabled")}
+          description={off(host) && !enabled() ? t("setNeedsOn", { name: t("setBtGuardEnabled") }) : t("setBtGuardReportEnabledDesc")}
           toggle={{ checked: enabled(), onChange: (next) => void change(next) }}
           error={saveError(host, REPORT_KEY)}
           readOnly={host.data.readonly() || reportSwitchDisabled({ enabled: enabled(), loggedIn: accountId(host) !== null, guardDisabled: off(host) })}

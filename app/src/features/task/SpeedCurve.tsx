@@ -70,11 +70,12 @@ export function LiveCurve(props: { taskId: string }): JSX.Element {
 
 export interface RecordCurveProps {
   record: TaskSpeedHistoryDto;
-  /** 旁边已经写了峰值，不再重复。 */
-  plain?: boolean;
 }
 
-/** 停下之后：整个下载过程。太短的没有起伏可看，不画。 */
+/**
+ * 停下之后：整个下载过程。太短的没有起伏可看，不画。
+ * 峰值在旁边的数值里已经写了，图下只写这是什么，读屏才读峰值。
+ */
 export function RecordCurve(props: RecordCurveProps): JSX.Element {
   const samples = computed(() => recordCurve(props.record));
   const label = () => t("appTaskCurveLabel", { peak: fmt.speed(props.record.peakBps) });
@@ -85,7 +86,7 @@ export function RecordCurve(props: RecordCurveProps): JSX.Element {
       <Curve
         samples={samples()}
         tone="muted"
-        caption={props.plain ? t("mobileSpeedCurve") : label()}
+        caption={t("mobileSpeedCurve")}
         label={label()}
         read={(point) => t("appTaskCurveAt", { time: fmt.duration(seconds(point)), speed: fmt.speed(point.speed) })}
       />

@@ -3,11 +3,10 @@ import { untracked } from "nsh";
 import { native } from "../../bridge";
 import { t } from "../../i18n";
 import type { DownloadTaskView, TaskState } from "../../shared/downloads";
-import { isBrowserOnlyUrl } from "../../shared/downloads";
-import type { TaskDto } from "../../shared/protocol";
 import { TASK_STATUS } from "../../shared/protocol";
 import { reasonOf, toast } from "../../shell";
 import { type GroupSummary, groupTaskIds, hosts, session, task, taskView, transferIds } from "../../store";
+import { resumable } from "../downloads/actions";
 
 /** 执行一个动作；失败时提示原因并返回 false，不拒绝。`host` 是请求发往的主机名；先等过确认的，要给出原来那台。 */
 export async function attempt(action: () => Promise<unknown>, host: string = untracked(() => hosts.current().name)): Promise<boolean> {
@@ -24,16 +23,13 @@ export async function copyText(text: string): Promise<void> {
   if (await attempt(() => native.clipboard.write({ text }))) toast.show({ text: t("appGroupCopied") });
 }
 
-/** 可以自动重试的失败成员：表单提交与浏览器内存里的链接只能从浏览器重新发起。 */
-export const canRetry = (member: Pick<TaskDto, "status" | "requestMethod" | "url">): boolean =>
-  member.status === TASK_STATUS.error && member.requestMethod === "" && !isBrowserOnlyUrl(member.url);
-
-export function retryableIds(groupId: string): string[] {
+/** 失败成员里只能回到浏览器重新下载的个数；与 `retryGroup` 同一规则。 */
+export function manualFailures(groupId: string): number {
   const { data } = session.current();
   return groupTaskIds(groupId).filter((id) => {
     const member = data.peekTask(id);
-    return member !== undefined && canRetry(member);
-  });
+    return member?.status === TASK_STATUS.error && !resumable(member);
+  }).length;
 }
 
 /** 组内正在传输的成员的速度合计。 */

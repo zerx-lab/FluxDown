@@ -100,17 +100,18 @@ export function conditions(): Condition[] {
 }
 
 /**
- * 在下载页里调用一次：正在筛选的分类或队列被删除（分类也可能被隐藏）后，去掉这个条件，
+ * 在下载页里调用一次：正在筛选的分类或队列被删除（分类也可能被隐藏），或设备没有下发任务可看了之后，去掉这个条件，
  * 否则列表一直是空的，标签上只剩内部 id。主机的数据没到齐时名单可能是空的，不能当作已删除。
  */
 export function useLiveConditions(): void {
   effect(() => {
     if (session.phase() !== "ready") return;
-    const { category, queueId } = downloads.filters();
+    const { category, queueId, deviceId } = downloads.filters();
     const gone = (options: () => readonly Option[], id: string | null) => id !== null && !options().some((option) => option.id === id);
     const change: Partial<DownloadFilters> = {
       ...(gone(categoryOptions, category) ? { category: null } : {}),
       ...(gone(queueOptions, queueId) ? { queueId: null } : {}),
+      ...(gone(deviceOptions, deviceId) ? { deviceId: null } : {}),
     };
     if (Object.keys(change).length > 0) untracked(() => downloads.setFilters(change));
   });

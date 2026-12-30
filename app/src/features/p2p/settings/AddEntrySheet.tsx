@@ -5,7 +5,7 @@ import { Haptics } from "nsh/mobile";
 import { t } from "../../../i18n";
 import { BT_GUARD_ENTRY_ACTIONS, type BtGuardEntryAction } from "../../../shared/protocol";
 import { durationSecs, GUARD_DURATION_IDS, type GuardDurationId, parseCidr } from "../../../shared/settings";
-import { HostTag, reasonOf, type SheetControl, type Sheets, usePageHost, useUnsaved } from "../../../shell";
+import { reasonOf, type SheetControl, type Sheets, usePageHost, useUnsaved } from "../../../shell";
 import { Banner, Button, Card, Field, Row, SelectSheet, Sheet } from "../../../ui";
 import { useSaver } from "../../settings/host/saver";
 import { enumText } from "../task/guard";
@@ -61,13 +61,13 @@ export function AddEntrySheet(props: { params: Sheets["guardAddEntry"]; sheet: S
     <Sheet
       {...props.sheet}
       title={t("btGuardAddTitle")}
+      description={t("appGuardScope", { host: host.name() })}
       footer={
         <Button block label={t("btGuardAddConfirm")} busy={busy()} disabled={host.data.readonly()} onPress={() => void submit()} testID="guard-add-save" />
       }
       testID="guard-add-sheet"
     >
       <View class="gap-4">
-        <HostTag />
         <If when={failure()}>{(text) => <Banner tone="error" title={t("btGuardAddFailed")} message={text()} />}</If>
         <Field
           label={t("btGuardAddCidr")}

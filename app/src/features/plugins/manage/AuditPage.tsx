@@ -6,7 +6,7 @@ import { fmt, t } from "../../../i18n";
 import type { PluginAuditEntryDto } from "../../../shared/protocol";
 import { pluginDisplayName } from "../../../shared/plugins";
 import { confirm, HostTag, OfflineNotice, reasonOf, toast, usePageHost, usePageState } from "../../../shell";
-import { Banner, Button, Card, EmptyState, Page, PAGE_COLUMN, PAGE_MARGIN, Row, SelectSheet, Skeleton, StatusDot, usePageScroll } from "../../../ui";
+import { Banner, Button, Card, EmptyState, Page, PAGE_COLUMN, PAGE_MARGIN, Row, SelectSheet, Skeleton, StatusDot, Text, usePageScroll } from "../../../ui";
 import { installedPlugins, pluginName } from "./state";
 
 const PAGE_SIZE = 100;
@@ -19,7 +19,8 @@ export function AuditPage(props: { focus?: string }): JSX.Element {
   const entries = signal<readonly PluginAuditEntryDto[]>([]);
   const next = signal<number | undefined>(undefined);
   const loading = signal(true);
-  const failure = signal<string | null>(null);
+  /** `paging`：往前翻页时失败的，已经读到的记录还在。 */
+  const failure = signal<{ reason: string; paging: boolean } | null>(null);
   const picking = signal(false);
   const clearing = signal(false);
   // 丢弃筛选切换前发出的过期响应。
@@ -40,7 +41,7 @@ export function AuditPage(props: { focus?: string }): JSX.Element {
       entries.set(beforeId === undefined ? page.entries : [...untracked(entries), ...page.entries]);
       next.set(page.nextBeforeId);
     } catch (error) {
-      if (mine === generation) failure.set(reasonOf(error, host.name()));
+      if (mine === generation) failure.set({ reason: reasonOf(error, host.name()), paging: beforeId !== undefined });
     } finally {
       if (mine === generation) loading.set(false);
     }
@@ -132,7 +133,7 @@ interface AuditListProps {
   nameOf?: (identity: string) => string;
   filterLabel: string;
   loading: boolean;
-  failure: string | null;
+  failure: { reason: string; paging: boolean } | null;
   hasMore: boolean;
   onPick: () => void;
   onRetry: () => void;
@@ -156,14 +157,14 @@ function AuditList(props: AuditListProps): JSX.Element {
             <Card>
               <Row title={props.filterLabel} titleLines={2} accessory="menu" onPress={() => props.onPick()} testID="plugin-audit-filter" />
             </Card>
-            <If when={props.failure}>
+            <If when={props.failure?.paging === false ? props.failure.reason : null}>
               {(reason) => <Banner tone="error" title={reason()} actions={[{ label: t("webRetry"), onPress: () => props.onRetry() }]} />}
             </If>
           </View>
         </>
       }
       empty={
-        <If when={props.loading} else={<EmptyState icon="history" title={t("pluginAuditEmpty")} />}>
+        <If when={props.loading} else={<If when={props.failure === null}><EmptyState icon="history" title={t("pluginAuditEmpty")} /></If>}>
           <View class={`gap-3 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>
             <Skeleton height={56} />
             <Skeleton height={56} />
@@ -172,7 +173,16 @@ function AuditList(props: AuditListProps): JSX.Element {
       }
       footer={
         <If when={props.hasMore}>
-          <View class={`py-3 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>
+          <View class={`gap-2 py-3 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>
+            <If when={props.failure?.paging === true ? props.failure.reason : null}>
+              {(reason) => (
+                <View accessibilityLiveRegion="polite">
+                  <Text variant="meta" tone="destructive" align="center">
+                    {reason()}
+                  </Text>
+                </View>
+              )}
+            </If>
             <Button
               variant="ghost"
               block

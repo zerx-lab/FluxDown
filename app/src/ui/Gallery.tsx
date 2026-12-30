@@ -57,7 +57,7 @@ function Gallery(): JSX.Element {
     progress:
       tab() === "transfer"
         ? null
-        : { value: 0.62, text: "3 个任务 · 12.4 MB/s", label: "3 个任务，12.4 MB/s", onPress: () => tab.set("transfer") },
+        : { key: "transfer", value: 0.62, text: "3 个任务 · 12.4 MB/s", label: "3 个任务，12.4 MB/s", onPress: () => tab.set("transfer") },
     accessibilityLabel: "主导航",
   });
   const dockVisible = () => !selecting() && (tab() !== "history" || history.routes().length === 1);

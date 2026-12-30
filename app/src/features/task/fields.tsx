@@ -1,13 +1,13 @@
 // 详情里的一行：能改的点按修改，多数就地换成编辑区；其余点按复制。
 import type { JSX, ViewRef } from "nsh";
-import { effect, untracked, View } from "nsh";
+import { effect, signal, untracked, View } from "nsh";
 import { native } from "../../bridge";
 import { t } from "../../i18n";
 import { byteUnit } from "../../shared/files";
 import { TASK_STATUS, type TaskDto } from "../../shared/protocol";
 import { type PageHost, reasonOf, taskAction, toast, usePageHost } from "../../shell";
 import { session } from "../../store";
-import { Banner, Button, hairline, IconButton, type IconName, keyboardHeight, type NumberUnit, Row } from "../../ui";
+import { Banner, Button, hairline, IconButton, type IconName, keyboardHeight, type NumberUnit, revealTyping, Row } from "../../ui";
 import type { EditKey, Saver } from "./editing";
 import { useTaskScope } from "./scope";
 
@@ -107,13 +107,23 @@ export function SettingsFailure(): JSX.Element {
   );
 }
 
+/** 软键盘最迟多久弹出；过了还没有就是在用外接键盘。 */
+const SOFT_KEYBOARD_MS = 400;
+
 /** 编辑区的外框：内容与右下角的按钮。 */
 export function EditorFrame(props: { actions: JSX.Element; testID?: string; children?: JSX.Element }): JSX.Element {
   let frame: ViewRef | undefined;
-  let focused = false;
+  const focused = signal(false);
   // 输入框自己会露出来，下面的按钮不会：键盘弹出时让整个编辑区都在键盘上方。放不下时输入框随后再露一次，以它为准。
+  revealTyping(() => {
+    if (untracked(focused)) frame?.reveal({ vertical: "nearest", animated: false });
+  });
   effect(() => {
-    if (keyboardHeight() > 0 && focused) frame?.reveal({ vertical: "nearest", animated: false });
+    if (!focused()) return;
+    const timer = setTimeout(() => {
+      if (untracked(keyboardHeight) === 0) frame?.reveal({ vertical: "nearest", animated: true });
+    }, SOFT_KEYBOARD_MS);
+    return () => clearTimeout(timer);
   });
   return (
     <View
@@ -122,10 +132,10 @@ export function EditorFrame(props: { actions: JSX.Element; testID?: string; chil
       }}
       class="gap-3 px-4 py-3"
       onFocusIn={() => {
-        focused = true;
+        focused.set(true);
       }}
       onFocusOut={() => {
-        focused = false;
+        focused.set(false);
       }}
       testID={props.testID}
     >
@@ -162,7 +172,7 @@ export function Editor(props: EditorProps): JSX.Element {
             <>
               <Button variant="ghost" size="sm" label={t("cancel")} disabled={props.saver.busy()} onPress={() => slot.close(props.edit)} />
               <Button
-                variant="secondary"
+                variant="tonal"
                 size="sm"
                 label={props.saveLabel ?? t("taskEditSave")}
                 busy={props.saver.busy()}
@@ -175,7 +185,7 @@ export function Editor(props: EditorProps): JSX.Element {
         >
           <Button variant="ghost" size="sm" label={t("appTaskUseLatest")} onPress={() => props.saver.useLatest()} testID={`${id()}-latest`} />
           <Button
-            variant="secondary"
+            variant="tonal"
             size="sm"
             label={t("appTaskUseMine")}
             disabled={blocked()}

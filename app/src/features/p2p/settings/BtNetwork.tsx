@@ -21,9 +21,13 @@ export function BtPortPage(): JSX.Element {
       <Section title={t("setSecTransport")}>
         <ChoiceSetting name="bt_mse_mode" title={t("setBtMseMode")} options={enumOptions("bt_mse_mode", "btMseMode")} />
         <ToggleSetting name="bt_enable_utp" title={t("setBtEnableUtp")} description={t("setBtEnableUtpDesc")} />
-        <If when={host.settings.flag("bt_enable_utp")}>
-          <ChoiceSetting name="bt_utp_congestion" title={t("setBtUtpCongestion")} description={t("setBtUtpCongestionHelp")} options={enumOptions("bt_utp_congestion", "btUtpCongestion")} />
-        </If>
+        <ChoiceSetting
+          name="bt_utp_congestion"
+          title={t("setBtUtpCongestion")}
+          description={host.settings.flag("bt_enable_utp") ? t("setBtUtpCongestionHelp") : t("setNeedsOn", { name: t("setBtEnableUtp") })}
+          options={enumOptions("bt_utp_congestion", "btUtpCongestion")}
+          disabled={!host.settings.flag("bt_enable_utp")}
+        />
       </Section>
       <Section title={t("setSecConnections")}>
         <NumberSetting name="bt_max_connections" title={t("setBtMaxConnections")} description={t("setBtMaxConnectionsDesc")} zero={t("setValueUnlimited")} />

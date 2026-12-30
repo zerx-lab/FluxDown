@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { defaultIcon, fileKindOf, matchedIcon, parseIconPack, svgIsSafe } from './pack'
 import type { FileKind } from './pack'
-import { iconPackState, resolveFileIcon } from './registry'
+import { DEFAULT_PACK, iconPackState, resolveFileIcon, selectionOf } from './registry'
 
 interface Case {
   name: string
@@ -75,11 +75,20 @@ describe('builtin packs', () => {
     expect(pdf?.svg.text).not.toBe(docx?.svg.text)
     const system = iconPackState('builtin:system')
     expect(resolveFileIcon(system, 'a.mp4', 'video')?.mode).toBe('mask')
-    expect(iconPackState('custom:missing').chain).toEqual(system.chain)
+  })
+
+  test('unset or unavailable selections use the default color pack', () => {
+    const state = iconPackState(selectionOf(undefined))
+    expect(state.selection).toBe(DEFAULT_PACK)
+    expect(state.chain[0]?.meta.id).toBe('zerx-color')
+    const video = resolveFileIcon(state, 'a.mp4', 'video')
+    expect(video?.mode).toBe('color')
+    expect(resolveFileIcon(state, 'a.torrent', fileKindOf('a.torrent'))?.svg.text).not.toBe(video?.svg.text)
+    expect(iconPackState('custom:missing').chain).toEqual(state.chain)
   })
 
   test('directories bypass exact filenames and extensions for every selected pack', () => {
-    for (const selection of ['builtin:system', 'builtin:lucide', 'builtin:material', 'builtin:catppuccin']) {
+    for (const selection of ['builtin:zerx-color', 'builtin:system', 'builtin:lucide', 'builtin:material', 'builtin:catppuccin']) {
       const state = iconPackState(selection)
       const directory = resolveFileIcon(state, 'movie.mkv', 'directory')
       expect(directory).not.toBeUndefined()

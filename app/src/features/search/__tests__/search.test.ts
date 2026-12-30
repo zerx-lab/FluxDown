@@ -1,4 +1,5 @@
 import { describe, expect, test } from "nsh/test";
+import { BridgeError } from "../../../bridge/error";
 import { createFakeHost, type FakeHost } from "../../../bridge/fake/host";
 import { sampleTask } from "../../../bridge/fake/samples";
 import type { SettingsPageEntry } from "../../../shell";
@@ -143,6 +144,16 @@ describe("搜索页", () => {
     await app.clear("id:search-input");
     await app.type("id:search-input", "没有这个东西");
     await app.waitUntil(() => says("没有找到「没有这个东西」"));
+  });
+
+  test("主机连不上、任务没有载入时写明原因，不说没有找到", async () => {
+    const { app, says, until } = await openSearch((host) =>
+      host.fail("session.open:local", new BridgeError("unavailable", "refused", { retryable: true }), Infinity),
+    );
+    await app.type("id:search-input", "ubuntu");
+    await until("无法连接「本机」");
+    expect(says("没有找到")).toBe(false);
+    expect(app.shows("role:button[重试]")).toBe(true);
   });
 
   test("大量匹配：收起时只列五个最新的，展开有上限并说明", async () => {

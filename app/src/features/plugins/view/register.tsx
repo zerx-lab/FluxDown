@@ -77,7 +77,12 @@ function taskCommands(): TaskActionEntry[] {
     state: () => (session.readonly() ? { reason: t("appActionOffline") } : "ready"),
     run: (tasks) => {
       const name = untracked(() => hosts.name(host.hostId));
-      return runPluginCommand({ rpc: host.rpc, name }, identity, command.id, tasks.map((task) => task.taskId));
+      return runPluginCommand(
+        { rpc: host.rpc, name },
+        identity,
+        { id: command.id, label: oneLine(command.title) || command.id },
+        tasks.map((task) => task.taskId),
+      );
     },
   }));
 }

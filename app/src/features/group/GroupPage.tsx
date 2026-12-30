@@ -3,7 +3,17 @@ import type { JSX } from "nsh";
 import { computed, List, signal, View } from "nsh";
 import { LOCAL_HOST_ID, native } from "../../bridge";
 import { fmt, t } from "../../i18n";
-import { activeComputed, HostBanner, isAppFolder, router, toast, usePageActive, usePageState } from "../../shell";
+import {
+  activeComputed,
+  HostBanner,
+  HostTag,
+  isAppFolder,
+  offlineReason,
+  router,
+  toast,
+  usePageActive,
+  usePageState,
+} from "../../shell";
 import { daemonField, downloads, groupTaskIds, type GroupSummary, session } from "../../store";
 import {
   type ActionEntry,
@@ -16,6 +26,7 @@ import {
   PAGE_MARGIN,
   usePageScroll,
 } from "../../ui";
+import { resumeGroup, retryGroup } from "../downloads/actions";
 import { HeroCard, ProgressBlock } from "../task/HeroCard";
 import {
   attempt,
@@ -25,10 +36,10 @@ import {
   groupSpeed,
   groupState,
   hasUnknownSize,
+  manualFailures,
   MEMBER_FILTERS,
   type MemberFilter,
   memberMatches,
-  retryableIds,
 } from "./actions";
 import { deletingGroup, useLeaveGroup } from "./leave";
 import { MemberRow } from "./MemberRow";
@@ -85,6 +96,7 @@ export function GroupPage(props: { params: { groupId: string } }): JSX.Element {
       icon: "trash-2",
       destructive: true,
       disabled: session.readonly(),
+      detail: offlineReason(session.current())?.title,
       onSelect: () => router.present({ name: "deleteGroup", groupId: groupId() }),
     });
     return entries;
@@ -98,6 +110,7 @@ export function GroupPage(props: { params: { groupId: string } }): JSX.Element {
       variant="pushed"
       title={t("appGroupTitle")}
       compactTitle={group()?.name || undefined}
+      tag={<HostTag />}
       banner={<HostBanner />}
       scroll={false}
       actions={group() === undefined ? undefined : [{ id: "group-more", icon: "ellipsis", label: t("moreActions"), menu: menu() }]}
@@ -125,7 +138,7 @@ export function GroupPage(props: { params: { groupId: string } }): JSX.Element {
                   label={t("groupResumeAll")}
                   busy={busy() === "resume"}
                   disabled={session.readonly()}
-                  onPress={() => void run("resume", () => session.rpc.daemon.group.resume({ groupId: groupId() }))}
+                  onPress={() => void run("resume", () => resumeGroup(groupId()))}
                 />
               </View>
             </If>
@@ -139,7 +152,7 @@ export function GroupPage(props: { params: { groupId: string } }): JSX.Element {
           name={group()?.name ?? ""}
           summary={summary()}
           retrying={busy() === "retry"}
-          onRetry={() => void run("retry", () => session.rpc.daemon.task.resumeMany(retryableIds(groupId())))}
+          onRetry={() => void run("retry", () => retryGroup(groupId()))}
         />
       </If>
     </Page>
@@ -255,8 +268,11 @@ function Overview(props: {
     if (totalBytes === 0) return "";
     return left() > 0 ? `${fmt.bytes(downloaded)} / ${fmt.bytes(totalBytes)}` : fmt.bytes(totalBytes);
   };
-  /** 失败里不能自动重试的个数。 */
-  const manual = () => props.summary.failed - retryableIds(props.groupId).length;
+  // 汇总变化时重新数。
+  const manual = computed(() => {
+    void props.summary;
+    return manualFailures(props.groupId);
+  });
   return (
     <>
       <HeroCard
@@ -270,8 +286,9 @@ function Overview(props: {
           id={`group-${props.groupId}`}
           metric={{ value: String(Math.floor(progress() * 100)), unit: "%" }}
           speed={speed() > 0 ? speed() : null}
+          stale={session.readonly()}
           amount={amount()}
-          etaSeconds={speed() > 0 && sizeKnown() && left() > 0 ? Math.floor(left() / speed()) : null}
+          etaSeconds={!session.readonly() && speed() > 0 && sizeKnown() && left() > 0 ? Math.floor(left() / speed()) : null}
           value={progress()}
           state={flowState({ state: groupState(props.summary) })}
           accessibilityLabel={props.name}

@@ -1,14 +1,14 @@
 // 一个对端：流量、防吸血判定、证据与处置。
 import type { JSX } from "nsh";
-import { effect, signal, untracked, View } from "nsh";
+import { cleanup, effect, signal, untracked, View } from "nsh";
 import { fmt, t } from "../../../i18n";
 import { type PeerRow, transportLabel } from "../../../shared/downloads";
 import { type PeerGuardCommand } from "../../../shared/settings";
-import { reasonOf } from "../../../shell";
+import { reasonOf, toast } from "../../../shell";
 import { hosts, session } from "../../../store";
 import { Banner, Disclosure, Row, Section, Sheet, Spinner, Text } from "../../../ui";
+import { CopyRow } from "../../devices/CopyRow";
 import { actionText, banClient, enumText, type Evidence, loadEvidence, runCommand } from "./guard";
-import { CopyRow } from "./parts";
 
 const COMMANDS = [
   { id: "ban1h", label: "btGuardPeerBan1h", command: { kind: "ban", duration: "1h" } },
@@ -21,21 +21,32 @@ const COMMANDS = [
 
 export function PeerSheet(props: { open: boolean; onClose: () => void; peer: PeerRow | null }): JSX.Element {
   const busy = signal<string | null>(null);
-  const run = async (id: string, action: () => Promise<boolean>) => {
+  const failure = signal<{ id: string; reason: string } | null>(null);
+  // 换主机会重建整页：之后回来的原因只能用提示条说。
+  let gone = false;
+  cleanup(() => {
+    gone = true;
+  });
+  const run = async (id: string, action: (report: (reason: string) => void) => Promise<boolean>) => {
     if (busy() !== null) return;
     busy.set(id);
-    const done = await action();
+    failure.set(null);
+    const done = await action((reason) => {
+      if (!gone && untracked(() => props.open)) failure.set({ id, reason });
+      // 等答复时面板已经关掉。
+      else toast.show({ text: reason, tone: "error" });
+    });
     busy.set(null);
     if (done) props.onClose();
   };
+  const failureOf = (id: string) => (failure()?.id === id ? failure()?.reason : undefined);
   return (
     <Sheet
       open={props.open}
       onClose={() => props.onClose()}
-      title={props.peer?.addr ?? t("btTabPeers")}
-      description={
-        props.peer === null ? undefined : `${props.peer.client || t("appPeerUnknownClient")} · ${transportLabel(props.peer.transport)}`
-      }
+      onExited={() => failure.set(null)}
+      title={props.peer === null ? t("btTabPeers") : props.peer.client || t("appPeerUnknownClient")}
+      description={props.peer === null ? undefined : transportLabel(props.peer.transport)}
       testID="bt-peer"
     >
       <If when={props.peer}>
@@ -79,8 +90,9 @@ export function PeerSheet(props: { open: boolean; onClose: () => void; peer: Pee
                           accessory="none"
                           tone={item().command.kind === "ban" ? "destructive" : "default"}
                           busy={busy() === item().id}
+                          error={failureOf(item().id)}
                           readOnly={session.readonly()}
-                          onPress={() => void run(item().id, () => runCommand(group(), item().command))}
+                          onPress={() => void run(item().id, (report) => runCommand(group(), item().command, report))}
                         />
                       )}
                     </Each>
@@ -91,8 +103,9 @@ export function PeerSheet(props: { open: boolean; onClose: () => void; peer: Pee
                         accessory="none"
                         tone="destructive"
                         busy={busy() === "client"}
+                        error={failureOf("client")}
                         readOnly={session.readonly()}
-                        onPress={() => void run("client", () => banClient(peer()))}
+                        onPress={() => void run("client", (report) => banClient(peer(), report))}
                       />
                     </If>
                   </Section>

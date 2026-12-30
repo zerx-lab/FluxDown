@@ -3,7 +3,7 @@ import type { JSX, ListRef } from "nsh";
 import { computed, List, signal, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import type { TaskActivityDto } from "../../shared/protocol";
-import { HostBanner, HostScoped, router, usePageState } from "../../shell";
+import { HostBanner, HostScoped, reasonOf, router, toast, usePageHost, usePageState } from "../../shell";
 import { Banner, Button, EmptyState, Page, PAGE_COLUMN, PAGE_MARGIN, Section, Skeleton, Spinner, Text, usePageScroll } from "../../ui";
 import { copyText } from "./fields";
 import { clockText, dayNumber, dayText, describeEntry } from "./logText";
@@ -126,12 +126,22 @@ export function LogPage(props: { params: { taskId: string } }): JSX.Element {
 }
 
 function FullLog(props: { taskId: string }): JSX.Element {
+  const host = usePageHost();
   const activity = useActivity(() => props.taskId);
-  const copy = () => {
-    const lines = untracked(activity.entries).map(
-      (entry) => `${dayText(entry.timestampMs)} ${clockText(entry.timestampMs)} ${describeEntry(entry).text}`,
-    );
-    void copyText(lines.join("\n"));
+  const copying = signal(false);
+  const copy = async () => {
+    if (untracked(copying)) return;
+    copying.set(true);
+    try {
+      const lines = (await activity.all()).map(
+        (entry) => `${dayText(entry.timestampMs)} ${clockText(entry.timestampMs)} ${describeEntry(entry).text}`,
+      );
+      await copyText(lines.join("\n"));
+    } catch (error) {
+      toast.show({ tone: "error", text: t("appLogCopyFailed", { reason: reasonOf(error, untracked(host.name)) }) });
+    } finally {
+      copying.set(false);
+    }
   };
   return (
     <Page
@@ -139,7 +149,11 @@ function FullLog(props: { taskId: string }): JSX.Element {
       title={t("detailTabLog")}
       scroll={false}
       banner={<HostBanner />}
-      actions={activity.entries().length > 0 ? [{ id: "log-copy", icon: "copy", label: t("appLogCopy"), onPress: copy }] : undefined}
+      actions={
+        activity.state().loaded && activity.entries().length > 0
+          ? [{ id: "log-copy", icon: "copy", label: t("appLogCopy"), busy: copying(), onPress: () => void copy() }]
+          : undefined
+      }
     >
       <LogList activity={activity} />
     </Page>
@@ -175,11 +189,29 @@ function LogList(props: { activity: Activity }): JSX.Element {
             {page.header()}
             <View class={`pt-2 ${PAGE_COLUMN} ${PAGE_MARGIN}`}>
               <If when={lines().length > 0} else={<LogPlaceholder activity={props.activity} />}>
-                <If when={state().failure}>{(reason) => <Text variant="meta" tone="destructive">{reason()}</Text>}</If>
-                <If when={state().hasOlder}>
-                  <View class="items-center py-2">
-                    <Spinner size={20} accessibilityLabel={t("detailActivityLoading")} />
-                  </View>
+                <If
+                  when={state().failure}
+                  else={
+                    <If when={state().hasOlder}>
+                      <View class="items-center py-2">
+                        <Spinner size={20} accessibilityLabel={t("detailActivityLoading")} />
+                      </View>
+                    </If>
+                  }
+                >
+                  {(reason) => (
+                    <Banner
+                      tone="error"
+                      title={t("detailActivityQueryFailed")}
+                      message={reason()}
+                      actions={[
+                        {
+                          label: t("mobileRetry"),
+                          onPress: () => (state().hasOlder ? props.activity.loadOlder() : props.activity.retry()),
+                        },
+                      ]}
+                    />
+                  )}
                 </If>
                 <If when={!state().hasOlder && state().truncated}>
                   <Text variant="meta" tone="muted">

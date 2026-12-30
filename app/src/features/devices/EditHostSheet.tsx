@@ -1,5 +1,5 @@
 // 修改地址与访问密钥：先用新值真实连接，连上才替换；失败时原来的设置不动。主机关着时可以选择直接保存。
-import type { JSX } from "nsh";
+import type { InputRef, JSX } from "nsh";
 import { signal, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import { type SheetControl, type Sheets, useUnsaved } from "../../shell";
@@ -27,6 +27,7 @@ export function EditHostSheet(props: { params: Sheets["editHost"]; sheet: SheetC
   const address = signal(entered?.address ?? untracked(before));
   const key = signal("");
   const malformed = signal(false);
+  let keyInput: InputRef | undefined;
 
   const clear = () => {
     malformed.set(false);
@@ -88,10 +89,14 @@ export function EditHostSheet(props: { params: Sheets["editHost"]; sheet: SheetC
           disabled={locked()}
           clearable
           returnKey={paired ? "done" : "next"}
+          onSubmit={() => (paired ? save(true) : keyInput?.focus())}
           testID="edit-host-address"
         />
         <If when={!paired} else={<Text variant="meta" tone="muted">{t("appHostKeyPaired")}</Text>}>
           <Field
+            ref={(input) => {
+              keyInput = input;
+            }}
             label={t("webAccessKey")}
             value={key()}
             onChange={(value) => {

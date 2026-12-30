@@ -13,7 +13,7 @@ import {
   type PendingAction,
   prefillInputs,
 } from "../../shared/sync";
-import { type SheetControl, type Sheets, useUnsaved } from "../../shell";
+import { OfflineNotice, type SheetControl, type Sheets, useUnsaved } from "../../shell";
 import { Banner, Button, Field, Sheet, TextArea } from "../../ui";
 import { accountErrorText } from "../account/form";
 import { createEdits, useSync } from "./data";
@@ -90,6 +90,7 @@ export function FillSheet(props: { params: Sheets["syncFill"]; sheet: SheetContr
       }
       testID="sync-fill"
     >
+      <OfflineNotice />
       <Each of={fields} key={(field) => field}>
         {(field) => (
           <If

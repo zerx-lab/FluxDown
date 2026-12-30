@@ -1,6 +1,6 @@
 // 内容容器：分组、卡片、横幅、空状态、折叠区。分组只有一层，容器里不再放容器。
 import type { JSX } from "nsh";
-import { signal, View } from "nsh";
+import { context, signal, View } from "nsh";
 import { Button as BaseButton, Collapsible } from "nsh/base";
 import { Button, IconButton } from "./Button";
 import { isLargeText } from "./env";
@@ -21,15 +21,22 @@ export interface CardProps {
   children?: JSX.Element;
 }
 
-const CARD = "self-stretch overflow-hidden rounded-container bg-card";
+/**
+ * 面板自带左右边距时为 true。面板本身就是一层容器：里面的分组不再画卡片，行铺满左右两边，
+ * 行里的文字与上下的输入框、标题对齐。
+ */
+export const InSheet = context(false);
 
 export function Card(props: CardProps): JSX.Element {
-  const layout = () => (props.padding === "md" ? "gap-3 p-4" : "");
+  const inSheet = InSheet();
+  // 裁掉第一行上沿的分隔线。
+  const card = inSheet ? "-mx-4 overflow-hidden" : "self-stretch overflow-hidden rounded-container bg-card";
+  const layout = () => `${card} ${props.padding === "md" ? "gap-3 p-4" : ""}`;
   return (
     <If
       when={props.onPress !== undefined}
       else={
-        <View class={`${CARD} ${layout()}`} testID={props.testID}>
+        <View class={layout()} testID={props.testID}>
           {props.children}
         </View>
       }
@@ -38,7 +45,7 @@ export function Card(props: CardProps): JSX.Element {
         onPress={() => props.onPress?.()}
         accessibilityLabel={props.accessibilityLabel}
         testID={props.testID}
-        class={`${CARD} ${layout()} transition-colors duration-120 ease-out active:bg-muted`}
+        class={`${layout()} transition-colors duration-120 ease-out active:bg-muted`}
       >
         {props.children}
       </BaseButton>
@@ -62,10 +69,11 @@ export interface SectionProps {
 
 export function Section(props: SectionProps): JSX.Element {
   const action = slot(() => props.action);
+  const inset = InSheet() ? "" : "px-1";
   return (
     <View class="gap-2 self-stretch" testID={props.testID}>
       <If when={props.title !== undefined || props.description !== undefined || action.filled()}>
-        <View class="flex-row flex-wrap items-end gap-x-3 px-1">
+        <View class={`flex-row flex-wrap items-center gap-x-3 ${inset}`}>
           <View class={`min-w-0 shrink grow gap-0.5 ${isLargeText() ? "basis-full" : "basis-40"}`}>
             <If when={props.title}>
               {(title) => (
@@ -83,7 +91,8 @@ export function Section(props: SectionProps): JSX.Element {
             </If>
           </View>
           <If when={action.filled()}>
-            <View class={`max-w-full ${isLargeText() ? "-ml-3" : ""}`}>{action.view()}</View>
+            {/* 按钮比标题高，抵掉多出的部分：动作出现时下面的内容不往下跳。 */}
+            <View class={`max-w-full ${isLargeText() ? "-ml-3" : "-my-2"}`}>{action.view()}</View>
           </If>
         </View>
       </If>
@@ -92,7 +101,7 @@ export function Section(props: SectionProps): JSX.Element {
       </If>
       <If when={props.footer}>
         {(footer) => (
-          <View class="px-1">
+          <View class={inset}>
             <Text variant="meta" tone="muted">
               {footer()}
             </Text>
@@ -191,13 +200,13 @@ export function EmptyState(props: EmptyStateProps): JSX.Element {
   return (
     <View class="items-center gap-4 self-stretch px-4 py-12">
       <If when={props.icon}>{(name) => <Icon name={name()} size={32} tone="muted" />}</If>
-      <View class="max-w-90 items-center gap-1.5">
-        <Text variant="heading" align="center">
+      <View class="w-full max-w-90 items-center gap-1.5">
+        <Text variant="heading" align="center" class="max-w-full">
           {props.title}
         </Text>
         <If when={props.message}>
           {(message) => (
-            <Text tone="muted" align="center">
+            <Text tone="muted" align="center" class="max-w-full">
               {message()}
             </Text>
           )}

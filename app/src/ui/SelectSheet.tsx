@@ -43,6 +43,10 @@ export type SelectSheetProps<K extends string = string> = SelectSheetBase<K> &
         onChange: (keys: K[]) => void;
         /** 主按钮文字，写出结果，如「移动到 3 个队列」；缺省「完成」。 */
         doneLabel?: string;
+        /** 主按钮会执行动作、而一项都没选时给 true：按不下去，要离开用左上角的关闭。 */
+        doneDisabled?: boolean;
+        /** 按了主按钮，随后面板请求关闭。右上角的关闭不算，主按钮会执行动作时用它区分。 */
+        onDone?: () => void;
       }
   );
 
@@ -64,7 +68,14 @@ export function SelectSheet<K extends string>(props: SelectSheetProps<K>): JSX.E
       testID={props.testID}
       footer={
         props.multiple ? (
-          <Button label={props.doneLabel ?? uiStrings().done} onPress={() => props.onClose({ reason: "button" })} />
+          <Button
+            label={props.doneLabel ?? uiStrings().done}
+            disabled={props.doneDisabled}
+            onPress={() => {
+              if (props.multiple) props.onDone?.();
+              props.onClose({ reason: "button" });
+            }}
+          />
         ) : undefined
       }
     >

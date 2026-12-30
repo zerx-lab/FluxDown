@@ -12,7 +12,7 @@ import {
 } from "../../../shared/settings";
 import { type PageHost, router, type SheetControl, type Sheets, usePageHost } from "../../../shell";
 import { settings as current } from "../../../store";
-import { Field, Row, Section } from "../../../ui";
+import { EmptyState, Field, Row, Section } from "../../../ui";
 import { EditorSheet } from "../host/EditorSheet";
 import { HostSettingsPage } from "../services/rows";
 import { saveError } from "../services/text";
@@ -62,6 +62,7 @@ export function DeviceRulesPage(): JSX.Element {
   const targets = computed(() => targetsOf(host));
   const none = () => targets().length === 0;
   const add = () => router.present({ name: "captureRule" });
+  const note = () => lines(t("appCaptureRulesDetail"), synced());
   return (
     <HostSettingsPage
       title={t("setSubDeviceRules")}
@@ -71,23 +72,32 @@ export function DeviceRulesPage(): JSX.Element {
           : [{ id: "capture-rule-add", icon: "plus", label: t("captureDeviceRuleAdd"), disabled: host.data.readonly(), onPress: add }]
       }
     >
-      <Section description={lines(t("setSubDeviceRulesNote"), t("appCaptureRulesDetail"), synced())}>
-        <Each of={rules()} key={(rule) => `${rule.index} ${rule.line}`}>
-          {(rule) => (
-            <RuleRow
-              rule={rule()}
-              device={resolveTargetValue(rule().target, targets())?.name}
-              readOnly={host.data.readonly()}
-            />
-          )}
-        </Each>
-        <If when={none()}>
-          <NoDevices />
-        </If>
-        <If when={!none() && rules().length === 0}>
-          <Row title={t("appCaptureRulesEmpty")} />
-        </If>
-      </Section>
+      <If
+        when={none() || rules().length > 0}
+        else={
+          <EmptyState
+            icon="monitor-smartphone"
+            title={t("appCaptureRulesEmpty")}
+            message={note()}
+            actions={[{ label: t("captureDeviceRuleAdd"), disabled: host.data.readonly(), onPress: add }]}
+          />
+        }
+      >
+        <Section description={note()}>
+          <Each of={rules()} key={(rule) => `${rule.index} ${rule.line}`}>
+            {(rule) => (
+              <RuleRow
+                rule={rule()}
+                device={resolveTargetValue(rule().target, targets())?.name}
+                readOnly={host.data.readonly()}
+              />
+            )}
+          </Each>
+          <If when={none()}>
+            <NoDevices />
+          </If>
+        </Section>
+      </If>
     </HostSettingsPage>
   );
 }

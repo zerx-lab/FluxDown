@@ -1,4 +1,4 @@
-// 设置条目在哪里：分组名，与搜索结果里「网络 > 代理 > 代理服务器」这样的位置。
+// 设置条目在哪里：分组名，与搜索结果里「网络 › 代理 › 代理服务器」这样的位置。
 import { t } from "../../i18n";
 import { type SettingsGroup, type SettingsPageEntry, settingsPage } from "../../shell";
 import { hostScope } from "./app/rows";
@@ -25,7 +25,7 @@ export function settingPlace(entry: SettingsPageEntry, inPage: boolean): string 
   const path = [
     ...(group === undefined ? [] : [groupTitle(group)]),
     ...(inPage ? trail : trail.slice(0, -1)).map((page) => page.title()),
-  ].join(" > ");
+  ].join(" › ");
   const scope = entry.scope === "host" ? hostScope() : undefined;
   return scope === undefined ? path : `${path}\n${scope}`;
 }

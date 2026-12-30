@@ -1,7 +1,7 @@
 // 短提示的显示与计时。面板打开时先等着，免得被盖住或挡住面板的按钮。
 import type { JSX } from "nsh";
 import { effect, safeArea, screenReaderEnabled } from "nsh";
-import { dockInset, keyboardHeight, Toast } from "../ui";
+import { dockInset, isSheetOpen, keyboardHeight, Toast } from "../ui";
 import { sheetShown } from "./sheets";
 import { activeTab, isCovered, isSplit, rootOf, topOf } from "./stacks";
 import { currentToast, dismissToast } from "./toast";
@@ -14,7 +14,7 @@ const SHOWN_WITH_READER_MS = 10_000;
 const GAP = 12;
 
 export function ToastHost(props: { aboveDock: boolean }): JSX.Element {
-  const visible = () => (!sheetShown() && appVisible() ? currentToast() : null);
+  const visible = () => (!sheetShown() && !isSheetOpen() && appVisible() ? currentToast() : null);
   effect(() => {
     if (visible() === null) return;
     const timer = setTimeout(dismissToast, screenReaderEnabled() ? SHOWN_WITH_READER_MS : SHOWN_MS);

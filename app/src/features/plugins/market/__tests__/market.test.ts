@@ -232,7 +232,7 @@ describe("外部组件", () => {
       type: "engine",
       data: { type: "componentProgress", component: "ffmpeg", downloadedBytes: 1048576, totalBytes: 4194304 },
     });
-    await app.waitUntil(() => says("1.0 MB / 4.0 MB"));
+    await app.waitUntil(() => says("1.0\u00a0MB / 4.0\u00a0MB"));
     release();
     await app.waitFor("id:component-progress-ffmpeg", { state: "gone" });
     expect(fake.argsOf("daemon.component.install")).toEqual([{ component: "ffmpeg", version: "7.1" }]);

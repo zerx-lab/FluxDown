@@ -89,7 +89,7 @@ describe("识别结果", () => {
   test("单个链接显示主机给出的文件名与大小（#1478）", async () => {
     const opened = await openWith("https://files.example/dl?id=7", { probe: () => ({ fileName: "报告.pdf", totalBytes: 5 * 1024 * 1024 }) });
     expect(opened.says("报告.pdf")).toBe(true);
-    expect(opened.says("5 MB") || opened.says("5.0 MB")).toBe(true);
+    expect(opened.says("5\u00a0MB") || opened.says("5.0\u00a0MB")).toBe(true);
     await opened.app.press("id:new-start-button");
     await sheetGone(opened);
     // 查到的名字只作显示，不当作用户改过名。
@@ -196,6 +196,30 @@ describe("识别结果", () => {
     await opened.app.type("id:new-name", "-first");
     await opened.app.submit("id:new-name");
     await opened.until("0-first.bin");
+  });
+
+  test("改名改到一半删掉链接再粘贴同一条：不接着显示旧名字", async () => {
+    const opened = await openWith(lines(2));
+    await opened.app.press("id:new-link >> text:0.bin");
+    await opened.app.waitFor("id:new-name");
+    await opened.app.type("id:new-name", "-first");
+    await opened.app.clear("id:new-input");
+    await opened.app.waitFor("id:new-link", { state: "gone" });
+    await opened.app.paste("id:new-input", { text: lines(2) });
+    await opened.app.waitFor("id:new-link >> text:0.bin");
+    expect(opened.app.count("id:new-name")).toBe(0);
+  });
+
+  test("完整清单里改名改到一半滚走再滚回：输入框和草稿只跟着原来那条链接", async () => {
+    const opened = await openWith(lines(200));
+    await opened.app.press("id:new-show-all");
+    await opened.app.waitFor("id:all-links-sheet");
+    await opened.app.press("id:all-links >> text:0.bin");
+    await opened.app.waitFor("id:new-name");
+    await opened.app.type("id:new-name", "-first");
+    await opened.app.scroll("id:all-links", 4000);
+    await opened.app.scroll("id:all-links", -4000);
+    expect(opened.app.value("id:new-name")).toBe("0-first");
   });
 
   test("已在列表里的链接：矮屏不滚动也看得到是哪个任务，主按钮改为再下载一份（#1313）", async () => {

@@ -78,14 +78,14 @@ export function FilterSheet(props: { params: NoParams; sheet: SheetControl }): J
       testID="filter-sheet"
     >
       <Choices
-        title={t("sidebarCategory")}
+        title={t("saveDirCategory")}
         options={categoryOptions()}
         selected={filters().category}
         onSelect={(category) => downloads.setFilters({ category })}
         id="category"
       />
       <Choices
-        title={t("sidebarQueues")}
+        title={t("setShowSidebarQueues")}
         options={queueOptions()}
         selected={filters().queueId}
         onSelect={(queueId) => downloads.setFilters({ queueId })}

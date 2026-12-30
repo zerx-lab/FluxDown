@@ -10,7 +10,7 @@ const TITLE_ROW = 52;
 const EXPANDED = 90;
 
 /** 比任何顶部都远；系统停在最顶端。 */
-export const FAR_ABOVE = 100_000;
+const FAR_ABOVE = 100_000;
 
 /** 系统滚动动画的时长，放完再展开标题。 */
 const GLIDE_MS = 400;

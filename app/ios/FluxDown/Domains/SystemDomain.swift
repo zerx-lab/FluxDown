@@ -52,7 +52,13 @@ final class SystemDomain: ShellDomain {
         calls.on(.secureAuthenticate) { [unowned self] request in
             ["ok": .bool(try await authenticate(try request.arguments.string("reason")))]
         }
-        calls.on(.clipboardRead) { _ in ["text": JSONValue(optional: await Self.clipboardText())] }
+        calls.on(.clipboardRead) { [shell] _ in
+            switch await Self.clipboardText() {
+            case .text(let text): return ["text": .string(text)]
+            case .empty: return ["text": .null]
+            case .blocked: throw shell.texts.failure(.unavailable, .appClipboardBlocked)
+            }
+        }
         calls.on(.clipboardWrite) { request in
             let text = try request.arguments.text("text")
             Self.copy(text, isSensitive: try request.arguments.optionalBool("sensitive") ?? false)
@@ -137,12 +143,20 @@ final class SystemDomain: ShellDomain {
 
     // MARK: - 剪贴板
 
-    /// 系统可能先询问用户，内容也可能要从另一台设备传来，两者都会阻塞读取。用户拒绝时为 nil。
+    private enum Clipboard {
+        case text(String)
+        case empty
+        /// 有文字，但读不到：用户或系统设置不允许。
+        case blocked
+    }
+
+    /// 系统可能先询问用户，内容也可能要从另一台设备传来，两者都会阻塞读取。
     @concurrent
-    private static func clipboardText() async -> String? {
+    private static func clipboardText() async -> Clipboard {
         let pasteboard = UIPasteboard.general
-        if pasteboard.hasStrings { return pasteboard.string }
-        return pasteboard.hasURLs ? pasteboard.url?.absoluteString : nil
+        guard pasteboard.hasStrings || pasteboard.hasURLs else { return .empty }
+        let text = pasteboard.hasStrings ? pasteboard.string : pasteboard.url?.absoluteString
+        return text.map(Clipboard.text) ?? .blocked
     }
 
     /// 敏感内容不经「通用剪贴板」传到其他设备，过期后由系统清除。

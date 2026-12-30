@@ -17,7 +17,7 @@ import {
   type UsageMeter,
 } from "../../shared/webhooks";
 import { HostTag, OfflineNotice, router, toast, usePageActive, usePageHost } from "../../shell";
-import { Banner, Button, EmptyState, type IconName, Page, Row, Section, Skeleton, Switch } from "../../ui";
+import { Banner, EmptyState, type IconName, Page, Row, Section, Skeleton, Switch } from "../../ui";
 import { createEdits, type Edits, useSync } from "./data";
 import { overview, pushErrorText, pushState, sendTest, sentFields, setPrivacy, setReporting } from "./push";
 
@@ -60,13 +60,11 @@ export function PushPage(): JSX.Element {
         <Skeleton height={160} />
       </If>
       <If when={data.agentField("session") === null}>
-        <EmptyState icon="bell-ring" title={t("cloudNotifySignedOutTitle")} message={t("appPushSignedOutMessage")} />
-        <Button
-          block
-          label={t("accountLogin")}
-          disabled={data.readonly()}
-          onPress={() => router.present({ name: "signIn" })}
-          testID="push-sign-in"
+        <EmptyState
+          icon="bell-ring"
+          title={t("cloudNotifySignedOutTitle")}
+          message={t("appPushSignedOutMessage")}
+          actions={[{ label: t("accountLogin"), disabled: data.readonly(), onPress: () => router.present({ name: "signIn" }) }]}
         />
       </If>
       <If when={signedIn()}>

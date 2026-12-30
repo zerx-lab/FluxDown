@@ -144,6 +144,7 @@ export function PasswordSheet(props: { sheet: SheetControl }): JSX.Element {
       description={t("appAccountPasswordEffect")}
       form={form}
       action={needsCode(proof) ? t("accountSendCode") : t(title)}
+      dirty={[proof.password(), proof.code(), newPassword(), again()].some((value) => value !== "")}
       onSubmit={() => void submit()}
       testID="password"
     >

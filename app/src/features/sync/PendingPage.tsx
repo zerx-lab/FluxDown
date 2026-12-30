@@ -53,10 +53,11 @@ export function PendingPage(): JSX.Element {
   const { host, pending, syncing } = sync;
   pending.follow(() => active() && syncing());
   const edits = createEdits(host);
-  const working = signal(false);
+  /** 正在对全部执行的动作。 */
+  const working = signal<PendingAction | null>(null);
   const items = () => named(pending.data() ?? []).shown;
   const able = (action: PendingAction) => items().filter(({ item }) => item.kind !== "bulkDelete" && pendingActions(item.kind).includes(action));
-  const locked = () => host.data.readonly() || working() || edits.pending();
+  const locked = () => host.data.readonly() || working() !== null || edits.pending();
 
   const act = async (item: SyncPendingDto, action: PendingAction): Promise<boolean> => {
     const ok = await edits.run(item.id, () => submit(sync, item, action));
@@ -65,10 +66,10 @@ export function PendingPage(): JSX.Element {
   };
   const every = async (action: PendingAction) => {
     const targets = able(action).map(({ item }) => item);
-    working.set(true);
+    working.set(action);
     let failed = 0;
     for (const item of targets) if (!(await act(item, action))) failed += 1;
-    working.set(false);
+    working.set(null);
     await pending.reload();
     if (failed > 0) {
       const text = edits.gone() ? t("appSyncEveryLeft", { host: host.name(), n: failed }) : t("appSyncEveryFailed", { n: failed });
@@ -95,13 +96,15 @@ export function PendingPage(): JSX.Element {
       <If when={items().length === 0 && (pending.data() !== null || !syncing())}>
         <EmptyState icon="circle-check" title={t("appSyncPendingEmpty")} message={t("appSyncPendingEmptyMessage")} />
       </If>
-      <If when={able("dismiss").length > 1}>
+      <If when={working() !== null || able("dismiss").length > 1}>
         <View class="flex-row flex-wrap gap-3">
-          <Each of={EVERY.filter((action) => able(action).length > 1)} key={(action) => action}>
+          {/* 执行中条目越来越少，正在执行的按钮要留到做完。 */}
+          <Each of={EVERY.filter((action) => working() === action || able(action).length > 1)} key={(action) => action}>
             {(action) => (
               <Button
                 variant="secondary"
                 label={t(action() === "accept" ? "appSyncAcceptAll" : "appSyncDismissAll", { n: able(action()).length })}
+                busy={working() === action()}
                 disabled={locked()}
                 onPress={() => void every(action())}
                 testID={`sync-every-${action()}`}

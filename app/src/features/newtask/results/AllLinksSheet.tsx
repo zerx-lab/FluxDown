@@ -5,7 +5,7 @@ import { fmt, t } from "../../../i18n";
 import { Sheet } from "../../../ui";
 import type { FormFile, NewTaskForm } from "../form";
 import type { FormLink } from "../formLinks";
-import { FileRow, LinkRow } from "./LinkRow";
+import { createRenaming, FileRow, LinkRow, type Renaming } from "./LinkRow";
 
 type Entry = { key: string; link: FormLink; file: null } | { key: string; link: null; file: FormFile };
 
@@ -18,6 +18,11 @@ export interface AllLinksSheetProps {
 }
 
 export function AllLinksSheet(props: AllLinksSheetProps): JSX.Element {
+  const renaming = createRenaming();
+  const close = () => {
+    renaming.current.set(null);
+    props.onClose();
+  };
   const entries = (): Entry[] =>
     props.open
       ? [
@@ -28,7 +33,7 @@ export function AllLinksSheet(props: AllLinksSheetProps): JSX.Element {
   return (
     <Sheet
       open={props.open}
-      onClose={props.onClose}
+      onClose={close}
       title={t("appNewLinkCount", { n: props.form.links().length + props.form.files().length })}
       size="full"
       scroll={false}
@@ -43,14 +48,15 @@ export function AllLinksSheet(props: AllLinksSheetProps): JSX.Element {
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         contentStyle={{ paddingBottom: safeArea().bottom + 16 }}
+        testID="all-links"
       >
-        {(entry, index) => <EntryRow entry={entry()} separator={index() > 0} sheet={props} />}
+        {(entry, index) => <EntryRow entry={entry()} separator={index() > 0} sheet={props} renaming={renaming} />}
       </List>
     </Sheet>
   );
 }
 
-function EntryRow(props: { entry: Entry; separator: boolean; sheet: AllLinksSheetProps }): JSX.Element {
+function EntryRow(props: { entry: Entry; separator: boolean; sheet: AllLinksSheetProps; renaming: Renaming }): JSX.Element {
   return (
     <If
       when={props.entry.link}
@@ -71,6 +77,7 @@ function EntryRow(props: { entry: Entry; separator: boolean; sheet: AllLinksShee
         <LinkRow
           form={props.sheet.form}
           link={link()}
+          renaming={props.renaming}
           note={props.sheet.known.has(link().url) ? t("appNewInList") : undefined}
           separator={props.separator}
         />

@@ -14,8 +14,8 @@ export interface MetricNumberProps {
   unit: string;
   /** `metric`（默认）一屏最多一个；其余用 `heading`。 */
   size?: "metric" | "heading";
-  /** 数字的颜色；`primary` 只给正在变化的速度。 */
-  tone?: "default" | "primary";
+  /** 数字的颜色；`primary` 只给正在变化的速度，`muted` 是断线前留下的数值。 */
+  tone?: "default" | "primary" | "muted";
   /** 点按切换单位等。 */
   onPress?: () => void;
   /** 读屏名称，默认「数字 单位」。 */

@@ -12,7 +12,7 @@ import { PairingSheet } from "./PairingSheet";
 /** 登记本域的页面与扩展点。 */
 export function register(): void {
   registerSheet("pairing", PairingSheet);
-  registerSheet("pairingRequest", RequestSheet);
+  registerSheet("pairingRequest", RequestSheet, { hostScoped: true });
   registerCommand({
     id: "pair-device",
     title: () => t("appPairTitle"),

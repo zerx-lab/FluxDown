@@ -23,12 +23,13 @@ import type { BtStatusDto, BtTrackerStatus } from "../../../shared/protocol";
 import { router, settingsPage, toast } from "../../../shell";
 import { hosts, session, taskView } from "../../../store";
 import { Banner, Button, Chip, EmptyState, Row, Section, Sheet, StatusDot, type StatusTone } from "../../../ui";
+import { CopyRow } from "../../devices/CopyRow";
 import { attempt } from "../../group/actions";
-import { CopyRow, PollStatus } from "./parts";
+import { PollStatus } from "./parts";
 import { useBtStatus } from "./PeersSection";
 
 /** 与 PageSettingsServices 约定：设置页 id 与要定位的条目。 */
-const SETTINGS_PAGE = "bt";
+const SETTINGS_PAGE = "btPeers";
 const SETTINGS_FOCUS = "bt_custom_trackers";
 
 const DOT: Record<BtTrackerStatus, StatusTone> = {
@@ -199,13 +200,8 @@ function Dht(props: { status: BtStatusDto }): JSX.Element {
     return translate(text.key, text.args);
   };
   return (
-    <Section>
-      <Row
-        title={t("btTrackerDht")}
-        value={value()}
-        description={row().hint === null ? undefined : translate(row().hint ?? "")}
-        leading={<StatusDot status={DOT[row().tone]} />}
-      />
+    <Section footer={row().hint === null ? undefined : translate(row().hint ?? "")}>
+      <Row title={t("btTrackerDht")} value={value()} leading={<StatusDot status={DOT[row().tone]} />} />
     </Section>
   );
 }

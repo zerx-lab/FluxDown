@@ -91,6 +91,8 @@ export interface ProgressBlockProps extends Omit<FlowTrackProps, "variant"> {
   metric: Metric | null;
   /** 右上角，字节 / 秒；没有在传输时为 null。 */
   speed: number | null;
+  /** 主机断开了，`speed` 是断开前的数值。 */
+  stale?: boolean;
   /** 左下角：已下载与总大小。 */
   amount: string;
   /** 右下角：剩余时间；算不出时为 null。 */
@@ -112,7 +114,7 @@ export function ProgressBlock(props: ProgressBlockProps): JSX.Element {
               <View class={isLargeText() ? "" : "-mb-2"}>
                 <MetricNumber
                   size="heading"
-                  tone="primary"
+                  tone={props.stale ? "muted" : "primary"}
                   value={speed().value}
                   unit={speed().unit}
                   onPress={toggleSpeedUnit}

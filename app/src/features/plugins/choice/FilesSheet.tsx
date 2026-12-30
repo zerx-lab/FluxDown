@@ -24,7 +24,7 @@ import {
   manifestUpPath,
 } from "../../../shared/links";
 import type { PreviewItemDto, ResolvePreviewResponse } from "../../../shared/protocol";
-import type { FilePickerProps } from "../../../shell";
+import { type FilePickerProps, useUnsaved } from "../../../shell";
 import {
   ActionMenu,
   Button,
@@ -32,6 +32,7 @@ import {
   Chip,
   EmptyState,
   FileIcon,
+  FooterNote,
   hairline,
   Icon,
   IconButton,
@@ -39,6 +40,7 @@ import {
   isLargeText,
   SearchField,
   Sheet,
+  SheetAsks,
   Text,
 } from "../../../ui";
 import { oneLine } from "../view/text";
@@ -59,6 +61,9 @@ export function FilesSheet(props: FilePickerProps & { preview: ResolvePreviewRes
   const sortKey = signal<ManifestSortKey>("name");
   // 插件给出的文件默认都要（插件文档如此约定，与 PC 相同）。
   const selected = signal(new Set(items.map((item) => item.id)));
+  // 默认全选，少了哪个就是用户挑过的；正在建任务时由建任务那一步说结果。
+  const picked = () => !props.busy && selected().size !== items.length;
+  const leave = useUnsaved(picked, () => t("manifestDialogTitle"));
 
   const searching = () => manifestIsSearching(search());
   const visible = computed(() => {
@@ -169,150 +174,138 @@ export function FilesSheet(props: FilePickerProps & { preview: ResolvePreviewRes
   );
 
   return (
-    <Sheet
-      open={props.open}
-      onClose={({ reason }) => {
-        if (reason === "back" && !searching() && layout().cwd !== "") up();
-        else props.onClose();
-      }}
-      onExited={props.onExited}
-      size="full"
-      scroll={false}
-      padded={false}
-      dismissible={!props.busy}
-      title={t("manifestDialogTitle")}
-      description={[t("manifestSummary", { count: items.length, size: fmt.bytes(manifestTotalSize(items)) }), manifestSourceHost(sourceUrl)]
-        .filter(Boolean)
-        .join(" · ")}
-      leading={
-        searching() || layout().cwd === ""
-          ? undefined
-          : { id: "files-up", icon: "arrow-left", label: t("manifestBreadcrumbUpTooltip"), onPress: up }
-      }
-      footer={
-        <>
-          <If when={props.error}>
-            {(error) => (
-              <View accessibilityLiveRegion="polite">
-                <Text variant="meta" tone="destructive" selectable>
-                  {error()}
-                </Text>
+    <SheetAsks.Provider value={picked}>
+      <Sheet
+        open={props.open}
+        onClose={({ reason }) => {
+          if (reason === "back" && !searching() && layout().cwd !== "") up();
+          else leave(props.onClose);
+        }}
+        onExited={props.onExited}
+        size="full"
+        scroll={false}
+        padded={false}
+        dismissible={!props.busy}
+        title={t("manifestDialogTitle")}
+        description={[t("manifestSummary", { count: items.length, size: fmt.bytes(manifestTotalSize(items)) }), manifestSourceHost(sourceUrl)]
+          .filter(Boolean)
+          .join(" · ")}
+        leading={
+          searching() || layout().cwd === ""
+            ? undefined
+            : { id: "files-up", icon: "arrow-left", label: t("manifestBreadcrumbUpTooltip"), onPress: up }
+        }
+        footer={
+          <>
+            <If when={props.error}>{(error) => <FooterNote tone="destructive">{error()}</FooterNote>}</If>
+            <If when={note()}>{(text) => <FooterNote tone="muted">{text()}</FooterNote>}</If>
+            <View class={stacked() ? "gap-2" : "flex-row gap-3"}>
+              <If when={!stacked()}>{later()}</If>
+              <View class={stacked() ? "" : "min-w-0 flex-1"}>
+                <Button
+                  block
+                  label={label()}
+                  busy={props.busy}
+                  disabled={props.blocked !== null || selected().size === 0}
+                  onPress={() => confirm(false)}
+                  testID="files-confirm"
+                />
               </View>
-            )}
-          </If>
-          <If when={note()}>
-            {(text) => (
-              <Text variant="meta" tone="muted" align="center">
-                {text()}
-              </Text>
-            )}
-          </If>
-          <View class={stacked() ? "gap-2" : "flex-row gap-3"}>
-            <If when={!stacked()}>{later()}</If>
-            <View class={stacked() ? "" : "min-w-0 flex-1"}>
-              <Button
-                block
-                label={label()}
-                busy={props.busy}
-                disabled={props.blocked !== null || selected().size === 0}
-                onPress={() => confirm(false)}
-                testID="files-confirm"
+              <If when={stacked()}>{later()}</If>
+            </View>
+          </>
+        }
+        testID="files-sheet"
+      >
+        <View class="min-h-0 flex-1">
+          <View class="flex-row items-center gap-1 pl-4 pr-1">
+            <View class="min-w-0 flex-1">
+              <SearchField
+                value={search()}
+                onChange={(value) => search.set(value)}
+                placeholder={t("manifestSearchPlaceholder")}
+                testID="files-search"
               />
             </View>
-            <If when={stacked()}>{later()}</If>
-          </View>
-        </>
-      }
-      testID="files-sheet"
-    >
-      <View class="min-h-0 flex-1">
-        <View class="flex-row items-center gap-1 pl-4 pr-1">
-          <View class="min-w-0 flex-1">
-            <SearchField
-              value={search()}
-              onChange={(value) => search.set(value)}
-              placeholder={t("manifestSearchPlaceholder")}
-              testID="files-search"
+            <ActionMenu
+              trigger={<IconButton icon="arrow-up-down" label={t("appBtSort")} testID="files-sort" />}
+              items={[
+                { id: "name", label: t("manifestSortByName"), checked: sortKey() === "name", onSelect: () => sortKey.set("name") },
+                { id: "size", label: t("manifestSortBySizeDesc"), checked: sortKey() === "size", onSelect: () => sortKey.set("size") },
+                "divider",
+                {
+                  id: "invert",
+                  label: t("manifestInvertSelection"),
+                  onSelect: () =>
+                    selected.set(manifestInvertVisibleSelection(items, selected(), { extFilter: extFilter(), search: search() })),
+                },
+                { id: "clear", label: t("manifestClearSelection"), onSelect: () => selected.set(new Set()) },
+              ]}
             />
           </View>
-          <ActionMenu
-            trigger={<IconButton icon="arrow-up-down" label={t("appBtSort")} testID="files-sort" />}
-            items={[
-              { id: "name", label: t("manifestSortByName"), checked: sortKey() === "name", onSelect: () => sortKey.set("name") },
-              { id: "size", label: t("manifestSortBySizeDesc"), checked: sortKey() === "size", onSelect: () => sortKey.set("size") },
-              "divider",
-              {
-                id: "invert",
-                label: t("manifestInvertSelection"),
-                onSelect: () =>
-                  selected.set(manifestInvertVisibleSelection(items, selected(), { extFilter: extFilter(), search: search() })),
-              },
-              { id: "clear", label: t("manifestClearSelection"), onSelect: () => selected.set(new Set()) },
-            ]}
-          />
-        </View>
-        <If when={types.length > 1}>
-          <Scroll horizontal scrollbar={false} keyboardShouldPersistTaps="handled">
-            <View class="flex-row gap-2 px-4 py-2">
-              <Chip label={t("btFileFilterAll")} selected={extFilter().size === 0} onPress={() => showType(new Set())} />
-              <Each of={types} key={(type) => type.ext}>
-                {(type) => (
-                  <Chip
-                    label={type().ext === manifestExtensionLabel("") ? t("manifestNoExtension") : type().ext}
-                    count={type().count}
-                    selected={extFilter().has(type().ext)}
-                    onPress={() => toggleType(type().ext)}
-                    testID={`files-type-${type().ext}`}
-                  />
-                )}
-              </Each>
-            </View>
-          </Scroll>
-        </If>
-        <View class="border-border px-4" style={{ borderBottomWidth: hairline() }}>
-          <Checkbox
-            checked={scopeState()}
-            label={scope()}
-            disabled={props.busy || visible().length === 0}
-            onChange={toggleScope}
-            testID="files-scope"
-          />
-          <If when={place()}>
-            {(text) => (
-              <View class="pb-2">
-                <Text variant="meta" tone="muted" lines={1} ellipsis="middle">
-                  {text()}
-                </Text>
+          <If when={types.length > 1}>
+            <Scroll horizontal scrollbar={false} keyboardShouldPersistTaps="handled">
+              <View class="flex-row gap-2 px-4 py-2">
+                <Chip label={t("btFileFilterAll")} selected={extFilter().size === 0} onPress={() => showType(new Set())} />
+                <Each of={types} key={(type) => type.ext}>
+                  {(type) => (
+                    <Chip
+                      label={type().ext === manifestExtensionLabel("") ? t("manifestNoExtension") : type().ext}
+                      count={type().count}
+                      selected={extFilter().has(type().ext)}
+                      onPress={() => toggleType(type().ext)}
+                      testID={`files-type-${type().ext}`}
+                    />
+                  )}
+                </Each>
               </View>
-            )}
+            </Scroll>
           </If>
-        </View>
-        <List
-          class="min-h-0 flex-1"
-          each={layout().rows}
-          keyExtractor={(row) => (row.kind === "dir" ? `d/${row.row.path}` : `f/${row.row.item.id}`)}
-          estimatedItemSize={rowHeight()}
-          keyboardDismissMode="on-drag"
-          keyboardShouldPersistTaps="handled"
-          testID="files-list"
-          empty={
-            <EmptyState icon="search" title={t("manifestTreeEmpty")} actions={[{ label: t("appBtClearFilter"), onPress: clearFilter }]} />
-          }
-        >
-          {(row) => (
-            <Entry
-              row={row()}
-              busy={props.busy}
-              checked={(id) => selected().has(id)}
-              checkedIn={(path) => checkedIn().get(path) ?? 0}
-              onFile={toggleFile}
-              onDir={toggleDir}
-              onEnter={(path) => cwd.set(path)}
+          <View class="border-border px-4" style={{ borderBottomWidth: hairline() }}>
+            <Checkbox
+              checked={scopeState()}
+              label={scope()}
+              disabled={props.busy || visible().length === 0}
+              onChange={toggleScope}
+              testID="files-scope"
             />
-          )}
-        </List>
-      </View>
-    </Sheet>
+            <If when={place()}>
+              {(text) => (
+                <View class="pb-2">
+                  <Text variant="meta" tone="muted" lines={1} ellipsis="middle">
+                    {text()}
+                  </Text>
+                </View>
+              )}
+            </If>
+          </View>
+          <List
+            class="min-h-0 flex-1"
+            each={layout().rows}
+            keyExtractor={(row) => (row.kind === "dir" ? `d/${row.row.path}` : `f/${row.row.item.id}`)}
+            estimatedItemSize={rowHeight()}
+            keyboardDismissMode="on-drag"
+            keyboardShouldPersistTaps="handled"
+            testID="files-list"
+            empty={
+              <EmptyState icon="search" title={t("manifestTreeEmpty")} actions={[{ label: t("appBtClearFilter"), onPress: clearFilter }]} />
+            }
+          >
+            {(row) => (
+              <Entry
+                row={row()}
+                busy={props.busy}
+                checked={(id) => selected().has(id)}
+                checkedIn={(path) => checkedIn().get(path) ?? 0}
+                onFile={toggleFile}
+                onDir={toggleDir}
+                onEnter={(path) => cwd.set(path)}
+              />
+            )}
+          </List>
+        </View>
+      </Sheet>
+    </SheetAsks.Provider>
   );
 }
 

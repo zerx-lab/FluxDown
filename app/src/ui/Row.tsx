@@ -1,6 +1,6 @@
 // 设置与信息行。放在 `Section` 或 `Card` 里；行间的发丝线由行自己画在上边缘之外，第一行的那条被容器裁掉。
 import type { JSX } from "nsh";
-import { View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { isLargeText } from "./env";
 import { ErrorLine } from "./FieldFrame";
@@ -73,6 +73,8 @@ export interface RowProps {
 const REGION = "min-h-14 flex-row items-center gap-3 transition-colors duration-120 ease-out";
 const SIDES = { container: "px-4", page: PAGE_MARGIN } as const;
 const END = { container: "pe-4", page: "pe-4 @[600px]:pe-6" } as const;
+/** 尾部控件旁至少留给文字这么宽（含两侧边距与前面的图形），不够就把控件移到文字下面，说明不挤成一竖条。 */
+const TEXT_ROOM = 208;
 
 type Accessory = "chevron" | "menu" | "external" | "copy" | "check";
 
@@ -95,15 +97,21 @@ export function Row(props: RowProps): JSX.Element {
   const control = slot(() => props.control);
   const trailing = slot(() => props.trailing);
   const filled = () => control.filled() || trailing.filled();
+  const width = signal(0);
+  const trailingWidth = signal(0);
+  const tight = computed(() => width() > 0 && width() - trailingWidth() < TEXT_ROOM);
   /** 带文字的控件移到文字下面。 */
-  const stacked = () => isLargeText() && trailing.filled();
+  const stacked = () => trailing.filled() && (isLargeText() || tight());
   const locked = () => props.readOnly === true || props.busy === true || props.disabled === true;
   const margin = () => props.margin ?? "container";
   return (
     <If
       when={props.toggle !== undefined}
       else={
-        <View class={`${stacked() ? "flex-col" : "flex-row items-center"} ${props.selected ? "bg-primary-soft" : ""}`}>
+        <View
+          class={`${stacked() ? "flex-col" : "flex-row items-center"} ${props.selected ? "bg-primary-soft" : ""}`}
+          onLayout={trailing.filled() ? ({ bounds }) => width.set(Math.round(bounds.size.width)) : undefined}
+        >
           <If
             when={props.onPress !== undefined}
             else={
@@ -139,7 +147,11 @@ export function Row(props: RowProps): JSX.Element {
             <View class={`shrink-0 ${END[margin()]}`}>{control.view()}</View>
           </If>
           <If when={trailing.filled()}>
-            <View class={stacked() ? `self-start pb-2.5 ${SIDES[margin()]}` : `shrink-0 ${END[margin()]}`}>{trailing.view()}</View>
+            <View class={stacked() ? `max-w-full self-start pb-2.5 ${SIDES[margin()]}` : `shrink-0 ${END[margin()]}`}>
+              <View class="max-w-full" onLayout={({ bounds }) => trailingWidth.set(Math.round(bounds.size.width))}>
+                {trailing.view()}
+              </View>
+            </View>
           </If>
         </View>
       }
@@ -210,7 +222,7 @@ function Body(props: { row: RowProps; leading: Slot }): JSX.Element {
           </View>
           <If when={!props.row.toggle && props.row.value}>
             {(value) => (
-              <View class={isLargeText() ? "" : "max-w-[50%] shrink"}>
+              <View class={isLargeText() ? "" : "max-w-[45%] shrink"}>
                 <Text tone="muted" lines={2} align={isLargeText() ? "start" : "end"} numeric>
                   {value()}
                 </Text>

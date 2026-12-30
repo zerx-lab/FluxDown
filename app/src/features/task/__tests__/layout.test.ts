@@ -40,6 +40,21 @@ test("原位编辑时键盘弹出：操作区让开，编辑区连同「保存�
   }
 });
 
+test("用外接键盘原位编辑：没有软键盘时操作区也让开，「保存」看得见；取消后回来", async () => {
+  const { app } = await openTask("t-paused", undefined, { width: 390, height: 700, clock: {} });
+  for (const key of ["limit", "tags"]) {
+    await app.press(`id:task-${key}`);
+    await app.type(`id:task-${key}-input`, "2");
+    await app.wait(1000);
+    expect(app.shows("id:task-main-action")).toBe(false);
+    const save = app.layout(`id:task-${key}-editor-save`);
+    expect(save !== null && save.y + save.height <= 700).toBe(true);
+    await app.press("role:button[取消]");
+    await app.waitFor(`id:task-${key}-editor`, { state: "gone" });
+    expect(app.shows("id:task-main-action")).toBe(true);
+  }
+});
+
 const LONG_URL = `https://cdn.example.com/${"a1b2c3d4".repeat(40)}/file.bin?token=${"x".repeat(200)}`;
 const PLANNED = { ...PROPERTIES, scheduledAt: 4_102_444_800 };
 

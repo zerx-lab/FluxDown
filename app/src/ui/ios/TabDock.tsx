@@ -9,6 +9,7 @@ import { keyboardHeight } from "../env";
 import { Icon } from "../Icon";
 import type { IconName } from "../icons.gen";
 import { ContextMenu } from "../menus";
+import { readableGlass } from "./controlsButton";
 import { badgeText, type DockProps, type NavItem, type NavProgress, navItemName } from "../navItem";
 import { ProgressLine } from "../progress";
 import { SYMBOLS } from "../symbols";
@@ -175,7 +176,7 @@ function TransferCapsule(props: { state: CapsuleState }): JSX.Element {
             accessibilityLabel={progress().label}
             accessibilityValue={progress().value === null ? undefined : { min: 0, max: 100, now: Math.round(progress().value! * 100) }}
             class="justify-center gap-1.5 rounded-full px-6"
-            style={{ height: CAPSULE_HEIGHT, glassEffect: "regular interactive" }}
+            style={{ ...readableGlass("regular interactive"), height: CAPSULE_HEIGHT }}
             testID="transfer-capsule"
           >
             <Text variant="meta" weight="medium" numeric lines={1} fit={0.8} maxScale={1.2} align="center">

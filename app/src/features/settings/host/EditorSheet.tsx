@@ -2,7 +2,7 @@
 import type { JSX } from "nsh";
 import { signal, untracked } from "nsh";
 import { t } from "../../../i18n";
-import { confirm, reasonOf, type SheetControl, usePageHost, useUnsaved } from "../../../shell";
+import { confirm, OfflineNotice, reasonOf, type SheetControl, usePageHost, useUnsaved } from "../../../shell";
 import { Banner, Button, Sheet } from "../../../ui";
 import { useSaver } from "./saver";
 
@@ -71,6 +71,7 @@ export function EditorSheet(props: EditorSheetProps): JSX.Element {
         />
       }
     >
+      <OfflineNotice />
       <If when={failure()}>
         {(message) => <Banner tone="error" title={t("appHostSetNotSaved")} message={message()} />}
       </If>

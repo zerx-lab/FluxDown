@@ -126,7 +126,7 @@ function Summary(): JSX.Element {
   const line = () => {
     const { count, etaSeconds } = totals();
     const parts = [t("appPanelCount", { n: count })];
-    if (etaSeconds !== null) {
+    if (etaSeconds !== null && !session.readonly()) {
       const eta = fmt.eta(etaSeconds);
       parts.push(etaSeconds > DAY ? eta : t("groupEtaRemaining", { eta }));
     }
@@ -139,6 +139,7 @@ function Summary(): JSX.Element {
           value={speed().value}
           unit={speed().unit}
           size={isShort() ? "heading" : "metric"}
+          tone={session.readonly() ? "muted" : "default"}
           onPress={toggleSpeedUnit}
           accessibilityLabel={t("appSpeedLabel", { speed: `${speed().value} ${speed().unit}` })}
           accessibilityHint={t("appSpeedUnitHint")}
@@ -148,8 +149,8 @@ function Summary(): JSX.Element {
           <PauseAll />
         </If>
       </View>
-      <View class="flex-row items-center justify-between gap-3">
-        <Text variant="meta" tone="muted" numeric class="min-w-0 shrink" testID="total-line">
+      <View class="flex-row flex-wrap items-center justify-between gap-x-3">
+        <Text variant="meta" tone="muted" numeric class={`min-w-0 shrink grow ${isLargeText() ? "basis-full" : "basis-40"}`} testID="total-line">
           {line()}
         </Text>
         <If when={!isShort()}>
@@ -162,7 +163,7 @@ function Summary(): JSX.Element {
 
 function PauseAll(): JSX.Element {
   return (
-    <View class="-mr-3 shrink-0">
+    <View class={`max-w-full ${isLargeText() && !isShort() ? "-ml-3" : "-mr-3"}`}>
       <Button
         variant="ghost"
         size="sm"

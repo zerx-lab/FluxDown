@@ -7,16 +7,15 @@ import type { ResolvedColumn, ViewDensity } from '../model/viewPrefs'
 const SELECTED_INSET_X = 4
 /** 选择列图标与选中底色左右边缘之间的最小留白。 */
 const FILE_ICON_GAP_X = 4
-/** 宽松密度的文件图标底块边长（`KindGlyph` 的 `size-8`）。 */
-const RELAXED_TILE_SIZE = 32
+/** 各密度下选择列图标的边长（`KindGlyph`）；宽松为底块 `size-8`。 */
+const GLYPH_EXTENT: Record<ViewDensity, number> = { compact: 16, comfortable: 24, relaxed: 32 }
 
 /**
  * 固定左侧选择列宽（含左侧留白），与 GPUI `selection_column_width_for` 同一规则：
  * 图标居中后两侧仍留出 选中内缩 + 留白，且不小于 36。
  */
 export function selectionColumnWidth(density: ViewDensity): number {
-  const min = 36
-  return density === 'relaxed' ? Math.max(min, RELAXED_TILE_SIZE + 2 * (SELECTED_INSET_X + FILE_ICON_GAP_X)) : min
+  return Math.max(36, GLYPH_EXTENT[density] + 2 * (SELECTED_INSET_X + FILE_ICON_GAP_X))
 }
 
 export const TRAILING_GUTTER = 8

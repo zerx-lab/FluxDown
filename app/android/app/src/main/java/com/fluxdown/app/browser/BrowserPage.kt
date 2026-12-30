@@ -460,7 +460,7 @@ internal class BrowserPage(
             LinkKind.Blocked -> Unit
             LinkKind.Download -> if (byUser || acted) openDownloadLink(url)
             LinkKind.External -> {
-                if (byUser || acted) (opener ?: this).external.ask(url, mainFrame)
+                if (byUser || acted) (opener ?: this).external.ask(url, mainFrame, byUser)
                 acted = false
             }
         }
@@ -478,8 +478,8 @@ internal class BrowserPage(
         navigationChanged()
     }
 
-    fun askExternal(id: String, url: String, label: String?, mainFrame: Boolean) =
-        emit("external", mapOf("id" to id, "url" to url, "appLabel" to label, "mainFrame" to mainFrame))
+    fun askExternal(id: String, url: String, label: String?, mainFrame: Boolean, byUser: Boolean) =
+        emit("external", mapOf("id" to id, "url" to url, "appLabel" to label, "mainFrame" to mainFrame, "byUser" to byUser))
 
     private fun openDownloadLink(url: String) {
         val request = IntentIntake.parse(IntentContent(action = "android.intent.action.VIEW", data = url))

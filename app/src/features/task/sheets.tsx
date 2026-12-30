@@ -5,7 +5,7 @@ import { Haptics } from "nsh/mobile";
 import { fmt, type MessageKey, t } from "../../i18n";
 import { TASK_STATUS, type TaskDto } from "../../shared/protocol";
 import { type PageHost, router, type SheetControl, usePageHost, useUnsaved } from "../../shell";
-import { Button, EmptyState, Field, NumberField, SelectSheet, Sheet, type SheetCloseReason } from "../../ui";
+import { Button, EmptyState, Field, NumberField, SelectSheet, Sheet } from "../../ui";
 import { type SaveFailure, saveLimit, submit } from "./edit";
 import { useSaver, useSaving } from "./editing";
 import { speedUnits } from "./fields";
@@ -239,10 +239,9 @@ export function FreeSpaceSheet(props: { sheet: SheetControl }): JSX.Element {
     const picked = new Set(chosen());
     return files.reduce((sum, dto) => (picked.has(dto.taskId) ? sum + dto.totalBytes : sum), 0);
   });
-  const close = ({ reason }: { reason: SheetCloseReason }) => {
-    props.sheet.onClose();
+  const confirmDelete = () => {
     const taskIds = untracked(chosen);
-    if (reason === "button" && taskIds.length > 0) router.present({ name: "deleteTasks", taskIds });
+    if (taskIds.length > 0) router.present({ name: "deleteTasks", taskIds });
   };
   const where = () => t("appTaskFreeSpaceHint", { host: host.name() });
   if (files.length === 0) {
@@ -255,14 +254,15 @@ export function FreeSpaceSheet(props: { sheet: SheetControl }): JSX.Element {
   return (
     <SelectSheet
       {...props.sheet}
-      onClose={close}
+      onDone={confirmDelete}
       title={t("appTaskFreeSpace")}
       description={where()}
       multiple
       options={files.map((dto) => ({ key: dto.taskId, label: dto.fileName, detail: fmt.bytes(dto.totalBytes) }))}
       selected={chosen()}
       onChange={(keys) => chosen.set(keys)}
-      doneLabel={chosen().length === 0 ? t("appTaskFreeSpaceLater") : t("appTaskFreeSpaceDelete", { n: chosen().length, size: fmt.bytes(freed()) })}
+      doneLabel={chosen().length === 0 ? t("appTaskFreeSpacePick") : t("appTaskFreeSpaceDelete", { n: chosen().length, size: fmt.bytes(freed()) })}
+      doneDisabled={chosen().length === 0}
       testID="free-space-sheet"
     />
   );

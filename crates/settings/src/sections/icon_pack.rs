@@ -4,8 +4,8 @@
 use fluxdown_protocol::FILE_ICON_PACK_KEY;
 use fluxdown_ui_components::FluxIcon;
 use fluxdown_ui_icon_pack::{
-    BUILTIN_PACK_IDS, DEFAULT_DESKTOP_PACK, FileIconChoice, FileKind, IconPackState,
-    SYSTEM_PACK_ID, active_icon_packs, pack_icon,
+    BUILTIN_PACK_IDS, DEFAULT_PACK, FileIconChoice, FileKind, IconPackState, SYSTEM_PACK_ID,
+    active_icon_packs, pack_icon,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
@@ -33,12 +33,17 @@ pub(super) fn current_label(ctx: &SectionContext, cx: &App) -> SharedString {
     let packs = active_icon_packs(cx);
     let id = packs.selection().trim_start_matches("builtin:");
     let known = BUILTIN_PACK_IDS.contains(&id);
-    ctx.t(label_key(if known { id } else { SYSTEM_PACK_ID }))
+    ctx.t(label_key(if known {
+        id
+    } else {
+        DEFAULT_PACK.trim_start_matches("builtin:")
+    }))
 }
 
 fn label_key(id: &str) -> &'static str {
     match id {
         SYSTEM_PACK_ID => "fileIconPackSystem",
+        "zerx-color" => "fileIconPackZerx",
         "lucide" => "fileIconPackLucide",
         "material" => "fileIconPackMaterial",
         "thunder" => "fileIconPackThunder",
@@ -62,7 +67,7 @@ fn field(ctx: &SectionContext) -> Control {
             let current = if cards.iter().any(|(selection, _, _)| *selection == current) {
                 current
             } else {
-                DEFAULT_DESKTOP_PACK.to_owned()
+                DEFAULT_PACK.to_owned()
             };
             let mut row = h_flex()
                 .w_full()
@@ -105,7 +110,7 @@ fn preview_icons(
     let dark = theme.mode().is_dark();
     let color = theme.tokens().colors.muted_foreground;
     let edge = theme.text_extent(PREVIEW_ICON);
-    if selection == DEFAULT_DESKTOP_PACK {
+    if selection.strip_prefix("builtin:") == Some(SYSTEM_PACK_ID) {
         // 系统图标随文件管理器与平台变化，没有固定样例：用一个硬盘图标示意。
         return vec![
             Icon::new(FluxIcon::HardDrive)

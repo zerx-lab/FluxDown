@@ -121,7 +121,7 @@ describe("面板里", () => {
   ] as const) {
     test(`以原文为准时，留着外壳给的文件名与大小：${name}`, async () => {
       const opened = await share(`curl '${inText}' -b 'sid=1'`, [], { links: [{ url: given, fileName: "报告.zip", size: 5 * 1024 * 1024 }] });
-      expect([opened.says("报告.zip"), opened.says("5.0 MB") || opened.says("5 MB")]).toEqual([true, true]);
+      expect([opened.says("报告.zip"), opened.says("5.0\u00a0MB") || opened.says("5\u00a0MB")]).toEqual([true, true]);
       await sent(opened);
       expect(opened.requests()[0]!.items[0]!.fileName).toBe("报告.zip");
     });

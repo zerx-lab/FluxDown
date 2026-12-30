@@ -150,6 +150,24 @@ describe("没有界面的插件", () => {
     await app.waitUntil(() => says("链接已过期"));
   });
 
+  test("命令没回来之前再点不会执行第二次，成功后有提示", async () => {
+    let release = () => {};
+    const { app, calls, says, openPlugin } = await openPlugins({
+      plugins: [plugin({ contributions: contributions([]) })],
+      before: (fake) => {
+        fake.core("nas").respond("daemon.plugin.command", () => ({ ok: true }));
+        release = fake.hold("daemon.plugin.command");
+      },
+    });
+    await openPlugin();
+    await app.press("id:plugin-command-refresh");
+    await app.waitUntil(() => calls("daemon.plugin.command").length === 1);
+    await app.press("id:plugin-command-refresh").catch(() => {});
+    release();
+    await app.waitUntil(() => says("已执行「刷新」"));
+    expect(calls("daemon.plugin.command")).toHaveLength(1);
+  });
+
   test("有界面时不重复列出", async () => {
     const { app, openPlugin } = await openPlugins({ plugins: [plugin({ contributions: contributions([pageView]) })] });
     await openPlugin();
@@ -225,6 +243,77 @@ describe("平台登录", () => {
     await app.wait(8000);
     expect(actions("poll").length).toBe(polled);
     expect(actions("cancel")).toHaveLength(1);
+  });
+
+  test("扫码期间一次查询失败不中断登录：接着查到成功；注销先确认", async () => {
+    const pending = { status: "pending", sessionId: "s1", authRef: "", challenge: "https://a.example/qr", challengeType: "qrcode", message: null };
+    let polls = 0;
+    const { app, calls, says, openPlugin } = await openPlugins({
+      plugins: [plugin({ authSupported: true })],
+      auth: (action) => {
+        if (action === "status") return { status: "", sessionId: "" };
+        if (action !== "poll") return pending;
+        polls += 1;
+        if (polls === 1) throw new BridgeError("unavailable", "connection reset", { retryable: true });
+        return { status: "success", sessionId: "", authRef: "r1", message: null };
+      },
+      screen: { clock: {} },
+    });
+    await openPlugin();
+    await app.press("id:plugin-login-begin");
+    await app.wait(2500);
+    expect(says("没查到登录状态")).toBe(true);
+    expect(app.shows("id:plugin-login-begin")).toBe(false);
+    await app.wait(2500);
+    await app.press("id:plugin-logout");
+    await app.waitUntil(() => app.dialogs().length === 1);
+    expect(app.dialogs()[0]?.title).toContain("视频解析");
+    expect(calls("daemon.plugin.auth").filter((call) => call.action === "logout")).toEqual([]);
+  });
+
+  test("查询被插件拒绝：停止轮询，可以重新开始登录", async () => {
+    const pending = { status: "pending", sessionId: "s1", authRef: "", challenge: "https://a.example/qr", challengeType: "qrcode", message: null };
+    const { app, calls, says, openPlugin } = await openPlugins({
+      plugins: [plugin({ authSupported: true })],
+      auth: (action) => {
+        if (action === "status") return { status: "", sessionId: "" };
+        if (action !== "poll") return pending;
+        throw new BridgeError("invalidArgument", "invalid argument", {
+          retryable: false,
+          pluginDetail: { kind: "scriptError", message: "会话已失效" },
+        });
+      },
+      screen: { clock: {} },
+    });
+    const polls = () => calls("daemon.plugin.auth").filter((call) => call.action === "poll");
+    await openPlugin();
+    await app.press("id:plugin-login-begin");
+    await app.wait(2500);
+    expect(says("会话已失效")).toBe(true);
+    expect(app.shows("id:plugin-login-begin")).toBe(true);
+    await app.wait(8000);
+    expect(polls()).toHaveLength(1);
+  });
+
+  test("等待扫码时站点锁住，查询与取消都发给开始登录时的站点；验证码仍可输入", async () => {
+    const pending = { status: "pending", sessionId: "s1", authRef: "", challenge: "https://a.example/qr", challengeType: "qrcode", message: null };
+    const { app, calls, openPlugin } = await openPlugins({
+      plugins: [plugin({ authSupported: true })],
+      auth: (action) => (action === "status" ? { status: "", sessionId: "" } : pending),
+      screen: { clock: {} },
+    });
+    const sent = (name: string) => calls("daemon.plugin.auth").filter((call) => call.action === name);
+    await openPlugin();
+    await app.type("id:plugin-login-site", "https://a.example");
+    await app.press("id:plugin-login-begin");
+    await app.waitFor("id:plugin-login-input");
+    await app.type("id:plugin-login-site", "/other").catch(() => {});
+    await app.type("id:plugin-login-input", "1234");
+    await app.wait(2500);
+    expect(sent("poll").at(-1)).toMatchObject({ site: "https://a.example", input: "1234" });
+    await app.back();
+    await app.waitUntil(() => sent("cancel").length === 1);
+    expect(sent("cancel")[0]).toMatchObject({ site: "https://a.example" });
   });
 });
 

@@ -78,6 +78,20 @@ describe("文件清单", () => {
     expect(opened.requests()).toEqual([]);
   });
 
+  test("挑过之后误触返回先询问，继续编辑时勾选还在", async () => {
+    const opened = await openWith(LINK, { before: host(PREVIEW) });
+    const { app } = opened;
+    await start(opened);
+    await app.waitFor("id:files-confirm");
+    await app.press("id:files-check-b.srt");
+    app.onDialog(() => "继续编辑");
+    await app.back();
+    await app.waitUntil(() => app.dialogs().length === 1);
+    await app.press("id:files-confirm");
+    await sheetGone(opened);
+    expect(grouped(opened)[0]?.items.map((item) => item.resolverItem)).toEqual(["1", "3"]);
+  });
+
   test("空清单照常建任务", async () => {
     const opened = await openWith(LINK, { before: host({ ...PREVIEW, items: [] }) });
     await start(opened);

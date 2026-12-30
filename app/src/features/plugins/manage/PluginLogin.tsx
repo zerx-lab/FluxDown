@@ -14,9 +14,21 @@ import {
   truncateChallengeText,
 } from "../../../shared/plugins";
 import { activeAuthViewOf } from "../../../shared/pluginView";
-import { openOutside, reasonOf, router, toast, usePageActive, usePageHost, usePageLeave, usePageState } from "../../../shell";
+import {
+  confirm,
+  lostRequestText,
+  openOutside,
+  reasonOf,
+  router,
+  toast,
+  usePageActive,
+  usePageHost,
+  usePageLeave,
+  usePageState,
+} from "../../../shell";
 import { Banner, Button, Field, Row, Section, Skeleton, Text } from "../../../ui";
 import { pluginFailureText } from "./errors";
+import { pluginName } from "./state";
 
 const POLL_MS = 2000;
 const QR_SIZE = 220;
@@ -27,7 +39,7 @@ const INITIAL: PluginAuthState = { status: "", sessionId: "", authRef: "", chall
 
 export function PluginLogin(props: { plugin: PluginDto }): JSX.Element {
   return (
-    <If when={activeAuthViewOf(props.plugin)} else={<LoginFlow identity={props.plugin.identity} />}>
+    <If when={activeAuthViewOf(props.plugin)} else={<LoginFlow plugin={props.plugin} />}>
       {(view) => (
         <Section title={t("pluginAuthButton")}>
           <Row
@@ -42,15 +54,20 @@ export function PluginLogin(props: { plugin: PluginDto }): JSX.Element {
   );
 }
 
-function LoginFlow(props: { identity: string }): JSX.Element {
+function LoginFlow(props: { plugin: PluginDto }): JSX.Element {
   const host = usePageHost();
-  const identity = untracked(() => props.identity);
+  const identity = untracked(() => props.plugin.identity);
   const active = usePageActive();
   // 页面视图重建（转屏）时登录会话还在。
   const auth = usePageState<PluginAuthState>("plugin-auth", () => INITIAL);
   const site = usePageState("plugin-auth-site", () => "");
   const input = usePageState("plugin-auth-input", () => "");
-  const busy = usePageState("plugin-auth-busy", () => false);
+  const busy = usePageState<Action | null>("plugin-auth-busy", () => null);
+  /** 只认最后一次请求的应答：用户的操作可以顶掉还在路上的自动查询。 */
+  const sent = untracked(usePageState("plugin-auth-sent", () => ({ last: 0 })));
+  /** 自动查询不占住输入框。 */
+  const held = () => busy() !== null && busy() !== "poll";
+  /** 现在的状态问的是哪个站点：之后的查询与取消都发给它，不跟着输入框走。 */
   const queried = usePageState<string | null>("plugin-auth-queried", () => null);
 
   // 转屏会重建视图，等应答的还是旧的那份。
@@ -58,20 +75,23 @@ function LoginFlow(props: { identity: string }): JSX.Element {
   /** 让主机丢掉没走完的会话。会话过期也会自己失效，取消失败不用提。 */
   const cancel = (sessionId: string, authRef: string) =>
     void host.rpc.daemon.plugin
-      .auth({ identity, action: "cancel", site: untracked(site), authRef, sessionId, input: "" })
+      .auth({ identity, action: "cancel", site: untracked(queried) ?? "", authRef, sessionId, input: "" })
       .catch(() => undefined);
 
   const run = async (action: Action) => {
-    if (untracked(busy) || untracked(() => host.data.readonly())) return;
+    const running = untracked(busy);
+    if ((running !== null && (action === "poll" || running !== "poll")) || untracked(() => host.data.readonly())) return;
+    const mine = ++sent.last;
     const current = untracked(auth);
     const fresh = action === "status";
-    busy.set(true);
+    busy.set(action);
     if (action !== "poll") auth.update((all) => ({ ...all, message: null }));
+    if (fresh || action === "begin") queried.set(untracked(site));
     try {
       const response = await host.rpc.daemon.plugin.auth({
         identity,
         action,
-        site: untracked(site),
+        site: untracked(action === "poll" ? () => queried() ?? "" : site),
         authRef: fresh ? "" : current.authRef,
         sessionId: fresh ? "" : current.sessionId,
         input: fresh ? "" : untracked(input),
@@ -81,28 +101,44 @@ function LoginFlow(props: { identity: string }): JSX.Element {
         cancel(response.sessionId, response.authRef ?? "");
         return;
       }
+      if (mine !== sent.last) return;
       if (typeof response?.status !== "string") {
         auth.update((all) => ({ ...all, status: "error", message: t("pluginAuthInvalidResponse") }));
       } else {
         auth.update((all) => applyPluginAuthResponse(all, response, action === "logout"));
-        if (response.status === "success" && (action === "begin" || action === "poll")) {
-          toast.show({ tone: "success", text: t("pluginAuthSuccess") });
-        }
       }
     } catch (error) {
-      auth.update((all) => ({ ...all, status: "error", message: t("pluginAuthFailed", { message: pluginFailureText(error, host.name()) }) }));
+      if (mine !== sent.last) return;
+      // 断线或超时只是这次没查到：会话还在，二维码照样有效，下次接着查。其他错误说明这次登录走不下去了。
+      const missed = action === "poll" && untracked(() => lostRequestText(error, host.name())) !== null;
+      auth.update((all) => ({
+        ...all,
+        ...(missed ? {} : { status: "error", challenge: null }),
+        message: t(missed ? "appPluginAuthPollFailed" : "pluginAuthFailed", { message: pluginFailureText(error, host.name()) }),
+      }));
     } finally {
-      busy.set(false);
+      if (mine === sent.last) busy.set(null);
     }
+  };
+
+  const logout = async () => {
+    const answer = await confirm(
+      untracked(() => {
+        const names = { name: pluginName(props.plugin), host: host.name() };
+        return {
+          title: t("appPluginLogoutTitle", names),
+          message: t("appPluginLogoutMessage", names),
+          actions: [{ id: "logout", label: t("pluginAuthLogout"), destructive: true }],
+        };
+      }),
+    );
+    if (answer !== null) await run("logout");
   };
 
   // 打开这一页就查一次；当时断着线的，连上后补查。
   effect(() => {
     if (!host.data.readonly() && active() && untracked(auth).status === "") {
-      untracked(() => {
-        queried.set(site());
-        void run("status");
-      });
+      untracked(() => void run("status"));
     }
   });
 
@@ -123,8 +159,8 @@ function LoginFlow(props: { identity: string }): JSX.Element {
   const loggedIn = () => auth().status === "success" && auth().authRef !== "";
   const pending = () => auth().status === "pending" && auth().sessionId !== "";
   const querySite = () => {
-    if (untracked(busy) || untracked(site) === untracked(queried)) return;
-    queried.set(untracked(site));
+    // 等待登录时站点框锁着；失焦不能用一次新查询顶掉它。
+    if (untracked(held) || untracked(pending) || untracked(site) === untracked(queried)) return;
     void run("status");
   };
   const readonly = () => host.data.readonly();
@@ -137,8 +173,8 @@ function LoginFlow(props: { identity: string }): JSX.Element {
           placeholder={t("pluginAuthSitePlaceholder")}
           kind="url"
           value={site()}
-          disabled={busy()}
-          readOnly={readonly()}
+          disabled={held()}
+          readOnly={readonly() || pending()}
           onChange={(value) => site.set(value)}
           returnKey="done"
           onSubmit={querySite}
@@ -150,7 +186,7 @@ function LoginFlow(props: { identity: string }): JSX.Element {
           placeholder={t("pluginAuthInputPlaceholder")}
           kind="code"
           value={input()}
-          disabled={busy()}
+          disabled={held()}
           readOnly={readonly()}
           onChange={(value) => input.set(value)}
           testID="plugin-login-input"
@@ -179,13 +215,13 @@ function LoginFlow(props: { identity: string }): JSX.Element {
           </Text>
         </If>
         <If when={loggedIn()}>
-          <Button variant="secondary" block label={t("pluginAuthLogout")} busy={busy()} disabled={readonly()} onPress={() => void run("logout")} testID="plugin-logout" />
+          <Button variant="secondary" block label={t("pluginAuthLogout")} busy={held()} disabled={readonly()} onPress={() => void logout()} testID="plugin-logout" />
         </If>
         <If when={!loggedIn() && pending() && !qr()}>
-          <Button variant="tonal" block label={t("pluginAuthPoll")} busy={busy()} disabled={readonly()} onPress={() => void run("poll")} testID="plugin-login-check" />
+          <Button variant="tonal" block label={t("pluginAuthPoll")} busy={busy() !== null} disabled={readonly()} onPress={() => void run("poll")} testID="plugin-login-check" />
         </If>
         <If when={!loggedIn() && !pending()}>
-          <Button variant="tonal" block label={t("pluginAuthBegin")} busy={busy()} disabled={readonly()} onPress={() => void run("begin")} testID="plugin-login-begin" />
+          <Button variant="tonal" block label={t("pluginAuthBegin")} busy={held()} disabled={readonly()} onPress={() => void run("begin")} testID="plugin-login-begin" />
         </If>
       </View>
     </Section>

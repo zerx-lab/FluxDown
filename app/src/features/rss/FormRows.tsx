@@ -166,6 +166,7 @@ export function RuleToggles(props: FormRowsProps): JSX.Element {
         title={t("rssUseRegexLabel")}
         description={t("rssUseRegexDesc")}
         toggle={{ checked: props.form.useRegex, onChange: (useRegex) => props.onChange({ useRegex }) }}
+        error={props.error?.("useRegex")}
         readOnly={session.readonly()}
         testID="rss-regex"
       />
@@ -173,6 +174,7 @@ export function RuleToggles(props: FormRowsProps): JSX.Element {
         title={t("rssSmartEpisodeLabel")}
         description={t("rssSmartEpisodeDesc")}
         toggle={{ checked: props.form.smartEpisode, onChange: (smartEpisode) => props.onChange({ smartEpisode }) }}
+        error={props.error?.("smartEpisode")}
         readOnly={session.readonly()}
         testID="rss-smart"
       />

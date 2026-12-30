@@ -52,9 +52,9 @@ test("什么都没下载就停下的任务没有进度可看；正在取文件�
 });
 
 test("进度条下面写大小；按分片下载时写分片数，还没有数据时什么都不写", () => {
-  expect(amountText({ ...view, downloadedBytes: 1024 ** 2, sizeBytes: 4 * 1024 ** 2 }, undefined)).toBe("1.0 MB / 4.0 MB");
+  expect(amountText({ ...view, downloadedBytes: 1024 ** 2, sizeBytes: 4 * 1024 ** 2 }, undefined)).toBe("1.0\u00a0MB / 4.0\u00a0MB");
   expect(amountText({ ...view, downloadedBytes: 1024 ** 2, sizeBytes: 0 }, { hlsFragments: { written: 12, total: 48 } })).toBe(
-    `1.0 MB · ${t("appTaskFragments", { done: 12, total: 48 })}`,
+    `1.0\u00a0MB · ${t("appTaskFragments", { done: 12, total: 48 })}`,
   );
   expect(amountText({ ...view, downloadedBytes: 1024 ** 2, sizeBytes: 0 }, undefined)).toBe(t("appTaskSizeUnknown"));
   expect(amountText({ ...view, downloadedBytes: 0, sizeBytes: 0 }, undefined)).toBe("");

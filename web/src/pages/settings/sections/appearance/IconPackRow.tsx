@@ -4,7 +4,7 @@
 import { HardDrive } from 'lucide-react'
 import { useMemo } from 'react'
 import { useT } from '../../../../i18n'
-import { DEFAULT_PACK, FILE_ICON_PACK_KEY, PackIconGlyph, fileKindOf, iconPackState, resolveFileIcon } from '../../../../lib/icon-pack'
+import { FILE_ICON_PACK_KEY, PackIconGlyph, SYSTEM_PACK_ID, fileKindOf, iconPackState, resolveFileIcon } from '../../../../lib/icon-pack'
 import { Icon } from '../../../../ui'
 import { SettingsRow, settingText, setPref, useSettingsReadOnly } from '../../kit'
 import { ChoiceCard } from './ChoiceCard'
@@ -16,7 +16,7 @@ const PREVIEW_SIZE = '20px'
 
 function PackPreview({ selection }: { selection: string }) {
   const state = useMemo(() => iconPackState(selection), [selection])
-  if (selection === DEFAULT_PACK) return <Icon icon={HardDrive} className="text-muted-foreground" />
+  if (selection === `builtin:${SYSTEM_PACK_ID}`) return <Icon icon={HardDrive} className="text-muted-foreground" />
   return PREVIEW_FILES.map((name) => {
     const icon = resolveFileIcon(state, name, fileKindOf(name))
     return icon ? <PackIconGlyph key={name} icon={icon} size={PREVIEW_SIZE} className="text-muted-foreground" /> : null

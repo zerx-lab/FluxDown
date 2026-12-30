@@ -1,6 +1,6 @@
 // 改昵称、改 Origin ID、改邮箱。
 import type { JSX } from "nsh";
-import { cleanup, effect, signal, untracked } from "nsh";
+import { cleanup, effect, signal, untracked, View } from "nsh";
 import { Haptics } from "nsh/mobile";
 import { t } from "../../i18n";
 import { emailOldCodeKey, OriginIdEditor, trimmedNickname, validNickname } from "../../shared/account";
@@ -31,6 +31,7 @@ export function NicknameSheet(props: { sheet: SheetControl }): JSX.Element {
       title={t("accountNicknameEditTitle")}
       form={form}
       action={t("queueSaveAction")}
+      dirty={name() !== (user()?.nickname ?? "")}
       onSubmit={() => void submit()}
       testID="nickname"
     >
@@ -62,10 +63,19 @@ export function OriginIdSheet(props: { sheet: SheetControl }): JSX.Element {
   const blocked = accountBlocked(host);
   const title = () => t("accountOriginIdEditTitle");
   const form = createForm(props.sheet, title);
+  /** 最近一次请求是随机生成：它失败后要重新生成，而不是检查框里的值。 */
+  let rolled = false;
   const editor = new OriginIdEditor(untracked(user)?.originId ?? null, {
-    checkOriginId: (params) => profile.checkOriginId(params),
-    randomOriginId: () => profile.randomOriginId(),
+    checkOriginId(params) {
+      rolled = false;
+      return profile.checkOriginId(params);
+    },
+    randomOriginId() {
+      rolled = true;
+      return profile.randomOriginId();
+    },
     async changeOriginId(params) {
+      rolled = false;
       try {
         return await profile.changeOriginId(params);
       } catch (error) {
@@ -113,6 +123,8 @@ export function OriginIdSheet(props: { sheet: SheetControl }): JSX.Element {
       form={form}
       action={t("accountOriginIdEditConfirm")}
       disabled={!draft().confirmed || draft().check !== "available" || draft().busy}
+      dirty={draft().submittingId === null && draft().value !== ""}
+      busy={draft().submittingId !== null}
       onSubmit={() => void submit()}
       testID="origin-id"
     >
@@ -128,13 +140,25 @@ export function OriginIdSheet(props: { sheet: SheetControl }): JSX.Element {
           <IconButton
             icon="refresh-cw"
             label={t("accountOriginIdEditRoll")}
-            busy={draft().busy}
-            disabled={blocked()}
+            busy={draft().busy && draft().submittingId === null}
+            disabled={blocked() || draft().busy}
             onPress={() => void editor.roll()}
           />
         }
         testID="origin-id-field"
       />
+      <If when={draft().error !== null && !draft().busy}>
+        <View class="-ml-3 items-start">
+          <Button
+            variant="ghost"
+            size="sm"
+            label={t("mobileRetry")}
+            disabled={blocked()}
+            onPress={() => (rolled ? void editor.roll() : editor.setValue(draft().value))}
+            testID="origin-id-retry"
+          />
+        </View>
+      </If>
       <Checkbox
         label={t("appAccountOriginIdOnce")}
         checked={draft().confirmed}
@@ -216,6 +240,7 @@ export function EmailSheet(props: { sheet: SheetControl }): JSX.Element {
       title={t("accountEmailChangeTitle")}
       form={form}
       action={action()}
+      dirty={oldCode() !== "" || email() !== "" || newCode() !== ""}
       onSubmit={() => void submit()}
       testID="email"
     >

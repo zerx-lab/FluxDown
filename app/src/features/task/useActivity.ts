@@ -21,6 +21,8 @@ export interface Activity {
   entries: Accessor<readonly TaskActivityDto[]>;
   loadOlder: () => void;
   retry: () => void;
+  /** 全部记录（旧的在前），还没翻到的页另外取，不改动界面上的列表。取不到时拒绝。 */
+  all: () => Promise<readonly TaskActivityDto[]>;
 }
 
 const EMPTY: State = { entries: [], loaded: false, hasOlder: false, truncated: false, failure: null };
@@ -108,10 +110,26 @@ export function useActivity(taskId: () => string): Activity {
     state,
     entries: computed(() => state().entries),
     loadOlder: () => {
-      if (!untracked(state).hasOlder) return;
+      const current = untracked(state);
+      if (!current.hasOlder) return;
       olderWanted = true;
+      // 失败过的那次查询要先放行。
+      feed?.retry();
+      if (current.failure !== null) state.set({ ...current, failure: null });
       void pump();
     },
     retry: refresh,
+    all: async () => {
+      const id = untracked(taskId);
+      const { entries, hasOlder } = untracked(state);
+      const older: TaskActivityDto[][] = [];
+      let before = hasOlder ? entries[0]?.id : undefined;
+      while (before !== undefined) {
+        const page = await rpc.daemon.task.activity({ taskId: id, beforeId: before, afterId: null, limit: 0 });
+        older.push(page.entries);
+        before = page.hasMore ? page.entries[0]?.id : undefined;
+      }
+      return older.length === 0 ? entries : older.reverse().flat().concat(entries);
+    },
   };
 }

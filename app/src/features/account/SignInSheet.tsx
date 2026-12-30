@@ -1,10 +1,10 @@
 // 登录面板：密码、验证码、新设备验证、注册、找回密码在同一个面板里换步骤。
 import type { JSX } from "nsh";
-import { View } from "nsh";
+import { untracked, View } from "nsh";
 import { LOCAL_HOST_ID, native } from "../../bridge";
 import { t } from "../../i18n";
-import { OfflineNotice, type SheetControl, usePageHost } from "../../shell";
-import { Banner, type BarAction, Button, Field, Segmented, Sheet, Text } from "../../ui";
+import { OfflineNotice, type SheetControl, usePageHost, useUnsaved } from "../../shell";
+import { Banner, type BarAction, Button, Field, Segmented, Sheet, SheetAsks, Text } from "../../ui";
 import { CodeInput, FormError } from "./parts";
 import { createSignIn, type SignInFlow, type SignInStep } from "./signInFlow";
 
@@ -20,10 +20,23 @@ const TITLES = {
   reset: "accountPasswordResetTitle",
 } as const satisfies Record<SignInStep, string>;
 
-export function SignInSheet(props: { sheet: SheetControl }): JSX.Element {
+/** `stacked`：叠在别的账户面板上，不归面板队列管，用户关它时要自己问。 */
+export function SignInSheet(props: { sheet: SheetControl; stacked?: boolean }): JSX.Element {
   const host = usePageHost();
   const flow = createSignIn(props.sheet);
   const { step } = flow;
+  // 账号框预填了上次登录的账号，改过才算填了内容。
+  const prefilled = untracked(flow.account);
+  const dirty = () =>
+    flow.form.running() !== "submit" &&
+    (flow.account() !== prefilled ||
+      [flow.password, flow.nickname, flow.code, flow.newPassword, flow.confirm].some((field) => field() !== ""));
+  const leave = useUnsaved(dirty, () => t(TITLES[step()]));
+  // 登录成功后的关闭不带事件，直接关。
+  const close: SheetControl["onClose"] = (event) => {
+    if (event !== undefined && props.stacked) leave(() => props.sheet.onClose(event));
+    else props.sheet.onClose(event);
+  };
 
   const submitLabel = () => {
     if (step() === "password") return t("accountLogin");
@@ -43,41 +56,44 @@ export function SignInSheet(props: { sheet: SheetControl }): JSX.Element {
   };
 
   return (
-    <Sheet
-      {...props.sheet}
-      title={t(TITLES[step()])}
-      description={description()}
-      leading={back()}
-      footer={
-        <Button
-          block
-          label={submitLabel()}
-          busy={flow.form.running() === "submit"}
-          disabled={host.data.readonly() || flow.form.running() === "resend"}
-          onPress={() => void flow.submit()}
-          testID="signin-submit"
-        />
-      }
-      testID="signin"
-    >
-      <OfflineNotice />
-      <If when={flow.resetDone()}>
-        <Banner tone="success" title={t("accountPasswordResetSuccess")} />
-      </If>
-      <If when={step() === "password" || step() === "code"}>
-        <Credentials flow={flow} />
-      </If>
-      <If when={step() === "register"}>
-        <Register flow={flow} />
-      </If>
-      <If when={step() === "deviceCode" || step() === "registerCode"}>
-        <Verify flow={flow} />
-      </If>
-      <If when={step() === "reset"}>
-        <Reset flow={flow} />
-      </If>
-      <FormError form={flow.form} />
-    </Sheet>
+    <SheetAsks.Provider value={dirty}>
+      <Sheet
+        {...props.sheet}
+        onClose={close}
+        title={t(TITLES[step()])}
+        description={description()}
+        leading={back()}
+        footer={
+          <Button
+            block
+            label={submitLabel()}
+            busy={flow.form.running() === "submit"}
+            disabled={host.data.readonly() || flow.form.running() === "resend"}
+            onPress={() => void flow.submit()}
+            testID="signin-submit"
+          />
+        }
+        testID="signin"
+      >
+        <OfflineNotice />
+        <If when={flow.resetDone()}>
+          <Banner tone="success" title={t("accountPasswordResetSuccess")} />
+        </If>
+        <If when={step() === "password" || step() === "code"}>
+          <Credentials flow={flow} />
+        </If>
+        <If when={step() === "register"}>
+          <Register flow={flow} />
+        </If>
+        <If when={step() === "deviceCode" || step() === "registerCode"}>
+          <Verify flow={flow} />
+        </If>
+        <If when={step() === "reset"}>
+          <Reset flow={flow} />
+        </If>
+        <FormError form={flow.form} />
+      </Sheet>
+    </SheetAsks.Provider>
   );
 }
 
@@ -116,9 +132,23 @@ function Credentials(props: { flow: SignInFlow }): JSX.Element {
       <If when={byPassword()}>
         <View class="gap-1 self-stretch">
           <PasswordField flow={flow} autoComplete="current-password" />
-          <View class="flex-row justify-between">
-            <Button variant="ghost" size="sm" label={t("accountRegister")} onPress={() => flow.go("register")} testID="signin-register" />
-            <Button variant="ghost" size="sm" label={t("accountForgotPassword")} onPress={() => flow.go("reset")} testID="signin-forgot" />
+          <View class="-mx-3 flex-row flex-wrap justify-between">
+            <Button
+              variant="ghost"
+              size="sm"
+              label={t("accountRegister")}
+              disabled={flow.form.running() !== null}
+              onPress={() => flow.go("register")}
+              testID="signin-register"
+            />
+            <Button
+              variant="ghost"
+              size="sm"
+              label={t("accountForgotPassword")}
+              disabled={flow.form.running() !== null}
+              onPress={() => flow.go("reset")}
+              testID="signin-forgot"
+            />
           </View>
         </View>
       </If>

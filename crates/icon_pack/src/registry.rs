@@ -17,15 +17,16 @@ use crate::{FileKind, IconPack, PackIcon, is_pack_ref, parse_icon_pack};
 
 /// 系统图标的包 id（没有包文件，见模块文档）。
 pub const SYSTEM_PACK_ID: &str = "system";
-/// 桌面未设置偏好时的选择：保持系统图标。
-pub const DEFAULT_DESKTOP_PACK: &str = "builtin:system";
+/// 未设置偏好时的选择（与 Web / 移动端一致）：Zerx 彩色图标。
+pub const DEFAULT_PACK: &str = "builtin:zerx-color";
 /// 回退链终点。
 pub const FALLBACK_PACK: &str = "builtin:lucide";
 /// `extends` 最多跟随的层数（防环之外再限深度）。
 const MAX_CHAIN: usize = 8;
 
 /// 内置包（设置页按此顺序展示；`system` 只在桌面可用）。
-pub const BUILTIN_PACK_IDS: [&str; 5] = [
+pub const BUILTIN_PACK_IDS: [&str; 6] = [
+    "zerx-color",
     SYSTEM_PACK_ID,
     "lucide",
     "material",
@@ -33,7 +34,11 @@ pub const BUILTIN_PACK_IDS: [&str; 5] = [
     "thunder",
 ];
 
-const BUILTIN_SOURCES: [(&str, &str); 4] = [
+const BUILTIN_SOURCES: [(&str, &str); 5] = [
+    (
+        "zerx-color",
+        include_str!("../../../assets/icon-packs/zerx-color.json"),
+    ),
     (
         "lucide",
         include_str!("../../../assets/icon-packs/lucide.json"),
@@ -101,16 +106,16 @@ impl Global for IconPackState {}
 
 impl Default for IconPackState {
     fn default() -> Self {
-        Self::new(DEFAULT_DESKTOP_PACK)
+        Self::new(DEFAULT_PACK)
     }
 }
 
 impl IconPackState {
-    /// 按选择建链；首个引用不可用（未知内置 / 未安装的自定义包）时按桌面默认选择。
+    /// 按选择建链；首个引用不可用（未知内置 / 未安装的自定义包）时按默认选择。
     #[must_use]
     pub fn new(selection: &str) -> Self {
         let chain = build_chain(selection)
-            .or_else(|| build_chain(DEFAULT_DESKTOP_PACK))
+            .or_else(|| build_chain(DEFAULT_PACK))
             .unwrap_or_default();
         Self {
             selection: SharedString::from(selection.to_owned()),
@@ -199,7 +204,7 @@ pub fn apply_icon_pack_preference(values: &BTreeMap<String, Value>, cx: &mut App
         .get(FILE_ICON_PACK_KEY)
         .and_then(Value::as_str)
         .filter(|value| is_pack_ref(value))
-        .unwrap_or(DEFAULT_DESKTOP_PACK);
+        .unwrap_or(DEFAULT_PACK);
     if cx
         .try_global::<IconPackState>()
         .is_some_and(|state| state.selection() == selection)
@@ -210,7 +215,7 @@ pub fn apply_icon_pack_preference(values: &BTreeMap<String, Value>, cx: &mut App
     cx.refresh_windows();
 }
 
-/// 当前图标包（未安装全局时为桌面默认）。
+/// 当前图标包（未安装全局时为默认选择）。
 #[must_use]
 pub fn active_icon_packs(cx: &App) -> IconPackState {
     cx.try_global::<IconPackState>()
@@ -247,6 +252,20 @@ mod tests {
             Some(FileIconChoice::Pack(icon)) => icon.svg.text.to_string(),
             other => panic!("{name}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_pack_draws_every_file_without_system_icons() {
+        let state = IconPackState::default();
+        assert_eq!(state.selection(), "builtin:zerx-color");
+        let video = pack_svg(&state, "a.mp4");
+        assert_eq!(video, pack_svg(&state, "b.mkv"));
+        assert_ne!(video, pack_svg(&state, "ubuntu.torrent"));
+        assert_ne!(video, pack_svg(&state, "x.unknownext"));
+        assert_eq!(
+            pack_svg(&state, "noextension"),
+            pack_svg(&state, "x.unknownext")
+        );
     }
 
     #[test]
@@ -367,12 +386,12 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_selection_falls_back_to_desktop_default() {
+    fn unavailable_selection_falls_back_to_default() {
         let state = IconPackState::new("custom:missing");
         assert_eq!(state.selection(), "custom:missing");
-        assert!(matches!(
+        assert_eq!(
             state.resolve("a.mp4", FileKind::Video),
-            Some(FileIconChoice::System { .. })
-        ));
+            IconPackState::default().resolve("a.mp4", FileKind::Video)
+        );
     }
 }

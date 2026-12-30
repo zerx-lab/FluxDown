@@ -1,7 +1,7 @@
 //! 文件图标：按偏好 `appearance.file_icon_pack` 选定的图标包绘制（下载页任务表 / 进度窗口 /
 //! 拖拽预览、离线下载列表等共用）。
 //!
-//! 所选链含系统图标环节（`builtin:system`，桌面默认）时，经注入的 [`SystemIconSource`]
+//! 所选链含系统图标环节（`builtin:system`）时，经注入的 [`SystemIconSource`]
 //! （`agent.platform.fileIcon`）取系统文件管理器（资源管理器 / Finder / GTK 图标主题）的图标：
 //! - 走 GPUI 资产缓存（[`Window::use_asset`]）去重：同一「扩展名 + 物理像素」只取一次；图标
 //!   内嵌在文件里的类型（`FILE_ICON_PER_FILE_EXTENSIONS`）由调用方在本机产物存在时按文件取，

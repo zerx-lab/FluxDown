@@ -3,8 +3,9 @@ import type { JSX } from "nsh";
 import { context, platform, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, SwapIcon } from "./Icon";
+import { drawnGlassLook, GlassBed } from "./glass";
 import type { IconName } from "./icons.gen";
-import { type ButtonLook, glassLook } from "./ios/controlsButton";
+import { type ButtonLook, glassLook, readableGlass } from "./ios/controlsButton";
 import { describeTrigger } from "./ios/menusTrigger";
 import { Spinner } from "./marks";
 import { PRESS, PRESS_ICON, PRESS_WIDE } from "./press";
@@ -27,10 +28,7 @@ export interface ButtonProps {
   block?: boolean;
   /** `sm` 画得矮一些，触控区仍是 48。 */
   size?: "md" | "sm";
-  /**
-   * 详情页的主控按钮：强调色的面有高光与亮边，播放与暂停是实心图形，图形随状态变化时带过渡。
-   * 一页最多一个；不要用在会复用的列表行里。
-   */
+  /** 详情页的主控按钮：播放与暂停是实心图形，图形随状态变化时带过渡。一页最多一个；不要用在会复用的列表行里。 */
   hero?: boolean;
   accessibilityHint?: string;
   testID?: string;
@@ -51,37 +49,24 @@ const SHAPE = platform.os === "ios" ? "rounded-full" : "rounded-control";
 /** 闭合的图形才能填满。 */
 const heroWeight = (name: IconName) => (name === "play" || name === "pause" ? "solid" : undefined);
 
-/** 只照亮上半，文字所在的中间几乎不变淡，对比度不受影响。 */
-const HERO_LIGHT = "linear-gradient(to bottom, rgb(255 255 255 / 0.26), rgb(255 255 255 / 0.04) 48%, rgb(0 0 0 / 0) 60%, rgb(0 0 0 / 0.08))";
-const HERO_SHADOW = "0 4px 12px color-mix(in srgb, var(--primary) 28%, transparent)";
-
-/** 主控按钮表面的光，垫在图标与文字下面。 */
-function HeroLight(): JSX.Element {
-  return (
-    <View
-      class={`absolute inset-0 border ${SHAPE}`}
-      style={{ backgroundImage: HERO_LIGHT, borderColor: "rgb(255 255 255 / 0.24)", pointerEvents: "none" }}
-    />
-  );
-}
-
 /**
- * 按钮浮在滚动内容上。页面与面板的操作区容器给 `true`，里面的 `Button` 与 `RoundButton` 在 iOS 画成玻璃，调用方不用改；
- * 自己就是一块玻璃的工具条给 `false`，不把玻璃叠在玻璃上。Android 不看它。
+ * 按钮浮在滚动内容上。页面与面板的操作区容器给 `true`，里面的 `Button` 画成玻璃胶囊，调用方不用改；
+ * 自己就是一块玻璃的工具条给 `false`，不把玻璃叠在玻璃上。
  */
 export const FloatingActions = context(false);
 
 export function Button(props: ButtonProps): JSX.Element {
   describeTrigger(() => ({ label: props.label, hint: props.accessibilityHint, disabled: props.disabled === true || props.busy === true }));
-  const glass = platform.os === "ios" && FloatingActions();
-  const lit = () => props.hero === true && (props.variant ?? "primary") === "primary" && props.disabled !== true;
+  const glass = FloatingActions();
   const look = (): ButtonLook => {
     const variant = props.variant ?? "primary";
-    if (glass) return glassLook(variant, props.disabled === true);
-    return {
-      classes: `${props.block ? PRESS_WIDE : PRESS} ${VARIANTS[variant]} ${props.disabled ? "opacity-40" : ""}`,
-      style: lit() ? { boxShadow: HERO_SHADOW } : undefined,
-    };
+    if (glass && platform.os === "ios") return glassLook(variant, props.disabled === true);
+    const press = props.block ? PRESS_WIDE : PRESS;
+    if (glass) {
+      const drawn = drawnGlassLook(variant, props.disabled === true);
+      return { ...drawn, classes: `${press} ${drawn.classes}` };
+    }
+    return { classes: `${press} ${VARIANTS[variant]} ${props.disabled ? "opacity-40" : ""}` };
   };
   return (
     <BaseButton
@@ -92,11 +77,11 @@ export function Button(props: ButtonProps): JSX.Element {
       accessibilityLabel={props.label}
       accessibilityHint={props.accessibilityHint}
       testID={props.testID}
-      class={`max-w-full shrink-0 flex-row items-center justify-center gap-2 ${SHAPE} ${SIZES[props.size ?? "md"]} ${look().classes} ${props.block ? "self-stretch" : ""}`}
+      class={`max-w-full shrink-0 flex-row items-center justify-center gap-2 ${glass ? "rounded-full" : SHAPE} ${SIZES[props.size ?? "md"]} ${look().classes} ${props.block ? "self-stretch" : ""}`}
       style={look().style}
     >
-      <If when={lit()}>
-        <HeroLight />
+      <If when={look().bed}>
+        <GlassBed class="rounded-full" />
       </If>
       <If
         when={props.busy}
@@ -164,6 +149,23 @@ export function IconButton(props: IconButtonProps): JSX.Element {
   );
 }
 
+/** 几个 `IconButton` 合在一块玻璃胶囊里，和系统工具栏的按钮组一样；只放在浮动的操作区。 */
+export function IconButtonGroup(props: { children: JSX.Element }): JSX.Element {
+  if (platform.os === "ios") {
+    return (
+      <View class="shrink-0 flex-row rounded-full" style={readableGlass("regular interactive")}>
+        {props.children}
+      </View>
+    );
+  }
+  return (
+    <View class="shrink-0 flex-row rounded-full shadow-glass">
+      <GlassBed class="rounded-full" />
+      {props.children}
+    </View>
+  );
+}
+
 export interface RoundButtonProps {
   icon: IconName;
   /** 读屏名称。 */
@@ -172,7 +174,7 @@ export interface RoundButtonProps {
   /** 默认 `soft`：弱强调底；`primary` 只给新建按钮。 */
   tone?: "primary" | "soft" | "muted";
   /** 直径，默认 44（触控区补到 48）。 */
-  size?: 44 | 48 | 56;
+  size?: 44 | 56;
   busy?: boolean;
   disabled?: boolean;
   accessibilityHint?: string;
@@ -185,14 +187,9 @@ const ROUND_TONES = {
   muted: "bg-muted text-foreground active:bg-border",
 };
 
-/** 圆形按钮；玻璃的按压由系统给出。 */
+/** 圆形按钮，用在内容里。 */
 export function RoundButton(props: RoundButtonProps): JSX.Element {
   describeTrigger(() => ({ label: props.label, hint: props.accessibilityHint, disabled: props.disabled === true || props.busy === true }));
-  const glass = platform.os === "ios" && FloatingActions();
-  const look = (): ButtonLook => {
-    if (glass) return glassLook(props.tone === "primary" ? "primary" : "secondary", props.disabled === true);
-    return { classes: `${PRESS} disabled:opacity-40 ${ROUND_TONES[props.tone ?? "soft"]}` };
-  };
   return (
     <BaseButton
       onPress={() => props.onPress?.()}
@@ -202,8 +199,8 @@ export function RoundButton(props: RoundButtonProps): JSX.Element {
       accessibilityLabel={props.label}
       accessibilityHint={props.accessibilityHint}
       testID={props.testID}
-      class={`shrink-0 items-center justify-center rounded-full ${look().classes}`}
-      style={{ ...look().style, width: props.size ?? 44, height: props.size ?? 44 }}
+      class={`shrink-0 items-center justify-center rounded-full ${PRESS} disabled:opacity-40 ${ROUND_TONES[props.tone ?? "soft"]}`}
+      style={{ width: props.size ?? 44, height: props.size ?? 44 }}
     >
       <If when={props.busy} else={<Icon name={props.icon} size={(props.size ?? 44) >= 56 ? 24 : 20} />}>
         <Spinner size={20} accessibilityLabel={null} />

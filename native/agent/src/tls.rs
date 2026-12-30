@@ -4,7 +4,7 @@
 //! release 实测每次约 70ms）并各自常驻一份根证书库；云端 / 更新 / 规则同步 / 私有插件 / 统计
 //! 各有自己的 client。这里只装配一次 [`rustls::ClientConfig`]，经 `use_preconfigured_tls` 交给
 //! 各 client：克隆只复制 `Arc`，根证书库与校验器全进程一份。装配与 reqwest 0.12 rustls 分支
-//! 逐项一致（默认 `CryptoProvider` 否则 ring、全部协议版本、内置 WebPKI 根 + 系统根、SNI、
+//! 逐项一致（默认 `CryptoProvider` 否则 aws-lc-rs、全部协议版本、内置 WebPKI 根 + 系统根、SNI、
 //! ALPN 按 HTTP 版本、每个 client 各自的会话缓存）。引擎侧同一做法见
 //! `native/engine/src/tls.rs`（agent 不依赖引擎，且引擎还有「忽略证书错误」档）。
 //!
@@ -72,11 +72,10 @@ mod imp {
         }
     }
 
-    #[expect(deprecated, reason = "全工程只链接 ring")]
     fn build() -> Result<ClientConfig, String> {
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
         let roots = load_roots()?;
         Ok(ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)

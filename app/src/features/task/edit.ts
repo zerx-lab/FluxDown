@@ -27,6 +27,8 @@ export interface SaveFailure {
   conflict: boolean;
   /** 换目录时，原来的文件取不到，搬不过去。 */
   sourceMissing?: boolean;
+  /** 主机拒绝的是 Cookie：原因写在它的输入框下面。 */
+  cookie?: boolean;
 }
 
 const EDIT_ERRORS: Readonly<Record<string, MessageKey>> = {
@@ -44,6 +46,8 @@ const EDIT_ERRORS: Readonly<Record<string, MessageKey>> = {
   "field-unsupported": "taskEditUnsupported",
   "not-found": "mobileTaskGone",
 };
+
+const COOKIE_CODES = ["cookies-too-long", "invalid-cookies"];
 
 /** 主机给出稳定错误码时写明原因，否则按协议错误说明。`host` 是请求发往的主机名，缺省为当前主机。 */
 export function engineFailure(error: unknown, host?: string, table: Readonly<Record<string, MessageKey>> = EDIT_ERRORS): string {
@@ -84,6 +88,7 @@ export async function submit(
       reason: lostRequestText(error, name) ?? engineFailure(error, name, table),
       conflict: false,
       sourceMissing: mapEngineError(error, EDIT_ERRORS) === "appTaskSourceMissing",
+      cookie: error instanceof Error && COOKIE_CODES.some((code) => error.message.includes(code)),
     };
   }
 }

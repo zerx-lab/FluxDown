@@ -1,5 +1,4 @@
 // 应用自己的设置，以及「下载」「系统」里由这台设备负责的几页。次序与电脑端设置相同。
-import { launch } from "../../../bridge";
 import { t } from "../../../i18n";
 import { registerSettingsPage, registerSheet, type SettingsKeyword, UPDATE_PAGE } from "../../../shell";
 import { appearance, prefs } from "../../../store";
@@ -235,7 +234,8 @@ function registerSystem(): void {
           ]
         : []),
     ],
-    value: () => (updateWaiting() ? t("updateTitleAvailable") : `v${launch.appVersion}`),
+    // 当前版本写在「关于」的第一行，这里不重复。
+    value: () => (updateWaiting() ? t("updateTitleAvailable") : undefined),
     component: UpdatePage,
   });
 }

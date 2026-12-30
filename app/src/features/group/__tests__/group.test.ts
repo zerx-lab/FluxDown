@@ -69,7 +69,7 @@ describe("任务组", () => {
         ...task,
         status: TASK_STATUS.error,
         errorMessage: "HTTP 403 Forbidden",
-        requestMethod: task.taskId === "t-group-1" ? "POST" : "",
+        url: task.taskId === "t-group-1" ? "blob:https://example.com/1" : task.url,
       })),
     );
     await until("其中 1 个不能在这里重试");
@@ -79,6 +79,37 @@ describe("任务组", () => {
       "t-group-2",
       "t-group-3",
     ]);
+  });
+
+  test("全部恢复里有表单提交的下载：先确认再逐个重发，不悄悄略过", async () => {
+    const { app, fake } = await openGroup((core) =>
+      setMembers(core, (task) => ({
+        ...task,
+        status: TASK_STATUS.paused,
+        completedAt: "",
+        requestMethod: task.taskId === "t-group-1" ? "POST" : "",
+      })),
+    );
+    app.onDialog(() => "仍要重试");
+    await app.press("role:button[全部恢复]");
+    await app.waitUntil(() => fake.argsOf(METHOD.DAEMON_TASK_RESUME).length === 1);
+    expect(fake.argsOf(METHOD.DAEMON_TASK_RESUME)).toEqual([{ taskId: "t-group-1" }]);
+    expect(fake.argsOf<{ taskIds: string[] }>(METHOD.DAEMON_TASK_RESUME_MANY)[0]?.taskIds).toEqual(["t-group-2", "t-group-3"]);
+    expect(fake.argsOf(METHOD.DAEMON_GROUP_RESUME)).toHaveLength(0);
+  });
+
+  test("切换主机完成时删除确认随旧主机关闭，请求不会发给新主机", async () => {
+    const { app, fake } = await openScreen("./fixtures/group.tsx");
+    const connect = fake.hold("session.open");
+    await app.press("role:button[换主机]");
+    await app.press("role:button[打开组]");
+    await app.press("role:button[更多操作]");
+    await app.waitUntil(() => app.shows("text:删除组"));
+    await app.press("text:删除组");
+    await app.waitUntil(() => app.shows("text:删除任务和文件"));
+    connect();
+    await app.waitUntil(() => !app.shows("text:删除任务和文件"), { timeout: 5000 });
+    expect(fake.argsOf(METHOD.DAEMON_GROUP_DELETE)).toHaveLength(0);
   });
 
   test("删除失败时留在面板里，成功后离开组页", async () => {

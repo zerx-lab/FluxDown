@@ -121,8 +121,8 @@ describe("删除", () => {
 test("收不到新进度的下载写成最后回报的状态，不写断开前的速度", async () => {
   const moving = (id: string, toDevice: string) => remoteTask(id, { toDevice, status: "downloading", speed: 2 * 1024 * 1024 });
   const screen = await openRemote({ remoteTasks: [moving("near", "pc"), moving("away", "study")] });
-  await screen.until("办公室电脑 · 下载中 · 400 / 1000 B · 2.0 MB/s");
-  expect(screen.says("书房电脑 · 最后回报：下载中 · 400 / 1000 B")).toBe(true);
+  await screen.until("办公室电脑 · 下载中 · 400 / 1000\u00a0B · 2.0\u00a0MB/s");
+  expect(screen.says("书房电脑 · 最后回报：下载中 · 400 / 1000\u00a0B")).toBe(true);
   expect(screen.app.texts().filter((text) => text.includes("MB/s")).length).toBe(1);
 });
 

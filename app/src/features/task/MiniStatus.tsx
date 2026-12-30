@@ -18,7 +18,7 @@ export function MiniStatus(props: { taskId: string; onPress: () => void }): JSX.
     <If when={shown()}>
       {(view) => {
         const text = () => isRecording(view()) ? `${t("liveRecording")} · ${miniText(view(), runtime())}` : miniText(view(), runtime());
-        const left = () => (view().state === "downloading" && !isRecording(view()) ? view().etaSeconds : null);
+        const left = () => (view().state === "downloading" && !isRecording(view()) && !data.readonly() ? view().etaSeconds : null);
         return (
           <Card onPress={() => props.onPress()} accessibilityLabel={text()} testID="task-mini">
             <View class="gap-1.5 px-4 py-2.5">

@@ -3,11 +3,13 @@
  * gen_icon_packs.ts — 生成内置文件图标包（`assets/icon-packs/*.json`）。
  *
  * 用法：
- *     bun scripts/gen_icon_packs.ts [lucide|material|catppuccin|thunder ...]   # 不带参数 = 全部
+ *     bun scripts/gen_icon_packs.ts [zerx-color|lucide|material|catppuccin|thunder ...]   # 不带参数 = 全部
  *
  * 内置包与用户图标包同一份格式（`fluxdown.icon-pack` v2，兼容 v1，解析见 `crates/icon_pack` 与
  * `web/src/lib/icon-pack`），只是编译期嵌入：
  *
+ *   zerx-color.json  Zerx 彩色图标（缺省包，Apache-2.0）：GitHub `zerx-lab/zerx-ui@ZERX_COMMIT` 编译好的图标包，
+ *                    图形与扩展名映射都在上游 `icons/<name>/` 维护，这里只收紧画布留白
  *   lucide.json      简约线性：`crates/components/assets/icons` 的 Lucide 子集，单色 mask，跟随主题文字色
  *   material.json    Material Icon Theme（VS Code 安装量第一，MIT）：npm `material-icon-theme@MATERIAL_VERSION`
  *   catppuccin.json  Catppuccin Icons（MIT）：GitHub `catppuccin/vscode-icons@CATPPUCCIN_TAG`，暗色 mocha / 亮色 latte
@@ -30,6 +32,9 @@ const THUNDER_DIR = join(OUT_DIR, "thunder");
 const MATERIAL_VERSION = "5.39.0";
 const CATPPUCCIN_TAG = "v1.26.0";
 const CATPPUCCIN_RAW = `https://raw.githubusercontent.com/catppuccin/vscode-icons/${CATPPUCCIN_TAG}`;
+
+const ZERX_COMMIT = "8c0d4f3964390bd037c8fef6638982d5972c33e8";
+const ZERX_RAW = `https://raw.githubusercontent.com/zerx-lab/zerx-ui/${ZERX_COMMIT}`;
 
 const FORMAT = "fluxdown.icon-pack";
 const SCHEMA_VERSION = 2;
@@ -99,6 +104,21 @@ async function writePack(file: string, pack: Pack): Promise<void> {
   const text = `${JSON.stringify(pack, null, 1)}\n`;
   await writeFile(join(OUT_DIR, file), text);
   console.log(`${file}: ${Object.keys(pack.icons).length} icons, ${Object.keys(pack.fileExtensions ?? {}).length} extensions, ${text.length} bytes`);
+}
+
+// ─────────────────────────── Zerx（缺省包）───────────────────────────
+
+const ZERX_VIEW_BOX = 'viewBox="0 0 24 24"';
+
+async function zerxPack(): Promise<Pack> {
+  await writeFile(join(OUT_DIR, "LICENSE-zerx.txt"), await fetchText(`${ZERX_RAW}/LICENSE`));
+  const pack = JSON.parse(await fetchText(`${ZERX_RAW}/packages/fluxdown/zerx-color.json`)) as Pack;
+  // 上游图形画在 2..22 内，四周各空 2，同尺寸下比其他包小一圈；各裁掉 1，占比与 Lucide 相同（约 91%）。
+  for (const [name, icon] of Object.entries(pack.icons)) {
+    if (!icon.svg.includes(ZERX_VIEW_BOX)) throw new Error(`zerx: unexpected viewBox in ${name}`);
+    icon.svg = icon.svg.replace(ZERX_VIEW_BOX, 'viewBox="1 1 22 22"');
+  }
+  return pack;
 }
 
 // ─────────────────────────── Lucide（简约线性）───────────────────────────
@@ -372,6 +392,7 @@ const work = await mkdtemp(join(tmpdir(), "fluxdown-icon-packs-"));
 const only = new Set(process.argv.slice(2));
 const wanted = (id: string) => only.size === 0 || only.has(id);
 try {
+  if (wanted("zerx-color")) await writePack("zerx-color.json", await zerxPack());
   if (wanted("lucide")) await writePack("lucide.json", await lucidePack());
   if (wanted("material")) await writePack("material.json", await materialPack(work));
   if (wanted("catppuccin")) await writePack("catppuccin.json", await catppuccinPack(work));

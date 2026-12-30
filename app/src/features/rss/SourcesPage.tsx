@@ -4,7 +4,7 @@ import { signal, View } from "nsh";
 import { t, translate } from "../../i18n";
 import type { RssSourceDto } from "../../shared/protocol";
 import { sourceDisplayName, sourceStatusLine } from "../../shared/rss";
-import { router, usePageHost } from "../../shell";
+import { OfflineNotice, router, usePageHost } from "../../shell";
 import { daemonField, session } from "../../store";
 import { EmptyState, Page, ReorderList, Row, Section, Skeleton, StatusDot } from "../../ui";
 import { isRefreshing, refreshSources, reorderSources } from "./actions";
@@ -53,6 +53,7 @@ export function SourcesPage(): JSX.Element {
         { id: "rss-add", icon: "plus", label: t("appRssAdd"), disabled: session.readonly(), onPress: add },
       ]}
     >
+      <OfflineNotice />
       <If
         when={rssSources().length > 0}
         else={

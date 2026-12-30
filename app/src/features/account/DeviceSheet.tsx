@@ -81,6 +81,7 @@ export function DeviceSheet(props: { params: { id: string }; sheet: SheetControl
       form={form}
       action={t("queueSaveAction")}
       disabled={device() === undefined || name().trim() === device()?.name}
+      dirty={device() !== undefined && name().trim() !== original}
       onSubmit={() => void rename()}
       testID="account-device"
     >

@@ -13,7 +13,7 @@ import {
   progressPercentText,
 } from "../../../shared/downloads";
 import { type BtFilesDto, type BtTaskFileDto, TASK_STATUS, type TaskDto } from "../../../shared/protocol";
-import { taskAction, toast } from "../../../shell";
+import { reasonOf, taskAction, toast } from "../../../shell";
 import { hosts, session } from "../../../store";
 import { attempt } from "../../group/actions";
 import { sameFiles } from "./fileIndex";
@@ -35,26 +35,43 @@ export const useFiles = (taskId: () => string): Poll<BtFilesDto> =>
 
 export const wanted = (file: BtTaskFileDto): boolean => priorityLevel(file.priority) !== "skip";
 
-/** 改一批文件的优先级；返回是否已生效或无需改动。 */
+export interface Refusal {
+  text: string;
+  tone: "warning" | "error";
+}
+
+/** 改一批文件的优先级。没有改成时返回原因，由调用处决定写在哪里。 */
+export async function changePriority(
+  poll: Poll<BtFilesDto>,
+  taskId: string,
+  targets: ReadonlySet<number>,
+  level: PriorityLevel,
+): Promise<Refusal | null> {
+  const files = poll.data()?.files ?? [];
+  const priorities = priorityChanges(files, targets, level);
+  if (priorities.length === 0) return null;
+  if (leavesNothingToDownload(files, priorities)) return { text: t("btFilesKeepOne"), tone: "warning" };
+  const host = hosts.name(session.hostId());
+  try {
+    await poll.mutate(
+      (data) => ({ ...data, files: applyChanges(data.files, priorities) }),
+      () => session.rpc.daemon.task.setFilePriorities({ taskId, priorities }),
+    );
+    return null;
+  } catch (error) {
+    return { text: reasonOf(error, host), tone: "error" };
+  }
+}
+
+/** 同 `changePriority`，原因用提示条说明。 */
 export async function setPriority(
   poll: Poll<BtFilesDto>,
   taskId: string,
   targets: ReadonlySet<number>,
   level: PriorityLevel,
-): Promise<boolean> {
-  const files = poll.data()?.files ?? [];
-  const priorities = priorityChanges(files, targets, level);
-  if (priorities.length === 0) return true;
-  if (leavesNothingToDownload(files, priorities)) {
-    toast.show({ text: t("btFilesKeepOne"), tone: "warning" });
-    return false;
-  }
-  return attempt(() =>
-    poll.mutate(
-      (data) => ({ ...data, files: applyChanges(data.files, priorities) }),
-      () => session.rpc.daemon.task.setFilePriorities({ taskId, priorities }),
-    ),
-  );
+): Promise<void> {
+  const refused = await changePriority(poll, taskId, targets, level);
+  if (refused !== null) toast.show(refused);
 }
 
 export const percent = (downloaded: number, size: number): string => progressPercentText(progressFraction(downloaded, size));
