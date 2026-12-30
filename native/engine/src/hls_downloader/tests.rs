@@ -1990,6 +1990,56 @@ async fn live_track_sequence_gap_is_skipped_not_fatal() -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// 空分片只跳过，不结束录制；末尾的空分片也要推进断点，续录时不再请求。
+#[tokio::test]
+async fn live_empty_segments_are_skipped_not_fatal() -> Result<(), Box<dyn std::error::Error>> {
+    let mut routes = live_segment_routes(5..9);
+    for (path, bodies) in &mut routes {
+        if matches!(path.as_str(), "/live/s6.ts" | "/live/s8.ts") {
+            *bodies = vec![Some(Vec::new())];
+        }
+    }
+    routes.push((
+        "/live/index.m3u8".to_owned(),
+        vec![live_playlist_body(6, 3, true)],
+    ));
+    let address = sequenced_server(routes).await?;
+    let Some(dir) = live_scratch_dir("live_empty").await? else {
+        return Ok(());
+    };
+    let temp = dir.join("live.ts.fdownloading");
+    let db = crate::db::Db::connect("sqlite::memory:").await?;
+    let run = live_run_fixture(
+        address,
+        &live_playlist_text(5, 2, false),
+        fresh_live_temp(&db, &temp).await?,
+        &db,
+        tokio_util::sync::CancellationToken::new(),
+        std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+    )
+    .await?;
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::live::run_live_track(run),
+    )
+    .await??;
+
+    let expected = concat_segments(&[5, 7]);
+    assert!(matches!(outcome.end, super::live::LiveEnd::EndList));
+    assert_eq!(std::fs::read(&temp)?, expected);
+    let checkpoint = db
+        .get_config("hls_resume_t-live")
+        .await?
+        .ok_or("missing cursor")?;
+    assert_eq!(
+        parse_resume_checkpoint(&checkpoint),
+        (2, i64::try_from(expected.len())?, Some(9))
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 #[test]
 fn live_window_rejects_delta_and_unrepresentable_next_sequence() {
     let base = "https://example.com/index.m3u8";
@@ -2329,10 +2379,12 @@ async fn an_interrupted_recording_survives_the_end_of_its_stream()
     let master = "#EXTM3U\n\
         #EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1x1\na.m3u8\n\
         #EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=2x2\nb.m3u8\n";
+    let header_only = vec![(index.clone(), vec![live_playlist_body(5, 0, false)])];
     let other_variants = vec![(index, vec![Some(master.as_bytes().to_vec())])];
     for (routes, recorded, expected) in [
         (ended, 5, vec![0, 1, 2, 3, 4, 5]),
         (other_variants, 3, vec![0, 1, 2]),
+        (header_only, 2, vec![0, 1]),
         (Vec::new(), 4, vec![0, 1, 2, 3]),
     ] {
         assert_eq!(
@@ -2488,6 +2540,52 @@ async fn live_resume_rejects_ambiguous_ended_and_vod_rolling_before_media()
         ["/ended.m3u8", "/rolling.m3u8"]
     );
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// v0.6.14 在首个分片落盘前就写入 `0:0:<序号>:<画质>`，升级后要能从头下载。
+#[tokio::test]
+async fn vod_checkpoint_without_media_restarts_after_upgrade()
+-> Result<(), Box<dyn std::error::Error>> {
+    let master = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1x1\na.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=2x2\nb.m3u8\n";
+    let mut routes = live_segment_routes(4..6);
+    routes.push((
+        "/live/index.m3u8".to_owned(),
+        vec![Some(master.as_bytes().to_vec())],
+    ));
+    routes.push((
+        "/live/b.m3u8".to_owned(),
+        vec![live_playlist_body(4, 2, true)],
+    ));
+    let address = sequenced_server(routes).await?;
+    let dir = tempfile::tempdir()?;
+    let db = crate::db::Db::connect("sqlite::memory:").await?;
+    let url = format!("http://{address}/live/index.m3u8");
+    let dir_text = dir.path().to_string_lossy();
+    db.insert_task("t-vod", &url, "v.ts", &dir_text, 0, 0, "", "", "", 0)
+        .await?;
+    let variant = super::VariantId::of(&HlsVariant {
+        bandwidth: 2,
+        average_bandwidth: None,
+        resolution: Some((2, 2)),
+        uri: format!("http://{address}/live/b.m3u8"),
+        audio_uri: None,
+    });
+    let saved = super::transfer::format_resume_checkpoint(0, 0, 4, Some(variant.encode().as_str()));
+    db.set_config("hls_resume_t-vod", &saved).await?;
+    std::fs::write(dir.path().join("v.ts.fdownloading"), b"")?;
+    let mut params = vod_params("t-vod", &url, dir.path(), &db, crate::intercept::noop())?;
+    params.is_resume = true;
+    let discard = tokio_util::sync::CancellationToken::new();
+    assert!(super::run_hls_download(params, &discard).await.is_none());
+    let task = db.load_task_by_id("t-vod").await?.ok_or("task row")?;
+    assert_eq!(task.status, 3, "{}", task.error_message);
+    assert_eq!(
+        std::fs::read(dir.path().join(&task.file_name))?,
+        concat_segments(&[4, 5])
+    );
     Ok(())
 }
 

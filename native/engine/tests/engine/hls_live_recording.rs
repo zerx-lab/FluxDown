@@ -561,6 +561,36 @@ async fn hls_live_non_playlist_refresh_exhaustion_seals_recorded_content() {
 }
 
 #[tokio::test]
+async fn hls_live_header_only_refresh_retries_and_recovers() {
+    assert_live_refresh(
+        "refresh-empty-recover",
+        vec![
+            playlist(4, 2, false),
+            b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec(),
+            playlist(5, 2, true),
+        ],
+        &[4, 5, 6],
+        3,
+        1,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hls_live_header_only_refresh_exhaustion_seals_recorded_content() {
+    assert_live_refresh(
+        "refresh-empty-exhausted",
+        vec![playlist(4, 2, false), playlist(0, 0, false)],
+        &[4, 5],
+        4,
+        2,
+        Some("播放列表连续 3 次拉取失败"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn hls_live_persistent_sequence_rollback_seals_without_splicing() {
     assert_live_refresh(
         "sequence-rollback",

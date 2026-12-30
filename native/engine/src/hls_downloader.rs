@@ -355,11 +355,16 @@ fn playlist_refused(error: &DownloadError) -> bool {
     ))
 }
 
-/// 源站明确表示播放列表已不存在或不再放行(签名过期、对象已删)。与录制中一样连续失败
+/// 恢复录制时已没有可录的内容:清单被拒绝,或能解析但没有分片(停播后只剩头部)。
+fn playlist_ended(error: &DownloadError) -> bool {
+    playlist_refused(error) || playlist::has_no_segments(error)
+}
+
+/// 源站明确表示播放列表已不存在、不再放行(签名过期、对象已删)或不再列出分片。与录制中一样连续失败
 /// [`MAX_RETRIES`] 次才算数,免得一次抖动就提前结束录制;其间用户暂停即「停止并保存」,
 /// 同样按已下线处理。
 async fn playlist_gone(p: &DownloadParams, url: &str, error: &DownloadError) -> bool {
-    if !playlist_refused(error) {
+    if !playlist_ended(error) {
         return false;
     }
     let spec = DownloadSpec::new(p.spec.clone());
@@ -377,7 +382,7 @@ async fn playlist_gone(p: &DownloadParams, url: &str, error: &DownloadError) -> 
             .map_err(RequestFailure::into_error)
         {
             Err(DownloadError::Cancelled) => return true,
-            Err(error) if playlist_refused(&error) => {}
+            Err(error) if playlist_ended(&error) => {}
             _ => return false,
         }
     }

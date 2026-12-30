@@ -192,6 +192,13 @@ pub(super) fn external_audio_uri(
     chosen.uri.as_deref().map(|u| resolve_uri(base_url, u))
 }
 
+const NO_SEGMENTS: &str = "M3U8 media playlist has no segments";
+
+/// 清单能解析但一个分片都没有：源站重启或停播后会短暂这样返回。
+pub(super) fn has_no_segments(error: &DownloadError) -> bool {
+    matches!(error, DownloadError::Other(message) if message == NO_SEGMENTS)
+}
+
 /// Parse already-fetched M3U8 bytes against a resolved base URL.
 ///
 /// Split out from [`parse_m3u8`] purely for unit-testability: the HTTP fetch
@@ -422,9 +429,7 @@ pub(super) fn parse_m3u8_bytes(base_url: &str, bytes: &[u8]) -> Result<M3u8Conte
 
             let empty_snapshot = live && partial || media.end_list && media.target_duration != 0;
             if segments.is_empty() && !empty_snapshot {
-                return Err(DownloadError::Other(
-                    "M3U8 media playlist has no segments".to_string(),
-                ));
+                return Err(DownloadError::Other(NO_SEGMENTS.to_string()));
             }
 
             let has_map = segments.iter().any(|s| s.map.is_some());

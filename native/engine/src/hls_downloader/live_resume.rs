@@ -33,6 +33,12 @@ fn recording_mode(saved: Checkpoint<'_>, rolling: bool) -> Option<bool> {
             ..
         } => Some(true),
         Checkpoint::Vod if rolling => None,
+        // v0.6.14 stored `0:0:<sequence>:<variant>` before its first segment. With
+        // no recorded media there is nothing to protect: download from scratch.
+        Checkpoint::Legacy {
+            position: (units, bytes, _),
+            ..
+        } if !rolling && (units == 0 || bytes == 0) => Some(false),
         // ENDLIST cannot tell an old live next_seq from a VOD start_seq.
         Checkpoint::Legacy { .. } if !rolling => None,
         _ => Some(rolling),
@@ -212,6 +218,11 @@ mod tests {
         assert!(legacy.is_recording(true).unwrap());
         assert!(Checkpoint::parse(Some("2:8:1:live1|")).is_err());
         assert!(Checkpoint::parse(Some("2:-8:5:live1|")).is_err());
+        for empty in ["0:0:5", "0:0:5:"] {
+            let empty = Checkpoint::parse(Some(empty)).unwrap();
+            assert!(!empty.is_recording(false).unwrap());
+            assert!(empty.is_recording(true).unwrap());
+        }
         assert!(
             Checkpoint::parse(Some("2:8:5"))
                 .unwrap()

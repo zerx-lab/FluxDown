@@ -10,6 +10,7 @@ use super::packaging::convert_single;
 use super::playlist::FetchedPlaylist;
 use super::playlist::HlsSegment;
 use super::playlist::M3u8Content;
+use super::playlist::has_no_segments;
 use super::playlist::reject_not_hls;
 use super::playlist::retain_separate_audio;
 use super::record_task_warning;
@@ -973,6 +974,8 @@ pub(super) async fn refetch_live_playlist(
                 // 已确认是直播的刷新偶尔收到网关 HTML / 非清单内容时，沿用
                 // 拉取重试预算，耗尽后定稿已录内容；绝不退回普通 HTTP 下载。
                 Err(error @ DownloadError::NotAnHlsPlaylist(_)) => reject_not_hls(error),
+                // 源站重启或停播后会短暂返回没有分片的清单，同样重试后定稿。
+                Err(error) if has_no_segments(&error) => error,
                 // 语义上不支持的清单（如 EXT-X-SKIP）仍是致命错误。
                 Err(error) => return Err(RequestFailure::Fatal(error)),
             },
@@ -1172,6 +1175,18 @@ pub(super) async fn run_live_track(run: LiveRun) -> Result<LiveOutcome, Download
                 seg.map.as_ref().map(|m| (m.uri.clone(), m.byte_range));
 
             let prepared = match result {
+                // 空分片没有内容可写：像 GAP 一样只推进序号，由后续分片或本轮末尾提交。
+                Ok(data) if data.is_empty() => {
+                    failures = 0;
+                    record_task_warning(
+                        &db,
+                        sink.as_ref(),
+                        &task_id,
+                        format!("HLS {label}直播分片（序号 {sequence}）内容为空，已跳过"),
+                    )
+                    .await;
+                    continue;
+                }
                 Ok(data) => ensure_live_init(&shared, seg, last_map.as_ref(), &mut init_cache)
                     .await
                     .map(|()| data),
