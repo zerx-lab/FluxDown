@@ -486,6 +486,10 @@ fn rss_download_batch_waits_for_slots_without_blocking_config_patch() {
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => panic!("accept RSS request: {error}"),
             };
+            // Windows / macOS 上 accept 出来的套接字继承监听端的非阻塞模式，请求未到时读取会直接报 WouldBlock。
+            stream
+                .set_nonblocking(false)
+                .expect("set RSS connection blocking");
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

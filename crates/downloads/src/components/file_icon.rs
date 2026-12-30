@@ -113,38 +113,72 @@ pub(crate) fn named_file_icon(
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use fluxdown_ui_icon_pack::{IconPackState, SystemIconKey};
+    use gpui::SharedString;
+
     use super::{FileKind, Window, file_icon};
 
-    struct IconTest;
+    /// 图标只能在渲染阶段绘制（彩色图标包经 `Window::use_asset` 取栅格）。
+    struct IconTest {
+        kind: FileKind,
+        system_lookups: Rc<Cell<usize>>,
+    }
 
     impl gpui::Render for IconTest {
         fn render(
             &mut self,
-            _: &mut Window,
-            _: &mut gpui::Context<Self>,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            gpui::div()
-        }
-    }
-
-    #[test]
-    fn directory_skips_default_system_file_icon_lookup() {
-        let mut app = gpui::TestApp::new();
-        app.update(|cx| {
-            gpui_component::init(cx);
-            fluxdown_ui_theme::init(cx);
-        });
-        let mut win = app.open_window(|_, _| IconTest);
-        win.update(|_, window, cx| {
-            drop(file_icon(
+            let lookups = Rc::clone(&self.system_lookups);
+            file_icon(
                 "shows.mkv",
-                FileKind::Directory,
-                |_| panic!("directory must not request an extension-based icon"),
+                self.kind,
+                move |physical| {
+                    lookups.set(lookups.get() + 1);
+                    SystemIconKey::for_extension(SharedString::from("mkv"), physical)
+                },
                 false,
                 gpui::px(16.0),
                 window,
                 cx,
-            ));
+            )
+        }
+    }
+
+    /// 用 `pack` 渲染一次 `shows.mkv`，返回请求系统图标的次数。
+    fn system_lookups(pack: &str, kind: FileKind) -> usize {
+        let lookups = Rc::new(Cell::new(0));
+        let mut app = gpui::TestApp::new();
+        app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            cx.set_global(IconPackState::new(pack));
         });
+        let system_lookups = Rc::clone(&lookups);
+        let mut win = app.open_window(move |_, _| IconTest {
+            kind,
+            system_lookups,
+        });
+        win.draw();
+        lookups.get()
+    }
+
+    #[test]
+    fn directory_skips_system_file_icon_lookup() {
+        // 对照：同名普通文件会请求，说明确实走到了系统图标环节。
+        assert!(system_lookups("builtin:system", FileKind::Video) > 0);
+        assert_eq!(system_lookups("builtin:system", FileKind::Directory), 0);
+    }
+
+    /// 默认包是彩色图标：在这里绘制不得 panic，也不经过系统图标。
+    #[test]
+    fn default_pack_draws_directory_icon() {
+        assert_eq!(
+            system_lookups(fluxdown_ui_icon_pack::DEFAULT_PACK, FileKind::Directory),
+            0
+        );
     }
 }
