@@ -12,6 +12,7 @@ use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use super::tunnel::PROXY_AUTH;
 use super::{Entry, Request};
 use crate::ftp_downloader::{listing, url_decode};
 use listing::{Control, Listing};
@@ -252,7 +253,7 @@ async fn run<T: Send + 'static>(
     .map_err(|err| match err {
         listing::LIMIT => "remoteLimit",
         listing::CONNECTION => CONNECTION,
-        AUTH | CHANGED | CONNECTION | CANCELLED | TLS => err,
+        AUTH | CHANGED | CONNECTION | CANCELLED | TLS | PROXY_AUTH => err,
         _ => INVALID,
     })
     .map_err(String::from)

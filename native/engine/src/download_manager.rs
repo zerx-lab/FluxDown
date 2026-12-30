@@ -827,7 +827,7 @@ pub struct DownloadManager {
     replayable_requests: HashMap<String, ReplayableRequest>,
     /// 未完成任务的 HLS 会话 Cookie：有的站点只下发一次，暂停后继续仍要带上。
     /// 完成、删除或换源时清除，不落库。
-    hls_sessions: HashMap<String, launch::RetainedSession>,
+    hls_sessions: HashMap<String, crate::request_spec::SessionCookies>,
     /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
     /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
     browser_hosted_tasks: HashMap<String, BrowserHostedTask>,

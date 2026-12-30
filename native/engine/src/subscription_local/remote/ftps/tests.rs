@@ -174,3 +174,43 @@ async fn refusing_auth_tls_never_gets_credentials_or_a_plaintext_retry() {
     .unwrap();
     assert!(matches!(result, Err(message) if message == TLS));
 }
+
+#[tokio::test]
+async fn rejected_proxy_login_is_reported_and_moves_to_the_next_route() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = |url: &str| crate::proxy_config::ProxyConfig::from_proxy_url(url);
+    let mut req = Request {
+        root: "ftps://files.test/".into(),
+        proxy: Some(route(&format!("http://{}", server.local_addr().unwrap()))),
+        login: Some(("private-name".into(), "private-password".into())),
+        fingerprint: None,
+        auto: Some(super::super::Auto::Ready(
+            vec![route("http://next.test:8080")].into_iter(),
+        )),
+    };
+    let proxy = async {
+        let (socket, _) = server.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "CONNECT files.test:21 HTTP/1.1\r\n");
+        while line != "\r\n" {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(proxy, list(&req, false)).1
+    })
+    .await
+    .unwrap()
+    .err();
+    assert_eq!(error.as_deref(), Some("remoteProxyAuth"));
+    assert!(req.fail_over("remoteProxyAuth").await);
+    assert_eq!(req.proxy.unwrap().host, "next.test");
+}

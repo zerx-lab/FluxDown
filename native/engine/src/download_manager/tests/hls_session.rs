@@ -10,7 +10,7 @@ use crate::download_manager::{DownloadManager, NewTaskSpec};
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-/// 清单第一次请求时下发 `once=1`，此后所有请求都要带它；`/held` 永不应答，让任务停在中途。
+/// 清单第一次请求时下发 `once=1` 并删除 `login`，此后所有请求都要带 `once=1`；`/held` 永不应答，让任务停在中途。
 async fn serve(listener: TcpListener, seen: Seen) {
     let mut given = false;
     let mut held = Vec::new();
@@ -48,7 +48,7 @@ async fn serve(listener: TcpListener, seen: Seen) {
             (
                 "200 OK",
                 if first {
-                    "Set-Cookie: once=1; Path=/\r\n"
+                    "Set-Cookie: once=1; Path=/\r\nSet-Cookie: login=; Max-Age=0; Path=/\r\n"
                 } else {
                     ""
                 },
@@ -137,6 +137,38 @@ async fn paused_hls_keeps_a_cookie_the_server_sends_only_once() {
     assert!(!manager.hls_sessions.contains_key(&id));
 }
 
+async fn resumed_playlist_cookie(manager: &mut DownloadManager, id: &str, seen: &Seen) -> String {
+    let mut done_rx = manager.take_done_rx().unwrap();
+    manager.resume_task(id).await;
+    let requested = wait_for(seen, "/index.m3u8", 2);
+    tokio::pin!(requested);
+    loop {
+        tokio::select! {
+            () = &mut requested => break,
+            Some(done) = done_rx.recv() => manager.on_task_done(done).await,
+        }
+    }
+    let seen = seen.lock().unwrap();
+    let (_, cookie) = seen
+        .iter()
+        .rfind(|(path, _)| path == "/index.m3u8")
+        .unwrap();
+    cookie.clone()
+}
+
+#[tokio::test]
+async fn resumed_hls_resends_the_login_cookie_the_server_deleted() {
+    let dir = FiletrackTestDir::new("hls_session_deleted");
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let (mut manager, id, seen) = start_and_pause(&dir, &db).await;
+    // 删除在当次运行内生效。
+    let held = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(held, ("/held".to_owned(), "once=1".to_owned()));
+
+    let cookie = resumed_playlist_cookie(&mut manager, &id, &seen).await;
+    assert_eq!(cookie, "login=a; once=1");
+}
+
 #[tokio::test]
 async fn hls_session_is_dropped_when_the_captured_cookie_changes() {
     let dir = FiletrackTestDir::new("hls_session_changed");
@@ -149,21 +181,6 @@ async fn hls_session_is_dropped_when_the_captured_cookie_changes() {
         .execute(db.pool())
         .await
         .unwrap();
-    let mut done_rx = manager.take_done_rx().unwrap();
-    manager.resume_task(&id).await;
-    let requested = wait_for(&seen, "/index.m3u8", 2);
-    tokio::pin!(requested);
-    loop {
-        tokio::select! {
-            () = &mut requested => break,
-            Some(done) = done_rx.recv() => manager.on_task_done(done).await,
-        }
-    }
-
-    let seen = seen.lock().unwrap();
-    let (_, cookie) = seen
-        .iter()
-        .rfind(|(path, _)| path == "/index.m3u8")
-        .unwrap();
+    let cookie = resumed_playlist_cookie(&mut manager, &id, &seen).await;
     assert_eq!(cookie, "login=b");
 }

@@ -470,12 +470,14 @@ impl DownloadSpec {
     }
 
     pub(crate) fn for_hls(mut base: RequestSpec) -> Self {
-        base.session_cookies = Some(
-            base.retained_session
-                .take()
-                .unwrap_or_default()
-                .resume(&base.origin_headers),
-        );
+        let session = base.retained_session.take().unwrap_or_default();
+        // 请求头里的 Cookie 优先于 `cookies`，与实际发送的一致。
+        let login = base
+            .extra_headers
+            .iter()
+            .find_map(|(name, value)| name.eq_ignore_ascii_case("cookie").then_some(value))
+            .unwrap_or(&base.cookies);
+        base.session_cookies = Some(session.resume(login, &base.origin_headers));
         Self::new(base)
     }
 

@@ -19,6 +19,8 @@ struct Jars {
 #[derive(Default)]
 struct Storage {
     generation: u64,
+    // 会话依附的登录 Cookie（捕获的，或插件给出的）；换过就不再沿用服务器下发的值。
+    login: Option<String>,
     https: Option<Box<Jars>>,
     // Only ordinary HTTPS-set cookies can be offered to cleartext requests.
     // Keep this separate even for loopback hosts, which cookie stores may treat as secure.
@@ -67,18 +69,48 @@ impl SessionCookies {
     }
 
     pub(crate) fn for_origins(rules: &[super::OriginHeaders]) -> Self {
-        Self::default().resume(rules)
+        let mut session = Self::default();
+        session.advance();
+        session.scope(rules);
+        session
     }
 
-    /// 同一任务再次运行：沿用服务器下发的会话，拒绝上次运行的迟到写入。
+    /// 同一任务再次运行：沿用服务器下发且仍有效的 Cookie，拒绝上次运行的迟到写入。
+    /// `login` 是本次运行的登录 Cookie（插件补丁已应用），与上次不同就从空会话开始，
+    /// 旧账号的服务器 Cookie 不能盖住新凭据。
     /// 插件指定的精确来源凭据每次运行都重新给出，因此从空会话开始。
-    pub(crate) fn resume(mut self, rules: &[super::OriginHeaders]) -> Self {
-        self.advance();
+    pub(crate) fn resume(mut self, login: &str, rules: &[super::OriginHeaders]) -> Self {
+        let mut storage = self.lock();
+        storage.generation += 1;
+        let generation = storage.generation;
+        if storage.login.as_deref() != Some(login) {
+            *storage = Storage {
+                generation,
+                login: Some(login.to_owned()),
+                ..Storage::default()
+            };
+        }
+        let Storage {
+            https,
+            https_non_secure,
+            http,
+            ..
+        } = &mut *storage;
+        for jars in [https, https_non_secure, http].into_iter().flatten() {
+            // 删除和过期只对当时那次运行有效：重试要能重新发送登录 Cookie。
+            jars.replaced = Jar::default();
+        }
+        drop(storage);
+        self.generation = generation;
+        self.scope(rules);
+        self
+    }
+
+    fn scope(&mut self, rules: &[super::OriginHeaders]) {
         self.scoped = None;
         for rule in rules {
             self.reset_origin_cookie(&rule.origin, &rule.headers);
         }
-        self
     }
 
     pub(crate) fn reset_origin_cookie(&mut self, origin: &str, headers: &HashMap<String, String>) {
@@ -295,6 +327,49 @@ mod tests {
     use super::{HeaderMap, SET_COOKIE, SessionCookies, Url};
 
     #[test]
+    fn resumed_session_resends_the_login_cookie_the_server_had_removed() {
+        for scheme in ["https", "http"] {
+            let url = Url::parse(&format!("{scheme}://media.example.test/list")).unwrap();
+            let segment = Url::parse("http://media.example.test/part").unwrap();
+            for removal in ["sid=; Max-Age=0; Path=/", "sid=b; Max-Age=0; Path=/"] {
+                let first = SessionCookies::default().resume("sid=a", &[]);
+                let mut headers = HeaderMap::new();
+                headers.append(SET_COOKIE, removal.parse().unwrap());
+                headers.append(SET_COOKIE, "once=1; Path=/".parse().unwrap());
+                first.store(&url, &headers);
+                // 本次运行内，删除仍然生效。
+                assert_eq!(first.header(&url, "sid=a", scheme == "http"), "once=1");
+
+                let second = first.resume("sid=a", &[]);
+                for target in [&url, &segment] {
+                    assert_eq!(
+                        second.header(target, "sid=a", scheme == "http"),
+                        "sid=a; once=1",
+                        "{scheme} {target}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_session_keeps_a_valid_rotation_until_the_login_cookie_changes() {
+        let url = Url::parse("https://media.example.test/list").unwrap();
+        let first = SessionCookies::default().resume("sid=a", &[]);
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, "sid=a2; Path=/".parse().unwrap());
+        first.store(&url, &headers);
+
+        let second = first.clone().resume("sid=a", &[]);
+        assert_eq!(second.header(&url, "sid=a", false), "sid=a2");
+        let third = second.resume("sid=b", &[]);
+        assert_eq!(third.header(&url, "sid=b", false), "sid=b");
+        // 上次运行的迟到响应不能写进新会话。
+        first.store(&url, &headers);
+        assert_eq!(third.header(&url, "sid=b", false), "sid=b");
+    }
+
+    #[test]
     fn upgrade_fallback_preserves_https_capture_and_tombstones() {
         let session = SessionCookies::default();
         let http = Url::parse("http://media.example.test/list").unwrap();
@@ -431,9 +506,9 @@ mod tests {
     fn resumed_session_keeps_server_cookies_and_rejects_the_previous_run() {
         let url = Url::parse("https://video.test/live/index.m3u8").unwrap();
         let set = |value: &str| HeaderMap::from_iter([(SET_COOKIE, value.parse().unwrap())]);
-        let first = SessionCookies::default().resume(&[]);
+        let first = SessionCookies::default().resume("", &[]);
         first.store(&url, &set("sid=one; Path=/"));
-        let second = first.clone().resume(&[]);
+        let second = first.clone().resume("", &[]);
         assert_eq!(second.header(&url, "", false), "sid=one");
         first.store(&url, &set("sid=late; Path=/"));
         assert_eq!(second.header(&url, "", false), "sid=one");
