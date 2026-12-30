@@ -586,6 +586,7 @@ struct QueuedTask {
     proxy_url: String,
     /// Per-task user-agent override. Empty = use global UA setting.
     user_agent: String,
+    initial_captured_user_agent: bool,
     /// Named queue ID this task belongs to. Empty = default queue.
     queue_id: String,
     /// Checksum spec for post-download integrity verification.
@@ -822,6 +823,9 @@ pub struct DownloadManager {
     /// Process-local browser non-GET requests for resuming unfinished tasks.
     /// Removed on completion, deletion, or URL replacement; never persisted.
     replayable_requests: HashMap<String, ReplayableRequest>,
+    /// 未完成任务的 HLS 会话 Cookie：有的站点只下发一次，暂停后继续仍要带上。
+    /// 完成、删除或换源时清除，不落库。
+    hls_sessions: HashMap<String, launch::RetainedSession>,
     /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
     /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
     browser_hosted_tasks: HashMap<String, BrowserHostedTask>,
@@ -1088,6 +1092,7 @@ impl DownloadManager {
             priority_task_id: None,
             auto_paused_ids: Vec::new(),
             replayable_requests: HashMap::new(),
+            hls_sessions: HashMap::new(),
             browser_hosted_tasks: HashMap::new(),
             pending_file_unlinks: HashMap::new(),
             reserved_temp_paths: Arc::new(Mutex::new(HashSet::new())),

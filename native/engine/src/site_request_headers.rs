@@ -1,7 +1,7 @@
 //! User-configured, origin-scoped defaults for download requests.
 
 use reqwest::Url;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, REFERER};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, REFERER, USER_AGENT};
 
 /// Host-local daemon configuration key.
 pub const KEY: &str = "site_request_headers";
@@ -76,6 +76,10 @@ impl SiteRequestHeaders {
                     return Err(error("duplicate header name"));
                 }
             }
+            // Keep duplicate detection above case-insensitive even for blank entries.
+            if headers.get(USER_AGENT).is_some_and(HeaderValue::is_empty) {
+                headers.remove(USER_AGENT);
+            }
             rules.push((origin, headers));
         }
         Ok(Self(rules))
@@ -139,6 +143,7 @@ mod tests {
             r#"[{"origin":"https://example.com","headers":{"Range":"bytes=0-3"}}]"#,
             r#"[{"origin":"https://example.com","headers":{"X-Test":"a\nb"}}]"#,
             r#"[{"origin":"https://example.com","headers":{"X-Test":"a","x-test":"b"}}]"#,
+            r#"[{"origin":"https://example.com","headers":{"User-Agent":" ","user-agent":"b"}}]"#,
             r#"[{"origin":"https://example.com","headers":{"Referer":"file:///x"}}]"#,
             r#"[{"origin":"https://example.com","headers":{"X-Test":"a"}},{"origin":"https://EXAMPLE.com:443/","headers":{"X-Test":"b"}}]"#,
         ] {

@@ -554,6 +554,7 @@ pub(super) struct PreparedTask {
     torrent_file_bytes: Vec<u8>,
     proxy_url: String,
     user_agent: String,
+    initial_captured_user_agent: bool,
     queue_id: String,
     checksum: String,
     ignore_tls_errors: bool,
@@ -1078,13 +1079,12 @@ impl DownloadManager {
         }
         // 单任务 UA 也属于请求身份。将显式覆盖值并入已持久化请求头，使暂停、
         // 进程重启后的 resume 与首次请求一致；调用方已捕获的 User-Agent 优先。
-        if !user_agent.is_empty()
-            && !extra_headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("user-agent"))
-        {
-            extra_headers.insert("User-Agent".to_string(), user_agent.clone());
-        }
+        let initial_captured_user_agent =
+            crate::http_request::snapshot_task_user_agent(&mut extra_headers, &user_agent);
+        // resolver 可能整表替换请求头。客户端默认 UA 与恢复时一样取基础快照。
+        let user_agent = crate::http_request::selected_user_agent(&extra_headers)
+            .filter(|captured| *captured != user_agent)
+            .map_or(user_agent, str::to_owned);
         // 任务必属队列：未指定时归入内置主队列（'' 不再是有效归属，统一
         // 覆盖旧客户端信号 / aria2 / REST / CLI 等所有创建入口）。
         let queue_id = if queue_id.is_empty() {
@@ -1260,6 +1260,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,
@@ -1333,6 +1334,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,
@@ -1447,6 +1449,11 @@ impl DownloadManager {
                 probe_spec.egress = egress.router.clone();
                 probe_spec.site_request_headers = self.site_request_headers.clone();
                 probe_spec.explicit_user_agent = !user_agent.trim().is_empty();
+                probe_spec.initial_captured_user_agent = initial_captured_user_agent;
+                if probe_spec.initial_captured_user_agent {
+                    probe_spec.initial_capture_fallback_ua =
+                        Some(self.resolved_task_ua("", &queue_id).to_owned());
+                }
                 if !probe_spec.explicit_user_agent {
                     probe_spec.site_user_agent_rules = self.site_user_agent_rules.clone();
                 }
@@ -1492,6 +1499,7 @@ impl DownloadManager {
             torrent_file_bytes,
             proxy_url,
             user_agent,
+            initial_captured_user_agent,
             queue_id,
             checksum,
             ignore_tls_errors,

@@ -167,7 +167,7 @@ Pick the recipe by credential type:
 Limits:
 
 - Refreshing stops after **5 consecutive refreshes that never produced a successful response** (credentials that never work). A credential that succeeded at least once before being rejected counts as normally used, which resets the counter — so one-token-per-request schemes can refresh as often as needed.
-- Concurrent rejections are **single-flighted**: one plugin call serves them all; a request already sent with an outdated identity is simply resent with the current one. If the plugin changes nothing, that identity generation is marked rejected and is not asked again.
+- Concurrent rejections are **single-flighted**: one plugin call serves them all; a request already sent with an outdated identity is simply resent with the current one. If the plugin changes nothing, a plain HTTP task does not ask again for that identity. HLS / DASH tasks track this per status code and rejected address (query string included, fragment ignored): another address that is rejected asks the plugin again, while the same address normally does not (only the latest 128 rejections are remembered). A successful refresh starts over.
 - Refreshed credentials are **not persisted**; the next run starts from `prepare` again.
 - Non-HTTP tasks cannot refresh `url` (other credential fields work). `refresh` cannot change `method`, `body`, `segments`, `maxConnections`, `maxRangeBytes`, `fileName` or `ephemeral`.
 - `failed` retries have their own allowance of 5 and are **not** affected by the auto-retry switch.
