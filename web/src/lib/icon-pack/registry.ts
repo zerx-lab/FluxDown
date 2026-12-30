@@ -5,20 +5,27 @@ import catppuccinText from '@icon-packs/catppuccin.json?raw'
 import lucideText from '@icon-packs/lucide.json?raw'
 import materialText from '@icon-packs/material.json?raw'
 import thunderText from '@icon-packs/thunder.json?raw'
+import zerxColorText from '@icon-packs/zerx-color.json?raw'
 import { defaultIcon, isPackRef, matchedIcon, parseIconPack } from './pack'
 import type { FileKind, IconPack, PackIcon } from './pack'
 
 export const FILE_ICON_PACK_KEY = 'appearance.file_icon_pack'
 export const SYSTEM_PACK_ID = 'system'
-/** 未设置偏好时的选择（桌面 = 系统图标；Web 经回退显示 Lucide）。 */
-export const DEFAULT_PACK = 'builtin:system'
+/** 未设置偏好时的选择（同桌面与移动端）。 */
+export const DEFAULT_PACK = 'builtin:zerx-color'
 export const FALLBACK_PACK = 'builtin:lucide'
 const MAX_CHAIN = 8
 
 /** 设置页展示顺序（同 `BUILTIN_PACK_IDS`）。 */
-export const BUILTIN_PACK_IDS = [SYSTEM_PACK_ID, 'lucide', 'material', 'catppuccin', 'thunder'] as const
+export const BUILTIN_PACK_IDS = ['zerx-color', SYSTEM_PACK_ID, 'lucide', 'material', 'catppuccin', 'thunder'] as const
 
-const BUILTIN_SOURCES: Record<string, string> = { lucide: lucideText, material: materialText, catppuccin: catppuccinText, thunder: thunderText }
+const BUILTIN_SOURCES: Record<string, string> = {
+  'zerx-color': zerxColorText,
+  lucide: lucideText,
+  material: materialText,
+  catppuccin: catppuccinText,
+  thunder: thunderText,
+}
 
 const BUILTINS = new Map<string, IconPack>()
 for (const [id, text] of Object.entries(BUILTIN_SOURCES)) {

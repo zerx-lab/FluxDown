@@ -1350,6 +1350,7 @@
   "themeModeDark": "Dark",
   "fileIconPack": "File Icons",
   "fileIconPackDesc": "Icon style for files in the task list, independent of the theme",
+  "fileIconPackZerx": "Zerx",
   "fileIconPackSystem": "System",
   "fileIconPackLucide": "Minimal",
   "fileIconPackMaterial": "Material",

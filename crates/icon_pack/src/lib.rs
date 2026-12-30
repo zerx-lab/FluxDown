@@ -27,8 +27,8 @@ pub use pack::{
     is_pack_ref, parse_icon_pack, svg_is_safe,
 };
 pub use registry::{
-    BUILTIN_PACK_IDS, DEFAULT_DESKTOP_PACK, FALLBACK_PACK, FileIconChoice, IconPackState,
-    SYSTEM_PACK_ID, active_icon_packs, apply_icon_pack_preference, builtin_pack,
+    BUILTIN_PACK_IDS, DEFAULT_PACK, FALLBACK_PACK, FileIconChoice, IconPackState, SYSTEM_PACK_ID,
+    active_icon_packs, apply_icon_pack_preference, builtin_pack,
 };
 pub use render::{IconPackAssets, pack_icon};
 

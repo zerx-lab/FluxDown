@@ -5,9 +5,11 @@ import catppuccin from "../../../assets/icon-packs/catppuccin.json";
 import lucide from "../../../assets/icon-packs/lucide.json";
 import material from "../../../assets/icon-packs/material.json";
 import thunder from "../../../assets/icon-packs/thunder.json";
+import zerxColor from "../../../assets/icon-packs/zerx-color.json";
 import { defaultIcon, type FileKind, type IconPack, matchedIcon, type PackIcon, parseIconPack } from "../shared/files";
 
 const SOURCES = new Map<string, unknown>([
+  ["zerx-color", zerxColor],
   ["lucide", lucide],
   ["material", material],
   ["catppuccin", catppuccin],
@@ -28,15 +30,16 @@ function builtin(id: string): IconPack {
   return pack;
 }
 
-const selected = signal("lucide");
+const DEFAULT_ID = "zerx-color";
+const selected = signal(DEFAULT_ID);
 
 /**
- * 应用偏好 `appearance.file_icon_pack`（`builtin:<id>`）。系统图标与自定义包在手机上不可用，
- * 与 Web 一样改用 Lucide。
+ * 应用偏好 `appearance.file_icon_pack`（`builtin:<id>`）。手机上取不到系统图标，与 Web 一样改用 Lucide；
+ * 自定义包与不认识的包用默认包。
  */
 export function setFileIconPack(preference: unknown): void {
   const id = typeof preference === "string" && preference.startsWith("builtin:") ? preference.slice("builtin:".length) : "";
-  selected.set(SOURCES.has(id) ? id : "lucide");
+  selected.set(id === "system" ? "lucide" : SOURCES.has(id) ? id : DEFAULT_ID);
 }
 
 export interface ResolvedFileIcon {

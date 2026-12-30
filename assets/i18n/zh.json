@@ -1350,6 +1350,7 @@
   "themeModeDark": "深色",
   "fileIconPack": "文件图标",
   "fileIconPackDesc": "任务列表中文件的图标风格，与主题相互独立",
+  "fileIconPackZerx": "Zerx",
   "fileIconPackSystem": "系统",
   "fileIconPackLucide": "简约",
   "fileIconPackMaterial": "Material",
