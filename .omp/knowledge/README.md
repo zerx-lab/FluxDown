@@ -118,7 +118,7 @@ CDN 加速网络（用户 2026-11-30 决定，遥测红线第二个例外）：c
 
 ### Rust 安全
 
-Rust 默认安全：`unsafe`（块 / fn / impl / extern / 属性）仅限经审查、std 与现有直接依赖无**语义等价**安全替代的平台边界；必须 cfg + SAFETY + 最小范围 + 健全的安全接口 + RAII/线程归属，禁止 unsafe Send/Sync。不得为去 unsafe 破坏预分配、并发写、大卷空间或错误语义；`native/{api,protocol,nmh,mobile}` 与 `scripts/desktop-dev` 的项目源码保持零 unsafe（宏展开/依赖另审：UniFFI 生成胶水为独立审计边界）。`native/daemon` 仅允许 `native/daemon/src/directory_check.rs` 在 Windows 用 `GetFileInformationByHandleEx(FileIdInfo)`（不支持的卷回退 `GetFileInformationByHandle`）核对已确认目录的身份；`crates/*` 唯一例外仍为 `crates/app/src/app_icon.rs` 的 macOS `setApplicationIconImage(Some)` 单个调用（用户 2026-10-30 决定）。细则见 `rule://no-unsafe-in-rust`。
+Rust 默认安全：`unsafe`（块 / fn / impl / extern / 属性）仅限经审查、std 与现有直接依赖无**语义等价**安全替代的平台边界；必须 cfg + SAFETY + 最小范围 + 健全的安全接口 + RAII/线程归属，禁止 unsafe Send/Sync。不得为去 unsafe 破坏预分配、并发写、大卷空间或错误语义；`native/{api,protocol,nmh,mobile}` 与 `scripts/desktop-dev` 的项目源码保持零 unsafe（宏展开/依赖另审：UniFFI 生成胶水为独立审计边界）。`native/daemon` 仅允许 `native/daemon/src/directory_check.rs` 在 Windows 用 `GetFileInformationByHandleEx(FileIdInfo)`（不支持的卷回退 `GetFileInformationByHandle`）核对已确认目录的身份，以及与 agent 共用的 `native/windows_acl.rs` 收紧私有文件权限；`crates/*` 唯一例外仍为 `crates/app/src/app_icon.rs` 的 macOS `setApplicationIconImage(Some)` 单个调用（用户 2026-10-30 决定）。细则见 `rule://no-unsafe-in-rust`。
 
 ---
 
