@@ -1,6 +1,6 @@
 // 分类列表的读取与修改。整份列表存在一个偏好里，所以每次都在最新的列表上改动并立即发出，不写回打开页面时的旧副本。
 import { untracked } from "nsh";
-import { t, translate } from "../../../i18n";
+import { type MessageKey, t, translate } from "../../../i18n";
 import { categoriesFromPreference, categoryLabel } from "../../../shared/downloads";
 import { categoryDirUnder } from "../../../shared/files";
 import type { CustomCategoryDto, JsonValue } from "../../../shared/protocol";
@@ -112,3 +112,37 @@ export const CATEGORY_ICONS: Readonly<Record<string, IconName>> = {
 };
 
 export const categoryIcon = (icon: string): IconName => CATEGORY_ICONS[icon] ?? "file";
+
+/** 供选择的图标名：画出来相同的只留第一个。 */
+export const PICKABLE_ICONS: readonly string[] = Object.keys(CATEGORY_ICONS).filter(
+  (key, index, keys) => keys.findIndex((other) => CATEGORY_ICONS[other] === CATEGORY_ICONS[key]) === index,
+);
+
+/** 图标选择器里读屏念的名称。 */
+export const CATEGORY_ICON_NAMES: Readonly<Record<string, MessageKey>> = {
+  folders: "appCategoryIconFolders",
+  film: "appCategoryIconFilm",
+  music: "appCategoryIconMusic",
+  fileText: "appCategoryIconFileText",
+  image: "appCategoryIconImage",
+  archive: "appCategoryIconArchive",
+  file: "appCategoryIconFile",
+  code: "appCategoryIconCode",
+  database: "appCategoryIconDatabase",
+  gamepad: "appCategoryIconGamepad",
+  globe: "appCategoryIconGlobe",
+  bookmark: "appCategoryIconBookmark",
+  box: "appCategoryIconBox",
+  cpu: "appCategoryIconCpu",
+  disc: "appCategoryIconDisc",
+  font: "appCategoryIconFont",
+  hardDrive: "appCategoryIconHardDrive",
+  library: "appCategoryIconLibrary",
+  package2: "appCategoryIconPackage",
+  pen: "appCategoryIconPen",
+  printer: "appCategoryIconPrinter",
+  smartphone: "appCategoryIconSmartphone",
+  subtitles: "appCategoryIconSubtitles",
+  type: "appCategoryIconType",
+  zap: "appCategoryIconZap",
+};

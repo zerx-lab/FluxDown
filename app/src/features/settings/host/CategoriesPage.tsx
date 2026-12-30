@@ -13,7 +13,8 @@ import { HostSettingsPage } from "../services/rows";
 import { saveError } from "../services/text";
 import {
   categories,
-  CATEGORY_ICONS,
+  CATEGORY_ICON_NAMES,
+  PICKABLE_ICONS,
   categoryIcon,
   categoryName,
   editCategories,
@@ -292,13 +293,13 @@ export function CategorySheet(props: { params: { id?: string }; sheet: SheetCont
         />
       </Section>
       <Section title={t("categoryIcon")}>
-        <View class="flex-row flex-wrap justify-between p-2">
-          <Each of={Object.keys(CATEGORY_ICONS)}>
+        <View class="grid justify-items-center p-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(48px, 1fr))" }}>
+          <Each of={PICKABLE_ICONS}>
             {(key) => (
               <IconButton
                 icon={categoryIcon(key())}
-                label={`${t("categoryIcon")} ${key()}`}
-                selected={draft().icon === key()}
+                label={t(CATEGORY_ICON_NAMES[key()]!)}
+                selected={categoryIcon(draft().icon) === categoryIcon(key())}
                 onPress={() => change({ icon: key() })}
                 testID={`category-icon-${key()}`}
               />
