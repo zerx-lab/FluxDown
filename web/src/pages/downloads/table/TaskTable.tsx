@@ -239,7 +239,7 @@ const TaskRow = memo(function TaskRow(props: RowProps) {
                 onDoubleClick={(event) => event.stopPropagation()}
               >
                 <span className="relative flex group-hover/sel:hidden">
-                  {depth > 0 ? null : <KindGlyph view={view} tile={density === 'relaxed'} />}
+                  {depth > 0 ? null : <KindGlyph view={view} density={density} />}
                 </span>
                 <span aria-hidden className="relative hidden p-1 group-hover/sel:flex">
                   <Checkbox checked={false} className="pointer-events-none" />
@@ -265,7 +265,7 @@ const TaskRow = memo(function TaskRow(props: RowProps) {
                     </span>
                   ) : null}
                   <span className="mr-2 flex shrink-0 items-center">
-                    <KindGlyph view={view} tile={density === 'relaxed'} />
+                    <KindGlyph view={view} density={density} />
                   </span>
                   <div className="min-w-0 flex-1">{renderCell(props, column, units)}</div>
                 </>

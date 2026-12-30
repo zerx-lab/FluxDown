@@ -17,22 +17,22 @@ import { SegmentProgress } from './SegmentProgress'
 import { fileCellMeta, relaxedMeta, statusDetail, statusLabel, taskStatusClass } from './text'
 import type { Translate } from './text'
 
-/** 文件图标边长：常规与 GPUI 选择列紧凑档同为 `icon.lg`，宽松密度放进 32px 底块。 */
-const GLYPH_SIZE = 'var(--fx-icon-lg)'
-const TILE_GLYPH_SIZE = 'calc(var(--fx-icon-lg) + 2px)'
+/** 文件图标边长：紧凑 16、舒适 24，同 GPUI `file_icon_size_for`；宽松也是 24，外面有 32px 底块。 */
+const COMPACT_GLYPH_SIZE = 'var(--fx-icon-lg)'
+const GLYPH_SIZE = 'calc(var(--fx-icon-lg) * 1.5)'
 
-export function KindGlyph({ view, className, tile = false }: { view: DownloadTaskView; className?: string; tile?: boolean }) {
+export function KindGlyph({ view, className, density }: { view: DownloadTaskView; className?: string; density: ViewDensity }) {
   const glyph = view.metadataPending ? (
     <Icon icon={LoaderCircle} size="md" className={cn('animate-spin text-muted-foreground', className)} />
   ) : (
     <FileIcon
       name={view.name}
       kind={view.kind}
-      size={tile ? TILE_GLYPH_SIZE : GLYPH_SIZE}
+      size={density === 'compact' ? COMPACT_GLYPH_SIZE : GLYPH_SIZE}
       className={cn('text-muted-foreground', view.state === 'completed' && view.fileMissing && 'opacity-50', className)}
     />
   )
-  return tile ? <div className="flex size-8 items-center justify-center rounded-md bg-progress-track">{glyph}</div> : glyph
+  return density === 'relaxed' ? <div className="flex size-8 items-center justify-center rounded-md bg-progress-track">{glyph}</div> : glyph
 }
 
 export function FileCell({ t, view, density, conflict }: { t: Translate; view: DownloadTaskView; density: ViewDensity; conflict: boolean }) {
