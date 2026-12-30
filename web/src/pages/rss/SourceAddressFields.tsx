@@ -96,7 +96,6 @@ export function SourceAddressFields({ form, address, choices, folders, foldersFa
       {address?.folder && <FieldHint>{t('rssFolderReadOnly')}</FieldHint>}
       {remote && (
         <>
-          <FieldHint>{t('rssRemoteTestHint')}</FieldHint>
           <FormField label={t(ftp ? 'rssFtpAuth' : 'rssRemoteAuth')} hint={t(ftp ? 'rssFtpAuthHint' : 'rssRemoteAuthHint')}>
             <Select<AddressForm['auth']> value={form.auth} disabled={busy}
               options={[
@@ -152,7 +151,7 @@ export function SourceAddressFields({ form, address, choices, folders, foldersFa
           </div>
         </section>
       )}
-      {(remote || address?.folder) && <FieldHint>{t('rssSourceLocalOnly')}</FieldHint>}
+      {address?.folder && <FieldHint>{t('rssSourceLocalOnly')}</FieldHint>}
       {!builtin && (
         <FormField label={t('rssProviderConfigLabel')} hint={t('rssProviderConfigHint')}>
           <Input disabled={busy} value={form.providerConfig} autoCapitalize="off" autoCorrect="off" spellCheck={false}

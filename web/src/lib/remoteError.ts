@@ -4,6 +4,7 @@ const remoteCodes: Record<string, string> = {
   sftpHostKeyRequired: 'remoteErrorHostKeyRequired',
   sftpHostKeyChanged: 'remoteErrorHostKeyChanged',
   remoteAuth: 'remoteErrorAuth',
+  remoteProxyAuth: 'remoteErrorProxyAuth',
   remoteConnection: 'remoteErrorConnection',
   remoteTls: 'remoteErrorTls',
   remoteChanged: 'remoteErrorChanged',

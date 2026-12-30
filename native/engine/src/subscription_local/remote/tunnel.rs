@@ -5,18 +5,22 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpStream, lookup_host},
+    net::{TcpStream, ToSocketAddrs, lookup_host},
 };
 
 use super::Request;
 use crate::proxy_config::{ProxyConfig, ProxyType, host_matches_no_proxy};
 
 const CONNECTION: &str = "remoteConnection";
+pub(super) const PROXY_AUTH: &str = "remoteProxyAuth";
+/// 建连上限；系统默认的等待太长，自动代理模式来不及换线路。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 type Result<T, E = String> = std::result::Result<T, E>;
 
 pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -34,6 +38,10 @@ pub(super) fn endpoint<'a>(req: &'a Request, host: &'a str, port: u16) -> Result
         Some(p) => Ok((p.host.trim_matches(['[', ']']), p.port)),
         None => Ok((host, port)),
     }
+}
+
+pub(super) async fn dial(peer: impl ToSocketAddrs) -> io::Result<TcpStream> {
+    tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(peer)).await?
 }
 
 pub(super) async fn tunnel(
@@ -69,7 +77,7 @@ fn invalid() -> io::Error {
 
 fn proxy_error(error: io::Error) -> &'static str {
     if error.kind() == io::ErrorKind::PermissionDenied {
-        "remoteAuth"
+        PROXY_AUTH
     } else {
         CONNECTION
     }
@@ -317,6 +325,7 @@ mod tests {
             root: "sftp://example.org/".into(),
             login: None,
             fingerprint: None,
+            auto: None,
             proxy: Some(ProxyConfig {
                 mode: ProxyMode::Manual,
                 host: "proxy.example".into(),
@@ -339,7 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_distinguishes_proxy_auth_from_network_rejection() -> io::Result<()> {
-        for (code, expected) in [(407, "remoteAuth"), (403, CONNECTION), (502, CONNECTION)] {
+        for (code, expected) in [(407, PROXY_AUTH), (403, CONNECTION), (502, CONNECTION)] {
             let (mut client, mut server) = tokio::io::duplex(256);
             let reply = format!("HTTP/1.1 {code} sensitive reply\r\n\r\n");
             server.write_all(reply.as_bytes()).await?;

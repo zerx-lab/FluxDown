@@ -2,6 +2,8 @@
 
 mod access;
 mod fields;
+#[cfg(test)]
+mod folder_flow_tests;
 mod preview;
 mod remote;
 mod source;
@@ -17,8 +19,9 @@ use fluxdown_protocol::{
     RssValidateRequest, RssValidateResponse, method,
 };
 use fluxdown_ui_components::{
-    BusyExt as _, ControlExt as _, FluxIcon, card, dialog_scroll_body, dialog_title, field_error,
-    field_hint, form, form_field, form_row, option_group, option_row, segmented_tabs,
+    BusyExt as _, ControlExt as _, FluxIcon, card, dialog_scroll_body, dialog_title,
+    dropdown_trigger, field_error, field_hint, form, form_field, form_row, option_group,
+    option_row, segmented_tabs,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
@@ -45,6 +48,11 @@ use crate::{
     },
 };
 
+/// 下拉按钮宽度（随字号缩放的基准值）：短选项。
+const SELECT_WIDTH: f32 = 180.;
+/// 选项是一句说明时的下拉按钮宽度。
+const WIDE_SELECT_WIDTH: f32 = 280.;
+
 const INTERVALS: [i32; 7] = [10, 30, 60, 120, 360, 720, 1440];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +75,7 @@ struct Editor {
     port: Arc<dyn RssPort>,
     existing: Option<RssSourceDto>,
     queues: Vec<QueueDto>,
+    default_dir: String,
     choices: Vec<ProviderChoice>,
     provider_id: String,
     tab: Tab,
@@ -105,12 +114,18 @@ struct Editor {
     error: Option<String>,
 }
 
+/// 打开编辑器时下载服务的队列、默认下载目录与插件。
+pub(super) struct HostData {
+    pub(super) queues: Vec<QueueDto>,
+    pub(super) default_dir: String,
+    pub(super) plugins: Vec<PluginDto>,
+}
+
 pub(super) fn open_editor(
     translator: Entity<Translator>,
     port: Arc<dyn RssPort>,
     source: Option<RssSourceDto>,
-    queues: Vec<QueueDto>,
-    plugins: Vec<PluginDto>,
+    host: HostData,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -124,10 +139,10 @@ pub(super) fn open_editor(
             })
             .to_owned(),
     );
-    let editor = cx.new(|cx| Editor::new(translator, port, source, queues, plugins, window, cx));
+    let editor = cx.new(|cx| Editor::new(translator, port, source, host, window, cx));
     let url = editor.read(cx).url.clone();
     let editor_unbound = editor.read(cx).directory.selected.is_none();
-    if !editor_unbound {
+    if cfg!(target_os = "macos") {
         editor.update(cx, |this, cx| this.load_folders(cx));
     }
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -152,11 +167,15 @@ impl Editor {
         translator: Entity<Translator>,
         port: Arc<dyn RssPort>,
         existing: Option<RssSourceDto>,
-        queues: Vec<QueueDto>,
-        plugins: Vec<PluginDto>,
+        host: HostData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let HostData {
+            queues,
+            default_dir,
+            plugins,
+        } = host;
         let source = existing.as_ref();
         let mut input = |value: String, hint: &'static str, cx: &mut Context<Self>| {
             let placeholder = translator.read(cx).text(hint).to_owned();
@@ -282,12 +301,14 @@ impl Editor {
         }
         cx.subscribe_in(&url, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
+                this.discard_grant(cx);
                 this.change_address(window, cx);
                 this.reset_auth(window, cx);
                 this.directory.allow_bt = false;
                 this.directory.recursive = false;
                 this.invalidate();
                 this.include_existing = false;
+                this.sync_output_placeholder(window, cx);
                 cx.notify();
             }
         })
@@ -301,9 +322,13 @@ impl Editor {
             &size_max,
             &max_per_fetch,
         ] {
-            cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+            cx.subscribe(field, |this, field, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if this.kind(cx).optional_test() {
+                    // 授权同时固定保存目录，改了就要重新授权。
+                    if field == this.save_dir && this.kind(cx).local() {
+                        this.discard_grant(cx);
+                        this.invalidate();
+                    } else if this.kind(cx).optional_test() {
                         this.invalidate();
                     }
                     cx.notify();
@@ -346,6 +371,7 @@ impl Editor {
             send_referer: source.is_none_or(|s| s.send_referer),
             notify_on_download: source.is_none_or(|s| s.notify_on_download),
             queues,
+            default_dir,
             choices,
             provider_id,
             name,
@@ -483,10 +509,16 @@ impl Editor {
             return;
         }
         let kind = self.kind(cx);
+        if kind.local() && self.directory.folder().is_none() && self.folder_ready(cx) {
+            self.authorize(false, window, cx);
+            return;
+        }
         if kind == Kind::Invalid || (kind.local() && self.directory.folder().is_none()) {
             self.tab = Tab::Basic;
             self.fail(
-                if kind.local() {
+                if self.drafting_folder(cx) {
+                    "rssDesktopOutputRequired"
+                } else if kind.local() {
                     "rssFolderUnavailable"
                 } else if cfg!(target_os = "macos") {
                     "rssSourceInvalid"
@@ -504,10 +536,29 @@ impl Editor {
                 return;
             }
         }
-        self.fetch_preview(window, cx);
+        self.fetch_preview(false, window, cx);
     }
 
-    fn fetch_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 底栏主按钮。本机目录不必先手动预览：依次授权、检查内容、保存。
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving
+            || self.validating
+            || self.directory.loading
+            || self.directory.confirming_revoke
+        {
+            return;
+        }
+        if self.eligible(cx) || !self.folder_ready(cx) {
+            self.save(window, cx);
+        } else if self.directory.folder().is_none() {
+            self.authorize(true, window, cx);
+        } else {
+            self.fetch_preview(true, window, cx);
+        }
+    }
+
+    /// 检查来源内容；`save` 为真时检查通过后接着保存。
+    fn fetch_preview(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let request = self.request(cx);
         let Ok(mut params) = serde_json::to_value(&request) else {
             self.fail("localServiceInvalidArgument", cx);
@@ -556,6 +607,12 @@ impl Editor {
                         Err(error) => this.error = Some(error.to_string()),
                     },
                     Err(error) => this.request_failed(&error, Intent::Test, window, cx),
+                }
+                if this.preview.validated.is_none() {
+                    // 目录可能已被替换：重试时重新授权，不沿用旧授权。
+                    this.discard_grant(cx);
+                } else if save {
+                    this.save(window, cx);
                 }
                 cx.notify();
             }) else {
@@ -759,12 +816,16 @@ impl Editor {
                     Some(Some(path)) => {
                         let field = if address { &this.url } else { &this.save_dir };
                         field.update(cx, |input, cx| input.set_value(path, window, cx));
+                        if address || this.kind(cx).local() {
+                            this.discard_grant(cx);
+                        }
                         if address {
                             this.change_address(window, cx);
                             this.reset_auth(window, cx);
                             this.directory.recursive = false;
                             this.invalidate();
-                        } else if this.kind(cx).optional_test() {
+                            this.sync_output_placeholder(window, cx);
+                        } else if this.kind(cx).directory() {
                             this.invalidate();
                         }
                     }
@@ -778,6 +839,32 @@ impl Editor {
             };
         })
         .detach();
+    }
+
+    /// 保存目录留空时实际采用的目录：队列目录优先，其次默认下载目录。
+    fn fallback_dir(&self) -> SharedString {
+        let dir = self
+            .queues
+            .iter()
+            .find(|queue| queue.queue_id == self.queue_id)
+            .map(|queue| &queue.default_save_dir)
+            .filter(|dir| !dir.trim().is_empty())
+            .unwrap_or(&self.default_dir);
+        SharedString::from(dir.clone())
+    }
+
+    /// 授权要绑定确定的保存目录，因此本机目录的占位文字直接显示留空时的去处。
+    fn sync_output_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let fallback = self.fallback_dir();
+        let text = if !self.kind(cx).local() {
+            self.t("rssSaveDirHint", cx)
+        } else if fallback.trim().is_empty() {
+            self.t("rssDesktopOutputPlaceholder", cx)
+        } else {
+            fallback
+        };
+        self.save_dir
+            .update(cx, |input, cx| input.set_placeholder(text, window, cx));
     }
 
     fn hint(&self, key: &str, cx: &App) -> Div {
@@ -826,24 +913,27 @@ impl Editor {
         .into_any_element()
     }
 
-    /// 下拉选择：与输入框同高、铺满字段宽度，右侧下拉箭头。
+    /// 下拉选择：与输入框同高、限宽，展开的菜单至少与按钮等宽，右侧下拉箭头。
     fn menu(
         &self,
         id: &'static str,
+        width: f32,
         label: SharedString,
         choices: Vec<(String, SharedString)>,
         on_select: fn(&mut Self, String, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
-        Button::new(id)
-            .outline()
-            .label(label)
-            .dropdown_caret(true)
-            .control(cx)
+        let width = active_theme(cx).text_extent(width);
+        dropdown_trigger(Button::new(id).outline().control(cx), label, cx)
             .w_full()
+            .max_w(width)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                let menu = menu.max_w(px(480.)).max_h(px(320.)).scrollable(true);
+                let menu = menu
+                    .min_w(width)
+                    .max_w(px(480.))
+                    .max_h(px(320.))
+                    .scrollable(true);
                 choices.iter().fold(menu, |menu, (value, label)| {
                     let this = this.clone();
                     let value = value.clone();
@@ -931,6 +1021,7 @@ impl Editor {
             self.t("rssProviderLabel", cx),
             self.menu(
                 "rss-editor-provider",
+                SELECT_WIDTH,
                 label,
                 options,
                 |this, value, window, cx| {
@@ -1037,7 +1128,9 @@ impl Editor {
             );
             body = body.child(self.preview_entries(feed, cx));
         }
-        if !self.eligible(cx) {
+        let folder =
+            kind.local() && (self.drafting_folder(cx) || self.directory.folder().is_some());
+        if !folder && !self.eligible(cx) {
             return body;
         }
 
@@ -1045,6 +1138,7 @@ impl Editor {
             self.t("rssIntervalLabel", cx),
             self.menu(
                 "rss-editor-interval",
+                SELECT_WIDTH,
                 self.interval_label(self.interval, cx),
                 intervals,
                 |this, value, _, _| {
@@ -1061,14 +1155,37 @@ impl Editor {
             self.t("rssQueueLabel", cx),
             self.menu(
                 "rss-editor-queue",
+                SELECT_WIDTH,
                 queue_label,
                 choices,
-                |this, value, _, _| this.queue_id = value,
+                |this, value, window, cx| {
+                    this.queue_id = value;
+                    // 保存目录留空时跟随队列，授权也要跟着换。
+                    if this.drafting_folder(cx) && this.save_dir.read(cx).value().trim().is_empty()
+                    {
+                        this.discard_grant(cx);
+                        this.invalidate();
+                    }
+                    this.sync_output_placeholder(window, cx);
+                },
                 cx,
             ),
             None,
             cx,
         );
+        let allow_bt = kind.local().then(|| {
+            self.toggle(
+                "rss-allow-bt",
+                "rssAllowBt",
+                "rssAllowBtHint",
+                self.directory.allow_bt,
+                |this, value| {
+                    this.directory.allow_bt = value;
+                    this.invalidate();
+                },
+                cx,
+            )
+        });
         let options = option_group(
             [
                 self.toggle(
@@ -1095,7 +1212,9 @@ impl Editor {
                     |this, v| this.start_paused = v,
                     cx,
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(allow_bt),
             cx,
         );
 
@@ -1235,7 +1354,7 @@ impl Render for Editor {
             && !self.validating
             && !self.directory.loading
             && !self.directory.confirming_revoke
-            && self.eligible(cx);
+            && (self.eligible(cx) || self.folder_ready(cx));
         // 底栏只放「取消 / 订阅」，右对齐；「验证」已移到订阅链接行内。
         let footer = h_flex()
             .w_full()
@@ -1270,7 +1389,7 @@ impl Render for Editor {
                     .busy(self.saving)
                     .disabled(!can_save)
                     .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)),
                     ),
             );
         // 内容区高度随内容伸缩，超出上限或窗口高度时纵向滚动；标签条、错误行、底栏常驻可见。
@@ -1282,7 +1401,8 @@ impl Render for Editor {
             .child(dialog_scroll_body(
                 "rss-editor-body",
                 Some(px(460.)),
-                body,
+                // 给滚动条留位，不压住右侧的「浏览」按钮。
+                div().pr(tokens.spacing.md).child(body),
                 cx,
             ))
             .when_some(self.error.clone(), |root, error| {
@@ -1299,6 +1419,7 @@ pub(super) fn remote_error_key(code: &str) -> &'static str {
         "sftpHostKeyRequired" => "remoteErrorHostKeyRequired",
         "sftpHostKeyChanged" => "remoteErrorHostKeyChanged",
         "remoteAuth" => "remoteErrorAuth",
+        "remoteProxyAuth" => "remoteErrorProxyAuth",
         "remoteConnection" => "remoteErrorConnection",
         "remoteTls" => "remoteErrorTls",
         "remoteChanged" => "remoteErrorChanged",

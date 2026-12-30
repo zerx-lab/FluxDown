@@ -157,7 +157,7 @@ async fn handshake(
     }
     let (url, _) = root(req)?;
     let host = url.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
-    let stream = TcpStream::connect(tunnel::endpoint(req, host, url.port().unwrap_or(22))?)
+    let stream = tunnel::dial(tunnel::endpoint(req, host, url.port().unwrap_or(22))?)
         .await
         .map_err(|_| CONNECTION)?;
     let socket = stream.into_std().map_err(|_| CONNECTION)?;
@@ -745,6 +745,7 @@ mod tests {
             proxy: None,
             login: Some(("user".into(), "secret".into())),
             fingerprint: None,
+            auto: None,
         };
         assert!(matches!(list(&req, false).await, Err(error) if error == "sftpHostKeyRequired"));
     }

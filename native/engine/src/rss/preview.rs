@@ -119,11 +119,11 @@ pub(super) fn ensure_public_host(url: &Url) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Addresses a redirect of a user-entered subscription may reach. TUN fake-ip
-/// answers do not name the real destination, so they are allowed through; a
-/// private address never is. `strict` also refuses a mixed answer, for routes
-/// where the proxy, not this process, picks the address.
-pub(super) fn vet_redirect(
+/// Addresses a subscription found in a page, or a redirect to another domain, may
+/// reach. TUN fake-ip answers do not name the real destination, so they are allowed
+/// through; a private address never is. `strict` also refuses a mixed answer, for
+/// routes where the proxy, not this process, picks the address.
+pub(super) fn vet_untrusted(
     resolved: Vec<SocketAddr>,
     strict: bool,
 ) -> anyhow::Result<Vec<SocketAddr>> {
@@ -134,13 +134,13 @@ pub(super) fn vet_redirect(
         .collect();
     anyhow::ensure!(
         !allowed.is_empty() && !(strict && allowed.len() != count),
-        "redirect destination is not permitted"
+        "destination is not permitted"
     );
     Ok(allowed)
 }
 
 /// Only for a confirmed direct route. Never let the connector re-resolve a vetted name.
-pub(super) async fn pin_public_host(
+async fn pin_public_host(
     url: &Url,
     builder: reqwest::ClientBuilder,
 ) -> anyhow::Result<reqwest::ClientBuilder> {

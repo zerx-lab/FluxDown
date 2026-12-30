@@ -104,7 +104,7 @@ impl Db {
         if rev.is_empty() || rev.len() > 128 || super::provider(field("url")) != Some(SFTP) {
             return Err(DENIED.into());
         }
-        let req = self.remote_request(field("url"), id).await?;
+        let mut req = self.remote_request(field("url"), id).await?;
         let (generation, old) = key(self, id).await?;
         let pending = &self.subscriptions.challenges;
         let expected = match action {
@@ -128,9 +128,16 @@ impl Db {
             }
             _ => return Err(DENIED.into()),
         };
-        let (algorithm, pin) = tokio::time::timeout(Duration::from_secs(20), sftp::probe(&req))
-            .await
-            .map_err(|_| "remoteTimeout")??;
+        let (algorithm, pin) = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                match sftp::probe(&req).await {
+                    Err(error) if req.fail_over(&error).await => {}
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "remoteTimeout")??;
         if let Some(expected) = expected {
             if expected != pin || key(self, id).await?.0 != generation {
                 return Err(EXPIRED.into());

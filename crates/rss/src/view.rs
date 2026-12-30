@@ -571,8 +571,11 @@ impl RssView {
                 self.translator.clone(),
                 self.controller.port.clone(),
                 source,
-                self.controller.queues.clone(),
-                self.controller.plugins.clone(),
+                editor::HostData {
+                    queues: self.controller.queues.clone(),
+                    default_dir: self.controller.default_save_dir().to_owned(),
+                    plugins: self.controller.plugins.clone(),
+                },
                 window,
                 cx,
             );

@@ -13,6 +13,16 @@ pub(super) struct Resource {
     pub etag: Option<String>,
 }
 
+/// 有些服务（WsgiDAV）返回的 ETag 不带引号；这种值不能放进条件请求，当作没有，
+/// 改用修改时间区分版本。
+fn valid_etag(tag: &str) -> bool {
+    tag.strip_prefix("W/")
+        .unwrap_or(tag)
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|inner| inner.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
 #[derive(Default)]
 struct Properties {
     collection: Option<bool>,
@@ -146,7 +156,7 @@ pub(super) fn parse(bytes: &[u8]) -> DavResult<Vec<Resource>> {
                         collection: values.collection.ok_or(INVALID)?,
                         size: values.size,
                         modified: values.modified,
-                        etag: values.etag,
+                        etag: values.etag.filter(|tag| valid_etag(tag)),
                     });
                 }
                 Href => set(&mut href, std::mem::take(&mut text))?,

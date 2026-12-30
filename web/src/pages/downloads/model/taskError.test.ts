@@ -23,6 +23,7 @@ test('远程目录任务只翻译完整的失败码', () => {
     ['remoteRestartRequired', 'remoteErrorRestartRequired'],
     ['remoteCancelled', 'remoteErrorCancelled'],
     ['remoteAuth', 'remoteErrorAuth'],
+    ['remoteProxyAuth', 'remoteErrorProxyAuth'],
     ['sftpHostKeyChanged', 'remoteErrorHostKeyChanged'],
   ] as const) {
     expect(localizeTaskError((k) => k, ` ${code}\n`)).toBe(key)

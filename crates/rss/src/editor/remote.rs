@@ -297,7 +297,7 @@ impl Editor {
                     match intent {
                         Intent::Save => this.save(window, cx),
                         Intent::Test if action == Action::Store => this.validate(window, cx),
-                        Intent::Test => this.fetch_preview(window, cx),
+                        Intent::Test => this.fetch_preview(false, window, cx),
                     }
                     true
                 })
@@ -350,6 +350,14 @@ impl Editor {
             self.directory.auth = Auth::Account;
             self.invalidate();
             self.tab = Tab::Basic;
+        }
+        // 匿名访问被拒：直接换成账号输入框，而不是让用户检查没填过的用户名。
+        if code == "remoteAuth" && self.directory.auth == Auth::Anonymous {
+            self.directory.auth = Auth::Account;
+            self.invalidate();
+            self.tab = Tab::Basic;
+            self.fail("rssRemoteLoginRequired", cx);
+            return;
         }
         let detail = self.t(super::remote_error_key(code), cx);
         self.error = Some(if intent == Intent::Test && code != "remoteExpired" {

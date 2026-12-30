@@ -110,6 +110,7 @@ async fn weak_metadata_cannot_authorize_resuming_a_partial_file() {
         proxy: None,
         login: None,
         fingerprint: None,
+        auto: None,
     };
     let file = Entry {
         name: "file".into(),
@@ -148,6 +149,7 @@ async fn refusing_auth_tls_never_gets_credentials_or_a_plaintext_retry() {
         proxy: None,
         login: Some(("private-name".into(), "private-password".into())),
         fingerprint: None,
+        auto: None,
     };
     let peer = async {
         let (socket, _) = server.accept().await.unwrap();

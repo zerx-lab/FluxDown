@@ -7,13 +7,12 @@ use std::sync::Arc;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::super::tunnel::{Stream, endpoint, tunnel};
-use super::{AUTH, CANCELLED, CONNECTION, INVALID, Outcome, Request, TLS};
+use super::super::tunnel::{PROXY_AUTH, Stream, dial, endpoint, tunnel};
+use super::{CANCELLED, CONNECTION, INVALID, Outcome, Request, TLS};
 use crate::tls::{HttpVersion, client_config};
 
 pub(super) struct Tunnel {
@@ -96,9 +95,9 @@ impl Endpoint {
         // the port can change. No PASV host or second direct DNS resolution.
         let tcp = if let Some(mut peer) = self.peer {
             peer.set_port(routed_port);
-            wait(&self.cancel, TcpStream::connect(peer))
+            wait(&self.cancel, dial(peer))
         } else {
-            wait(&self.cancel, TcpStream::connect((host, routed_port)))
+            wait(&self.cancel, dial((host, routed_port)))
         }
         .map_err(|_| CONNECTION)?;
         self.peer = Some(tcp.peer_addr().map_err(|_| CONNECTION)?);
@@ -110,7 +109,7 @@ impl Endpoint {
                 result = tunnel(tcp, &self.route, &self.host, port) => {
                     result.map_err(|err| match err.as_str() {
                         TLS => TLS,
-                        AUTH => AUTH,
+                        PROXY_AUTH => PROXY_AUTH,
                         _ => CONNECTION,
                     })
                 }

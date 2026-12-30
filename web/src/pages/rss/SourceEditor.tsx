@@ -220,6 +220,10 @@ export function SourceEditor({
       update({ auth: 'account', username: '', password: '', credentialRef: '', recursive: false })
       setValidated(null)
     }
+    if (code === 'remoteAuth' && form.auth === 'anonymous') {
+      update({ auth: 'account' })
+      return fail('basic', 'rssRemoteLoginRequired')
+    }
     fail('basic', remoteErrorKey(code) ?? (savingSource ? 'rssRemoteSaveFailed' : 'rssRemoteTestFailed'))
   }
 
@@ -380,12 +384,12 @@ export function SourceEditor({
       {address && directory && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           {address.watchable ? (
-            <FormField label={t('rssDetection')} className="w-auto flex-[1_1_12rem]">
+            <FormField label={t('rssDetection')} className="w-48 max-w-full">
               <Select disabled={saving || validating} value={form.watch ? 'watch' : 'poll'} options={[
                 { value: 'watch', label: t('rssWatch') }, { value: 'poll', label: t('rssPoll') },
               ]} onValueChange={(value) => patchRequest({ watch: value === 'watch' })} />
             </FormField>
-          ) : <FieldHint>{t('rssPoll')}</FieldHint>}
+          ) : null}
           <CheckRow className="min-w-0 self-end" disabled={saving || validating || !canRecurse(source, address)}
             checked={form.recursive} onCheckedChange={(recursive) => patchRequest({ recursive })}>
             {t('rssIncludeSubfolders')}
@@ -436,10 +440,12 @@ export function SourceEditor({
           </FormField>
           {scopeLocked ? <FieldHint>{t('rssScopeDone')}</FieldHint> : (
             <FormField label={t('rssScope')} hint={t('rssScopeHint')}>
-              <Select value={form.includeExisting ? 'all' : 'new'} options={[
-                { value: 'new', label: t(directory ? 'rssScopeNewFiles' : 'rssScopeNew') },
-                { value: 'all', label: t(directory ? 'rssScopeExistingFiles' : 'rssScopeExisting') },
-              ]} onValueChange={(value) => patch({ includeExisting: value === 'all' })} />
+              <div className="w-72 max-w-full">
+                <Select value={form.includeExisting ? 'all' : 'new'} options={[
+                  { value: 'new', label: t(directory ? 'rssScopeNewFiles' : 'rssScopeNew') },
+                  { value: 'all', label: t(directory ? 'rssScopeExistingFiles' : 'rssScopeExisting') },
+                ]} onValueChange={(value) => patch({ includeExisting: value === 'all' })} />
+              </div>
             </FormField>
           )}
           <FormRow>

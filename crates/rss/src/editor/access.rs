@@ -1,5 +1,7 @@
 //! Only explicit desktop actions can mint or revoke a directory capability.
 
+use std::path::Path;
+
 use fluxdown_protocol::method;
 use gpui::{App, Context, SharedString, Window};
 use serde_json::{Value, json};
@@ -14,14 +16,25 @@ struct FolderPaths {
 
 impl FolderPaths {
     fn read(editor: &Editor, cx: &App) -> Self {
+        let typed = editor.save_dir.read(cx).value();
         Self {
             path: editor.url.read(cx).value(),
-            output: editor.save_dir.read(cx).value(),
+            output: if typed.trim().is_empty() {
+                editor.fallback_dir()
+            } else {
+                typed
+            },
         }
     }
 
+    /// 两个目录相同或互相包含；下载服务会拒绝这种授权。
+    fn overlap(&self) -> bool {
+        let (path, output) = (Path::new(&*self.path), Path::new(&*self.output));
+        !self.output.trim().is_empty() && (path.starts_with(output) || output.starts_with(path))
+    }
+
     fn params(&self) -> Option<Value> {
-        if self.output.trim().is_empty() || self.output == self.path {
+        if self.output.trim().is_empty() || self.overlap() {
             return None;
         }
         Some(json!({"path": &*self.path, "saveDir": &*self.output}))
@@ -77,6 +90,26 @@ impl SaveAccess {
 }
 
 impl Editor {
+    /// 当前地址是本机目录，且还没有绑定到已保存的授权：地址与保存目录仍可编辑。
+    pub(super) fn drafting_folder(&self, cx: &App) -> bool {
+        self.kind(cx).local()
+            && (self.directory.selected.is_none() || self.directory.temporary.is_some())
+    }
+
+    /// 保存目录与要订阅的目录相同或互相包含。
+    pub(super) fn folders_overlap(&self, cx: &App) -> bool {
+        self.drafting_folder(cx) && FolderPaths::read(self, cx).overlap()
+    }
+
+    /// 本机目录已授权，或填写的目录可以授权。
+    pub(super) fn folder_ready(&self, cx: &App) -> bool {
+        self.kind(cx).local()
+            && (self.directory.folder().is_some()
+                || (self.directory.selected.is_none()
+                    && FolderPaths::read(self, cx).params().is_some()))
+    }
+
+    /// 读取已授权目录。还没选目录时在后台读取，列表只是可选项，不占住表单也不报错。
     pub(super) fn load_folders(&mut self, cx: &mut Context<Self>) {
         if self.directory.loading
             || self.directory.temporary.is_some()
@@ -85,16 +118,24 @@ impl Editor {
         {
             return;
         }
-        self.directory.loading = true;
-        self.error = None;
-        cx.notify();
+        let bound = self.directory.selected.is_some();
+        if bound {
+            self.directory.loading = true;
+            self.error = None;
+            cx.notify();
+        }
         let future = self
             .port
             .call(method::AGENT_SUBSCRIPTION_FOLDERS, json!({}));
         cx.spawn(async move |this, cx| {
             let result = future.await;
             let Ok(()) = this.update(cx, |this, cx| {
-                this.directory.loading = false;
+                if bound {
+                    this.directory.loading = false;
+                } else if this.directory.selected.is_some() {
+                    // 读取期间已授权新目录：旧列表里没有它。
+                    return;
+                }
                 this.directory.folders.clear();
                 match result {
                     Ok(value) => {
@@ -102,14 +143,14 @@ impl Editor {
                             this.directory.folders =
                                 folders.iter().filter_map(Folder::parse).collect();
                         }
-                        if this.directory.folders.is_empty()
-                            || (this.directory.selected.is_some()
-                                && this.directory.folder().is_none())
-                        {
+                        if bound && this.directory.folder().is_none() {
                             this.fail("rssFolderUnavailable", cx);
                         }
                     }
-                    Err(error) => this.error = Some(rpc_error(this.translator.read(cx), &error)),
+                    Err(error) if bound => {
+                        this.error = Some(rpc_error(this.translator.read(cx), &error));
+                    }
+                    Err(_) => eprintln!("[subscriptions] failed to list authorized folders"),
                 }
                 cx.notify();
             }) else {
@@ -146,7 +187,8 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn authorize(&mut self, cx: &mut Context<Self>) {
+    /// 授权填写的目录，随后检查内容；`save` 为真时接着保存订阅。只能由用户点击触发。
+    pub(super) fn authorize(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving
             || self.validating
             || self.directory.loading
@@ -166,11 +208,11 @@ impl Editor {
         let port = self.port.clone();
         let future = port.call(method::AGENT_SUBSCRIPTION_AUTHORIZE, params);
         let revision = self.revision;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = future.await;
             let mut unclaimed = result.as_ref().ok().and_then(Folder::parse);
             let accepted = this
-                .update(cx, |this, cx| {
+                .update_in(cx, |this, window, cx| {
                     this.validating = false;
                     cx.notify();
                     if revision != this.revision || paths != FolderPaths::read(this, cx) {
@@ -188,6 +230,7 @@ impl Editor {
                     this.directory.selected = Some(grant.id.clone());
                     this.directory.temporary = Some(grant.id.clone());
                     this.directory.folders.push(grant);
+                    this.fetch_preview(save, window, cx);
                     true
                 })
                 .unwrap_or(false);
@@ -211,6 +254,11 @@ impl Editor {
 
     pub(super) fn discard_temporary(&mut self, cx: &mut App) {
         self.discard_login(cx);
+        self.discard_grant(cx);
+    }
+
+    /// 收回本次编辑临时取得的目录授权；已保存的授权不受影响。
+    pub(super) fn discard_grant(&mut self, cx: &mut App) {
         let Some(id) = self.directory.take_temporary() else {
             return;
         };
@@ -278,6 +326,9 @@ mod tests {
         assert!(paths != changed);
         paths.output = paths.path.clone();
         assert!(paths.params().is_none());
+        assert!(paths.overlap());
+        paths.output = "".into();
+        assert!(!paths.overlap() && paths.params().is_none());
     }
 
     #[test]

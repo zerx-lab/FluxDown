@@ -1,8 +1,9 @@
 //! Read-only remote directory operations. Never expose a directory password to a generic task.
 use super::{DENIED, Db, STORAGE};
 use crate::ftp_downloader::ftp_version;
-use crate::proxy_config::strict::{strict_route, uses_proxy};
-use crate::{ftp_downloader::FtpEntry as Entry, job::DownloadParams, proxy_config::ProxyConfig};
+use crate::proxy_config::site_route::{route_for, uses_proxy};
+use crate::proxy_config::{ProxyConfig, ProxyMode};
+use crate::{auto_proxy, ftp_downloader::FtpEntry as Entry, job::DownloadParams};
 use std::time::Duration;
 use url::Url;
 
@@ -18,6 +19,50 @@ struct Request {
     proxy: Option<ProxyConfig>,
     login: Option<(String, String)>,
     fingerprint: Option<trust::Pin>,
+    auto: Option<Auto>,
+}
+
+/// 自动代理模式先直连；连不上时还能换的线路。
+enum Auto {
+    Unresolved(ProxyConfig),
+    Ready(std::vec::IntoIter<ProxyConfig>),
+}
+
+impl Request {
+    /// 因 `error` 换到下一条线路；不是连接问题或没有线路可换时返回 `false`。
+    async fn fail_over(&mut self, error: &str) -> bool {
+        if !matches!(
+            error,
+            "remoteConnection" | "remoteTimeout" | "remoteProxyAuth"
+        ) {
+            return false;
+        }
+        let mut rest = match self.auto.take() {
+            None => return false,
+            Some(Auto::Ready(rest)) => rest,
+            Some(Auto::Unresolved(global)) => {
+                let found =
+                    tokio::task::spawn_blocking(move || auto_proxy::resolve_candidates(&global));
+                match found.await {
+                    Ok(found) => found
+                        .into_iter()
+                        .map(|candidate| candidate.config)
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    Err(error) => {
+                        crate::logger::report_warning("proxy", "join proxy candidates", &error);
+                        return false;
+                    }
+                }
+            }
+        };
+        let Some(proxy) = rest.next() else {
+            return false;
+        };
+        self.proxy = Some(proxy);
+        self.auto = Some(Auto::Ready(rest));
+        true
+    }
 }
 
 pub(crate) fn provider(raw: &str) -> Option<&'static str> {
@@ -135,12 +180,15 @@ impl Db {
             Some(("davs", tail)) => format!("https://{tail}"),
             _ => root.clone(),
         };
-        let proxy = directory_proxy(&global, &target).await?;
+        let url = Url::parse(&target).map_err(|_| "remoteUnsafe")?;
+        let route = route_for("", &global, &url).await;
+        let proxy = uses_proxy(&route, &url).then(|| route.clone());
         Ok(Request {
             root,
-            proxy: proxy.is_active().then_some(proxy),
+            proxy,
             login,
             fingerprint,
+            auto: (route.mode == ProxyMode::Auto).then_some(Auto::Unresolved(route)),
         })
     }
 }
@@ -172,8 +220,13 @@ pub(super) async fn scan(
     recursive: bool,
 ) -> Result<Vec<Entry>, String> {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let req = db.remote_request(directory, id).await?;
-        list(&req, recursive).await
+        let mut req = db.remote_request(directory, id).await?;
+        loop {
+            match list(&req, recursive).await {
+                Err(error) if req.fail_over(&error).await => {}
+                result => return result,
+            }
+        }
     })
     .await
     .map_err(|_| "remoteTimeout")?
@@ -184,11 +237,18 @@ async fn resolve(p: &DownloadParams) -> Result<(Request, Entry), String> {
     if original != p.url || !child(&directory, &original, true) {
         return Err(DENIED.into());
     }
-    let req = p.db.remote_request(&directory, &id).await?;
-    let file = tokio::time::timeout(Duration::from_secs(60), lookup(&req, &original, &version))
-        .await
-        .map_err(|_| "remoteTimeout")??;
-    Ok((req, file))
+    let mut req = p.db.remote_request(&directory, &id).await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match lookup(&req, &original, &version).await {
+                Ok(file) => return Ok((req, file)),
+                Err(error) if req.fail_over(&error).await => {}
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "remoteTimeout")?
 }
 
 async fn lookup(req: &Request, original: &str, version: &str) -> Result<Entry, String> {
@@ -218,26 +278,35 @@ async fn transfer(
     }
 }
 
-async fn directory_proxy(global: &ProxyConfig, target: &str) -> Result<ProxyConfig, String> {
-    let url = Url::parse(target).map_err(|_| "remoteUnsafe")?;
-    let selected = strict_route(
-        "",
-        global,
-        &url,
-        || crate::proxy_config::verified_system_route().ok_or("remoteConnection"),
-        "remoteConnection",
-    )
-    .await?;
-    Ok(if uses_proxy(&selected, &url) {
-        selected
-    } else {
-        ProxyConfig::default()
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{child, root};
+    use super::{Auto, ProxyConfig, ProxyMode, Request, child, root};
+
+    #[tokio::test]
+    async fn auto_mode_switches_to_the_proxy_only_after_a_connection_failure() {
+        let mut global = ProxyConfig::from_proxy_url("http://127.0.0.1:9");
+        global.mode = ProxyMode::Auto;
+        let mut req = Request {
+            root: "sftp://example.org/".into(),
+            proxy: None,
+            login: None,
+            fingerprint: None,
+            auto: Some(Auto::Unresolved(global)),
+        };
+        for error in ["remoteAuth", "remoteTls", "sftpHostKeyChanged"] {
+            assert!(!req.fail_over(error).await);
+            assert!(req.proxy.is_none());
+        }
+        assert!(req.fail_over("remoteConnection").await);
+        let proxy = req.proxy.as_ref().unwrap();
+        assert!(proxy.mode == ProxyMode::Manual && proxy.port == 9);
+        // A detected system proxy may follow; the list is always finite.
+        let mut more = 0;
+        while req.fail_over("remoteConnection").await {
+            more += 1;
+        }
+        assert!(more <= 1);
+    }
     #[test]
     fn canonical_roots_reject_out_of_scope_files() {
         assert_eq!(

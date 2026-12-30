@@ -83,6 +83,28 @@ fn failed_and_foreign_properties_cannot_supply_versions() {
 }
 
 #[test]
+fn malformed_etags_are_ignored_instead_of_hiding_the_folder() {
+    let parse = |tag: &str, modified: &str| {
+        let body = format!(
+            "<multistatus xmlns='DAV:'><response><href>/a</href><propstat><prop><resourcetype/>\
+             <getcontentlength>1</getcontentlength><getetag>{tag}</getetag>{modified}</prop>\
+             <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"
+        );
+        xml::parse(body.as_bytes()).unwrap().pop().unwrap()
+    };
+    let date = "<getlastmodified>Wed, 21 Oct 2015 07:28:00 GMT</getlastmodified>";
+    // WsgiDAV omits the quotes.
+    for tag in ["156809635-1798589884-4194304", "\"open", "\"a\"b\"", "\""] {
+        let resource = parse(tag, date);
+        assert!(resource.etag.is_none(), "{tag}");
+        assert!(resource.version().unwrap().1.starts_with("weak:"), "{tag}");
+        // Without a date there is nothing left to tell versions apart.
+        assert!(parse(tag, "").version().is_err(), "{tag}");
+    }
+    assert_eq!(parse("W/\"v1\"", "").etag.as_deref(), Some("W/\"v1\""));
+}
+
+#[test]
 fn rejects_untrusted_or_incomplete_multistatus() {
     for xml in [
         "<!DOCTYPE doc><multistatus xmlns='DAV:'/>",
@@ -126,6 +148,7 @@ async fn nested_lookup_ignores_unreadable_sibling_but_rejects_changed_file() {
         proxy: None,
         login: None,
         fingerprint: None,
+        auto: None,
     };
     let peer = async {
         let mut scanned_private = false;
@@ -216,6 +239,7 @@ async fn weak_partial_is_restarted_before_any_connection() {
         proxy: None,
         login: None,
         fingerprint: None,
+        auto: None,
     };
     let file = Entry {
         name: "item".into(),

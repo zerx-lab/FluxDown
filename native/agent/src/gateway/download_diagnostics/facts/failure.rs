@@ -9,7 +9,7 @@ pub(super) fn classify(message: &str) -> Finding {
         "remoteCancelled" => return fact("transferCancelled", "task", "error", None),
         "remoteTimeout" => Some("timeout"),
         "remoteTls" => Some("tls"),
-        "remoteConnection" => Some("connect"),
+        "remoteConnection" | "remoteProxyAuth" => Some("connect"),
         _ => message
             .rsplit_once(" [net:")
             .map(|(_, tail)| tail)

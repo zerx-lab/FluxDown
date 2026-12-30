@@ -1,8 +1,8 @@
 //! Source-specific fields for the shared subscription form.
 
 use fluxdown_ui_components::{
-    BusyExt as _, ControlExt as _, FluxIcon, field_hint, form, form_field, form_row,
-    input_with_action, option_group, tooltip_view,
+    BusyExt as _, ControlExt as _, FluxIcon, field_error, field_hint, form, form_field, form_row,
+    input_with_action, tooltip_view,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
@@ -10,12 +10,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use gpui_component::{
-    Disableable as _,
-    button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
-    h_flex,
-    input::Input,
-    radio::Radio,
+    Disableable as _, button::Button, checkbox::Checkbox, h_flex, input::Input, radio::Radio,
     v_flex,
 };
 use serde_json::{Value, json};
@@ -42,7 +37,7 @@ impl Editor {
             || self.directory.loading
             || self.preview.needs_choice()
             || kind == Kind::Invalid
-            || (kind.local() && self.directory.folder().is_none());
+            || (kind.local() && !self.folder_ready(cx));
         Button::new("rss-editor-validate")
             .outline()
             .label(self.t(
@@ -80,16 +75,21 @@ impl Editor {
                     })),
                 cx,
             ),
-            Some(self.t(
-                if self.kind(cx).local() {
-                    "rssDesktopOutputRequired"
-                } else {
-                    "rssSaveDirHint"
-                },
-                cx,
-            )),
+            (!self.folders_overlap(cx)).then(|| {
+                self.t(
+                    if self.kind(cx).local() {
+                        "rssDesktopOutputHint"
+                    } else {
+                        "rssSaveDirHint"
+                    },
+                    cx,
+                )
+            }),
             cx,
         )
+        .when(self.folders_overlap(cx), |field| {
+            field.child(field_error(self.t("rssDesktopFolderOverlap", cx), cx))
+        })
     }
 
     pub(super) fn source_fields(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
@@ -98,7 +98,7 @@ impl Editor {
             body = body.child(self.hint("rssDesktopRevoked", cx));
         }
         let builtin = self.provider_id == BUILTIN_PROVIDER_ID;
-        let bound = self.directory.selected.is_some();
+        let bound = self.directory.selected.is_some() && !self.drafting_folder(cx);
         let busy = self.saving || self.validating || self.directory.loading;
         if !bound {
             if let Some(provider) = self.render_provider_field(cx) {
@@ -107,6 +107,8 @@ impl Editor {
             let address = self.url.read(cx).value();
             let hint = if !builtin && address.trim().is_empty() {
                 "rssProviderPluginHint"
+            } else if kind.local() {
+                "rssDesktopFolderHint"
             } else if kind != Kind::Invalid {
                 kind.label()
             } else if cfg!(target_os = "macos") {
@@ -117,7 +119,7 @@ impl Editor {
                 }) {
                     "rssRemoteUrlInvalid"
                 } else {
-                    "rssRemoteSourceHint"
+                    "rssDesktopSourceHint"
                 }
             } else if address.trim().is_empty() {
                 "rssUrlHint"
@@ -146,7 +148,7 @@ impl Editor {
                     if !builtin {
                         "rssProviderUrlLabel"
                     } else if cfg!(target_os = "macos") {
-                        "rssSourceAddress"
+                        "rssDesktopSourceAddress"
                     } else {
                         "rssUrlLabel"
                     },
@@ -194,40 +196,25 @@ impl Editor {
                 cx,
             ));
         }
-        if cfg!(target_os = "macos") && !bound && (kind == Kind::Invalid || kind.local()) {
+        if cfg!(target_os = "macos")
+            && self.directory.selected.is_none()
+            && !self.directory.folders.is_empty()
+            && (kind == Kind::Invalid || kind.local())
+        {
             body = body.child(self.folder_choices(cx));
         }
-        if kind.directory() {
-            body = body.child(self.hint("rssSourceLocalOnly", cx));
-        }
         if kind.local() {
-            if !bound {
-                return body
-                    .child(self.output_field(cx))
-                    .child(self.hint("rssFolderReadOnly", cx))
-                    .child(
-                        Button::new("rss-authorize")
-                            .primary()
-                            .control(cx)
-                            .label(self.t("rssDesktopAuthorize", cx))
-                            .busy(self.validating)
-                            .disabled(
-                                busy || self.picking_dir
-                                    || Self::value(&self.save_dir, cx).is_empty(),
-                            )
-                            .on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.authorize(cx)),
-                            ),
-                    );
-            }
-            body = body.child(self.bound_folder(cx));
-            if self.directory.folder().is_none() {
-                return body;
+            if bound {
+                body = body.child(self.bound_folder(cx));
+                if self.directory.folder().is_none() {
+                    return body;
+                }
+            } else {
+                body = body.child(self.output_field(cx));
             }
         } else if kind.remote() {
             body = body.child(self.remote_fields(kind, cx));
             if kind.optional_test() {
-                body = body.child(self.hint("rssRemoteTestHint", cx));
                 if kind == Kind::Sftp && self.preview.validated.is_none() && self.pending_key() {
                     body = body.child(self.hint("rssSftpPendingHint", cx));
                 }
@@ -242,70 +229,37 @@ impl Editor {
         body
     }
 
+    /// 直接选用以前授权过的目录；没有时整行不显示。
     fn folder_choices(&self, cx: &mut Context<Self>) -> Div {
-        let mut row = h_flex()
-            .gap(active_theme(cx).tokens().spacing.sm)
-            .min_w_0()
-            .w_full();
-        let label = self.t("rssFolderAuthorized", cx);
-        let empty = self.directory.folders.is_empty();
-        if !empty {
-            let choices = self
-                .directory
-                .folders
-                .iter()
-                .map(|f| {
-                    (
-                        f.id.clone(),
-                        SharedString::from(format!("{} → {}", f.path, f.output)),
-                    )
-                })
-                .collect();
-            row = row.child(div().min_w_0().flex_1().child(self.menu(
-                "rss-folders",
-                label.clone(),
-                choices,
-                |this, id, window, cx| this.select_folder(Some(id), window, cx),
-                cx,
-            )));
-        }
-        row.child(
-            Button::new("rss-list-folders")
-                .outline()
-                .control(cx)
-                .label(if empty {
-                    label
-                } else {
-                    self.t("rssFoldersRefresh", cx)
-                })
-                .busy(self.directory.loading)
-                .disabled(self.directory.loading || self.saving || self.validating)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_folders(cx))),
-        )
+        let choices = self
+            .directory
+            .folders
+            .iter()
+            .map(|f| {
+                (
+                    f.id.clone(),
+                    SharedString::from(format!("{} → {}", f.path, f.output)),
+                )
+            })
+            .collect();
+        div().w_full().min_w_0().child(self.menu(
+            "rss-folders",
+            super::WIDE_SELECT_WIDTH,
+            self.t("rssFolderAuthorized", cx),
+            choices,
+            |this, id, window, cx| this.select_folder(Some(id), window, cx),
+            cx,
+        ))
     }
 
+    /// 已保存授权的目录：操作按钮与目录路径同一行。
     fn bound_folder(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.validating || self.saving || self.directory.loading;
-        let mut body = form(cx);
+        let folder = self.directory.folder();
         let mut actions = h_flex()
-            .flex_wrap()
+            .flex_none()
             .gap(active_theme(cx).tokens().spacing.sm);
-        if let Some(folder) = self.directory.folder() {
-            body = body
-                .child(form_field(
-                    self.t("rssFolderAuthorized", cx),
-                    path("rss-folder-input", &folder.path),
-                    Some(self.t("rssFolderReadOnly", cx)),
-                    cx,
-                ))
-                .child(form_field(
-                    self.t("rssSaveDirLabel", cx),
-                    path("rss-folder-output", &folder.output),
-                    Some(self.t("rssFolderBoundOutput", cx)),
-                    cx,
-                ));
-            actions = actions.child(self.preview_button(false, cx));
-        } else {
+        if folder.is_none() {
             actions = actions.child(
                 Button::new("rss-reload-folders")
                     .outline()
@@ -326,26 +280,41 @@ impl Editor {
                     this.select_folder(None, window, cx)
                 })),
         );
-        if self.directory.temporary.is_none() {
-            actions = actions.child(
-                Button::new("rss-revoke-folder")
-                    .outline()
-                    .control(cx)
-                    .label(self.t(
-                        if self.directory.confirming_revoke {
-                            "rssDesktopConfirmRevoke"
-                        } else {
-                            "rssDesktopRevoke"
-                        },
-                        cx,
-                    ))
-                    .disabled(busy)
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.revoke(window, cx)),
-                    ),
-            );
-        }
-        body.child(actions)
+        actions = actions.child(
+            Button::new("rss-revoke-folder")
+                .outline()
+                .control(cx)
+                .label(self.t(
+                    if self.directory.confirming_revoke {
+                        "rssDesktopConfirmRevoke"
+                    } else {
+                        "rssDesktopRevoke"
+                    },
+                    cx,
+                ))
+                .disabled(busy)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.revoke(window, cx))),
+        );
+        let row = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap(active_theme(cx).tokens().spacing.sm)
+            .when_some(folder, |row, folder| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(path("rss-folder-input", &folder.path)),
+                )
+            })
+            .child(actions);
+        form(cx)
+            .child(form_field(
+                self.t("rssSourceFolder", cx),
+                row,
+                Some(self.t("rssFolderReadOnly", cx)),
+                cx,
+            ))
             .when(self.directory.confirming_revoke, |body| {
                 body.child(self.hint("rssDesktopRevokeHint", cx)).child(
                     Button::new("rss-cancel-revoke")
@@ -358,6 +327,14 @@ impl Editor {
                             cx.notify();
                         })),
                 )
+            })
+            .when_some(folder, |body, folder| {
+                body.child(form_field(
+                    self.t("rssSaveDirLabel", cx),
+                    path("rss-folder-output", &folder.output),
+                    Some(self.t("rssFolderBoundOutput", cx)),
+                    cx,
+                ))
             })
     }
 
@@ -438,6 +415,7 @@ impl Editor {
                 ),
                 self.menu(
                     "rss-ftp-auth",
+                    super::SELECT_WIDTH,
                     self.t(auth.label(), cx),
                     choices,
                     |this, value, window, cx| {
@@ -486,7 +464,7 @@ impl Editor {
     }
 
     fn detection(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
-        let mut body = form(cx);
+        let body = form(cx);
         let recursive = Checkbox::new("rss-recursive")
             .label(self.t("rssIncludeSubfolders", cx))
             .checked(self.directory.recursive)
@@ -500,14 +478,18 @@ impl Editor {
             .w_full()
             .min_w_0()
             .flex_wrap()
-            .gap(active_theme(cx).tokens().spacing.sm);
+            .gap(active_theme(cx).tokens().spacing.md);
+        // 结果显示在这一行下方。
+        let preview = kind
+            .local()
+            .then(|| div().ml_auto().child(self.preview_button(false, cx)));
         if kind == Kind::Folder {
             let watch = div()
-                .flex_grow(1.)
-                .flex_basis(active_theme(cx).text_extent(180.))
+                .w(active_theme(cx).text_extent(super::SELECT_WIDTH))
                 .min_w_0()
                 .child(self.menu(
                     "rss-watch",
+                    super::SELECT_WIDTH,
                     self.t(
                         if self.directory.watch {
                             "rssWatch"
@@ -526,32 +508,15 @@ impl Editor {
                     },
                     cx,
                 ));
-            body = body.child(form_field(
+            body.child(form_field(
                 self.t("rssDetection", cx),
-                row.child(watch).child(recursive),
+                row.child(watch).child(recursive).children(preview),
                 None,
                 cx,
-            ));
+            ))
         } else {
-            body = body.child(row.child(self.hint("rssPoll", cx)).child(recursive));
+            body.child(row.child(recursive).children(preview))
         }
-        if kind.local() {
-            body = body.child(option_group(
-                [self.toggle(
-                    "rss-allow-bt",
-                    "rssAllowBt",
-                    "rssAllowBtHint",
-                    self.directory.allow_bt,
-                    |this, value| {
-                        this.directory.allow_bt = value;
-                        this.invalidate();
-                    },
-                    cx,
-                )],
-                cx,
-            ));
-        }
-        body
     }
 
     pub(super) fn scope_field(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
@@ -572,6 +537,7 @@ impl Editor {
             self.t("rssScope", cx),
             self.menu(
                 "rss-scope",
+                super::WIDE_SELECT_WIDTH,
                 self.t(if self.include_existing { all } else { new }, cx),
                 vec![
                     ("new".into(), self.t(new, cx)),

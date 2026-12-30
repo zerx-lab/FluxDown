@@ -227,6 +227,7 @@ async fn run<T: Send + 'static>(
 ) -> Result<T, String> {
     let root = directory(&req.root)?;
     let route = Request {
+        auto: None,
         root: req.root.clone(),
         proxy: req.proxy.clone(),
         login: None,

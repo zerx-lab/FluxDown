@@ -164,9 +164,8 @@ impl<'a> Session<'a> {
 
 fn check_response(response: &Response, expected: StatusCode) -> DavResult<()> {
     match response.status() {
-        StatusCode::UNAUTHORIZED
-        | StatusCode::FORBIDDEN
-        | StatusCode::PROXY_AUTHENTICATION_REQUIRED => Err(AUTH),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(AUTH),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED => Err(super::tunnel::PROXY_AUTH),
         StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND => Err(CHANGED),
         status if status != expected => Err(INVALID),
         _ if response
@@ -192,16 +191,6 @@ impl Resource {
             return Err(INVALID);
         }
         let size = size.parse::<i64>().map_err(|_| INVALID)?;
-        if let Some(tag) = self.etag.as_deref() {
-            let opaque = tag.strip_prefix("W/").unwrap_or(tag);
-            let inner = opaque
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .ok_or(INVALID)?;
-            if !inner.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
-                return Err(INVALID);
-            }
-        }
         if let Some(date) = self.modified.as_deref() {
             chrono::DateTime::parse_from_rfc2822(date).map_err(|_| INVALID)?;
         } else if self.etag.is_none() {

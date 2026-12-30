@@ -2,8 +2,8 @@
 
 use crate::{PortFuture, RssPort, sync::SyncProjection};
 use fluxdown_protocol::{
-    AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, PluginDto, QueueDto, RssItemDto,
-    RssSourceDto, ServiceEvent, WsServerMsg, method,
+    AgentEvent, AgentSnapshot, DaemonConfigSnapshot, DaemonEvent, DaemonSnapshot, PluginDto,
+    QueueDto, RssItemDto, RssSourceDto, ServiceEvent, WsServerMsg, method,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -63,6 +63,9 @@ pub struct RssController {
     pub(crate) port: Arc<dyn RssPort>,
     pub(crate) sources: Vec<RssSourceDto>,
     pub(crate) queues: Vec<QueueDto>,
+    /// 设置里的默认下载目录；空时用下载服务实际采用的目录。
+    config_dir: String,
+    runtime_dir: String,
     /// 已安装插件快照：新建/编辑订阅时据此生成来源（provider）选项。
     pub(crate) plugins: Vec<PluginDto>,
     tasks: HashMap<String, TaskState>,
@@ -92,6 +95,8 @@ impl RssController {
             port,
             sources: Vec::new(),
             queues: Vec::new(),
+            config_dir: String::new(),
+            runtime_dir: String::new(),
             plugins: Vec::new(),
             tasks: HashMap::new(),
             tasks_loading: false,
@@ -130,9 +135,29 @@ impl RssController {
             .map(|task| (task.task_id.clone(), TaskState::from(task)))
             .collect();
         self.queues.clone_from(&snapshot.queues);
+        self.set_config_dir(&snapshot.config);
+        self.runtime_dir
+            .clone_from(&snapshot.runtime_stats.save_dir);
         self.plugins.clone_from(&snapshot.plugins);
         self.absorb_sources(&snapshot.rss_sources);
         self.invalidate_items();
+    }
+
+    fn set_config_dir(&mut self, config: &DaemonConfigSnapshot) {
+        self.config_dir = config
+            .values
+            .get("default_save_dir")
+            .cloned()
+            .unwrap_or_default();
+    }
+
+    /// 队列没有单独设置目录时的保存位置。
+    pub(crate) fn default_save_dir(&self) -> &str {
+        if self.config_dir.trim().is_empty() {
+            &self.runtime_dir
+        } else {
+            &self.config_dir
+        }
     }
 
     fn absorb_sources(&mut self, sources: &[RssSourceDto]) {
@@ -223,6 +248,17 @@ impl RssController {
                     }
                 }
                 selected
+            }
+            // 默认目录同样只在打开编辑器时读取。
+            AgentEvent::Daemon(DaemonEvent::ConfigChanged(config)) => {
+                self.set_config_dir(config);
+                false
+            }
+            AgentEvent::Daemon(DaemonEvent::RuntimeStatsChanged(stats)) => {
+                if self.runtime_dir != stats.save_dir {
+                    self.runtime_dir.clone_from(&stats.save_dir);
+                }
+                false
             }
             // 插件列表只在打开编辑器时读取，变化本身不影响 RSS 页可见内容。
             AgentEvent::Daemon(DaemonEvent::PluginsChanged(plugins)) => {

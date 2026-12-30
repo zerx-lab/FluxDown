@@ -15,12 +15,13 @@ pub(crate) enum GroupCountTone {
     Failed,
 }
 
-const REMOTE_ERRORS: [(&str, &str); 13] = [
+const REMOTE_ERRORS: [(&str, &str); 14] = [
     ("remoteTimeout", "remoteErrorTimeout"),
     ("remoteChanged", "remoteErrorChanged"),
     ("remoteRestartRequired", "remoteErrorRestartRequired"),
     ("remoteCancelled", "remoteErrorCancelled"),
     ("remoteAuth", "remoteErrorAuth"),
+    ("remoteProxyAuth", "remoteErrorProxyAuth"),
     ("remoteConnection", "remoteErrorConnection"),
     ("remoteTls", "remoteErrorTls"),
     ("remoteUnsafe", "remoteErrorUnsafe"),
