@@ -17,7 +17,7 @@ fluxdown_daemon = { version = "0.1.0", path = "../daemon", default-features = fa
 fluxdown_protocol = { version = "0.1.0", path = "../protocol" }
 futures-util = "0.3.34"
 rand = "0.10.1"
-rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.36", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

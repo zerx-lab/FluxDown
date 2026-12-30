@@ -106,7 +106,6 @@ async fn serve_tls_cookie(listener: &TcpListener, expected: &'static str) -> Tes
     serve_tls_cookie_response(listener, expected, "", String::new()).await
 }
 
-#[expect(deprecated, reason = "全工程只链接 ring")]
 async fn serve_tls_cookie_response(
     listener: &TcpListener,
     expected: &'static str,
@@ -125,7 +124,7 @@ async fn serve_tls_cookie_response(
         base64::engine::general_purpose::STANDARD.decode(KEY)?,
     ));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()

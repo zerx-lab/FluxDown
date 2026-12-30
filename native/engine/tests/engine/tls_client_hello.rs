@@ -111,6 +111,21 @@ async fn download_client_hello_carries_status_request_and_http11_alpn() {
 }
 
 const EXT_KEY_SHARE: u16 = 51;
+const X25519_MLKEM768: [u8; 2] = [0x11, 0xec];
+
+/// 下载 client 首选混合后量子密钥交换：key_share 的第一项必须是 X25519MLKEM768。
+/// 依赖升级或 feature 变化让 provider 退回 ring 时，这里会失败。
+#[tokio::test]
+async fn download_client_hello_prefers_post_quantum_key_share() {
+    let client = fluxdown_engine::http_client::build_client(&ProxyConfig::default(), "").unwrap();
+    let hello = capture_client_hello(client).await;
+    let exts = extensions(&hello);
+    let first_group = exts
+        .iter()
+        .find(|(kind, _)| *kind == EXT_KEY_SHARE)
+        .and_then(|(_, data)| data.get(2..4));
+    assert_eq!(first_group, Some(X25519_MLKEM768.as_slice()));
+}
 
 /// ClientHello 的密码套件列表（原始字节）。
 fn cipher_suites(handshake: &[u8]) -> Vec<u8> {

@@ -71,11 +71,11 @@ __rustls = [
     "dep:rustls",
     "__tls",
 ]
-__rustls-ring = [
-    "hyper-rustls?/ring",
-    "tokio-rustls?/ring",
-    "rustls?/ring",
-    "quinn?/ring",
+__rustls-aws-lc-rs = [
+    "hyper-rustls?/aws-lc-rs",
+    "tokio-rustls?/aws-lc-rs",
+    "rustls?/aws-lc-rs",
+    "quinn?/aws-lc-rs",
 ]
 __tls = [
     "dep:rustls-pki-types",
@@ -155,12 +155,12 @@ native-tls-vendored = [
 rustls-tls = ["rustls-tls-webpki-roots"]
 rustls-tls-manual-roots = [
     "rustls-tls-manual-roots-no-provider",
-    "__rustls-ring",
+    "__rustls-aws-lc-rs",
 ]
 rustls-tls-manual-roots-no-provider = ["__rustls"]
 rustls-tls-native-roots = [
     "rustls-tls-native-roots-no-provider",
-    "__rustls-ring",
+    "__rustls-aws-lc-rs",
 ]
 rustls-tls-native-roots-no-provider = [
     "dep:rustls-native-certs",
@@ -170,7 +170,7 @@ rustls-tls-native-roots-no-provider = [
 rustls-tls-no-provider = ["rustls-tls-manual-roots-no-provider"]
 rustls-tls-webpki-roots = [
     "rustls-tls-webpki-roots-no-provider",
-    "__rustls-ring",
+    "__rustls-aws-lc-rs",
 ]
 rustls-tls-webpki-roots-no-provider = [
     "dep:webpki-roots",
