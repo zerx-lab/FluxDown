@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fluxdown_engine::peer_source::PeerSource;
 use fluxdown_protocol::{
-    COMMUNITY_CALLS_WAIT_SECS, CommunityAnswerDto, CommunityCallDto, CommunityFileDto,
-    CommunitySessionDto, RpcErrorObject,
+    COMMUNITY_CALLS_WAIT_SECS, CommunityAnswerDto, CommunityCallDto, CommunitySessionDto,
+    RpcErrorObject,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -32,9 +32,6 @@ pub trait CommunityPlane: Send + Sync {
 
     /// 换成这个账号与设置。`None` = 没有登录：结束会话并送出回执后返回。
     async fn configure(&self, session: Option<CommunitySessionDto>);
-
-    /// 这个账号最近含有社区数据的下载，新的在前。
-    async fn received(&self, user_id: &str) -> std::io::Result<Vec<CommunityFileDto>>;
 
     /// 账号已经注销：结束它的会话，并删除它在本机的一切。
     async fn forget(&self, user_id: &str) -> std::io::Result<()>;
@@ -203,14 +200,6 @@ impl Community {
         };
         tracing::error!(error = failed, "configuring the community failed");
         Err(crate::service::internal_error(failed))
-    }
-
-    pub(crate) async fn received(
-        &self,
-        user_id: &str,
-    ) -> Result<Vec<CommunityFileDto>, RpcErrorObject> {
-        let files = self.plane.received(user_id).await;
-        files.map_err(|error| crate::service::internal_error(format!("{error:#}")))
     }
 
     /// 没有送出的回执已在磁盘上，下次启动补交。

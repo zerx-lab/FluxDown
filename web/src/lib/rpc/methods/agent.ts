@@ -41,9 +41,7 @@ import type {
   CloudNotifyTelegramBindStatusDto,
   CloudNotifyTelegramBindStatusParams,
   CloudNotifyTestResult,
-  CommunityFilesDto,
   CommunityLimitsParams,
-  CommunityReportParams,
   CommunitySharingParams,
   CommunityStateDto,
   AgentLoginResult,
@@ -446,8 +444,6 @@ const cloudNotify = (call: RpcCall) => ({
 /** 社区加速：仅当 hello 带 `agent.community` 能力时可用。 */
 const community = (call: RpcCall) => ({
   get: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_GET),
-  files: () => call<CommunityFilesDto>(METHOD.AGENT_COMMUNITY_FILES),
-  report: (params: CommunityReportParams) => call<unknown>(METHOD.AGENT_COMMUNITY_REPORT, params),
   refresh: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_REFRESH),
   setSharing: (params: CommunitySharingParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_SHARING, params),
   setLimits: (params: CommunityLimitsParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_LIMITS, params),

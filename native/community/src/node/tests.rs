@@ -290,9 +290,6 @@ async fn a_file_that_contradicts_the_origin_is_not_offered_again_after_a_restart
     let other = fixture.dir.path().join("other");
     std::fs::write(&other, vec![0; fixture.data.len()]).unwrap();
     assert!(!file.verify(&other, GROUP).await.unwrap());
-    // 不一致的文件也能举报。
-    let listed = crate::received(&fixture.dir.path().join("60")).unwrap();
-    assert_eq!(listed.len(), 1);
     let again = first.source().open(query(&fixture, URL)).await;
     assert!(again.is_none());
     drop(file);

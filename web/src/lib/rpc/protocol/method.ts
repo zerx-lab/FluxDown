@@ -326,8 +326,6 @@ export const METHOD = {
   AGENT_COMMUNITY_REFRESH: 'agent.community.refresh',
   AGENT_COMMUNITY_SET_SHARING: 'agent.community.setSharing',
   AGENT_COMMUNITY_SET_LIMITS: 'agent.community.setLimits',
-  AGENT_COMMUNITY_FILES: 'agent.community.files',
-  AGENT_COMMUNITY_REPORT: 'agent.community.report',
 
   // 以下方法读写宿主机路径 / 桌面集成，按连接能力门控（多数 Web 不使用）。
   AGENT_PLATFORM_OPEN_TASK: 'agent.platform.openTask',

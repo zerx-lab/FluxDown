@@ -82,8 +82,6 @@ struct Pool {
 pub(crate) struct Local {
     pub(crate) scratch: PathBuf,
     pub(crate) books: Arc<Books>,
-    /// 源站给出的文件名。
-    pub(crate) file_name: String,
     pub(crate) task_id: String,
     pub(crate) downloads: Arc<Downloads>,
 }
@@ -287,13 +285,9 @@ impl PeerFile for RemoteFile {
                 // 先存结果：记下不一致之后不会再核对，也就没有机会再上报。
                 local.conclude(&binding, None, peer_bytes);
                 // 先存盘：引擎得到结果后就会改写这些字节。
-                if let Err(error) = local.books.records.rejected.add(&binding) {
+                if let Err(error) = local.books.rejected.add(&binding) {
                     tracing::warn!(%error, "a mismatched root was not saved");
                 }
-            }
-            // 不一致的也可以举报。
-            if let Err(error) = local.books.records.receive(&binding, &local.file_name) {
-                tracing::warn!(%error, "a file from the community was not recorded");
             }
             io::Result::Ok(same)
         })

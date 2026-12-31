@@ -709,24 +709,6 @@ impl GatewayService {
                     .await
                     .and_then(to_value)
             }
-            method::AGENT_COMMUNITY_FILES => {
-                self.community()?;
-                let Some(user_id) = self.cloud.current_user_id().await else {
-                    return to_value(fluxdown_protocol::CommunityFilesDto::default());
-                };
-                self.daemon
-                    .call(
-                        method::DAEMON_COMMUNITY_FILES,
-                        Some(fluxdown_protocol::CommunityFilesParams { user_id }),
-                    )
-                    .await
-            }
-            method::AGENT_COMMUNITY_REPORT => {
-                let params =
-                    parse_params::<fluxdown_protocol::CommunityReportParams>(request.params)?;
-                self.community()?.report(&params).await?;
-                Ok(serde_json::json!({ "ok": true }))
-            }
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
             }
@@ -3825,7 +3807,6 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_COMMUNITY_CONFIGURE
             | method::DAEMON_COMMUNITY_CALLS
             | method::DAEMON_COMMUNITY_ANSWER
-            | method::DAEMON_COMMUNITY_FILES
             | method::DAEMON_DIAGNOSTICS_PROBE
             | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
             | method::DAEMON_THROTTLE_SET

@@ -13,10 +13,10 @@ use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::VerifyingKey;
 use fluxdown_community::{
     Account, Answer, Call, Community, Conditions, Library, Method, NamedKey, Options, Settings,
-    Transport, UserLimits, expire, received, retire,
+    Transport, UserLimits, expire, retire,
 };
 use fluxdown_engine::peer_source::{PeerFile, PeerQuery, PeerSource};
-use fluxdown_protocol::{CommunityCallDto, CommunityFileDto, CommunitySessionDto};
+use fluxdown_protocol::{CommunityCallDto, CommunitySessionDto};
 use tokio::sync::Mutex;
 
 /// FluxDown 在 FluxCloud 登记的应用编号。
@@ -196,21 +196,6 @@ impl CommunityPlane for Plane {
         let community = Community::start(options, settings, agent);
         self.current.set(Some(community.source()));
         *open = Some(Open { account, community });
-    }
-
-    async fn received(&self, user_id: &str) -> io::Result<Vec<CommunityFileDto>> {
-        let Some(dir) = account_dir(&self.host.dir, user_id) else {
-            return Ok(Vec::new());
-        };
-        let list = tokio::task::spawn_blocking(move || received(&dir)).await;
-        let files = list.map_err(io::Error::other)??.into_iter();
-        Ok(files
-            .map(|file| CommunityFileDto {
-                mapping_id: file.mapping_id,
-                file_name: file.file_name,
-                received_at_unix_ms: file.at.saturating_mul(1000),
-            })
-            .collect())
     }
 
     async fn forget(&self, user_id: &str) -> io::Result<()> {

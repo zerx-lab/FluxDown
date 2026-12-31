@@ -12,8 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fluxdown_protocol::{
     ApplicationErrorCode, COMMUNITY_DAILY_UPLOAD_RANGE, COMMUNITY_UPLOAD_LIMIT_RANGE,
-    CommunityAccountDto, CommunityLimitsParams, CommunityReportParams, CommunityStateDto,
-    RpcErrorData,
+    CommunityAccountDto, CommunityLimitsParams, CommunityStateDto, RpcErrorData,
 };
 use tokio::sync::{Notify, watch};
 
@@ -71,20 +70,6 @@ impl CommunityService {
     /// `agent.community.get`；未登录时不发云请求。
     pub async fn get(&self) -> Result<CommunityStateDto, RpcErrorData> {
         self.read(CACHE_TTL).await
-    }
-
-    /// `agent.community.report`。
-    pub async fn report(&self, report: &CommunityReportParams) -> Result<(), RpcErrorData> {
-        if report.detail.trim().is_empty() || report.detail.chars().count() > 2000 {
-            return Err(invalid("detail"));
-        }
-        match self.cloud.fluxlink_complain(report).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.status == Some(409) => {
-                Err(RpcErrorData::new(ApplicationErrorCode::Conflict, false))
-            }
-            Err(error) => Err(error.to_rpc_error()),
-        }
     }
 
     /// `agent.community.refresh`。

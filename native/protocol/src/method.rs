@@ -299,8 +299,6 @@ pub const DAEMON_COMMUNITY_CONFIGURE: &str = "daemon.community.configure";
 pub const DAEMON_COMMUNITY_CALLS: &str = "daemon.community.calls";
 /// 送回一个控制面请求的应答（`CommunityAnswerParams`）。
 pub const DAEMON_COMMUNITY_ANSWER: &str = "daemon.community.answer";
-/// `CommunityFilesParams` -> `CommunityFilesDto`；只供本机 agent 使用。
-pub const DAEMON_COMMUNITY_FILES: &str = "daemon.community.files";
 
 pub const DAEMON_BT_TRACKER_SUBSCRIPTION_REFRESH: &str = "daemon.bt.trackerSubscription.refresh";
 /// BT 监听端口与端口映射实况（无参 → `BtPortStatusDto`），供设置页轮询。
@@ -510,10 +508,6 @@ pub const AGENT_COMMUNITY_REFRESH: &str = "agent.community.refresh";
 pub const AGENT_COMMUNITY_SET_SHARING: &str = "agent.community.setSharing";
 /// `CommunityLimitsParams` -> `CommunityStateDto`：上传速度与每日上限（设备本地）。
 pub const AGENT_COMMUNITY_SET_LIMITS: &str = "agent.community.setLimits";
-/// `{}` -> `CommunityFilesDto`：最近含有社区数据的下载。
-pub const AGENT_COMMUNITY_FILES: &str = "agent.community.files";
-/// `CommunityReportParams` -> `{ ok }`：举报其中一个。
-pub const AGENT_COMMUNITY_REPORT: &str = "agent.community.report";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -856,7 +850,6 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_COMMUNITY_CONFIGURE,
     DAEMON_COMMUNITY_CALLS,
     DAEMON_COMMUNITY_ANSWER,
-    DAEMON_COMMUNITY_FILES,
     DAEMON_BT_GUARD_STATE,
     DAEMON_BT_GUARD_ENTRIES_LIST,
     DAEMON_BT_GUARD_ENTRIES_ADD,
@@ -978,8 +971,6 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_COMMUNITY_REFRESH,
     AGENT_COMMUNITY_SET_SHARING,
     AGENT_COMMUNITY_SET_LIMITS,
-    AGENT_COMMUNITY_FILES,
-    AGENT_COMMUNITY_REPORT,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,

@@ -435,7 +435,7 @@ impl PeerSource for Source {
         let binding = inner.control.lookup(&resource).await.ok()??;
         if !inner.downloads.recognise(&query.task_id, binding)
             || binding.content_id.total_bytes != total
-            || inner.books.records.rejected.contains(&binding)
+            || inner.books.rejected.contains(&binding)
         {
             return None;
         }
@@ -447,7 +447,6 @@ impl PeerSource for Source {
             Local {
                 scratch: inner.scratch.clone(),
                 books: Arc::clone(&inner.books),
-                file_name: resource.file_name(),
                 task_id: query.task_id,
                 downloads: Arc::clone(&inner.downloads),
             },

@@ -83,24 +83,3 @@ export interface CommunityLimitsParams {
   /** `0` = 不限。 */
   dailyUploadBytes?: number;
 }
-
-/** 一个含有社区数据的下载，供用户举报。 */
-export interface CommunityFileDto {
-  mappingId: string;
-  /** 源站给出的文件名。 */
-  fileName: string;
-  receivedAtUnixMs: number;
-}
-
-/** `agent.community.files`：最近 30 天，新的在前。 */
-export interface CommunityFilesDto {
-  files: CommunityFileDto[];
-}
-
-/** `agent.community.report`。 */
-export interface CommunityReportParams {
-  mappingId: string;
-  category: 'copyright' | 'malware' | 'illegal' | 'mismatch' | 'other';
-  /** 1-2000 字。 */
-  detail: string;
-}

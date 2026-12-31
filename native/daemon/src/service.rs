@@ -2440,12 +2440,6 @@ impl DaemonService {
                 let calls = self.community(is_local_agent)?.calls.take().await;
                 to_value(fluxdown_protocol::CommunityCallsDto { calls })
             }
-            method::DAEMON_COMMUNITY_FILES => {
-                let community = self.community(is_local_agent)?;
-                let params = parse_params::<fluxdown_protocol::CommunityFilesParams>(params)?;
-                let files = community.received(&params.user_id).await?;
-                to_value(fluxdown_protocol::CommunityFilesDto { files })
-            }
             method::DAEMON_COMMUNITY_ANSWER => {
                 let community = self.community(is_local_agent)?;
                 let params = parse_params::<fluxdown_protocol::CommunityAnswerParams>(params)?;

@@ -36,7 +36,6 @@ pub use keys::{KeyRing, NamedKey};
 pub use library::Library;
 pub use limits::{Conditions, PausedBy, Status, UserLimits};
 pub use node::{Admission, Node, NodeConfig, NodeError, expire, load_or_create_key, retire};
-pub use records::{Received, received};
 pub use reports::{Closed, Connection, Nat, Outcome, Route, Stage};
 pub use resource::Resource;
 pub use service::{Community, Options, Settings};

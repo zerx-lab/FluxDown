@@ -9,14 +9,14 @@ use fluxlink_path::community::CommunityGuard;
 
 use crate::keys::KeyRing;
 use crate::limits::Usage;
-use crate::records::Records;
+use crate::records::Rejected;
 use crate::reports::Outbox;
 
 const UPLOADED: &str = "uploaded.json";
 
 /// 一个账号的记录。节点重开、退出后重新登录都沿用同一份，引擎还在用的文件写入的结果才不会丢。
 pub struct Books {
-    pub(crate) records: Records,
+    pub(crate) rejected: Rejected,
     pub(crate) outbox: Arc<Outbox>,
     /// 节点持有到它的任务全部结束。关闭有时限，超时之后旧节点仍可能写盘。
     pub(crate) lease: Arc<tokio::sync::Mutex<()>>,
@@ -28,7 +28,7 @@ impl Books {
     /// 会读磁盘。
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         Ok(Self {
-            records: Records::open(dir)?,
+            rejected: Rejected::open(dir)?,
             outbox: Arc::new(Outbox::open(dir)),
             lease: Arc::default(),
             keys: Mutex::default(),
