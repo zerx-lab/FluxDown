@@ -205,6 +205,15 @@ export interface CaptureLink {
   fileName: string | null;
   /** 来源已经知道的字节数。 */
   size: number | null;
+  /** 声音在另一个文件里：两个一起下载，合成一个。只有内置浏览器会给。 */
+  audioUrl?: string | null;
+}
+
+/** `browser.download` 的一项；音轨由外壳按 `url` 补上。 */
+export interface BrowserDownloadItem extends Omit<CaptureLink, "audioUrl"> {
+  /** 缺省时由外壳按所在网页给出。 */
+  referer?: string;
+  headers?: Record<string, string>;
 }
 
 /** 一次唤起。外壳收到它的 `capture.done` 才发下一个；多条链接共用同一份 Cookie 与请求头。 */
@@ -304,7 +313,30 @@ export interface BrowserFeatures {
   proxy: boolean;
   /** 能在网页里识别视频；否则只从网络请求里找。 */
   pageSniffer: boolean;
+  /** 能在隔离环境里运行插件的页面脚本。 */
+  pageScripts: boolean;
   webViewVersion: string;
+}
+
+export interface BrowserPageLink {
+  url: string;
+  /** 链接文字，或图片的说明。 */
+  text: string;
+  /** 小写的元素名，如 `a`、`img`。 */
+  tag: string;
+}
+
+/** 用户已同意的一条插件页面脚本。 */
+export interface BrowserScript {
+  identity: string;
+  id: string;
+  version: string;
+  matches: string[];
+  excludeMatches: string[];
+  runAt: "document_start" | "document_end" | "document_idle";
+  world: "isolated" | "main";
+  allFrames: boolean;
+  code: string;
 }
 
 /** 内置浏览器在系统里的入口。 */
@@ -410,7 +442,13 @@ export interface HostCalls {
    * 下载用户在这个标签页里选中的地址，与网页自己触发的下载同一条路：补齐 Cookie、来源页与 UA，
    * 免打扰时直接建任务，否则在标签页的组件上发 `download`。`fileName` 为 null 时由外壳识别。
    */
-  "browser.download": Call<{ tabId: string; items: CaptureLink[] }, null>;
+  "browser.download": Call<{ tabId: string; items: BrowserDownloadItem[] }, null>;
+  /** 本页（含内嵌框架）里的链接。 */
+  "browser.links": Call<{ tabId: string }, { links: BrowserPageLink[] }>;
+  /** 嗅探脚本的配置，JSON 文本；之后打开的网页生效。 */
+  "browser.configure": Call<{ sniffer: string }, null>;
+  /** 整体替换插件页面脚本；之后打开的网页生效。 */
+  "browser.setScripts": Call<{ scripts: BrowserScript[] }, null>;
   /** 保存 `CaptureRequest.file`，任务总在本机主机上。失败后可以再试。 */
   "browser.saveFile": Call<{ id: string }, { hostId: string; taskId: string }>;
   "browser.discardFile": Call<{ id: string }, null>;

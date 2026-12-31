@@ -6,11 +6,13 @@ import { openOutside, reasonOf, router, toast } from "../../shell";
 import { type ActionEntry, ActionMenu, IconButton, isWide } from "../../ui";
 import { withoutLogin } from "./address";
 import { BROWSER_SETTINGS_PAGE, isBookmarked, toggleBookmark } from "./library";
+import { resolvePage, resolverName } from "./resolver";
 import { type BrowserTab, isLoading, send, setDesktopSite } from "./tabs";
 
 export interface MoreMenuProps {
   tab: BrowserTab | null;
   onFind: () => void;
+  onLinks: () => void;
   onLibrary: () => void;
   onLeave: () => void;
 }
@@ -31,6 +33,7 @@ function pageItems(props: MoreMenuProps): ActionEntry[] {
   if (tab === null || url === null) return [];
   const { id, title } = tab;
   const marked = isBookmarked(url);
+  const resolver = resolverName(url);
   return [
     ...(isWide() ? [] : moveItems(tab)),
     {
@@ -42,8 +45,14 @@ function pageItems(props: MoreMenuProps): ActionEntry[] {
         toast.show({ text: marked ? t("appWebBookmarkRemoved") : t("appWebBookmarkAdded") });
       },
     },
+    ...(resolver === null
+      ? []
+      : [{ id: "resolve", label: t("appBrowserResolve", { name: resolver }), icon: "package-2" as const, onSelect: () => resolvePage(id, url) }]),
     ...(tab.problem === null
-      ? [{ id: "find", label: t("appWebFind"), icon: "text-search" as const, onSelect: () => props.onFind() }]
+      ? [
+          { id: "find", label: t("appWebFind"), icon: "text-search" as const, onSelect: () => props.onFind() },
+          { id: "links", label: t("appWebLinks"), icon: "list-checks" as const, onSelect: () => props.onLinks() },
+        ]
       : []),
     {
       id: "desktop",

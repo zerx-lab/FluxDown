@@ -119,6 +119,10 @@ export interface HostComponents {
 
 const stores = new WeakMap<PageHost["data"], HostComponents>();
 
+/** 应用里是否知道那台主机正在装这个组件；只读已有的状态，不为它新建一份。在绑定里读取。 */
+export const isInstalling = (data: PageHost["data"], kind: ComponentKind): boolean =>
+  (stores.get(data)?.[kind].installing() ?? null) !== null;
+
 export function componentsOf(host: PageHost): HostComponents {
   const known = stores.get(host.data);
   if (known !== undefined) return known;

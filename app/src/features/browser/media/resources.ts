@@ -2,7 +2,7 @@
 import { batch } from "nsh";
 import { KeyedSignal } from "../../../store/keyedSignal";
 import type { PageEvents } from "../component";
-import { identify } from "./family";
+import { identify, withoutPart } from "./family";
 import { groupSources, leastLikely, type MediaItem, type Source, sourceOf } from "./grouping";
 
 /** 一个标签页最多留这么多；`browser.download` 一次也只收这么多。 */
@@ -100,11 +100,67 @@ export function chosenSource(page: PageMedia, item: MediaItem): Source {
 
 /** 网页上这个地址对应的资源，签名变了也认得；没有列出来的（如另有未加密版本的）也能找到。 */
 export function sourceAt(tabId: string, url: string): Source | undefined {
-  const sources = [...(found.get(tabId)?.values() ?? [])];
-  return (
+  const match = (sources: readonly Source[]) =>
     sources.find(({ resource }) => resource.url === url) ??
-    sources.find(({ resource: { kind }, rendition }) => identify({ url, kind }).rendition === rendition)
+    sources.find(({ resource: { kind }, identity }) => identify({ url, kind }).rendition === identity.rendition);
+  // 先在列出来的里找：网络请求里单独看到的画面轨没有声音，不能拿它代替带音轨的那一项。
+  return match(mediaOf(tabId).items.flatMap((item) => item.sources)) ?? match([...(found.get(tabId)?.values() ?? [])]);
+}
+
+const renditions = (urls: readonly string[], kind: "video" | "audio"): ReadonlySet<string> =>
+  new Set(urls.map((url) => identify({ url, kind }).rendition));
+
+/**
+ * 正在播放的视频给出的几个地址对应哪些条目。画面的地址最准（几个视频可能共用一条音轨），
+ * 认不到才认音轨的。认出了视频就不算单独的音频条目：按的是视频上的按钮。
+ */
+export function itemsAt(tabId: string, urls: readonly string[]): MediaItem[] {
+  const { items } = mediaOf(tabId);
+  const targets = urls.map(withoutPart);
+  const video = renditions(targets, "video");
+  const audio = renditions(targets, "audio");
+  // 独立条目自己的地址只认它本身：别的条目（可能来自广告框架）把它报成音轨不算数。
+  const owned = new Set(
+    items.flatMap((item) => item.sources.flatMap(({ resource, identity }) => (resource.standalone ? [identity.rendition] : []))),
   );
+  const sounds = targets.filter(
+    (url) => !owned.has(identify({ url, kind: "video" }).rendition) && !owned.has(identify({ url, kind: "audio" }).rendition),
+  );
+  const claimable = renditions(sounds, "audio");
+  // 地址一字不差的认不到，才按去掉签名后的内容认。
+  const tests: ((source: Source) => boolean)[] = [
+    ({ resource }) => resource.kind !== "audio" && targets.includes(resource.url),
+    ({ resource }) => targets.includes(resource.url) || (resource.audioUrl !== null && sounds.includes(resource.audioUrl)),
+    ({ resource, identity }) => resource.kind !== "audio" && video.has(identity.rendition),
+    ({ resource, identity, audioAddress }) =>
+      (resource.kind === "audio" && audio.has(identity.rendition)) || (audioAddress !== null && claimable.has(audioAddress)),
+  ];
+  for (const test of tests) {
+    const matched = items.filter((item) => item.sources.some(test));
+    if (matched.length === 0) continue;
+    const videos = matched.filter((item) => item.kind !== "audio");
+    return videos.length > 0 ? videos : matched;
+  }
+  return [];
+}
+
+/**
+ * 点了视频上的按钮，这一项要下载哪一档：平常是选定的画质。网页分组的几档只有配同一条音轨的才确定是
+ * 同一个视频，否则下载正在播放的那一档。
+ */
+export function tappedSource(page: PageMedia, item: MediaItem, urls: readonly string[]): Source {
+  const chosen = chosenSource(page, item);
+  const targets = urls.map(withoutPart);
+  const video = renditions(targets, "video");
+  const playing =
+    item.sources.find(({ resource }) => targets.includes(resource.url)) ??
+    item.sources.find(({ identity }) => video.has(identity.rendition));
+  if (playing === undefined) return chosen;
+  const sameVideo =
+    (chosen.resource.group === null && playing.resource.group === null) ||
+    (chosen.audioAddress !== null && chosen.audioAddress === playing.audioAddress);
+  // 正在播放的是主框架自己的，不换成只有子框架报过的那一档：组名和音轨地址它都能照抄。
+  return sameVideo && (chosen.resource.standalone || !playing.resource.standalone) ? chosen : playing;
 }
 
 function update(tabId: string, change: (page: PageMedia) => Partial<PageMedia>): void {

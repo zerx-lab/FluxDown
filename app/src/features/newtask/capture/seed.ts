@@ -46,6 +46,7 @@ export function captureContent(request: CaptureRequest): CaptureContent {
       sizes: seed.sizes?.map(([url, size]) => [inText(url), size] as const),
       streams: seed.streams?.map(inText),
       forms: seed.forms?.map(([url, body]) => [inText(url), body] as const),
+      audios: seed.audios?.map(([url, audioUrl]) => [inText(url), audioUrl] as const),
       ...loginOf(seed, urls),
     },
     paste: text,
@@ -85,9 +86,11 @@ function seedFromCapture(request: CaptureRequest): FormSeed {
     text: urls.join("\n"),
     literal: urls,
     suggested: links.flatMap(({ url, fileName }) => (fileName ? [[url, fileName] as const] : [])),
-    sizes: links.flatMap(({ url, size }) => (size === null ? [] : [[url, size] as const])),
+    // 带音轨的只知道画面那一份的大小，不当作整个文件的大小。
+    sizes: links.flatMap(({ url, size, audioUrl }) => (size === null || audioUrl ? [] : [[url, size] as const])),
     streams: request.hlsHint ? urls : [],
     forms: typeof request.form === "string" ? urls.map((url) => [url, request.form!] as const) : [],
+    audios: links.flatMap(({ url, audioUrl }) => (audioUrl ? [[url, audioUrl] as const] : [])),
     saveDir: request.saveDir,
     destination: request.suggestedTarget === null ? undefined : [request.suggestedTarget],
     options: {

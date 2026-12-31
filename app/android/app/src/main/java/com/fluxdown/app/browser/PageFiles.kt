@@ -1,5 +1,6 @@
 package com.fluxdown.app.browser
 
+import android.os.SystemClock
 import android.webkit.MimeTypeMap
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
@@ -12,6 +13,7 @@ import com.fluxdown.core.browser.DataUrl
 import com.fluxdown.core.browser.DownloadRefusal
 import com.fluxdown.core.browser.PageFileReply
 import com.fluxdown.core.browser.PageReport
+import com.fluxdown.core.browser.PageTake
 import com.fluxdown.core.capture.SilentCapture
 import com.fluxdown.core.host.HostException
 import com.fluxdown.core.json.bool
@@ -29,13 +31,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 引擎自己取不到的下载：网页在内存里生成的文件，以及带文件的表单换来的文件。由网页脚本一段一段交出，
- * 外壳写成临时文件，再由本机主机移进保存目录。
+ * 引擎自己取不到的下载：网页在内存里生成的文件、Service Worker 拼出来的下载，以及带文件的表单换来的文件。
+ * 由网页脚本一段一段交出，外壳写成临时文件，再由本机主机移进保存目录。
  *
  * 网页随时可能跳走，所以得知下载后立即开始复制，不等用户确认。只在主线程使用。
  */
 internal class PageFiles(private val domain: BrowserDomain) {
-    private class Frame(val page: BrowserPage, val origin: String, val proxy: JavaScriptReplyProxy)
+    class Frame(val page: BrowserPage, val origin: String, val proxy: JavaScriptReplyProxy) {
+        /** 所在的文档还在。 */
+        val alive: Boolean get() = page.scripting.frames[proxy] === this
+    }
 
     /** 向几个网页问同一个文件；[frames] 之外的答复不算。 */
     private class Ask(var frames: Set<Frame>) {
@@ -87,13 +92,13 @@ internal class PageFiles(private val domain: BrowserDomain) {
                 when (val reply = ask.replies.receive().second) {
                     is PageFileReply.Bytes -> if (reply.offset == offset) return reply.data
                     is PageFileReply.Missing -> return null
-                    is PageFileReply.Found -> Unit
+                    is PageFileReply.Found, is PageFileReply.Pending -> Unit
                 }
             }
         }
 
         override fun release() {
-            if (asks.remove(id) != null && frame in frames.values) frame.proxy.postMessage(PageFileReply.drop(id))
+            if (asks.remove(id) != null && frame.alive) frame.proxy.postMessage(PageFileReply.drop(id))
         }
     }
 
@@ -135,7 +140,6 @@ internal class PageFiles(private val domain: BrowserDomain) {
         folder.mkdirs()
     }
 
-    private val frames = LinkedHashMap<JavaScriptReplyProxy, Frame>()
     private val asks = HashMap<Int, Ask>()
     private var lastAsk = 0
 
@@ -149,49 +153,62 @@ internal class PageFiles(private val domain: BrowserDomain) {
         val binary = message.type == WebMessageCompat.TYPE_ARRAY_BUFFER
         if (!binary && !PageFileReply.isReply(message.data)) return false
         if (!binary && PageFileReply.isReady(message.data)) {
-            frames.remove(proxy)
-            frames[proxy] = Frame(page, BrowserLinks.originOf(origin) ?: "null", proxy)
-            if (frames.size > MAX_FRAMES) frames.remove(frames.keys.first())
+            page.scripting.frames[proxy] = Frame(page, BrowserLinks.originOf(origin) ?: "null", proxy)
             return true
         }
         // 没有向它要过时不解析，网页不能靠发消息拖慢界面。
-        val frame = frames[proxy] ?: return true
+        val frame = page.scripting.frames[proxy] ?: return true
         if (asks.values.none { frame in it.frames }) return true
         val reply = (if (binary) PageFileReply.parse(message.arrayBuffer) else PageFileReply.parse(message.data.orEmpty())) ?: return true
         asks[reply.id]?.takeIf { frame in it.frames }?.replies?.trySend(frame to reply)
         return true
     }
 
-    /** 网页已经不在：还在等它的都算取不到。 */
-    fun gone(page: BrowserPage) {
-        val lost = frames.values.filter { it.page === page }
-        lost.forEach { frames.remove(it.proxy) }
-        for ((id, ask) in asks) for (frame in lost) if (frame in ask.frames) ask.replies.trySend(frame to PageFileReply.Missing(id))
+    /** 网页已经不在。 */
+    fun gone(page: BrowserPage) = lost(page.scripting.frames.clear())
+
+    /** 这些框架随文档一起没了：还在等它们的不用再等。 */
+    fun lost(frames: List<Frame>) {
+        // 答复会当场恢复等它的 [find]，它可能就此把自己移出 asks：遍历副本。
+        for ((id, ask) in asks.toList()) for (frame in frames) {
+            if (frame in ask.frames) ask.replies.trySend(frame to PageFileReply.Missing(id))
+        }
     }
 
     /** 持有内容的多半是发起下载的网页，也可能是打开这个窗口的那个。 */
     private suspend fun find(page: BrowserPage, url: String, form: PageReport.Form?): Source? {
-        if (form == null && !BrowserLinks.isBlob(url)) {
-            return withContext(Dispatchers.Default) { DataUrl.parse(url) }?.let(::InMemory)
+        // http(s) 地址到这里的是 Worker 拼出来的下载，由同源网页替外壳再取一次。
+        val worker = form == null && BrowserLinks.isHttp(url)
+        val origin = form?.origin ?: when {
+            worker -> BrowserLinks.originOf(url)
+            BrowserLinks.isBlob(url) -> BrowserLinks.blobOriginOf(url)
+            else -> return withContext(Dispatchers.Default) { DataUrl.parse(url) }?.let(::InMemory)
         }
-        val origin = form?.origin ?: BrowserLinks.blobOriginOf(url)
-        val asked = frames.values.filter { it.origin == origin && it.page.incognito == page.incognito }.takeLast(MAX_ASKED)
+        val asked = (domain.pagesLike(page) + page).flatMap { it.scripting.frames.values }
+            .filter { it.origin == origin }.takeLast(MAX_ASKED)
         if (asked.isEmpty()) return null
+        val take = PageTake(asked)
         val id = ++lastAsk
         val ask = Ask(asked.toSet())
         asks[id] = ask
         asked.forEach { it.proxy.postMessage(PageFileReply.take(id, url, form != null)) }
-        // 表单要重新提交，服务器可能要一会儿才生成好文件。
-        val found = withTimeoutOrNull(if (form == null) TAKE_TIMEOUT_MS else FORM_TIMEOUT_MS) {
-            var left = asked.size
-            while (left > 0) {
-                val (frame, reply) = ask.replies.receive()
-                if (reply is PageFileReply.Found) return@withTimeoutOrNull frame to reply
-                if (reply is PageFileReply.Missing) left--
-            }
-            null
+        // 重新提交表单要等内容生成并收完；Worker 拼的内容在响应头到了之后才这样长等。
+        val patience = when {
+            worker -> WORKER_TIMEOUT_MS
+            form == null -> TAKE_TIMEOUT_MS
+            else -> FORM_TIMEOUT_MS
         }
-        for (frame in asked) if (frame !== found?.first && frame in frames.values) frame.proxy.postMessage(PageFileReply.drop(id))
+        val started = SystemClock.elapsedRealtime()
+        var found: Pair<Frame, PageFileReply.Found>? = null
+        while (found == null && !take.exhausted) {
+            val limit = if (take.receiving) FORM_TIMEOUT_MS else patience
+            val (frame, reply) = withTimeoutOrNull(started + limit - SystemClock.elapsedRealtime()) { ask.replies.receive() }
+                ?: break
+            found = take.accept(frame, reply)?.let { frame to it }
+        }
+        // 取内容时 Worker 可能自己请求过这个地址，不能算到下一次下载头上。
+        if (worker) domain.partition(page.incognito).workers.forget(url)
+        for (frame in asked) if (frame !== found?.first && frame.alive) frame.proxy.postMessage(PageFileReply.drop(id))
         if (found == null) {
             asks.remove(id)
             return null
@@ -305,10 +322,12 @@ internal class PageFiles(private val domain: BrowserDomain) {
     }
 
     private companion object {
-        const val MAX_FRAMES = 256
         const val MAX_ASKED = 16
         const val MAX_WAITING = 32
         const val TAKE_TIMEOUT_MS = 10_000L
+
+        /** 网页脚本等响应头 10 秒，多留一点让它把答复送到。 */
+        const val WORKER_TIMEOUT_MS = 12_000L
         const val FORM_TIMEOUT_MS = 180_000L
         const val READ_TIMEOUT_MS = 60_000L
         const val PROGRESS_INTERVAL_MS = 500L

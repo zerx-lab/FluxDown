@@ -309,6 +309,7 @@ export const METHOD = {
   AGENT_PLUGIN_FAVORITE_SET: 'agent.pluginFavorite.set',
   AGENT_PRIVATE_PLUGIN_LIST: 'agent.privatePlugin.list',
   AGENT_PRIVATE_PLUGIN_INSTALL: 'agent.privatePlugin.install',
+  AGENT_SNIFF_RULES_QUERY: 'agent.sniffRules.query',
   AGENT_CLOUD_THEME_LIST: 'agent.cloudTheme.list',
   AGENT_CLOUD_THEME_GET: 'agent.cloudTheme.get',
   AGENT_CLOUD_THEME_SHARE: 'agent.cloudTheme.share',

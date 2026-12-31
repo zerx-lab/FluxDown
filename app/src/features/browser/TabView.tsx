@@ -4,7 +4,8 @@ import { cleanup, untracked } from "nsh";
 import { usePageActive } from "../../shell";
 import { glassFloating } from "../../ui";
 import { type PageEvents, WebPage } from "./component";
-import { askExternal, receiveDownload, receiveResources, showPressMenu } from "./media";
+import { askExternal, receiveDownload, receiveResources, showPressMenu, tapMedia } from "./media";
+import { flushScriptReplies, handleScriptCall } from "./scripts/calls";
 import { attachPage, type BrowserTab, failed, navigated, openTab, pageClosed, send } from "./tabs";
 
 export interface TabViewProps {
@@ -14,6 +15,8 @@ export interface TabViewProps {
   onScroll: (event: PageEvents["scroll"]) => void;
   onFullscreen: (on: boolean) => void;
   onFindResult: (event: PageEvents["findResult"]) => void;
+  /** 打开资源面板，`first` 排在前面。 */
+  onResources: (first: readonly string[]) => void;
 }
 
 export function TabView(props: TabViewProps): JSX.Element {
@@ -28,6 +31,7 @@ export function TabView(props: TabViewProps): JSX.Element {
     <WebPage
       ref={(page) => {
         detach = attachPage(id, page);
+        flushScriptReplies(id);
       }}
       class="absolute inset-0"
       style={{ visibility: props.shown ? "visible" : "hidden" }}
@@ -43,6 +47,12 @@ export function TabView(props: TabViewProps): JSX.Element {
       onOpenTab={({ url, foreground }) => openTab(url, { opener: id, foreground })}
       onClose={({ blank }) => pageClosed(id, blank)}
       onResources={(event) => receiveResources(id, event)}
+      onMediaTap={({ urls }) => {
+        if (!props.shown) return;
+        const first = tapMedia(id, urls);
+        if (first !== null) props.onResources(first);
+      }}
+      onScriptCall={(call) => void handleScriptCall(id, call)}
       onDownload={(request) => receiveDownload(id, request)}
       onLongPress={(press) => {
         // 与普通视图的长按同名，类型是两者之一；实际只会收到外壳发来的。

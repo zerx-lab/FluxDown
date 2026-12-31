@@ -311,6 +311,19 @@ export interface PrivatePluginListDto {
 }
 
 /** `version` = 用户确认权限时看到的版本；云端当前可装版本不一致时以 `marketVersionChanged` 拒绝。 */
+/** `agent.sniffRules.query` 参数：已持有的各文档序号，只返回更新的。 */
+export interface SniffRulesQueryParams {
+  have?: { official?: number; community?: number; revocations?: number };
+}
+
+/** `agent.sniffRules.query` 结果；文档是 FluxCloud 的原文，null = 没有更新的或还没有取到。 */
+export interface SniffRulesDto {
+  official: JsonValue;
+  community: JsonValue;
+  revocations: JsonValue;
+  status: { lastFetchUnix: number | null; lastAttemptUnix: number | null; lastError: string | null; refreshing: boolean };
+}
+
 export interface PrivatePluginInstallRequest {
   pluginId: string;
   version: string;

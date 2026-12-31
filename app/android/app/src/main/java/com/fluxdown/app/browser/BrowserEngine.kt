@@ -3,17 +3,25 @@ package com.fluxdown.app.browser
 import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.ServiceWorkerClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import androidx.webkit.ProfileStore
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.fluxdown.app.diag.AppDiagnostics
 import com.fluxdown.app.host.HostContext
+import com.fluxdown.core.bridge.BridgeException
 import com.fluxdown.core.browser.BrowserProxy
+import com.fluxdown.core.browser.PageScript
+import com.fluxdown.core.browser.SnifferScript
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -33,11 +41,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 进程内共用的 WebView 能力：系统支持什么、网页脚本、代理与无痕数据分区。
+ * 进程内共用的 WebView 能力：系统支持什么、网页脚本、Service Worker 的请求、代理与无痕数据分区。
  *
  * 载入 WebView 要占用不少内存，第一次用到浏览器之前不碰它。
+ *
+ * @param onWorkerRequest Service Worker 发出的请求，在后台线程调用。
  */
-internal class BrowserEngine(private val context: HostContext) {
+internal class BrowserEngine(
+    private val context: HostContext,
+    private val onWorkerRequest: (incognito: Boolean, request: WebResourceRequest) -> Unit,
+) {
     private val app = context.app
     private val proxyKnown = CompletableDeferred<Unit>()
 
@@ -48,8 +61,22 @@ internal class BrowserEngine(private val context: HostContext) {
     /** 本次无痕会话的数据分区；全部无痕标签页关闭后作废。 */
     private var incognitoProfile: String? = null
 
-    /** 注入网页的脚本；系统不支持时为 null，视频识别退回请求级。 */
+    /** 拼好配置、注入网页的嗅探脚本；系统不支持时为 null，视频识别退回请求级。 */
     var sniffer: String? = null
+        private set
+
+    /** 嗅探脚本的源码与界面给的配置。 */
+    private var snifferSource: String? = null
+    private var snifferConfig: String? = null
+
+    /** 插件页面脚本的运行时；系统不支持隔离环境时为 null。 */
+    private var runtime: String? = null
+    private var scripts: List<PageScript> = emptyList()
+
+    class Injection(val script: PageScript, val source: String)
+
+    /** 注入网页的插件脚本。 */
+    var pageScripts: List<Injection> = emptyList()
         private set
 
     /** 用过无痕分区、还没有从磁盘删除时存在；没有它就不必为清理载入 WebView。 */
@@ -66,13 +93,64 @@ internal class BrowserEngine(private val context: HostContext) {
     private val prepared = context.scope.async(start = CoroutineStart.LAZY) {
         leftovers.await()
         if (sniffs) {
-            sniffer = withContext(Dispatchers.IO) { app.assets.open(SNIFFER).use { it.readBytes().decodeToString() } }
+            snifferSource = asset(SNIFFER)
+            composeSniffer()
+            if (supports(WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD)) {
+                runtime = asset(PAGE_SCRIPT)
+                composeScripts()
+            }
         }
+        watchWorkers()
         context.scope.launch { followProxy() }
         // 首个网页不能抢在代理之前发出请求。
         if (withTimeoutOrNull(PROXY_TIMEOUT_MS) { proxyKnown.await() } == null) {
             AppDiagnostics.event("browser: proxy settings not available yet")
         }
+    }
+
+    private suspend fun asset(name: String): String =
+        withContext(Dispatchers.IO) { app.assets.open(name).use { it.readBytes().decodeToString() } }
+
+    /** `browser.configure`。@return 脚本是否变了，已有的网页要换掉注入。 */
+    fun configure(config: String): Boolean {
+        if (!SnifferScript.isConfig(config)) throw BridgeException.invalid("the sniffer configuration must be a JSON object")
+        if (config == snifferConfig) return false
+        snifferConfig = config
+        composeSniffer()
+        return true
+    }
+
+    /** `browser.setScripts`。@return 脚本是否变了。 */
+    fun setScripts(next: List<PageScript>): Boolean {
+        if (next == scripts) return false
+        scripts = next
+        composeScripts()
+        return true
+    }
+
+    private fun composeSniffer() {
+        sniffer = snifferSource?.let { SnifferScript.compose(it, snifferConfig) }
+    }
+
+    private fun composeScripts() {
+        val runtime = runtime ?: return
+        pageScripts = scripts.map { Injection(it, it.compose(runtime)) }
+    }
+
+    /** 看得到 Service Worker 发出的请求。 */
+    val watchesWorkers by lazy {
+        supports(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) && supports(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)
+    }
+
+    /** 默认数据分区的 Service Worker；只旁观，恒返回 null。 */
+    private fun watchWorkers() {
+        if (!watchesWorkers) return
+        ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(object : ServiceWorkerClientCompat() {
+            override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                onWorkerRequest(false, request)
+                return null
+            }
+        })
     }
 
     /** 上次有无痕数据没删完时，等应用打开并空闲下来再清理，不必等用户进入浏览器。 */
@@ -114,7 +192,9 @@ internal class BrowserEngine(private val context: HostContext) {
     private fun supports(feature: String) = available && WebViewFeature.isFeatureSupported(feature)
 
     suspend fun features(): Map<String, Any> {
-        val version = version ?: return mapOf("incognito" to false, "proxy" to false, "pageSniffer" to false, "webViewVersion" to "")
+        val version = version ?: return mapOf(
+            "incognito" to false, "proxy" to false, "pageSniffer" to false, "pageScripts" to false, "webViewVersion" to "",
+        )
         prepared.await()
         return mapOf(
             "incognito" to supportsIncognito,
@@ -125,6 +205,7 @@ internal class BrowserEngine(private val context: HostContext) {
                 is BrowserProxy.Override -> supports(WebViewFeature.PROXY_OVERRIDE)
             },
             "pageSniffer" to (sniffer != null),
+            "pageScripts" to (runtime != null),
             "webViewVersion" to version,
         )
     }
@@ -139,12 +220,22 @@ internal class BrowserEngine(private val context: HostContext) {
     /** 选定 [view] 的数据分区，必须是对它的第一个调用。@return 它使用的 Cookie。 */
     fun assignProfile(view: WebView, incognito: Boolean): CookieManager {
         if (!incognito) return CookieManager.getInstance()
-        val name = incognitoProfile ?: (INCOGNITO_PREFIX + UUID.randomUUID()).also {
+        val current = incognitoProfile
+        val name = current ?: (INCOGNITO_PREFIX + UUID.randomUUID()).also {
             incognitoProfile = it
             context.scope.launch { markIncognito() }
         }
         val profile = ProfileStore.getInstance().getOrCreateProfile(name)
         WebViewCompat.setProfile(view, name)
+        // 每个分区有自己的 Service Worker。
+        if (current == null && watchesWorkers) {
+            profile.serviceWorkerController.setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    onWorkerRequest(true, request)
+                    return null
+                }
+            })
+        }
         return profile.cookieManager
     }
 
@@ -246,6 +337,7 @@ internal class BrowserEngine(private val context: HostContext) {
 
     private companion object {
         const val SNIFFER = "browser/sniffer.js"
+        const val PAGE_SCRIPT = "browser/page-script.js"
         const val INCOGNITO_PREFIX = "incognito-"
         const val PROXY_TIMEOUT_MS = 5_000L
 

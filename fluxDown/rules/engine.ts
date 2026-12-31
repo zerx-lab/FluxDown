@@ -233,6 +233,11 @@ export interface CompiledRules {
   }): "video" | "audio" | null;
   bodyWatchers(pageUrl: string): BodyWatcher[];
   extractFromBody(url: string, pageUrl: string, json: unknown): BodyExtraction[];
+  /**
+   * 与 {@link CompiledRules.extractFromBody} 同样的产出，按取自哪个元素分组：`each` 路径与下标都相同的
+   * 是同一个元素，没有 `each` 的规则共用整个正文。
+   */
+  bodyElements(url: string, pageUrl: string, json: unknown): Emitted[][];
   /** body 阶段 manifest 规则命中时，按规则 path 取出的 DASH 结构子树。 */
   manifestsFromBody(url: string, pageUrl: string, json: unknown): unknown[];
   domRules(pageUrl: string): DomRuleEntry[];
@@ -853,6 +858,32 @@ export function compileRules(input: CompileInput): CompiledRules {
       resourceType: i.resourceType,
     });
 
+  /** body 阶段 extract 规则的产出（求值顺序，同一规则的相邻）；`element` 标出取自哪个元素。 */
+  const extractions = (url: string, pageUrl: string, json: unknown) => {
+    const c = makeCtx(url, pageUrl);
+    const out: { rule: RuleRef; element: string; emit: Emitted }[] = [];
+    for (const r of bodyRules) {
+      const a = r.rule.action;
+      if (a.kind !== "extract" || !r.matches(c)) continue;
+      if (a.when && !a.when.every((w) => getPath(json, w.path) === w.equals)) continue;
+      let elements: unknown[];
+      if (a.each !== undefined) {
+        const arr = getPath(json, a.each);
+        if (!Array.isArray(arr)) continue;
+        elements = arr;
+      } else {
+        elements = [json];
+      }
+      elements.forEach((el, index) => {
+        const emit = emitOne(a.emit, scalarFields(el, a.fields));
+        if (emit && emitAllowed(r.ref, emit.url)) {
+          out.push({ rule: r.ref, element: a.each === undefined ? "" : `${a.each}#${index}`, emit });
+        }
+      });
+    }
+    return out;
+  };
+
   return {
     classifyResponse(i) {
       const c = responseCtx(i);
@@ -979,28 +1010,23 @@ export function compileRules(input: CompileInput): CompiledRules {
     },
 
     extractFromBody(url, pageUrl, json) {
-      const c = makeCtx(url, pageUrl);
       const out: BodyExtraction[] = [];
-      for (const r of bodyRules) {
-        const a = r.rule.action;
-        if (a.kind !== "extract" || !r.matches(c)) continue;
-        if (a.when && !a.when.every((w) => getPath(json, w.path) === w.equals)) continue;
-        let elements: unknown[];
-        if (a.each !== undefined) {
-          const arr = getPath(json, a.each);
-          if (!Array.isArray(arr)) continue;
-          elements = arr;
-        } else {
-          elements = [json];
-        }
-        const emits: Emitted[] = [];
-        for (const el of elements) {
-          const e = emitOne(a.emit, scalarFields(el, a.fields));
-          if (e && emitAllowed(r.ref, e.url)) emits.push(e);
-        }
-        if (emits.length > 0) out.push({ rule: r.ref, emits });
+      for (const { rule, emit } of extractions(url, pageUrl, json)) {
+        const last = out[out.length - 1];
+        if (last?.rule === rule) last.emits.push(emit);
+        else out.push({ rule, emits: [emit] });
       }
       return out;
+    },
+
+    bodyElements(url, pageUrl, json) {
+      const elements = new Map<string, Emitted[]>();
+      for (const { element, emit } of extractions(url, pageUrl, json)) {
+        const emits = elements.get(element);
+        if (emits) emits.push(emit);
+        else elements.set(element, [emit]);
+      }
+      return [...elements.values()];
     },
 
     manifestsFromBody(url, pageUrl, json) {

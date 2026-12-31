@@ -94,8 +94,11 @@ jobs:
               - 'web/src/**'
               # 完整版界面包内置插件界面的运行时（app/scripts/build-ui.ts），契约类型也取自这里。
               - 'packages/plugin-ui/**'
-              # 内置浏览器的资源评分直接引用扩展的纯模块（app/src/shared/sniffing.ts）。
+              # 内置浏览器直接引用扩展的纯模块（app/src/shared/{sniffing,sniffRules,pageScripts}.ts、app/scripts/sniffer/）。
               - 'fluxDown/background/resource-policy.ts'
+              - 'fluxDown/background/page-scripts/**'
+              - 'fluxDown/page/**'
+              - 'fluxDown/rules/**'
               - 'fluxDown/utils/**'
               - 'assets/i18n/**'
               - 'assets/icon-packs/**'
@@ -106,6 +109,7 @@ jobs:
               - 'app/scripts/**'
               - 'app/nsh.json'
               # 内置浏览器注入的网页脚本由扩展的嗅探钩子与规则打包而成（app/scripts/build-sniffer.ts）。
+              - 'fluxDown/background/page-scripts/**'
               - 'fluxDown/page/**'
               - 'fluxDown/rules/**'
               - 'fluxDown/utils/**'
@@ -472,6 +476,8 @@ jobs:
       - run: bun scripts/sync-i18n.ts
       - run: nsh check
       - run: nsh test
+      # 注入网页的脚本不在 NSH 里运行。
+      - run: bun test scripts/sniffer
       - name: Release bundles (full + store)
         run: |
           bun scripts/build-ui.ts --flavor full --out "${RUNNER_TEMP}/ui-full"

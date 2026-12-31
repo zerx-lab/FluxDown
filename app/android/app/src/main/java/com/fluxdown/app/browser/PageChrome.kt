@@ -26,11 +26,23 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebViewRenderProcess
+import androidx.webkit.WebViewRenderProcessClient
 import com.fluxdown.app.R
 import com.fluxdown.app.i18n.str
 import com.fluxdown.core.bridge.BridgeException
 import com.fluxdown.core.browser.BrowserLinks
 import kotlinx.coroutines.launch
+
+/** 网页长时间没有响应时问用户要不要停掉它。 */
+internal class HangWatch(private val page: BrowserPage) : WebViewRenderProcessClient() {
+    override fun onRenderProcessUnresponsive(view: WebView, renderer: WebViewRenderProcess?) {
+        // 停止之后由 [BrowserPage.rendererGone] 走崩溃恢复。
+        if (renderer != null && page.isInteractive) page.prompts.unresponsive { renderer.terminate() }
+    }
+
+    override fun onRenderProcessResponsive(view: WebView, renderer: WebViewRenderProcess?) = page.prompts.responsive()
+}
 
 /** 网页要用到系统界面的部分：新窗口、全屏视频、选择文件、相机与位置。 */
 internal class PageChrome(private val page: BrowserPage) : WebChromeClient() {

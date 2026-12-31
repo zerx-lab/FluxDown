@@ -8,7 +8,7 @@ export const kindOf = ({ kind }: Pick<PageResource, "kind">): MediaKind => (kind
 export const isPlaylist = ({ kind }: Pick<PageResource, "kind">): boolean => kind === "hls" || kind === "dash";
 
 const MEDIA_EXTENSIONS = new Set(
-  "mp4 m4v webm mkv mov flv avi 3gp wmv mpg mpeg ogv ts m3u8 mpd mp3 m4a aac flac ogg oga opus wav wma weba".split(" "),
+  "mp4 m4v m4s webm mkv mov flv avi 3gp wmv mpg mpeg ogv ts m3u8 mpd mp3 m4a aac flac ogg oga opus wav wma weba".split(" "),
 );
 
 /** `720p`、`1080p60`；前面可以紧挨着字母，如 `clip720p`。 */
@@ -56,11 +56,14 @@ function withoutSignature(params: readonly string[]): string[] {
 export function wholeFile(resource: PageResource): PageResource {
   if (resource.kind === "file") return resource;
   const url = withoutPart(resource.url);
-  if (url === resource.url && (resource.size === null || !isPlaylist(resource))) return resource;
-  return { ...resource, url, size: null };
+  const audioUrl = resource.audioUrl === null ? null : withoutPart(resource.audioUrl);
+  const size = url === resource.url && !isPlaylist(resource) ? resource.size : null;
+  if (url === resource.url && audioUrl === resource.audioUrl && size === resource.size) return resource;
+  return { ...resource, url, audioUrl, size };
 }
 
-function withoutPart(url: string): string {
+/** 去掉只取一段的参数。 */
+export function withoutPart(url: string): string {
   const start = url.indexOf("?");
   if (start < 0) return url;
   const params = url.slice(start + 1).replace(/#.*$/, "").split("&");

@@ -30,6 +30,7 @@ sealed interface CapturePlan {
                 "headers" to request.headers,
                 "method" to request.form?.let { "POST" },
                 "body" to request.form?.let { jsonObject("kind" to "urlencoded", "raw" to it) },
+                "audioUrl" to request.audioUrl,
             ),
             "unattended" to request.unattended,
             "hlsHint" to request.hlsHint,

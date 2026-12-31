@@ -23,12 +23,16 @@ export function PressSheet(props: { params: Sheets["pagePress"]; sheet: SheetCon
 function Target(props: { target: PressTarget; titled: boolean; onDone: () => void }): JSX.Element {
   return (
     <>
-      <If when={!props.titled}>
+      <If when={!props.titled && (props.target.text !== null || props.target.url !== null)}>
         <View class="gap-1">
           <If when={props.target.text}>{(text) => <Text lines={2}>{text()}</Text>}</If>
-          <Text variant="meta" tone="muted" lines={3} testID="press-address">
-            {withoutLogin(props.target.url)}
-          </Text>
+          <If when={props.target.url}>
+            {(url) => (
+              <Text variant="meta" tone="muted" lines={3} testID="press-address">
+                {withoutLogin(url())}
+              </Text>
+            )}
+          </If>
         </View>
       </If>
       <If when={props.target.protected}>

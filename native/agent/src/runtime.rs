@@ -470,6 +470,13 @@ async fn run_agent(
         )),
         cancel.clone(),
     );
+    let sniff_base = cloud_api.clone();
+    let sniff_rules = Arc::new(crate::sniff_rules::SniffRuleStore::new(
+        store.data_dir().join("sniff-rules"),
+        crate::egress::Egress::daemon(daemon.clone()),
+        // 每次拉取现取地址：调试构建改了 FluxCloud 端点后立即跟随。
+        Arc::new(move || sniff_base.endpoint().base_url),
+    ));
     let nmh_task = if server.is_some() {
         // server 模式没有浏览器扩展中继：不启动 NMH IPC 也不注册 native messaging host；
         // 占位任务永不完成，退出时 abort。
@@ -477,15 +484,9 @@ async fn run_agent(
     } else {
         // NMH 需要实时速度（扩展弹窗）：自持一个任务事件泵，与网关的泵互不依赖。
         let task_events = crate::task_events::TaskEventHub::spawn(&events);
-        let sniff_base = cloud_api.clone();
         let nmh = crate::nmh::NmhService::new(daemon.clone(), capture.clone())
             .with_task_events(task_events)
-            .with_sniff_rules(Arc::new(crate::sniff_rules::SniffRuleStore::new(
-                store.data_dir().join("sniff-rules"),
-                crate::egress::Egress::daemon(daemon.clone()),
-                // 每次拉取现取地址：调试构建改了 FluxCloud 端点后立即跟随。
-                Arc::new(move || sniff_base.endpoint().base_url),
-            )))
+            .with_sniff_rules(sniff_rules.clone())
             .with_cloud(cloud_api.clone());
         let nmh_cancel = cancel.clone();
         let (endpoint_ready, endpoint_live) = tokio::sync::oneshot::channel();
@@ -604,7 +605,8 @@ async fn run_agent(
     .with_logging_dir(paths.daemon_data_dir.clone())
     .with_link(link.clone())
     .with_assistant(assistant.clone())
-    .with_offline(offline);
+    .with_offline(offline)
+    .with_sniff_rules(sniff_rules);
     if let Some(community) = community {
         gateway = gateway.with_community(community);
     }

@@ -1,26 +1,50 @@
 package com.fluxdown.core.browser
 
 import com.fluxdown.core.bridge.BridgeException
+import com.fluxdown.core.bridge.CallArgs
 import com.fluxdown.core.bridge.Failure
 import com.fluxdown.core.capture.CaptureRequest
 import com.fluxdown.core.capture.CaptureSource
 import com.fluxdown.core.capture.ExternalDownload
 import com.fluxdown.core.capture.ExternalIntake
+import com.fluxdown.core.json.Json
+import com.fluxdown.core.json.objOrNull
+import com.fluxdown.core.json.stringOrNull
 
-/** 用户在界面里选中的一项（契约 `browser.download`）。 */
-data class BrowserLink(val url: String, val fileName: String?, val size: Long?)
+/** 用户在界面里选中的一项（契约 `browser.download`）；[referer] 与 [headers] 由插件脚本给出时才有。 */
+data class BrowserLink(
+    val url: String,
+    val fileName: String?,
+    val size: Long?,
+    val referer: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+) {
+    companion object {
+        fun of(args: CallArgs) = BrowserLink(
+            args.string("url"), args.stringOrNull("fileName"), args.longOrNull("size"), args.stringOrNull("referer"),
+            Json.parseOrNull(args.json("headers")).objOrNull.orEmpty()
+                .mapNotNull { (name, value) -> value.stringOrNull?.let { name to it } }.toMap(),
+        )
+    }
+}
 
 /** 把网页里的一个地址变成新建下载的请求（契约 §3.7，`source` 为 `browser`）。 */
 object BrowserDownload {
     private const val USER_AGENT = "User-Agent"
     private const val AUTHORIZATION = "Authorization"
     private const val ORIGIN = "Origin"
+    private const val REFERER = "Referer"
     private const val MAX_SUFFIX_LEN = 16
+
+    /** 插件脚本能带的请求头；Cookie 只取自 WebView。 */
+    private val SUPPLIED = listOf(REFERER, ORIGIN, USER_AGENT, "Accept", "Accept-Language", "X-Requested-With")
+        .associateBy { it.lowercase() }
 
     /**
      * [cookies] 是 WebView 对这个地址会发送的 Cookie，[authorization] 见 [SiteLogins]。
      * [unprompted]：上次下载之后用户没有再碰过网页，不能让网页在免打扰时自己连续建任务。
      * [size] 不大于 0 时当作未知；播放清单的是清单自己的大小，不能当作内容的大小。
+     * [suppliedReferer] 与 [suppliedHeaders] 来自插件脚本，只认 [SUPPLIED] 里的请求头。
      */
     fun of(
         url: String,
@@ -33,16 +57,23 @@ object BrowserDownload {
         unprompted: Boolean = false,
         size: Long? = null,
         form: PageReport.Form? = null,
+        audioUrl: String? = null,
+        suppliedReferer: String? = null,
+        suppliedHeaders: Map<String, String> = emptyMap(),
     ): ExternalDownload {
         val login = cookies.orEmpty()
         val fits = login.length <= ExternalIntake.MAX_COOKIES_LEN
+        val supplied = supplied(suppliedHeaders)
+        val required = (suppliedReferer ?: supplied[REFERER])
+            ?.takeIf { BrowserLinks.isWebPage(it) && it.length <= ExternalIntake.MAX_REFERRER_LEN }
         return ExternalDownload(
             url = url,
             fileName = fileName.orEmpty(),
             cookies = if (fits) login else "",
-            referrer = referer?.takeIf { it.length <= ExternalIntake.MAX_REFERRER_LEN }.orEmpty(),
+            referrer = required ?: referer?.takeIf { it.length <= ExternalIntake.MAX_REFERRER_LEN }.orEmpty(),
             headers = buildMap {
                 if (userAgent.isNotEmpty()) put(USER_AGENT, userAgent)
+                putAll(supplied - REFERER)
                 if (authorization != null) put(AUTHORIZATION, authorization)
                 // 网站常据此拒绝别处提交来的表单。
                 if (form != null) put(ORIGIN, form.origin)
@@ -51,11 +82,23 @@ object BrowserDownload {
             hlsHint = kind == ResourceKind.Hls,
             // 缺了登录信息会下到错误的内容，由用户决定。
             hasUnusableRoutingContext = !fits,
-            pageReferrerHint = true,
-            fallbackUserAgentHint = true,
+            // 插件指定的来源页与 UA 是下载所必需的，不能在下发到其他设备时丢掉。
+            pageReferrerHint = required == null,
+            fallbackUserAgentHint = USER_AGENT !in supplied,
             size = size?.takeIf { it > 0 && kind?.isManifest != true },
             form = form?.body,
+            audioUrl = audioUrl,
         )
+    }
+
+    /** 名字归一到标准写法；不认识的名字、带换行等控制字符或过长的值丢掉。 */
+    private fun supplied(headers: Map<String, String>): Map<String, String> = buildMap {
+        for ((name, value) in headers) {
+            val known = SUPPLIED[name.lowercase()] ?: continue
+            if (value.length <= ExternalIntake.MAX_HEADER_VALUE_LEN && value.none { it != '\t' && it.isISOControl() }) {
+                put(known, value)
+            }
+        }
     }
 
     /** 带着 Cookie 或网站账号。 */

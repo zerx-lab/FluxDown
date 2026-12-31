@@ -3,7 +3,7 @@ import { createStorageArea } from "@/utils/storage-mock.test-util";
 import { sha256Hex } from "./hash";
 import type { PageScriptIndexEntry, PageScriptsAvailability, PageScriptsIndex } from "./model";
 import { planSync } from "./plan";
-import { fingerprintOf, registrationId } from "./registration";
+import { fingerprintOf, registrationId } from "./ids";
 import { createPageScriptStore } from "./store";
 import type { PageScriptStore } from "./store";
 import { createPageScriptSync } from "./sync";

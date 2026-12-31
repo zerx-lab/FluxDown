@@ -74,6 +74,8 @@ import type {
   InstalledPlugin,
   PrivatePluginInstallRequest,
   PrivatePluginListDto,
+  SniffRulesDto,
+  SniffRulesQueryParams,
   PluginFavoriteResultDto,
   PluginFavoriteSetRequest,
   PluginFavoritesDto,
@@ -348,6 +350,11 @@ const privatePlugin = (call: RpcCall) => ({
     call<InstalledPlugin>(METHOD.AGENT_PRIVATE_PLUGIN_INSTALL, params, { timeoutMs: PRIVATE_INSTALL_TIMEOUT_MS }),
 });
 
+/** FluxCloud 的嗅探规则缓存，移动端内置浏览器用；规则包由扩展的 `validatePack` 校验。 */
+const sniffRules = (call: RpcCall) => ({
+  query: (params: SniffRulesQueryParams) => call<SniffRulesDto>(METHOD.AGENT_SNIFF_RULES_QUERY, params),
+});
+
 const capture = (call: RpcCall) => ({
   submit: (params: CaptureSubmitParams) =>
     call<CaptureSubmitResult>(METHOD.AGENT_CAPTURE_SUBMIT, params),
@@ -501,6 +508,7 @@ export const createAgentMethods = (call: RpcCall) => ({
   referral: referral(call),
   pluginFavorite: pluginFavorite(call),
   privatePlugin: privatePlugin(call),
+  sniffRules: sniffRules(call),
   capture: capture(call),
   downloadDiagnostics: downloadDiagnostics(call),
   diagnostics: diagnostics(call),

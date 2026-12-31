@@ -402,7 +402,7 @@ export function trackFileKey(url: string): string {
 }
 
 /** 泛用文件名（index / video / playlist / segment… 或过短）：不同媒体也常同名，不能单凭它认定同一文件。 */
-function isGenericFileKey(fileKey: string): boolean {
+export function isGenericFileKey(fileKey: string): boolean {
   const base = (fileKey.split("/").pop() ?? "").replace(/\.[a-z0-9]{1,5}$/i, "");
   return base.length <= 3 ||
     /^(?:index|video|audio|playlist|master|manifest|segment|init|stream|media|chunk|main|output|file|default|track)[-_]?\d{0,4}$/i

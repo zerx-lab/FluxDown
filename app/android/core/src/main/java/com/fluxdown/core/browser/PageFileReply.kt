@@ -20,8 +20,11 @@ sealed interface PageFileReply {
     /** 有这个文件，可以开始读。 */
     data class Found(override val id: Int, val size: Long, val name: String?, val mime: String?) : PageFileReply
 
-    /** 没有这个文件，或已经读不了。 */
+    /** 没有这个文件、这个框架判断不了，或已经读不了。 */
     data class Missing(override val id: Int) : PageFileReply
+
+    /** 响应头到了、内容可用，还在收正文。 */
+    data class Pending(override val id: Int) : PageFileReply
 
     class Bytes(override val id: Int, val offset: Long, val data: ByteArray) : PageFileReply
 
@@ -50,6 +53,7 @@ sealed interface PageFileReply {
                     json.strOrNull("mime")?.substringBefore(';')?.trim()?.lowercase()?.ifEmpty { null },
                 )
                 "missing" -> Missing(id)
+                "pending" -> Pending(id)
                 "bytes" -> {
                     val data = try {
                         Base64.getDecoder().decode(json.strOrNull("data") ?: return null)
@@ -76,6 +80,30 @@ sealed interface PageFileReply {
             jsonObject("t" to "read", "id" to id, "offset" to offset, "length" to length, "binary" to binary).toJson()
 
         fun drop(id: Int): String = jsonObject("t" to "drop", "id" to id).toJson()
+    }
+}
+
+/** 向几个框架问同一个文件，汇总它们的答复。非线程安全。 */
+class PageTake<F>(frames: Collection<F>) {
+    private val waiting = HashSet(frames)
+
+    /** 有框架已经拿到内容，只是正文还没收完：值得久等。 */
+    var receiving = false
+        private set
+
+    /** 问过的框架都说交不出。 */
+    val exhausted: Boolean get() = waiting.isEmpty()
+
+    /** @return 这个框架交出了内容时给出它的答复。 */
+    fun accept(frame: F, reply: PageFileReply): PageFileReply.Found? {
+        if (frame !in waiting) return null
+        when (reply) {
+            is PageFileReply.Found -> return reply
+            is PageFileReply.Pending -> receiving = true
+            is PageFileReply.Missing -> waiting -= frame
+            is PageFileReply.Bytes -> Unit
+        }
+        return null
     }
 }
 

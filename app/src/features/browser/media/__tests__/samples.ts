@@ -18,6 +18,9 @@ export function resource(patch: Partial<PageResource>): PageResource {
     height: null,
     durationMs: null,
     protected: false,
+    audioUrl: null,
+    group: null,
+    standalone: false,
     ...patch,
   };
 }

@@ -7,6 +7,8 @@ order: 4.8
 
 A **page script** is a JavaScript file your plugin ships and the FluxDown browser extension runs on the websites you list — for example to add a "download" button to a video site, or to pass a link found on the page to your plugin's `main` script. The extension fetches the code from the FluxDown desktop app and registers it with the browser's own `userScripts` API.
 
+On Android, the full edition's built-in browser runs page scripts too, from the plugins installed on the phone. The `fluxdown` bridge is the same. The user turns on each plugin once under **Settings → Browser**, scripts do not run in incognito tabs or on sites that use a non-default port, and an up-to-date Android System WebView is required.
+
 The manifest fields are in the [manifest reference](/docs/en/plugins/manifest/#pagescripts); the permission is `pageScripts` (**Full** risk, see [Permissions](/docs/en/plugins/permissions/#page-scripts-in-the-browser)).
 
 ## Declare a page script

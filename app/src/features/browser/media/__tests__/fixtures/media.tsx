@@ -1,5 +1,6 @@
 // 测试用界面：真实的壳层与浏览器；新建下载只列出收到的链接，按「开始」算建好任务。
-import { signal } from "nsh";
+import { host, signal } from "nsh";
+import { session } from "../../../../../store";
 import { boot } from "../../../../../shell/boot";
 import { browserAvailable, openInBrowser, registerSheet, registerTab, settleCapture } from "../../../../../shell";
 import { Button, Page, Sheet, Text } from "../../../../../ui";
@@ -45,4 +46,5 @@ registerSheet("newTask", (props) => {
 });
 registerBrowser();
 
+host.on("test.switchHost", (hostId) => void session.switchTo(String(hostId)));
 void boot();

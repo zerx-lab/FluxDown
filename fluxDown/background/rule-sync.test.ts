@@ -2,13 +2,8 @@ import { describe, expect, test } from "bun:test";
 import type { RevocationDoc, RulePack } from "@/rules/schema";
 import type { SniffRulesHave, SniffRulesOptions, SniffRulesReply } from "./host";
 import type { RuleSyncStatus, StoredRulePacks, StoredSyncMeta } from "./protocol";
-import {
-  applyReply,
-  canSkipStartupSync,
-  createRuleSync,
-  FOLLOW_UP_DELAY_MS,
-  isRevocationDoc,
-} from "./rule-sync";
+import { applyReply, isRevocationDoc } from "@/rules/apply";
+import { canSkipStartupSync, createRuleSync, FOLLOW_UP_DELAY_MS } from "./rule-sync";
 import type { RuleSyncDeps } from "./rule-sync";
 
 function pack(packId: RulePack["packId"], sequence: number): RulePack {

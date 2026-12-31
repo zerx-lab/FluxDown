@@ -53,8 +53,14 @@ data class CaptureRequest(
             "id" to id,
             "source" to source.wire,
             // 不完整的链接只给原文，不给截断后的那一段。
-            "links" to downloads.filter { it.editText == null }
-                .map { mapOf("url" to it.url, "fileName" to it.fileName.ifEmpty { null }, "size" to it.size) },
+            "links" to downloads.filter { it.editText == null }.map { link ->
+                buildMap<String, Any?> {
+                    put("url", link.url)
+                    put("fileName", link.fileName.ifEmpty { null })
+                    put("size", link.size)
+                    link.audioUrl?.let { put("audioUrl", it) }
+                }
+            },
             "text" to (text ?: first?.editText),
             "saveDir" to first?.saveDir,
             "saveDirState" to saveDirState.wire,
@@ -90,7 +96,7 @@ data class CaptureRequest(
 
     private fun textOrLinks(): String = text ?: downloads.joinToString("\n") { it.url }
 
-    private fun contextOf(download: ExternalDownload) = download.copy(url = "", fileName = "", size = null)
+    private fun contextOf(download: ExternalDownload) = download.copy(url = "", fileName = "", size = null, audioUrl = null)
 
     private companion object {
         const val USER_AGENT = "User-Agent"

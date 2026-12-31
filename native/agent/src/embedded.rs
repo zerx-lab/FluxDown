@@ -306,6 +306,12 @@ pub async fn start_embedded(
         store.data_dir().to_path_buf(),
         crate::egress::Egress::daemon(daemon.clone()),
     ));
+    let sniff_base = cloud_api.clone();
+    let sniff_rules = Arc::new(crate::sniff_rules::SniffRuleStore::new(
+        store.data_dir().join("sniff-rules"),
+        crate::egress::Egress::daemon(daemon.clone()),
+        Arc::new(move || sniff_base.endpoint().base_url),
+    ));
     let mut gateway = GatewayService::new(
         daemon.clone(),
         events.clone(),
@@ -334,7 +340,8 @@ pub async fn start_embedded(
     .with_server_mode(true)
     .with_logging_dir(engine_data_dir)
     // 只有同进程 App 能连到嵌入式网关：日志导出写入 App 自己给出的沙盒路径。
-    .with_local_log_export();
+    .with_local_log_export()
+    .with_sniff_rules(sniff_rules);
     if let Some(link) = &link {
         gateway = gateway.with_link(link.clone());
     }

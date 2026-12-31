@@ -5,7 +5,10 @@ import android.content.ComponentCallbacks2
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
+import android.webkit.WebResourceRequest
 import com.fluxdown.app.capture.CaptureDomain
 import com.fluxdown.app.host.CallRegistry
 import com.fluxdown.app.host.HostContext
@@ -16,7 +19,12 @@ import com.fluxdown.app.host.bool
 import com.fluxdown.app.host.domain
 import com.fluxdown.core.bridge.BridgeException
 import com.fluxdown.core.browser.BrowserLink
+import com.fluxdown.core.browser.BrowserLinks
 import com.fluxdown.core.browser.CertificateExceptions
+import com.fluxdown.core.browser.Observation
+import com.fluxdown.core.browser.PageScript
+import com.fluxdown.core.browser.ResourceKind
+import com.fluxdown.core.browser.ServiceWorkers
 import com.fluxdown.core.browser.SiteLogins
 import com.longbridge.nsh.NshComponentContext
 import kotlinx.coroutines.Job
@@ -27,18 +35,20 @@ import kotlinx.coroutines.launch
 
 /** 内置浏览器（契约 §3.11）：标签页的保存与恢复、整体暂停、浏览数据。 */
 internal class BrowserDomain(val context: HostContext) : HostDomain {
-    val engine = BrowserEngine(context)
+    val engine = BrowserEngine(context, ::workerRequested)
     val capture: CaptureDomain get() = context.app.domain()
+    private val main = Handler(Looper.getMainLooper())
 
     val files = PageFiles(this)
     private val entry = BrowserEntry(context)
 
     private val components = LinkedHashSet<BrowserComponent>()
 
-    /** 一个数据分区里各标签页共用、只在内存里的登录与证书放行。 */
+    /** 一个数据分区里各标签页共用、只在内存里的登录、证书放行与 Service Worker。 */
     class Partition {
         val certificates = CertificateExceptions()
         val logins = SiteLogins()
+        val workers = ServiceWorkers()
     }
 
     private val normalPartition = Partition()
@@ -47,7 +57,7 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
     /** 还没有销毁的网页，包括组件外的。 */
     private val pages = HashSet<BrowserPage>()
 
-    private var main: HostSurface? = null
+    private var mainSurface: HostSurface? = null
 
     /** 主界面重建期间产生的事件。 */
     private val undelivered = ArrayList<Pair<String, Map<String, Any?>>>()
@@ -73,10 +83,18 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
         calls.on("browser.available") { mapOf("available" to engine.available) }
         calls.on("browser.features") { engine.features() }
         calls.on("browser.download") { args ->
-            val tabId = args.string("tabId")
-            val page = components.firstNotNullOfOrNull { if (it.tabId == tabId) it.page else null } ?: kept[tabId]?.page
-            val items = args.objects("items").map { BrowserLink(it.string("url"), it.stringOrNull("fileName"), it.longOrNull("size")) }
-            (page ?: throw BridgeException.notFound("tab")).download(items)
+            pageOf(args.string("tabId")).downloads.selected(args.objects("items").map(BrowserLink::of))
+        }
+        calls.on("browser.links") { args ->
+            mapOf("links" to pageOf(args.string("tabId")).scripting.links().map { it.toWire() })
+        }
+        calls.on("browser.configure") { args ->
+            if (engine.configure(args.string("sniffer"))) pages.toList().forEach { it.scripting.updateSniffer() }
+            null
+        }
+        calls.on("browser.setScripts") { args ->
+            if (engine.setScripts(PageScript.of(args.objects("scripts")))) pages.toList().forEach { it.scripting.updateScripts() }
+            null
         }
         calls.on("browser.saveFile") { args -> mapOf("hostId" to LOCAL_HOST_ID, "taskId" to files.save(args.string("id"))) }
         calls.on("browser.discardFile") { args -> files.discard(args.string("id")) }
@@ -86,8 +104,28 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
         calls.on("browser.closeTab") { args -> closeTab(args.string("tabId")) }
         calls.on("browser.clearData") { args ->
             val cookies = args.bool("cookies")
+            val storage = args.bool("storage")
             if (cookies) normalPartition.logins.clear()
-            engine.clear(cookies, args.bool("storage"), args.bool("cache"))
+            if (storage) normalPartition.workers.clear()
+            engine.clear(cookies, storage, args.bool("cache"))
+        }
+    }
+
+    private fun pageOf(tabId: String): BrowserPage =
+        components.firstNotNullOfOrNull { if (it.tabId == tabId) it.page else null }
+            ?: kept[tabId]?.page ?: throw BridgeException.notFound("tab")
+
+    /** Service Worker 线程调用。请求没有所属标签页，按来源归给正在运行的同源网页。 */
+    private fun workerRequested(incognito: Boolean, request: WebResourceRequest) {
+        val url = request.url.toString()
+        partition(incognito).workers.requested(url, request.method)
+        val kind = ResourceKind.of(url, null) ?: return
+        if (!request.method.equals("GET", ignoreCase = true) || !BrowserLinks.isWebPage(url)) return
+        val headers = request.requestHeaders.orEmpty()
+        val source = ServiceWorkers.sourceOf(url, headers.header("Referer"), headers.header("Origin")) ?: return
+        main.post {
+            pages.filter { it.incognito == incognito && it.running && it.pageUrl?.let(BrowserLinks::originOf) == source }
+                .forEach { it.requested(Observation(url, kind)) }
         }
     }
 
@@ -110,21 +148,21 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
 
     override fun onSurfaceReady(surface: HostSurface) {
         if (surface.kind != HostSurface.Kind.Main) return
-        main = surface
+        mainSurface = surface
         undelivered.forEach { (event, data) -> surface.send(event, data) }
         undelivered.clear()
     }
 
     /** 标签页没有组件时，用全局事件交给主界面。 */
     fun sendToMain(event: String, data: Map<String, Any?>) {
-        main?.send(event, data) ?: undelivered.add(event to data)
+        mainSurface?.send(event, data) ?: undelivered.add(event to data)
     }
 
     /** 网页属于这个界面的 Activity，保存状态后释放。无痕标签页不会在界面重新载入后恢复，随界面一起结束。 */
     override fun onSurfaceDestroyed(surface: HostSurface) {
         if (surface.kind != HostSurface.Kind.Main) return
-        if (main === surface) {
-            main = null
+        if (mainSurface === surface) {
+            mainSurface = null
             files.discardAll()
         }
         // 组件在这之后才销毁。
@@ -251,6 +289,7 @@ internal class BrowserDomain(val context: HostContext) : HostDomain {
         // 下一次无痕用新的分区。
         incognitoPartition.certificates.clear()
         incognitoPartition.logins.clear()
+        incognitoPartition.workers.clear()
         engine.endIncognito()
     }
 

@@ -1,4 +1,4 @@
-// 内置浏览器的设置：搜索引擎、拦截与清除，都只存在这部手机上。
+// 内置浏览器的设置：搜索引擎、资源识别、插件页面脚本、拦截与清除，都只存在这部手机上。
 import type { JSX } from "nsh";
 import { batch, effect, signal, untracked, View } from "nsh";
 import { Haptics } from "nsh/mobile";
@@ -10,6 +10,8 @@ import { Button, Card, Checkbox, Page, Row, Section, Text } from "../../../ui";
 import { SettingItem } from "../../settings/app/focus";
 import { OptionList, PrefSwitch, Problem } from "../../settings/app/rows";
 import { ENGINE_IDS, type EngineId, ENGINES } from "../address";
+import { COMMUNITY_RULES, VIDEO_BUTTON } from "../rules/sync";
+import { ScriptsSection } from "../scripts/controls";
 import { CLEAR_ON_EXIT, clearBrowsing, type ClearChoice } from "./clearing";
 import { SEARCH_ENGINE, searchEngine } from "./engine";
 import { loadVisits, visits } from "./history";
@@ -29,6 +31,11 @@ export function BrowserSettingsPage(): JSX.Element {
     <Page title={t("appBrowserSettings")} variant="pushed">
       <SystemEntry />
       <Engine />
+      <Section title={t("appBrowserSniffing")}>
+        <PrefSwitch name={VIDEO_BUTTON} initial={true} title={t("appBrowserVideoButton")} description={t("appBrowserVideoButtonDetail")} />
+        <PrefSwitch name={COMMUNITY_RULES} initial={true} title={t("appBrowserCommunityRules")} description={t("appBrowserCommunityRulesDetail")} />
+      </Section>
+      <ScriptsSection />
       <Section title={t("appAboutPrivacy")}>
         <PrefSwitch name={THIRD_PARTY_COOKIES} initial={false} title={t("appBrowserThirdParty")} description={t("appBrowserThirdPartyDetail")} />
         <PrefSwitch name={POPUPS} initial={false} title={t("appBrowserPopups")} description={t("appBrowserPopupsDetail")} />

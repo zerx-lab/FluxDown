@@ -2,9 +2,13 @@
 import { bridge, launch, native, onHost } from "../../bridge";
 import { browserAvailable, provideBrowser, registerRoute, setBrowserAvailable } from "../../shell";
 import { logFailure } from "../../store/log";
+import { providePhonePageScripts } from "../plugins/manage/phoneScripts";
 import { BrowserPage } from "./BrowserPage";
+import { enterExtensions, installExtensions } from "./extensions";
 import { registerLibrary } from "./library";
 import { receiveDownload, registerMedia } from "./media";
+import { ScriptsControl } from "./scripts/controls";
+import { revoke } from "./scripts/sync";
 import { openBrowser, pageClosed } from "./tabs";
 
 declare module "../../shell/routes" {
@@ -19,7 +23,12 @@ export function registerBrowser(): void {
   registerRoute("browser", BrowserPage, { cover: true });
   registerLibrary(browserAvailable);
   registerMedia();
-  provideBrowser(openBrowser);
+  installExtensions();
+  providePhonePageScripts({ Control: ScriptsControl, forget: revoke });
+  provideBrowser((url, external) => {
+    enterExtensions();
+    openBrowser(url, external);
+  });
   onHost("browser.captured", ({ tabId, request }) => receiveDownload(tabId, request));
   onHost("browser.closed", ({ tabId, blank }) => pageClosed(tabId, blank));
   // 用户可能在系统设置里停用或装回系统 WebView。

@@ -138,7 +138,10 @@ class PageResourcesTest {
             """{"t":"media","url":"https://a.test/v","kind":"video","width":1920,"height":-1,"durationMs":1e300,"size":"9"}""",
         ) as PageReport.Resource
         assertEquals(
-            Observation("https://a.test/v", ResourceKind.Video, width = 1920, referer = "https://a.test/page"),
+            Observation(
+                "https://a.test/v", ResourceKind.Video, width = 1920, referer = "https://a.test/page",
+                sender = Sender("https://a.test", mainFrame = true),
+            ),
             report.seen,
         )
         val hls = parse(

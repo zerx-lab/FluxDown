@@ -159,9 +159,11 @@ function checkEmit(emit: EmitSpec, allowed: Set<string>, tier: RuleTier): RulePr
 function checkSelector(selector: string): RuleProblem | null {
   if (typeof selector !== "string" || selector.length === 0) return bad("selector_missing", "selector 缺失");
   if (selector.length > MAX_SELECTOR_LEN) return bad("selector_too_long", "selector 过长");
-  if (typeof document !== "undefined") {
+  // 手机界面也打包本文件，那边的类型检查没有 DOM，经 globalThis 取。
+  const { document: dom } = globalThis as { document?: { createDocumentFragment(): { querySelector(selector: string): unknown } } };
+  if (dom) {
     try {
-      document.createDocumentFragment().querySelector(selector);
+      dom.createDocumentFragment().querySelector(selector);
     } catch {
       return bad("selector_invalid", "selector 非法");
     }

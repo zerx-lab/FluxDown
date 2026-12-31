@@ -37,6 +37,8 @@ export function PermissionList(props: {
   pageScriptHosts: readonly string[];
   /** 列的是新增项（更新时的再次确认）：空的一段整个不画，不说「没有」。 */
   onlyNew?: boolean;
+  /** 「页面脚本」一节末尾的控件，如在这部手机上运行的开关。 */
+  pageScriptControl?: () => JSX.Element;
 }): JSX.Element {
   return (
     <View class="gap-6 self-stretch">
@@ -81,6 +83,7 @@ export function PermissionList(props: {
           <Each of={[...new Set(props.pageScriptHosts)]} key={(match) => match}>
             {(match) => <Row title={match()} icon="code" />}
           </Each>
+          {props.pageScriptControl?.()}
         </Section>
       </If>
     </View>

@@ -108,6 +108,8 @@ pub struct GatewayService {
     offline: Option<Arc<crate::offline::OfflineService>>,
     /// 社区加速（`agent.community.*`）；没有数据面的宿主返回 Unsupported，也不宣告能力。
     community: Option<Arc<crate::community::CommunityService>>,
+    /// 官方 / 社区嗅探规则缓存（`agent.sniffRules.query`），与 NMH 共用一份。
+    sniff_rules: Option<Arc<crate::sniff_rules::SniffRuleStore>>,
     /// 访问密钥被改时递增：以旧密钥认证的 `/rpc` 会话据此重新校验，失效即断开。
     access_key_epoch: tokio::sync::watch::Sender<u64>,
     gateway_patch_lock: tokio::sync::Mutex<()>,
@@ -191,6 +193,7 @@ impl GatewayService {
             link: None,
             offline: None,
             community: None,
+            sniff_rules: None,
             access_key_epoch: tokio::sync::watch::Sender::new(0),
             gateway_patch_lock: tokio::sync::Mutex::new(()),
             listener_control: restart::GatewayControl::new(),
@@ -250,6 +253,16 @@ impl GatewayService {
         if !self.hello.capabilities.contains(&capability) {
             self.hello.capabilities.push(capability);
         }
+        self
+    }
+
+    /// 装配嗅探规则缓存（`agent.sniffRules.query`）。
+    #[must_use]
+    pub(crate) fn with_sniff_rules(
+        mut self,
+        store: Arc<crate::sniff_rules::SniffRuleStore>,
+    ) -> Self {
+        self.sniff_rules = Some(store);
         self
     }
 
@@ -622,6 +635,16 @@ impl GatewayService {
                     .install(request)
                     .await
                     .and_then(to_value)
+            }
+            method::AGENT_SNIFF_RULES_QUERY => {
+                let store = self
+                    .sniff_rules
+                    .as_ref()
+                    .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))?;
+                let params = parse_params::<crate::sniff_rules::QueryParams>(Some(
+                    params_or_empty(request.params),
+                ))?;
+                Ok(store.query(&params.have, false).await)
             }
             method::AGENT_CLOUD_THEME_LIST => cloud_value(self.cloud.cloud_themes().await),
             method::AGENT_CLOUD_THEME_GET => {

@@ -121,6 +121,8 @@ export function storable({ files: picked = [], forms = [], ...seed }: FormSeed):
     suggested: cleanPairs(seed.suggested),
     sizes: cleanPairs(seed.sizes),
     streams: clean(seed.streams),
+    // 音轨不存下来，恢复后会悄悄下成没有声音的视频。
+    audios: cleanPairs(seed.audios).map(([url, audioUrl]) => [url, withoutPasswords(audioUrl)] as const),
     options: { ...DEFAULT_OPTIONS, ...storableOptions(seed.options ?? {}) },
     owned,
     delivered: (seed.delivered ?? []).map((item) => ({ ...item, key: withoutPasswords(item.key) })),

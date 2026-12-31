@@ -20,6 +20,10 @@ import com.fluxdown.core.browser.ResourceKind
 import com.fluxdown.core.browser.SiteLogins
 import java.security.MessageDigest
 
+/** 请求头的名字不分大小写。 */
+internal fun Map<String, String>.header(name: String): String? =
+    entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
 /** 把 WebView 的加载回调交给 [page]。除 [shouldInterceptRequest] 外都在主线程。 */
 internal class PageClient(private val page: BrowserPage) : WebViewClient() {
     private val main = Handler(Looper.getMainLooper())
@@ -29,23 +33,22 @@ internal class PageClient(private val page: BrowserPage) : WebViewClient() {
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
         val headers = request.requestHeaders.orEmpty()
+        // 在请求发出之前当场记下，下载回调到达时才一定看得到。
+        page.domain.partition(page.incognito).workers.requested(url, request.method)
         val document = request.isForMainFrame
         // 提交到内嵌框架的表单也可能换来一个文件。
-        if (document || header(headers, "Accept")?.startsWith("text/html") == true) {
+        if (document || headers.header("Accept")?.startsWith("text/html") == true) {
             main.post { page.navigationStarting(url, request.method, document) }
         } else {
             // 绝大多数请求与下载无关，不打扰主线程。
             val kind = ResourceKind.of(url, null)
             if (kind != null && BrowserLinks.isWebPage(url)) {
-                val seen = Observation(url, kind, referer = header(headers, "Referer"))
+                val seen = Observation(url, kind, referer = headers.header("Referer"))
                 main.post { page.requested(seen) }
             }
         }
         return null
     }
-
-    private fun header(headers: Map<String, String>, name: String) =
-        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val url = request.url.toString()

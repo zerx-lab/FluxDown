@@ -21,7 +21,8 @@ import type {
 } from "./model";
 import { planSync, registrationsOfPlugin } from "./plan";
 import type { PluginPlan } from "./plan";
-import { buildRegistration, fingerprintOf, registrationId, worldIdOf, worldProperties } from "./registration";
+import { fingerprintOf, registrationId, worldIdOf } from "./ids";
+import { buildRegistration, worldProperties } from "./registration";
 import type { PageScriptStore } from "./store";
 import { logWarn } from "@/utils/error-log";
 

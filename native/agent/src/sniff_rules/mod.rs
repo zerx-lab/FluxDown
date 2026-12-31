@@ -5,7 +5,8 @@
 //! 本身，不带签名：信任来自 HTTPS，本模块再用 sequence 防回滚（不接受比已持有更旧的文档）；
 //! 服务端 503 / 网络失败都保留已接受的缓存，只按退避重试。
 //!
-//! 只在浏览器扩展发起 `sniff_rules` 请求时才可能触发刷新；没有请求就没有网络与磁盘写入
+//! 只在浏览器扩展发起 `sniff_rules` 请求、或移动端进入内置浏览器时（`agent.sniffRules.query`）
+//! 才可能触发刷新；没有请求就没有网络与磁盘写入
 //! （AGENTS「空闲静默」）。普通查询永不等待刷新完成，直接返回当前已验证的缓存；
 //! `force` 查询（用户点「立即同步」）会等刷新完成（至多 [`FORCE_WAIT`]）再应答。
 //!
@@ -72,6 +73,14 @@ impl Have {
     pub(crate) fn plugin_epoch(&self) -> Option<&str> {
         self.plugin_epoch.as_deref()
     }
+}
+
+/// `agent.sniffRules.query` 的参数。
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QueryParams {
+    #[serde(default)]
+    pub(crate) have: Have,
 }
 
 /// 单份文档的缓存与重试状态。

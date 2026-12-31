@@ -2,7 +2,7 @@
  * 同步计划（纯函数）：索引 × 已批准插件 × 浏览器里已注册的脚本 → 要拉取 / 注册 / 更新 / 注销的集合。
  */
 import type { PageScriptIndexEntry, RegisteredRecord } from "./model";
-import { fingerprintOf, pluginKey, pluginKeyOfRegistration, registrationId, SCRIPT_ID_PREFIX } from "./registration";
+import { fingerprintOf, pluginKey, pluginKeyOfRegistration, registrationId, SCRIPT_ID_PREFIX } from "./ids";
 
 export interface PluginPlan {
   identity: string;

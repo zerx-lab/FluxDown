@@ -7,6 +7,7 @@ import { prefs } from "../../store";
 import { logFailure } from "../../store/log";
 import { isPage, withoutLogin } from "./address";
 import { command, type PageCommands, type PageNavigation, type PageProblem } from "./component";
+import { extensionsReady } from "./extensions";
 import { browserEmptied, clearsOnExit, prepareBrowser, recordVisit, retitleVisit } from "./library";
 import { forgetTab } from "./media";
 
@@ -280,12 +281,15 @@ export function attachPage(id: string, page: NativeComponentRef): () => void {
   };
 }
 
+/** @returns 标签页此刻有没有网页组件；没有时命令发不出去。 */
 export function send<K extends keyof PageCommands>(
   id: string,
   name: K,
   ...args: PageCommands[K] extends undefined ? [] : [PageCommands[K]]
-): void {
-  command(pages.get(id), name, ...args);
+): boolean {
+  const page = pages.get(id);
+  command(page, name, ...args);
+  return page !== undefined;
 }
 
 export function navigated(id: string, navigation: PageNavigation): void {
@@ -329,7 +333,7 @@ function record(tab: Tab, url: string, title: string): void {
 
 // -- 上次留下的数据 --
 
-/** 上次留下的数据清理完之前，不创建网页。 */
+/** 上次留下的数据清理完、规则与插件脚本交给外壳之前，不创建网页。 */
 const prepared = signal(false);
 let preparing = 0;
 
@@ -337,7 +341,7 @@ function prepare(): void {
   prepared.set(false);
   preparing += 1;
   const turn = preparing;
-  void prepareBrowser().then(() => {
+  void Promise.all([prepareBrowser(), extensionsReady()]).then(() => {
     if (turn === preparing) prepared.set(true);
   });
 }

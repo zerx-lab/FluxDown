@@ -3,10 +3,12 @@ title: 页面脚本
 description: 通过 FluxDown 浏览器扩展在网页中运行插件脚本——声明、使用 fluxdown 桥、搭配 main 与 isolated 两个 world，以及各项限制。
 section: plugins
 order: 4.8
-sourceHash: "7d69e9d99fdf"
+sourceHash: "430fbb4721c2"
 ---
 
 **页面脚本**是插件自带的一个 JavaScript 文件，由 FluxDown 浏览器扩展在你列出的网站里运行——例如给视频站加一个「下载」按钮，或把页面上找到的链接交给插件的 `main` 脚本处理。扩展从 FluxDown 桌面端获取代码，并用浏览器自带的 `userScripts` API 注册。
+
+Android 完整版的内置浏览器也会运行页面脚本，用的是装在这台手机上的插件，`fluxdown` 桥与扩展相同。每个插件要由用户在**设置 → 浏览器**里启用一次；无痕标签页和使用非默认端口的网站不运行；需要较新的 Android System WebView。
 
 manifest 字段见 [Manifest 参考](/docs/zh/plugins/manifest/#pagescripts)；所需权限是 `pageScripts`（**完全**风险，见[权限](/docs/zh/plugins/permissions/#浏览器中的页面脚本)）。
 

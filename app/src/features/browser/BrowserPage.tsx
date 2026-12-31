@@ -1,6 +1,6 @@
 // 内置浏览器的主页面：网页、工具栏、输入页、各个面板与返回顺序（DESIGN §16）。
 import type { JSX } from "nsh";
-import { computed, effect, safeArea, signal, untracked, View } from "nsh";
+import { batch, computed, effect, safeArea, signal, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import { router, usePageActive, usePageState } from "../../shell";
 import { hairline, isWide, keyboardHeight as keyboard, Page, PageHostContext, ProgressLine } from "../../ui";
@@ -8,6 +8,7 @@ import { useCollapse } from "./collapse";
 import type { PageEvents } from "./component";
 import { FindBar } from "./FindBar";
 import { type AddressInput, addressInput, AddressPanel, LibrarySheet, StartPage } from "./library";
+import { LinksSheet } from "./links/LinksSheet";
 import { ResourcesSheet, watchDownloads } from "./media";
 import { ProblemView } from "./ProblemView";
 import { TabsSheet } from "./TabsSheet";
@@ -27,6 +28,8 @@ export function BrowserPage(): JSX.Element {
   /** 正在哪个标签页里查找。 */
   const finding = usePageState<string | null>("finding", () => null);
   const sheet = usePageState<BrowserSheet | null>("sheet", () => null);
+  /** 资源面板里排在前面的条目，只有视频按钮打开它时才有。 */
+  const tapped = usePageState<readonly string[]>("tapped", () => []);
   const found = signal<PageEvents["findResult"] | null>(null);
   /** 正在全屏播放视频的标签页；画面由外壳盖在整个窗口上。 */
   const fullscreen = signal<string | null>(null);
@@ -86,6 +89,11 @@ export function BrowserPage(): JSX.Element {
     finding.set(untracked(() => tab()?.id ?? null));
   };
   const closeSheet = () => sheet.set(null);
+  const openSheet = (name: BrowserSheet, first: readonly string[] = []) =>
+    batch(() => {
+      tapped.set(first);
+      sheet.set(name);
+    });
   const libraryPart = () => {
     const open = sheet();
     return open === "bookmarks" || open === "history" ? open : null;
@@ -129,6 +137,7 @@ export function BrowserPage(): JSX.Element {
                 onScroll={collapse.scrolled}
                 onFullscreen={(on) => fullscreen.set(on ? untracked(mounted).id : null)}
                 onFindResult={(result) => found.set(result)}
+                onResources={(first) => openSheet("resources", first)}
               />
             )}
           </Each>
@@ -170,7 +179,7 @@ export function BrowserPage(): JSX.Element {
                   onAddress={openAddress}
                   onFind={find}
                   onLeave={() => router.pop()}
-                  onSheet={(name) => sheet.set(name)}
+                  onSheet={openSheet}
                 />
               }
             >
@@ -202,7 +211,8 @@ export function BrowserPage(): JSX.Element {
       </View>
       <TabsSheet open={sheet() === "tabs"} onClose={closeSheet} />
       <LibrarySheet part={libraryPart()} onPart={(part) => sheet.set(part)} onClose={closeSheet} onVisit={go} />
-      <ResourcesSheet open={sheet() === "resources"} tabId={tab()?.id ?? null} onClose={closeSheet} />
+      <ResourcesSheet open={sheet() === "resources"} tabId={tab()?.id ?? null} first={tapped()} onClose={closeSheet} />
+      <LinksSheet open={sheet() === "links"} tabId={tab()?.id ?? null} onClose={closeSheet} />
     </Page>
   );
 }

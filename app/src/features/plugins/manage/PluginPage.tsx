@@ -7,6 +7,7 @@ import { pluginDiagnostic, riskOf, yankedLabelKey } from "../../../shared/plugin
 import { activeSettingsViewOf, activityViews, hasPluginSettings, windowViews } from "../../../shared/pluginView";
 import type { PluginDto } from "../../../shared/protocol";
 import { openOutside, router, usePageActive, usePageHost, useClosePage } from "../../../shell";
+import { LOCAL_HOST_ID } from "../../../bridge";
 import { Banner, Button, Card, EmptyState, Icon, Row, Section, StatusDot, Text } from "../../../ui";
 import { HostSettings } from "../../settings/HostSettings";
 import { HostSettingsPage } from "../../settings/services/rows";
@@ -21,6 +22,7 @@ import { openPluginFeedback } from "./feedback";
 import { PermissionList, RiskBadge } from "./permissions";
 import { PluginArchiveRules } from "./PluginArchiveRules";
 import { PluginConflicts } from "./PluginConflicts";
+import { phonePageScripts } from "./phoneScripts";
 import { PluginLogin } from "./PluginLogin";
 import { PluginSettings } from "./PluginSettings";
 import { PluginSync } from "./PluginSync";
@@ -53,6 +55,8 @@ function PluginPage(props: { identity: string }): JSX.Element {
 function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
   const host = usePageHost();
   const identity = untracked(() => props.plugin.identity);
+  // 装在别的主机上的插件不在这部手机的浏览器里运行，不给开关。
+  const phone = host.hostId === LOCAL_HOST_ID ? (phonePageScripts() ?? undefined) : undefined;
   const close = useClosePage();
   const state = () => pluginState(props.plugin);
   const failed = () => props.plugin.loadStatus === "Failed";
@@ -186,6 +190,7 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
         permissions={props.plugin.permissions}
         hosts={props.plugin.networkHosts}
         pageScriptHosts={pageScriptSites(props.plugin)}
+        pageScriptControl={phone && (() => <phone.Control plugin={props.plugin} />)}
       />
 
       <PluginConflicts plugin={props.plugin} />

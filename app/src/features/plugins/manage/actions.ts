@@ -1,11 +1,12 @@
 // 对已安装插件的动作：启停、授权、卸载，以及之后的解析冲突提醒。命令发往打开页面时的那台主机。
 import { untracked } from "nsh";
-import { native } from "../../../bridge";
+import { LOCAL_HOST_ID, native } from "../../../bridge";
 import { t, translate } from "../../../i18n";
 import type { PluginDto, PluginSiteDefaultDto } from "../../../shared/protocol";
 import { conflictNotice } from "../../../shared/plugins";
 import { confirm, type PageHost, router, toast } from "../../../shell";
 import { pluginFailureText } from "./errors";
+import { phonePageScripts } from "./phoneScripts";
 import { pluginName } from "./state";
 
 /** 解析重叠的说明。手机上的默认插件在插件页里选，不在插件列表上方。 */
@@ -67,6 +68,7 @@ export async function uninstallPlugin(host: PageHost, plugin: PluginDto): Promis
   }
   // 插件已经不在主机上；清理手机上的缓存失败不影响结果。
   void native.plugins.forget({ scopes: [`${host.hostId}/${identity}`] }).catch(() => undefined);
+  if (host.hostId === LOCAL_HOST_ID) void phonePageScripts()?.forget(identity).catch(() => undefined);
   toast.show({ text: t("pluginOpUninstallSuccess") });
   return true;
 }

@@ -4,7 +4,7 @@
 import type { JSX } from "nsh";
 import type { CaptureRequest } from "../bridge";
 import type { CreateGroupRequest, CreateTaskRequest, SelectionKind, SelectionRequestDto, TaskDto } from "../shared/protocol";
-import type { SessionRpc, TransferTotals } from "../store";
+import type { SessionRpc, TargetSession, TransferTotals } from "../store";
 import type { ActionEntry, IconName, SheetCloseReason } from "../ui";
 import type { RouteName, Routes, SheetName, Sheets, TabKey } from "./routes";
 
@@ -421,6 +421,28 @@ export interface LinkScheme {
   icon: IconName;
   problem?: IntakeCheck;
 }
+
+/** 新建下载里由某个域补充的、关于目标主机的说明，如缺外部组件。 */
+export interface NewTaskNoticeProps {
+  /** 任务要建在哪台主机上；发给只收链接的设备时为 null。 */
+  hostId: string | null;
+  /** 那台主机的数据；还没连上时为 null。 */
+  data: TargetSession["data"] | null;
+  /** 有声音在另一个文件里的链接。 */
+  separateAudio: boolean;
+  /** 收起面板、打开那台主机的一个设置页；外部确认窗里打不开，没有这一项。 */
+  openSettings?: (page: string) => void;
+}
+
+export type NewTaskNotice = (props: NewTaskNoticeProps) => JSX.Element;
+
+let newTaskNoticeComponent: NewTaskNotice | undefined;
+
+export function registerNewTaskNotice(notice: NewTaskNotice): void {
+  newTaskNoticeComponent = notice;
+}
+
+export const newTaskNotice = (): NewTaskNotice | undefined => newTaskNoticeComponent;
 
 const sources = new Map<string, NewTaskSource>();
 const schemes = new Map<string, LinkScheme>();
