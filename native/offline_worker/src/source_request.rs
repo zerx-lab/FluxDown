@@ -11,7 +11,7 @@
 //!    - Cookie 只在与来源地址同站的跳上发，并与**本条跳转链内**服务器 `Set-Cookie` 下发的同站 Cookie 按名合并（新值优先）；
 //!    - `Authorization` 类头（[`credential_scope::is_authorization_header`]）只在同源（或同主机 http→https 升级）的跳上发，
 //!      其余自定义头每跳都带；
-//!    - 租约里有 `Referer` 就保持，仅 https→http 降级时丢弃；没有则以上一跳作 `Referer`（与浏览器一致）；
+//!    - 租约里有 `Referer` 就保持，仅 https→http 降级时丢弃；没有则只在同站跳转以上一跳作 `Referer`，跨站不发；
 //!    - 301 / 302 的 POST 与 303 的非 HEAD 改成无体 GET（同时丢掉请求体描述头），307 / 308 原样重放；
 //!    - `Range` / `If-Range` 等调用方给的分片头每跳都带；
 //!    - 最多 [`MAX_REDIRECTS`] 跳，跳往非 http(s) 报错；`Location` 缺失或无法解析时把该 3xx 原样交给调用方。
@@ -317,7 +317,7 @@ struct Hop<'a> {
     method: &'a Method,
     /// 请求体是否仍然适用（改成无体 GET 后为 `false`）。
     keeps_body: bool,
-    /// 上一跳 URL：租约没有 `Referer` 时用作 `Referer`。
+    /// 上一跳 URL：租约没有 `Referer` 且同站时用作 `Referer`。
     previous: Option<&'a Url>,
     /// 本条跳转链内服务器下发的 Cookie：（下发方 URL, `name=value`）。
     learned: &'a [(Url, String)],
@@ -437,20 +437,15 @@ impl RequestContext {
         HeaderValue::from_bytes(merged.as_bytes()).ok()
     }
 
-    /// 本跳要带的 `Referer`：租约里的原样保持（仅 https→http 降级时丢弃）；没有则以上一跳作 `Referer`。
+    /// 本跳要带的 `Referer`：租约里的原样保持（仅 https→http 降级时丢弃）；没有则同站跳转以上一跳作 `Referer`，跨站不发。
     fn referer_for(&self, hop: &Hop<'_>) -> Option<HeaderValue> {
         if let Some(referer) = &self.referer {
             return credential_scope::referer_applies(referer, hop.url)
                 .then(|| HeaderValue::from_bytes(referer.as_bytes()).ok())
                 .flatten();
         }
-        let mut referer = hop.previous?.clone();
-        referer.set_fragment(None);
-        referer.set_username("").ok()?;
-        referer.set_password(None).ok()?;
-        credential_scope::referer_applies(referer.as_str(), hop.url)
-            .then(|| HeaderValue::from_bytes(referer.as_str().as_bytes()).ok())
-            .flatten()
+        let referer = credential_scope::redirect_referer(hop.previous?, hop.url)?;
+        HeaderValue::from_bytes(referer.as_str().as_bytes()).ok()
     }
 }
 
@@ -845,17 +840,18 @@ mod tests {
         assert_eq!(evil.header("range"), Some("bytes=0-9"));
     }
 
-    /// 没有显式 `Referer` 时，下一跳以上一跳作 `Referer`（去掉片段与用户信息），https→http 降级时不带。
+    /// 没有显式 `Referer` 时，同站的下一跳以上一跳作 `Referer`（去掉片段与用户信息），跨站与 https→http 降级时不带。
     #[tokio::test]
     async fn without_a_referer_the_previous_hop_becomes_the_referer() {
         fn route(seen: &Seen, port: u16) -> String {
             match seen.path.as_str() {
                 "/a" => redirect_to("302 Found", &format!("http://two.site.test:{port}/b"), ""),
+                "/b" => redirect_to("302 Found", &format!("http://cdn.other.test:{port}/c"), ""),
                 _ => reply("200 OK", "", "ok"),
             }
         }
         let (port, log) = serve(route).await;
-        let client = client(port, &["one.site.test", "two.site.test"]);
+        let client = client(port, &["one.site.test", "two.site.test", "cdn.other.test"]);
         let ctx = context(&format!("http://one.site.test:{port}/a"), &json!({}));
 
         ctx.send(&client, &HeaderMap::new()).await.unwrap();
@@ -865,6 +861,8 @@ mod tests {
             seen[1].header("referer"),
             Some(format!("http://one.site.test:{port}/a").as_str())
         );
+        assert_eq!(seen[2].host, "cdn.other.test");
+        assert_eq!(seen[2].header("referer"), None);
     }
 
     /// 302 里 `Set-Cookie` 下发的值要和租约里的 Cookie 一起发往下一跳（同名以新值为准）。
