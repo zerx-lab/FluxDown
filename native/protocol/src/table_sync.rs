@@ -26,8 +26,40 @@ use crate::event::{DaemonSnapshot, EventFrame};
 pub const TASK_PAGE_DEFAULT_LIMIT: usize = 2_000;
 /// 每页行数硬上限：请求超过时服务端按它截断。
 pub const TASK_PAGE_MAX_LIMIT: usize = 5_000;
+/// 一帧里任务行的序列化字节预算。行宽没有上限（`data:` 任务的 `url` 就是整份内容，单行可达
+/// 约 1 MB），只限行数的页会超过接收端的 [`crate::MAX_INBOUND_RPC_MESSAGE_BYTES`]，客户端从此
+/// 再也连不上。单独一行超过预算时仍独占一页，翻页始终前进。
+pub const TASK_ROWS_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 /// 载入期间最多缓冲的事件帧数；超过即放弃本轮、整体重同步。
 pub const TABLE_SYNC_BACKLOG_LIMIT: usize = 65_536;
+
+/// 只计数、不保存的写入端。
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `rows` 开头有多少行的 JSON 总长不超过 `budget`；到达预算即停，不再序列化其余行。
+/// 无法序列化的行按超出预算计。
+#[must_use]
+pub fn task_rows_within<'a>(rows: impl IntoIterator<Item = &'a TaskDto>, budget: usize) -> usize {
+    let mut bytes = ByteCounter(0);
+    rows.into_iter()
+        .take_while(|row| {
+            // 每行另计一个分隔逗号。
+            bytes.0 = bytes.0.saturating_add(1);
+            serde_json::to_writer(&mut bytes, row).is_ok() && bytes.0 <= budget
+        })
+        .count()
+}
 
 /// 分页的表。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -50,6 +82,7 @@ pub struct TablePageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     /// 每页行数；缺省 [`TASK_PAGE_DEFAULT_LIMIT`]，超过 [`TASK_PAGE_MAX_LIMIT`] 按上限截断。
+    /// 任务页还受 [`TASK_ROWS_BYTE_BUDGET`] 约束，可能少于此数：是否末页只看 `nextCursor`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
@@ -57,7 +90,8 @@ pub struct TablePageParams {
 /// `daemon.task.list` 参数（可省略）。省略或两项都缺省 = 取全部任务，任务数超过
 /// [`TASK_PAGE_MAX_LIMIT`] 时服务端以 `invalidArgument` 拒绝（避免一次返回整张大表）；给出
 /// `limit` / `cursor` 则按 `taskId` 升序取 `cursor`（上一页最后一个 `taskId`）之后至多 `limit`
-/// 个任务，返回数不足 `limit` 即末页。
+/// 个任务，返回数不足 `limit` 即末页。应答装不进单帧时同样以 `invalidArgument`（`field` =
+/// `limit`）拒绝而不截短，调用方应减小 `limit` 重试。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -665,6 +699,79 @@ mod tests {
         apply_daemon_event(&mut client, &event);
         assert!(client.tables_loading() && client.tasks.is_empty());
         assert_eq!(client.task_count(), 2_001);
+    }
+
+    fn wide_task(id: &str, url_bytes: usize) -> TaskDto {
+        let mut row = task(id, 3);
+        row.url = format!("data:image/png;base64,{}", "A".repeat(url_bytes));
+        row
+    }
+
+    /// 行数远不到上限、但每行很宽的任务表也按字节分页：每页都装得进接收端单帧，且不丢、
+    /// 不重复任务。
+    #[test]
+    fn wide_rows_split_pages_by_bytes() {
+        let mut server = Server::new(Vec::new());
+        server.snapshot.tasks = (0..40)
+            .map(|i| wide_task(&format!("t{i:02}"), 1_000_000))
+            .collect();
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = server.page(&TablePageParams {
+                section: TableSection::Tasks,
+                cursor: cursor.take(),
+                limit: None,
+            });
+            let bytes = serde_json::to_vec(&page).expect("page").len();
+            assert!(
+                bytes < crate::MAX_INBOUND_RPC_MESSAGE_BYTES / 2,
+                "page {bytes}"
+            );
+            seen.extend(page.tasks.into_iter().map(|task| task.task_id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let expected: Vec<_> = (0..40).map(|i| format!("t{i:02}")).collect();
+        assert_eq!(seen, expected, "every task arrives once and in order");
+    }
+
+    #[test]
+    fn a_row_over_the_budget_still_gets_its_own_page() {
+        let snapshot = DaemonSnapshot {
+            tasks: vec![
+                task("a", 3),
+                wide_task("b", TASK_ROWS_BYTE_BUDGET + 1),
+                task("c", 3),
+            ],
+            ..DaemonSnapshot::default()
+        };
+        let ids = |cursor: Option<&str>| {
+            let (rows, next) = snapshot.task_page(cursor, 10);
+            let ids: Vec<_> = rows.into_iter().map(|task| task.task_id).collect();
+            (ids, next)
+        };
+        assert_eq!(ids(None), (vec!["a".to_owned()], Some("a".to_owned())));
+        assert_eq!(ids(Some("a")), (vec!["b".to_owned()], Some("b".to_owned())));
+        assert_eq!(ids(Some("b")), (vec!["c".to_owned()], None));
+    }
+
+    /// 行数不多但字节很多的整表替换同样不能内联成一帧。
+    #[test]
+    fn wide_snapshots_are_announced_instead_of_inlined() {
+        let tasks = (0..62)
+            .map(|i| wide_task(&format!("t{i:02}"), 1_000_000))
+            .collect();
+        let event = DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks }).into_wire();
+        assert!(matches!(
+            event,
+            DaemonEvent::TablesReloading {
+                tasks: Some(62),
+                queue: None
+            }
+        ));
     }
 
     /// 二十万任务：快照头与每一页（含硬上限页）的序列化大小都远低于 16 MiB。

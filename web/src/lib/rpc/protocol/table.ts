@@ -18,7 +18,7 @@ export interface TablePageParams {
   section: TableSection;
   /** 上一页的 `nextCursor`；缺省 = 从头开始。 */
   cursor?: string;
-  /** 每页行数；缺省 {@link TASK_PAGE_DEFAULT_LIMIT}，超过 {@link TASK_PAGE_MAX_LIMIT} 按上限截断。 */
+  /** 每页行数；缺省 {@link TASK_PAGE_DEFAULT_LIMIT}，超过 {@link TASK_PAGE_MAX_LIMIT} 按上限截断；行太宽时一页会更少，末页只看 `nextCursor`。 */
   limit?: number;
 }
 

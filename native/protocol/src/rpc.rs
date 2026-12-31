@@ -68,8 +68,8 @@ pub const CLOSE_REASON_SERVICE_RESTART: &str = "service-restart";
 /// The agent's forwarded daemon capabilities changed; reconnect to negotiate them again.
 pub const CLOSE_REASON_CAPABILITIES_CHANGED: &str = "capabilities-changed";
 /// 客户端接收服务端 WebSocket 消息（含单帧）的上限。快照与整表替换都只带头部、任务表经
-/// `system.taskPage` 分页（每页 ≤ [`crate::TASK_PAGE_MAX_LIMIT`] 行，约 4 MB），任务数再多单帧
-/// 也不随之增长；上限留足 RSS 条目、日志等大应答的余量，同时让异常大帧尽早失败而不是吃满内存。
+/// `system.taskPage` 分页（每页 ≤ [`crate::TASK_PAGE_MAX_LIMIT`] 行，且任务行 ≤
+/// [`crate::TASK_ROWS_BYTE_BUDGET`] 字节），任务再多、行再宽单帧也不随之增长；上限留足 RSS 条目、日志等大应答的余量，同时让异常大帧尽早失败而不是吃满内存。
 pub const MAX_INBOUND_RPC_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// 产品版本：发布流水线经 `FLUXDOWN_APP_VERSION` 注入 tag 版本，本地构建回退到本 crate 的
 /// `CARGO_PKG_VERSION`。daemon / agent 对外自报版本、更新检查与诊断都以它为准，

@@ -342,6 +342,8 @@ export interface FluxTasks {
    * Without arguments resolves to every task, but rejects when the library holds more than 5000
    * tasks. Pass `{ cursor, limit }` to page in ascending `taskId` order (`cursor` = the last
    * `taskId` of the previous page; a page shorter than `limit` is the last one; `limit` ≤ 5000).
+   * A reply over about 32 MiB is also rejected, with or without `limit`; retry with a smaller
+   * `limit`.
    */
   list(params?: { cursor?: string; limit?: number }): Promise<TaskDto[]>;
   get(id: string): Promise<TaskDto>;

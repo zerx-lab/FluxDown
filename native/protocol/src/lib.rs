@@ -250,6 +250,6 @@ pub use settings::{
 };
 pub use table_sync::{
     InvalidPageCursor, LoadedTables, TABLE_SYNC_BACKLOG_LIMIT, TASK_PAGE_DEFAULT_LIMIT,
-    TASK_PAGE_MAX_LIMIT, TablePage, TablePageParams, TableSection, TableSync, TableSyncError,
-    TaskListParams,
+    TASK_PAGE_MAX_LIMIT, TASK_ROWS_BYTE_BUDGET, TablePage, TablePageParams, TableSection,
+    TableSync, TableSyncError, TaskListParams, task_rows_within,
 };

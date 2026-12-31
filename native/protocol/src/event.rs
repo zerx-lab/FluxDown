@@ -272,20 +272,38 @@ impl DaemonSnapshot {
     /// 按任务 id 升序取 `cursor` 之后的至多 `limit` 个任务，并返回下一页游标（`None` = 已到
     /// 末页）。游标是上一页最后一个任务 id：任务在翻页期间被删除 / 新增都不会让已翻过的
     /// 位置错位（下标游标会）；新增的任务经事件补齐。
+    ///
+    /// 一页的行另受 [`crate::TASK_ROWS_BYTE_BUDGET`] 约束，可能不足 `limit` 行仍有下一页。
     #[must_use]
     pub fn task_page(&self, cursor: Option<&str>, limit: usize) -> (Vec<TaskDto>, Option<String>) {
+        self.task_page_within(cursor, limit, crate::table_sync::TASK_ROWS_BYTE_BUDGET)
+    }
+
+    /// 同 [`Self::task_page`]，行字节预算由调用方给出；至少返回一行。
+    #[must_use]
+    pub fn task_page_within(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        byte_budget: usize,
+    ) -> (Vec<TaskDto>, Option<String>) {
         let limit = limit.max(1);
         let mut rest: Vec<&TaskDto> = self
             .tasks
             .iter()
             .filter(|task| cursor.is_none_or(|cursor| task.task_id.as_str() > cursor))
             .collect();
-        let more = rest.len() > limit;
+        let mut more = rest.len() > limit;
         if more {
             rest.select_nth_unstable_by(limit, |a, b| a.task_id.cmp(&b.task_id));
             rest.truncate(limit);
         }
         rest.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
+        let fitting = crate::table_sync::task_rows_within(rest.iter().copied(), byte_budget).max(1);
+        if fitting < rest.len() {
+            rest.truncate(fitting);
+            more = true;
+        }
         let next = more
             .then(|| rest.last().map(|task| task.task_id.clone()))
             .flatten();
@@ -498,7 +516,8 @@ pub enum DaemonEvent {
     TaskRuntimeChanged(crate::TaskRuntimeDto),
     TaskActivityAdded(crate::TaskActivityDto),
     SnapshotReplaced(DaemonSnapshot),
-    /// 任务表 / 队列位置表整表替换且行数超过 [`TABLE_INLINE_LIMIT`]：线上不内嵌整表，只宣告
+    /// 任务表 / 队列位置表整表替换且行数超过 [`TABLE_INLINE_LIMIT`]，或任务行字节超过
+    /// [`crate::TASK_ROWS_BYTE_BUDGET`]：线上不内嵌整表，只宣告
     /// 对应表（`Some(总行数)`）已失效，客户端据此进入加载态，经 `system.taskPage` 重新分页
     /// 载入（拉取期间到达的帧缓冲后回放）。服务端内部仍以 `WsServerMsg::TasksSnapshot` /
     /// `QueuePositionsChanged` 整表事件维护投影，只在广播边界转成本事件（见
@@ -664,8 +683,8 @@ pub enum ServiceEvent {
     Agent(AgentEvent),
 }
 
-/// 整表替换事件在线上内联的行数上限：不超过它仍按旧形态内联整表（一帧 < 2 MiB，小表不
-/// 必进加载态）；超过则改发 [`DaemonEvent::TablesReloading`]，客户端分页重载。
+/// 整表替换事件在线上内联的行数上限：不超过它（且任务行不超过
+/// [`crate::TASK_ROWS_BYTE_BUDGET`]）仍按旧形态内联整表，小表不必进加载态；超过则改发 [`DaemonEvent::TablesReloading`]，客户端分页重载。
 pub const TABLE_INLINE_LIMIT: usize = 2_000;
 
 impl DaemonEvent {
@@ -674,7 +693,8 @@ impl DaemonEvent {
     /// 任何一帧都不随任务数线性增长：
     ///
     /// - `SnapshotReplaced` 一律去掉任务表与队列位置表（[`DaemonSnapshot::paged_header`]）；
-    /// - 行数超过 [`TABLE_INLINE_LIMIT`] 的 `TasksSnapshot` / `QueuePositionsChanged` 改为
+    /// - 行数超过 [`TABLE_INLINE_LIMIT`] 的 `TasksSnapshot` / `QueuePositionsChanged`，以及行
+    ///   字节超过 [`crate::TASK_ROWS_BYTE_BUDGET`] 的 `TasksSnapshot`，改为
     ///   [`DaemonEvent::TablesReloading`]；
     /// - 其余事件原样返回。
     #[must_use]
@@ -682,7 +702,11 @@ impl DaemonEvent {
         match self {
             Self::SnapshotReplaced(snapshot) => Self::SnapshotReplaced(snapshot.paged_header()),
             Self::Engine(WsServerMsg::TasksSnapshot { tasks })
-                if tasks.len() > TABLE_INLINE_LIMIT =>
+                if tasks.len() > TABLE_INLINE_LIMIT
+                    || crate::table_sync::task_rows_within(
+                        &tasks,
+                        crate::table_sync::TASK_ROWS_BYTE_BUDGET,
+                    ) < tasks.len() =>
             {
                 Self::TablesReloading {
                     tasks: Some(u64::try_from(tasks.len()).unwrap_or(u64::MAX)),

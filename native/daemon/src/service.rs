@@ -4081,7 +4081,8 @@ fn parse_optional_params<T: DeserializeOwned + Default>(
 }
 
 /// `daemon.task.list`：无分页参数时取全部（超过单页上限即拒绝，避免一次返回整张大表）；
-/// 带 `limit` / `cursor` 时按 `taskId` 升序分页。
+/// 带 `limit` / `cursor` 时按 `taskId` 升序分页。调用方以「行数不足 `limit`」判断末页，所以
+/// 装不进单帧的应答只能拒绝，不能截短。
 fn list_tasks(
     snapshot: &fluxdown_protocol::DaemonSnapshot,
     params: &fluxdown_protocol::TaskListParams,
@@ -4097,13 +4098,33 @@ fn list_tasks(
                 ),
             ));
         }
+        if fluxdown_protocol::task_rows_within(&snapshot.tasks, TASK_LIST_BYTE_BUDGET)
+            < snapshot.tasks.len()
+        {
+            return Err(task_list_too_large());
+        }
         return Ok(snapshot.tasks.clone());
     }
     let limit = params
         .limit
         .map_or(max, |limit| usize::try_from(limit).unwrap_or(max))
         .clamp(1, max);
-    Ok(snapshot.task_page(params.cursor.as_deref(), limit).0)
+    let (tasks, next) =
+        snapshot.task_page_within(params.cursor.as_deref(), limit, TASK_LIST_BYTE_BUDGET);
+    if next.is_some() && tasks.len() < limit {
+        return Err(task_list_too_large());
+    }
+    Ok(tasks)
+}
+
+/// `daemon.task.list` 应答里任务行的字节上限：接收端单帧上限，留出 JSON-RPC 信封。
+const TASK_LIST_BYTE_BUDGET: usize = fluxdown_protocol::MAX_INBOUND_RPC_MESSAGE_BYTES - 64 * 1024;
+
+fn task_list_too_large() -> RpcErrorObject {
+    invalid_argument(
+        "limit",
+        "these tasks do not fit in one reply; page with a smaller {cursor, limit}",
+    )
 }
 
 fn to_value(value: impl serde::Serialize) -> Result<Value, RpcErrorObject> {
@@ -4467,6 +4488,45 @@ mod tests {
         DaemonService, QueueScheduleParams, match_site_auth, validate_create_tasks,
         validate_queue_schedule, validate_queue_stop,
     };
+
+    /// 调用方以「行数不足 `limit`」判断末页：装不进单帧的列表必须拒绝，截短会悄悄丢任务。
+    #[test]
+    fn task_list_refuses_replies_that_exceed_one_frame() {
+        let task = |id: usize| {
+            serde_json::from_value::<fluxdown_protocol::TaskDto>(json!({
+                "taskId": format!("t{id:02}"),
+                "url": format!("data:image/png;base64,{}", "A".repeat(1_000_000)),
+                "fileName": "a.png", "saveDir": "/d", "status": 3,
+                "downloadedBytes": 1, "totalBytes": 1, "createdAt": "1",
+            }))
+            .unwrap()
+        };
+        let mut snapshot = fluxdown_protocol::DaemonSnapshot {
+            tasks: (0..40).map(task).collect(),
+            ..Default::default()
+        };
+        let list = |snapshot: &fluxdown_protocol::DaemonSnapshot, limit, cursor: Option<&str>| {
+            super::list_tasks(
+                snapshot,
+                &fluxdown_protocol::TaskListParams {
+                    cursor: cursor.map(str::to_owned),
+                    limit,
+                },
+            )
+        };
+        for limit in [None, Some(5_000), Some(40)] {
+            let error = list(&snapshot, limit, None).unwrap_err();
+            let data = error.data.unwrap();
+            assert_eq!(data.code, ApplicationErrorCode::InvalidArgument);
+            assert_eq!(data.field.as_deref(), Some("limit"));
+        }
+        assert_eq!(list(&snapshot, Some(20), None).unwrap().len(), 20);
+        assert_eq!(list(&snapshot, Some(20), Some("t29")).unwrap().len(), 10);
+        // 装得进单帧的大应答照旧整份返回，不受翻页用的较小预算影响。
+        snapshot.tasks.truncate(30);
+        assert_eq!(list(&snapshot, None, None).unwrap().len(), 30);
+        assert_eq!(list(&snapshot, Some(5_000), None).unwrap().len(), 30);
+    }
 
     #[test]
     fn remote_folder_failures_keep_their_own_field() {

@@ -225,6 +225,24 @@ describe("批次还没有核对完", () => {
     expect(opened.app.shows("role:button[放回输入框]")).toBe(true);
   });
 
+  test("主机的任务行太宽、装不下整页：减小每页行数核对完，后面几页里的链接也排除", async () => {
+    const { opened, connect } = await unchecked();
+    const tasks = [sampleTask({ taskId: "before", url: OTHER }), sampleTask({ taskId: "there", url: A })];
+    opened.fake.core("nas").respond(METHOD.DAEMON_TASK_LIST, (raw) => {
+      const { cursor = "", limit } = raw as { cursor?: string; limit: number };
+      if (limit > 1) throw new BridgeError("invalidArgument", "these tasks do not fit in one reply");
+      return tasks.filter(({ taskId }) => taskId > cursor).slice(0, limit);
+    });
+    connect();
+    await opened.until("1 个链接没有添加");
+    await opened.app.press("role:button[放回输入框]");
+    await settle(opened);
+    expect(input(opened)).toBe(B);
+    const pages = opened.fake.argsOf<{ cursor?: string; limit: number }>(METHOD.DAEMON_TASK_LIST);
+    expect(pages.filter(({ limit }) => limit === 1).map(({ cursor }) => cursor ?? "")).toEqual(["", "before", "there"]);
+    expect(pages.filter(({ limit }) => limit === 2000)).toHaveLength(1);
+  });
+
   test("核对完之前：同一批的链接在那台主机上拦住并写明，别的链接不受影响", async () => {
     const first = await toNas(`${A}\n${B}`);
     const release = first.fake.hold(METHOD.DAEMON_TASK_CREATE_MANY);
