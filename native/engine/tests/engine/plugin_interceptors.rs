@@ -24,7 +24,7 @@ use fluxdown_engine::model::TaskActivityQuery;
 use fluxdown_engine::proxy_config::ProxyConfig;
 use fluxdown_engine::{Engine, EngineConfig, NoopSelection, NoopSink};
 
-use crate::driver::next_finished;
+use crate::driver::{drive, next_finished};
 
 /// 单轮下载收尾的等待上限。
 const RUN_LIMIT: Duration = Duration::from_secs(60);
@@ -769,6 +769,117 @@ async fn hls_segment_filter_and_finalize_fail() {
     );
 
     cleanup(&work).await;
+}
+
+/// 收到的（路径，Cookie）。
+type CookieLog = Arc<Mutex<Vec<(String, String)>>>;
+
+/// 服务器在第一次清单响应里把 `sid` 换成 `A2`，另发只下发一次的 `once`；第一次分片请求
+/// 一直不应答，让任务停在中途。
+fn spawn_session_server() -> (u16, CookieLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let Some(req) = read_request(&mut stream) else {
+                continue;
+            };
+            let mut seen = log.lock().expect("seen");
+            let first = !seen.iter().any(|(path, _)| *path == req.path);
+            let cookie = req.headers.get("cookie").cloned().unwrap_or_default();
+            seen.push((req.path.clone(), cookie));
+            drop(seen);
+            let (cookies, body) = match (req.path.as_str(), first) {
+                ("/v.m3u8", true) => (
+                    "Set-Cookie: sid=A2; Path=/\r\nSet-Cookie: once=1; Path=/\r\n",
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n",
+                ),
+                ("/v.m3u8", false) => (
+                    "",
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\ns0.ts\n#EXT-X-ENDLIST\n",
+                ),
+                (_, true) => {
+                    held.push(stream);
+                    continue;
+                }
+                (_, false) => ("", "video"),
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n{cookies}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            write_ignoring_disconnect(&mut stream, response.as_bytes());
+        }
+    });
+    (port, seen)
+}
+
+/// 插件每次运行都给出登录 Cookie：换了值，恢复后就不能再发上次运行的服务器会话；没换则
+/// 沿用服务器轮换过的值和只下发一次的 Cookie。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_hls_follows_the_cookie_the_plugin_gives_this_run() {
+    for (resumed, expected) in [("B", "sid=B"), ("A", "sid=A2; once=1")] {
+        let work = tempfile::tempdir().unwrap();
+        let (port, seen) = spawn_session_server();
+        let mut engine = make_engine(work.path()).await;
+        let script = format!(
+            r#"globalThis.intercept = async (ctx) => ({{
+                 cookies: ctx.task.isResume ? "sid={resumed}" : "sid=A",
+               }});"#
+        );
+        install_plugin(
+            &engine,
+            &work.path().join("plugin"),
+            "tester@session",
+            r#"["prepare"]"#,
+            &script,
+        )
+        .await;
+        let id = engine
+            .manager
+            .create_task(NewTaskSpec {
+                url: format!("http://127.0.0.1:{port}/v.m3u8"),
+                save_dir: work.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let requested = |path: &'static str, count: usize| {
+            let seen = seen.clone();
+            async move {
+                while seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(p, _)| p == path)
+                    .count()
+                    < count
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let limit = Duration::from_secs(20);
+        tokio::time::timeout(limit, drive(&mut engine, requested("/s0.ts", 1)))
+            .await
+            .expect("first run reaches the segment");
+        engine.manager.pause_task(&id).await;
+        engine.manager.resume_task(&id).await;
+        tokio::time::timeout(limit, drive(&mut engine, requested("/v.m3u8", 2)))
+            .await
+            .expect("second run asks for the playlist");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], ("/v.m3u8".into(), "sid=A".into()), "{seen:?}");
+        let (_, cookie) = seen.iter().rfind(|(p, _)| p == "/v.m3u8").unwrap();
+        let mut pairs: Vec<_> = cookie.split("; ").collect();
+        pairs.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(pairs.join("; "), expected, "{seen:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

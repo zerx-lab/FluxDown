@@ -3789,6 +3789,7 @@ fn subscription_error(message: String) -> RpcErrorObject {
         | "sftpHostKeyChanged"
         | "remoteAuth"
         | "remoteConnection"
+        | "remoteProxyAuth"
         | "remoteTls"
         | "remoteChanged"
         | "remoteUnsafe"
@@ -4472,6 +4473,26 @@ mod tests {
         DaemonService, QueueScheduleParams, match_site_auth, validate_create_tasks,
         validate_queue_schedule, validate_queue_stop,
     };
+
+    #[test]
+    fn remote_folder_failures_keep_their_own_field() {
+        for code in [
+            "remoteAuth",
+            "remoteConnection",
+            "remoteProxyAuth",
+            "remoteTls",
+        ] {
+            let error = super::subscription_error(code.into());
+            assert_eq!(
+                serde_json::to_value(error.data).expect("serialize failure"),
+                json!({
+                    "code": "invalidArgument",
+                    "retryable": false,
+                    "field": format!("subscription.{code}"),
+                })
+            );
+        }
+    }
 
     #[test]
     fn recording_range_headers_report_invalid_argument_before_creation() {
