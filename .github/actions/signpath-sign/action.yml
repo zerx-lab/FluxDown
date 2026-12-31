@@ -1,4 +1,4 @@
-# 用 SignPath release-signing 策略原地签名一个目录下的全部 .exe（release.yml 的 sign-windows job 使用）
+# 用 SignPath release-signing 策略原地签名一个目录下的全部 .exe（release.yml 与 test-package.yml 的 sign-windows job 使用）
 #
 # 调用方 job 必须：Windows runner、已装 Bun、挂 signpath-release 环境（人工审批后才有 approver token）、
 # 有 actions: read + contents: read 权限（SignPath 连接器据此核对来源并下载 artifact）。

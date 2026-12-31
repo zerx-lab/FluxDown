@@ -7,7 +7,7 @@
 #     额外的组取仓库变量 IOS_TESTFLIGHT_GROUPS（逗号分隔，留空 = 只发内部组）。
 #   - 手动：gh workflow run ios-testflight.yml --ref main -f version=X.Y.Z [-f upload=false] [-f groups="Public Beta"]
 #     upload=false 只做 altool --validate-app 演练，不消耗构建号、不出现在 TestFlight。
-#   - 被 test-package.yml（target=ios / all）以 workflow_call 复用，可指定构建 ref。
+#   - 被 test-package.yml（ios=true）以 workflow_call 复用，可指定构建 ref。
 # 构建号 = UTC 时间 YYYYMMDD.HHMMSS：跨 workflow / 重跑都唯一且递增（run_number 各 workflow 独立计数会撞号）。
 # 只出商店构建（store flavor：核心 build-core.sh --flavor store = --no-default-features，App 不定义 FULL_FLAVOR）；
 # 侧载未签名 IPA（full flavor）见 ios-sideload.yml（由 release.yml 的 ios 组件调用，随统一 release 发布）。

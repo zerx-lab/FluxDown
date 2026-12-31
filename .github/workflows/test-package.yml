@@ -1,12 +1,20 @@
 name: Manual Client Test Packages
 
-# 手动出测试包（不发 Release）。桌面端 = GPUI，打包逻辑与 release.yml 相同
-# （Windows 未签名 Inno 安装器 + 便携 zip；Linux scripts/package_gpui_linux.sh；
+# 手动出测试包（不发 Release）。每个平台单独选，一次运行可任意搭配，没选的平台不构建：
+#   windows / macos / linux = none | x64 | arm64 | all；android / ios / extension = true | false
+#   gh workflow run test-package.yml --ref main -f ref=main -f version=X.Y.Z -f windows=x64 -f macos=arm64
+# 新增架构只改 version job 的「Resolve build matrix」与对应 input 的 options。
+#
+# 桌面端 = GPUI，打包逻辑与 release.yml 相同
+# （Windows Inno 安装器 + 便携 zip，默认未签名；Linux scripts/package_gpui_linux.sh；
 # macOS scripts/package_gpui_macos.sh，测试包为 ad-hoc 签名、不公证）。
+# sign_windows=true：Windows 走与 release.yml 相同的 SignPath 正式证书签名，编译完停在 signpath-release
+# 环境等维护者批准。SignPath 按本次运行的提交核对来源，所以 ref 必须就是运行所在分支（--ref）的最新提交：
+#   gh workflow run test-package.yml --ref main -f ref=main -f version=X.Y.Z -f windows=x64 -f sign_windows=true
 # iOS（原生 mobile/FluxDown）复用 ios-testflight.yml：App Store 签名后直接上传 TestFlight，
 # 内部组「Internal」自动可用；IPA 只能经 TestFlight 安装，artifact 里的 IPA / dSYM 仅供排查。
-# android-native（原生 mobile/Android）复用 android-package.yml：与正式发布共用原生密钥，artifact 里直接装。
-# 原生签名不兼容旧 Flutter APK，不能覆盖安装；all 包含原生 Android 和 iOS。
+# Android（原生 mobile/Android）复用 android-package.yml：与正式发布共用原生密钥，artifact 里直接装。
+# 原生签名不兼容旧 Flutter APK，不能覆盖安装。
 # mobile_project 选移动端工程：mobile = 现役，app = NSH 重写版（app/）。两者应用 id 与签名相同，可互相覆盖安装。
 on:
   workflow_dispatch:
@@ -21,20 +29,44 @@ on:
         required: true
         default: 0.0.1
         type: string
-      target:
-        description: 要打包的平台
+      windows:
+        description: Windows 架构
         required: true
-        default: all
+        default: none
         type: choice
-        options:
-          - all
-          - windows-x64
-          - windows-arm64
-          - linux
-          - macos
-          - android-native
-          - ios
-          - extension
+        options: [none, x64, arm64, all]
+      macos:
+        description: macOS 架构（arm64 = M 系列芯片，x64 = Intel）
+        required: true
+        default: none
+        type: choice
+        options: [none, arm64, x64, all]
+      linux:
+        description: Linux 架构
+        required: true
+        default: none
+        type: choice
+        options: [none, x64, arm64, all]
+      android:
+        description: Android APK
+        required: false
+        default: false
+        type: boolean
+      ios:
+        description: iOS（会上传 TestFlight）
+        required: false
+        default: false
+        type: boolean
+      extension:
+        description: 浏览器扩展（Chrome + Firefox）
+        required: false
+        default: false
+        type: boolean
+      sign_windows:
+        description: 用 SignPath 正式证书签名 Windows 包（需维护者在运行页批准）
+        required: false
+        default: false
+        type: boolean
       mobile_project:
         description: 移动端工程（mobile = 现役原生版，app = NSH 重写版）
         required: false
@@ -54,17 +86,70 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       clean_version: ${{ steps.version.outputs.clean_version }}
+      windows: ${{ steps.matrix.outputs.windows }}
+      macos: ${{ steps.matrix.outputs.macos }}
+      linux: ${{ steps.matrix.outputs.linux }}
     steps:
       - name: Validate version
         shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          ANDROID: ${{ inputs.android }}
         run: |
-          if [[ ! "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "version must match MAJOR.MINOR.PATCH"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must match MAJOR.MINOR.PATCH"
             exit 1
           fi
           # 原生 Android 的 versionCode 由前三段派生，0.0.0 会得到非法的 0（mobile/Android/app/build.gradle.kts）
-          if [ "${{ inputs.version }}" = 0.0.0 ] && { [ "${{ inputs.target }}" = all ] || [ "${{ inputs.target }}" = android-native ]; }; then
-            echo "version must be greater than 0.0.0 when building android-native"
+          if [ "$VERSION" = 0.0.0 ] && [ "$ANDROID" = true ]; then
+            echo "::error::version must be greater than 0.0.0 when building Android"
+            exit 1
+          fi
+      - name: Resolve build matrix
+        id: matrix
+        shell: bash
+        env:
+          WINDOWS: ${{ inputs.windows }}
+          MACOS: ${{ inputs.macos }}
+          LINUX: ${{ inputs.linux }}
+          OTHERS: ${{ inputs.android || inputs.ios || inputs.extension }}
+          SIGN_WINDOWS: ${{ inputs.sign_windows }}
+        run: |
+          pick() { jq -c --arg arch "$1" '[.[] | select($arch == "all" or .arch == $arch)]'; }
+          windows=$(pick "$WINDOWS" <<<'[
+            {"arch":"x64","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},
+            {"arch":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}
+          ]')
+          macos=$(pick "$MACOS" <<<'[
+            {"arch":"x64","runner":"macos-15-intel","script_arch":"x86_64"},
+            {"arch":"arm64","runner":"macos-15","script_arch":"arm64"}
+          ]')
+          linux=$(pick "$LINUX" <<<'[
+            {"arch":"x64","runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","appimage_arch":"x86_64"},
+            {"arch":"arm64","runner":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","appimage_arch":"aarch64"}
+          ]')
+          if [ "$windows$macos$linux" = "[][][]" ] && [ "$OTHERS" != true ]; then
+            echo "::error::没有选择任何平台"
+            exit 1
+          fi
+          if [ "$SIGN_WINDOWS" = true ] && [ "$windows" = "[]" ]; then
+            echo "::error::sign_windows 需要同时选择 windows 架构"
+            exit 1
+          fi
+          {
+            echo "windows=$windows"
+            echo "macos=$macos"
+            echo "linux=$linux"
+          } | tee -a "$GITHUB_OUTPUT"
+      - name: Check signing source
+        if: inputs.sign_windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          source=$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" --jq .sha)
+          if [ "$source" != "$GITHUB_SHA" ]; then
+            echo "::error::签名要求 ref 与运行所在提交一致：ref=${REF} → ${source}，运行提交 ${GITHUB_SHA}"
             exit 1
           fi
       - name: Set version outputs
@@ -77,12 +162,12 @@ jobs:
   build-windows:
     name: Test Windows (${{ matrix.arch }})
     needs: version
-    if: inputs.target == 'all' || startsWith(inputs.target, 'windows')
+    if: needs.version.outputs.windows != '[]'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.target == 'windows-x64' && '[{"arch":"x64","runner":"windows-latest","target":"x86_64-pc-windows-msvc"}]' || inputs.target == 'windows-arm64' && '[{"arch":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]' || '[{"arch":"x64","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"arch":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]') }}
+        include: ${{ fromJSON(needs.version.outputs.windows) }}
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
@@ -91,7 +176,7 @@ jobs:
       - name: Checkout selected ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.sign_windows && github.sha || inputs.ref }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -104,14 +189,16 @@ jobs:
           key: gpui-${{ matrix.target }}
           cache-on-failure: true
 
+      # 必须 pwsh：openssl-src 源码构建要 Strawberry Perl，bash 下会先命中 Git 自带的 MSYS perl 而失败。
       - name: Build desktop, agent, daemon and browser relay
-        shell: bash
+        shell: pwsh
         env:
+          FLUXDOWN_APP_VERSION: ${{ needs.version.outputs.version }}
           FLUXCLOUD_BASE_URL_SECRET: ${{ secrets.FLUXCLOUD_BASE_URL }}
         run: |
-          if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
-          cargo build --locked --release --target ${{ matrix.target }} \
-            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
+          if ($env:FLUXCLOUD_BASE_URL_SECRET) { $env:FLUXCLOUD_BASE_URL = $env:FLUXCLOUD_BASE_URL_SECRET }
+          cargo build --locked --release --target ${{ matrix.target }} `
+            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh `
             --features fluxdown_agent/desktop --bins
 
       - name: Stage binaries with MSVC CRT
@@ -128,7 +215,27 @@ jobs:
           if (-not $crtDir) { throw "MSVC CRT redist for ${{ matrix.arch }} not found" }
           Copy-Item "$($crtDir.FullName)\msvcp140*.dll", "$($crtDir.FullName)\vcruntime140*.dll" $stage -Force
 
+      # app/ = 安装目录内容；portable/ = 只进便携包的文件。签名后由 sign-windows 打包。
+      - name: Collect unsigned files
+        if: inputs.sign_windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "build\unsigned\portable" | Out-Null
+          Copy-Item "build\gpui\windows-${{ matrix.arch }}" "build\unsigned\app" -Recurse
+          Copy-Item "target\${{ matrix.target }}\release\flux_down.exe" "build\unsigned\portable\"
+
+      - name: Upload unsigned files for signing
+        if: inputs.sign_windows
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 3
+          name: unsigned-windows-app-${{ matrix.arch }}
+          path: build/unsigned
+          if-no-files-found: error
+
       - name: Build unsigned installer
+        if: ${{ !inputs.sign_windows }}
         shell: pwsh
         run: |
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
@@ -139,6 +246,7 @@ jobs:
           iscc /DMyAppVersion=${{ needs.version.outputs.version }} /DMyAppArch=${{ matrix.arch }} "/DMySourceDir=$PWD\build\gpui\windows-${{ matrix.arch }}" installer\windows\setup.iss
 
       - name: Create portable package
+        if: ${{ !inputs.sign_windows }}
         shell: pwsh
         run: |
           $portable = "build\gpui\portable-${{ matrix.arch }}"
@@ -148,6 +256,7 @@ jobs:
           Compress-Archive -Path "$portable\*" -DestinationPath "build\installer\FluxDown-${{ needs.version.outputs.version }}-windows-${{ matrix.arch }}-portable.zip"
 
       - name: Upload Windows test artifacts
+        if: ${{ !inputs.sign_windows }}
         uses: actions/upload-artifact@v4
         with:
           name: manual-windows-${{ matrix.arch }}-${{ github.run_number }}
@@ -156,11 +265,101 @@ jobs:
             build/installer/FluxDown-*-portable.zip
           if-no-files-found: error
 
+  # 与 release.yml 的 sign-windows 同一流程（只有桌面端）：批准后先签程序，再打安装包，最后签安装包。
+  sign-windows:
+    name: Sign and Package Test Windows
+    needs: [version, build-windows]
+    if: inputs.sign_windows
+    runs-on: windows-latest
+    environment: signpath-release
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Download unsigned executables
+        uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-windows-app-*
+          path: pe
+      - name: List unsigned executables
+        shell: pwsh
+        run: Get-ChildItem pe -Recurse -File | ForEach-Object FullName
+      - name: Sign executables
+        uses: ./.github/actions/signpath-sign
+        with:
+          dir: pe
+          name: executables
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          approver-token: ${{ secrets.SIGNPATH_APPROVER_TOKEN }}
+      - name: Build installers and portable zips
+        shell: pwsh
+        run: |
+          $inno = "C:\Program Files (x86)\Inno Setup 6"
+          if (-not (Test-Path "$inno\ISCC.exe")) { choco install innosetup -y --no-progress }
+          Copy-Item "installer\windows\ChineseSimplified.isl" "$inno\Languages\" -Force
+          New-Item -ItemType Directory -Force -Path "installers", "out" | Out-Null
+          foreach ($arch in "x64", "arm64") {
+            $src = "$PWD\pe\unsigned-windows-app-$arch"
+            if (-not (Test-Path $src)) { continue }
+            & "$inno\ISCC.exe" "/DMyAppVersion=$env:VERSION" "/DMyAppArch=$arch" "/DMySourceDir=$src\app" "/O$PWD\installers" "installer\windows\setup.iss"
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed for $arch" }
+
+            $portable = "build\portable-$arch"
+            New-Item -ItemType Directory -Force -Path $portable | Out-Null
+            Copy-Item "$src\app\*", "$src\portable\*" $portable -Recurse
+            New-Item -Path "$portable\portable" -ItemType File | Out-Null
+            Compress-Archive -Path "$portable\*" -DestinationPath "out\FluxDown-$env:VERSION-windows-$arch-portable.zip"
+          }
+      - name: Sign installers
+        uses: ./.github/actions/signpath-sign
+        with:
+          dir: installers
+          name: installers
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          approver-token: ${{ secrets.SIGNPATH_APPROVER_TOKEN }}
+      # 核对最终交付物而不是中间目录：安装包本身，以及便携包解压后的每个 exe。
+      - name: Verify signatures of final packages
+        shell: pwsh
+        run: |
+          Copy-Item "installers\FluxDown-*-setup.exe" "out\"
+          foreach ($zip in Get-ChildItem out -Filter *.zip) { Expand-Archive $zip.FullName "verify\$($zip.BaseName)" }
+          $files = @(Get-ChildItem out -Filter *.exe) + @(Get-ChildItem verify -Recurse -Filter *.exe)
+          $bad = 0
+          "| 文件 | 状态 | 签名者 | 证书指纹 | 时间戳 |", "|---|---|---|---|---|" | Add-Content $env:GITHUB_STEP_SUMMARY
+          foreach ($file in $files) {
+            $s = Get-AuthenticodeSignature $file.FullName
+            $signer = if ($s.SignerCertificate) { $s.SignerCertificate.GetNameInfo('SimpleName', $false) } else { '无' }
+            $stamp = if ($s.TimeStamperCertificate) { '有' } else { '无' }
+            $row = "| $([IO.Path]::GetRelativePath($PWD, $file.FullName)) | $($s.Status) | $signer | $($s.SignerCertificate.Thumbprint) | $stamp |"
+            Write-Host $row
+            $row | Add-Content $env:GITHUB_STEP_SUMMARY
+            if ($s.Status -ne 'Valid' -or $signer -ne 'SignPath Foundation' -or $stamp -ne '有') { $bad++ }
+          }
+          if ($bad -gt 0) { throw "$bad file(s) are not correctly signed" }
+      - name: Upload signed Windows test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          retention-days: 14
+          name: manual-windows-signed-${{ github.run_number }}
+          path: out/*
+          if-no-files-found: error
+
   build-linux:
-    name: Test Linux x64
+    name: Test Linux (${{ matrix.arch }})
     needs: version
-    if: inputs.target == 'all' || inputs.target == 'linux'
-    runs-on: ubuntu-22.04
+    if: needs.version.outputs.linux != '[]'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.version.outputs.linux) }}
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
@@ -183,44 +382,43 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          key: gpui-x86_64-unknown-linux-gnu
+          key: gpui-${{ matrix.target }}
           cache-on-failure: true
       - name: Build desktop, agent, daemon and browser relay
+        env:
+          FLUXDOWN_APP_VERSION: ${{ needs.version.outputs.version }}
+          FLUXCLOUD_BASE_URL_SECRET: ${{ secrets.FLUXCLOUD_BASE_URL }}
         run: |
+          if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
           cargo build --locked --release \
             -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
             --features fluxdown_agent/desktop --bins
       - name: Package Linux artifacts
         env:
           VERSION: ${{ needs.version.outputs.version }}
+          PKG_ARCH: ${{ matrix.arch }}
           BIN_DIR: target/release
           OUT_DIR: build/installer
         run: |
-          wget -qO "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          wget -qO "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage
           chmod +x "$RUNNER_TEMP/appimagetool"
           APPIMAGETOOL="$RUNNER_TEMP/appimagetool" scripts/package_gpui_linux.sh
       - name: Upload Linux test artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: manual-linux-${{ github.run_number }}
+          name: manual-linux-${{ matrix.arch }}-${{ github.run_number }}
           path: build/installer/*
           if-no-files-found: error
 
   build-macos:
     name: Test macOS (${{ matrix.arch }})
     needs: version
-    if: inputs.target == 'all' || inputs.target == 'macos'
+    if: needs.version.outputs.macos != '[]'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x64
-            runner: macos-15-intel
-            script_arch: x86_64
-          - arch: arm64
-            runner: macos-15
-            script_arch: arm64
+        include: ${{ fromJSON(needs.version.outputs.macos) }}
     steps:
       - name: Checkout selected ref
         uses: actions/checkout@v4
@@ -242,7 +440,10 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           ARTIFACT_PREFIX: FluxDown-${{ needs.version.outputs.version }}-macos-${{ matrix.arch }}
           OUT_DIR: ${{ github.workspace }}/build/installer
-        run: scripts/package_gpui_macos.sh
+          FLUXCLOUD_BASE_URL_SECRET: ${{ secrets.FLUXCLOUD_BASE_URL }}
+        run: |
+          if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
+          scripts/package_gpui_macos.sh
       - name: Upload macOS test artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -255,7 +456,7 @@ jobs:
   build-extension:
     name: Test Browser Extensions
     needs: version
-    if: inputs.target == 'all' || inputs.target == 'extension'
+    if: inputs.extension
     runs-on: ubuntu-latest
     steps:
       - name: Checkout selected ref
@@ -295,7 +496,7 @@ jobs:
   build-ios:
     name: Test iOS (TestFlight)
     needs: version
-    if: inputs.target == 'all' || inputs.target == 'ios'
+    if: inputs.ios
     uses: ./.github/workflows/ios-testflight.yml
     secrets: inherit
     with:
@@ -307,7 +508,7 @@ jobs:
   build-android-native:
     name: Test Android native APK
     needs: version
-    if: inputs.target == 'all' || inputs.target == 'android-native'
+    if: inputs.android
     uses: ./.github/workflows/android-package.yml
     secrets: inherit
     with:

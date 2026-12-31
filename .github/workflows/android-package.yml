@@ -5,7 +5,7 @@
 # 只出 artifact，不发 Release、不随 v* tag 触发；release.yml 共用 package.sh 与同一套原生签名发布正式 APK。
 # 触发：
 #   - 手动：gh workflow run android-package.yml --ref main -f version=X.Y.Z[-后缀]
-#   - 被 test-package.yml（target=android-native / all）以 workflow_call 复用，可指定构建 ref。
+#   - 被 test-package.yml（android=true）以 workflow_call 复用，可指定构建 ref。
 # 签名用 ANDROID_NATIVE_*，与旧 Flutter APK 的密钥不同，不能互相覆盖安装；缺少签名配置即失败。
 # Secrets：ANDROID_NATIVE_KEYSTORE_BASE64 / ANDROID_NATIVE_KEYSTORE_PASSWORD / ANDROID_NATIVE_KEY_ALIAS /
 #          ANDROID_NATIVE_KEY_PASSWORD / FLUXCLOUD_BASE_URL（可选）。凭据说明见 .omp/knowledge/ops.md「原生 Android 打包」。
