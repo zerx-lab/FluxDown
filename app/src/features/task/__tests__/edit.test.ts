@@ -230,6 +230,8 @@ describe("请求头与 Cookie", () => {
     const exposed = () => (JSON.stringify(app.accessibility()) + app.texts().join()).includes("hunter2");
     await app.press("role:button[修改请求头]");
     await app.waitFor("role:button[显示内容 请求头]");
+    // 不让底部的操作区盖住按钮。
+    await app.scroll("role:button[显示内容 请求头]", 200);
     expect(exposed()).toBe(false);
     await app.press("role:button[显示内容 请求头]");
     expect(app.value("id:task-headers")).toBe("X-Session-Id: hunter2");
