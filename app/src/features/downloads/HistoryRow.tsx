@@ -95,6 +95,7 @@ function LoadedTask(props: EntryProps & { view: DownloadTaskView }): JSX.Element
         titleLines={2}
         description={line()}
         error={failed() ? failureReason(view()) : null}
+        errorLines={2}
         leading={<FileIcon name={view().name} kind={view().isDirectory ? "directory" : undefined} />}
         control={
           <If when={main()}>{(action) => <MainButton action={action()} name={name()} testID={`main-${view().key}`} />}</If>

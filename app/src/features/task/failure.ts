@@ -133,7 +133,16 @@ function diagnose(message: string): Diagnosis {
   return { cause: KEYWORDS.find(([, when]) => when.test(text))?.[0] ?? null, status: null };
 }
 
-const firstLine = (message: string): string => message.trim().split(/\r?\n/, 1)[0]!.slice(0, 200);
+const firstLine = (message: string): string => message.trim().split(/\r?\n/, 1)[0]!;
+
+/** 引擎在插件的说明前面加的标签、插件标识与错误类型，见 `resolve.rs` 与 `plugin/runtime.rs`。 */
+const PLUGIN_WRAP = /^(?:\[(?:解析)?插件\]\s*)?(?:\S+@\S+: )?(?:(?:插件运行时错误|Error): )*/;
+
+/** 插件替网页发的请求没有成功，冒号后面是主机写的原因（`plugin/bridge.rs`），不是插件作者的话。 */
+const PLUGIN_FETCH = /fetch 失败: (.*)/;
+
+/** 去掉包装后的第一行；太长的只留开头，全文在详情里。 */
+const plainWords = (message: string): string => firstLine(message).replace(PLUGIN_WRAP, "").trim().slice(0, 200);
 
 const unknown = (fixes: readonly Fix[], detail: string | null): Failure => ({
   reason: t("appFailUnknown"),
@@ -172,12 +181,15 @@ export function explainFailure(errorMessage: string, card: CardState = "ok"): Fa
     return { reason: localizeTaskError(translate, message), advice: null, fixes: KNOWN[key] ?? [], detail: null };
   }
   if (message.startsWith(PLUGIN_ERROR_PREFIX)) {
-    if (HOST_TEXT_HIDDEN) return unknown(["link"], message);
-    return { reason: firstLine(message.slice(PLUGIN_ERROR_PREFIX.length)), advice: null, fixes: ["link"], detail: message };
+    const fetching = PLUGIN_FETCH.exec(firstLine(message))?.[1];
+    const { cause, status } = fetching === undefined ? { cause: null, status: null } : diagnose(fetching);
+    if (cause !== null) return byRule(RULES[cause], message, status);
+    const words = HOST_TEXT_HIDDEN ? "" : plainWords(message);
+    return words === "" ? unknown(["link"], message) : { reason: words, advice: null, fixes: ["link"], detail: message };
   }
   const { cause, status } = diagnose(errorMessage.trim());
   if (cause !== null) return byRule(RULES[cause], message, status);
   if (HOST_TEXT_HIDDEN) return unknown(["link"], message);
-  const reason = firstLine(message);
+  const reason = plainWords(message) || t("appFailUnknown");
   return { reason, advice: t("appFailUnknownAdvice"), fixes: ["link"], detail: reason === message ? null : message };
 }

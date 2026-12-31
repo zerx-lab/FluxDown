@@ -53,6 +53,8 @@ export interface RowProps {
   busy?: boolean;
   /** 保存失败等错误，写在行内。 */
   error?: string | null;
+  /** 错误最多几行，默认写全。点开后能看到全文的列表行才限制。 */
+  errorLines?: 1 | 2 | 3;
   /** 动作行的颜色。 */
   tone?: "default" | "primary" | "destructive";
   /** 平板双栏里的当前项。 */
@@ -218,7 +220,7 @@ function Body(props: { row: RowProps; leading: Slot }): JSX.Element {
                 </Text>
               )}
             </If>
-            <If when={props.row.error}>{(error) => <ErrorLine text={error()} />}</If>
+            <If when={props.row.error}>{(error) => <ErrorLine text={error()} lines={props.row.errorLines} />}</If>
           </View>
           <If when={!props.row.toggle && props.row.value}>
             {(value) => (

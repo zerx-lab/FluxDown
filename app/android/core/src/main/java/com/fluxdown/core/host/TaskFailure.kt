@@ -56,7 +56,11 @@ sealed interface TaskFailure {
             val message = NET_TAG.replaceFirst(raw, "").trim()
             fixedReason(message)?.let { return Known(it) }
             if (message.startsWith(PLUGIN_PREFIX)) {
-                val words = message.removePrefix(PLUGIN_PREFIX).trim().lineSequence().first().take(MAX_WORDS)
+                val line = message.removePrefix(PLUGIN_PREFIX).trim().lineSequence().first()
+                PLUGIN_FETCH.find(line)?.let { match ->
+                    diagnose(match.groupValues[1]).takeIf { it.reason != FailureReason.Unknown }?.let { return it }
+                }
+                val words = PLUGIN_WRAP.replaceFirst(line, "").trim().take(MAX_WORDS)
                 return if (words.isEmpty()) Known(FailureReason.Unknown) else PluginWords(words)
             }
             return diagnose(raw)
@@ -97,6 +101,12 @@ sealed interface TaskFailure {
 
 private const val PLUGIN_PREFIX = "[插件]"
 private const val MAX_WORDS = 200
+
+/** 引擎在插件的说明前面加的插件标识与错误类型，见 `resolve.rs` 与 `plugin/runtime.rs`。 */
+private val PLUGIN_WRAP = Regex("""^(?:\S+@\S+: )?(?:(?:插件运行时错误|Error): )*""")
+
+/** 插件替网页发的请求没有成功，冒号后面是主机写的原因（`plugin/bridge.rs`），不是插件作者的话。 */
+private val PLUGIN_FETCH = Regex("""fetch 失败: (.*)""")
 
 /** 字面量与引擎的 `http_exchange.rs`、`error.rs`、`downloader.rs`、`hls_downloader/root.rs` 和协议的 `daemon.rs` 一致。 */
 private const val UNEXPECTED_HTML_PREFIX = "server returned HTML page (Content-Type: "

@@ -57,5 +57,9 @@
   { "message": "replacement URL did not return an HLS playlist or a recognizable file", "key": "taskErrorHlsReplacementInvalid", "status": null, "text": null },
   { "message": " replacement HLS playlist exceeds 16 MiB [net:reset]\n", "key": "taskErrorHlsReplacementTooLarge", "status": null, "text": null },
 
-  { "message": "[插件] 分享链接已失效\n at resolve (main.js:3) [net:dns]", "key": null, "status": null, "text": "分享链接已失效", "note": "插件自己写的说明只留第一行" }
+  { "message": "[插件] 分享链接已失效\n at resolve (main.js:3) [net:dns]", "key": null, "status": null, "text": "分享链接已失效", "note": "插件自己写的说明只留第一行" },
+  { "message": "[插件] fluxdown@youtube-down: 插件运行时错误: Error: 插件运行时错误: fetch 失败: error sending request (https://www.youtube.com): client error (Connect): dns error: blocked: host resolves only to non-routable addresses", "key": "appFailDns", "status": null, "text": null, "note": "插件的请求失败时，原因是主机写的，照常归类" },
+  { "message": "[插件] quark@share: 插件运行时错误: Error: 需要登录后才能解析\n    at resolve (main.js:3)", "key": null, "status": null, "text": "需要登录后才能解析", "note": "插件标识与错误类型不给人看" },
+  { "message": "[插件] quark@share: 脚本执行超时", "key": null, "status": null, "text": "脚本执行超时" },
+  { "message": "[插件] quark@share: 插件运行时错误: fetch 失败: unsupported scheme", "key": null, "status": null, "text": "fetch 失败: unsupported scheme", "note": "归不了类的照插件的说明显示" }
 ]

@@ -11,8 +11,14 @@ public enum TaskFailureText {
         let message = netTag.removingFirst(in: raw).trimmingCharacters(in: .whitespacesAndNewlines)
         if let key = known(message) { return texts(key) }
         if message.hasPrefix(pluginPrefix) {
-            let words = includesPlugins ? firstLine(message.dropFirst(pluginPrefix.count)) : ""
-            return words.isEmpty ? texts(.appFailUnknown) : words
+            let line = firstLine(message.dropFirst(pluginPrefix.count))
+            if let fetching = pluginFetch.lastGroup(in: line) {
+                let (cause, status) = diagnose(fetching)
+                if let cause { return texts(cause, ["status": status.map(String.init) ?? ""]) }
+            }
+            guard includesPlugins else { return texts(.appFailUnknown) }
+            let words = pluginWrap.removingFirst(in: line).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)
+            return words.isEmpty ? texts(.appFailUnknown) : String(words)
         }
         let (cause, status) = diagnose(raw)
         return texts(cause ?? .appFailUnknown, ["status": status.map(String.init) ?? ""])
@@ -36,6 +42,10 @@ public enum TaskFailureText {
     ]
     private static let unexpectedHtmlPrefix = "server returned HTML page (Content-Type: "
     private static let pluginPrefix = "[插件]"
+    /// 引擎在插件的说明前面加的插件标识与错误类型，见 `resolve.rs` 与 `plugin/runtime.rs`。
+    private static let pluginWrap = Pattern(#"^(?:\S+@\S+: )?(?:(?:插件运行时错误|Error): )*"#)
+    /// 插件替网页发的请求没有成功，冒号后面是主机写的原因（`plugin/bridge.rs`），不是插件作者的话。
+    private static let pluginFetch = Pattern(#"fetch 失败: (.*)"#)
 
     private static func known(_ message: String) -> TextKey? {
         message.hasPrefix(unexpectedHtmlPrefix) ? .taskErrorUnexpectedHtml : fixed[message]
@@ -43,7 +53,7 @@ public enum TaskFailureText {
 
     private static func firstLine(_ text: Substring) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(trimmed.prefix { !$0.isNewline }.prefix(200))
+        return String(trimmed.prefix { !$0.isNewline })
     }
 
     // MARK: - 归类

@@ -91,8 +91,8 @@ function Explained(props: { taskId: string; message: string }): JSX.Element {
   };
   const actions = (): readonly ButtonAction[] => {
     const fixes = failure().fixes.flatMap((fix) => buttons[fix]() ?? []);
-    const raw = HOST_TEXT_HIDDEN ? failure().detail : null;
-    return raw === null ? fixes : [...fixes, { label: t("appFailCopyRaw"), icon: "copy", onPress: () => void copyText(props.message) }];
+    if (props.message === "") return fixes;
+    return [...fixes, { label: t("appFailCopyRaw"), icon: "copy", onPress: () => void copyText(props.message) }];
   };
   const advice = () => [failure().advice, folder.error()].filter((text) => text !== null).join("\n");
 
