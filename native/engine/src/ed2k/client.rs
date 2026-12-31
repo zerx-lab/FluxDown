@@ -1205,6 +1205,20 @@ mod tests {
         opcode
     }
 
+    /// 等客户端发来下一次登录。监听的随机端口可能刚被并行的测试释放、对方还在连它，
+    /// 所以没有发来登录请求的连接不算数。
+    async fn next_login(listener: &TcpListener) -> TcpStream {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            if matches!(
+                proto::read_frame(&mut stream, MAX_SERVER_FRAME).await,
+                Ok((_, OP_LOGINREQUEST, _))
+            ) {
+                return stream;
+            }
+        }
+    }
+
     async fn wait_for_id(client: &Ed2kClient, expected: u32) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while client.client_id.load(Ordering::Relaxed) != expected {
@@ -1292,11 +1306,9 @@ mod tests {
             ..ClientConfig::default()
         });
         let active = client.begin_task();
-        let (mut first, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        let mut first = tokio::time::timeout(Duration::from_secs(2), next_login(&listener))
             .await
-            .expect("first login")
-            .expect("accept");
-        assert_eq!(read_opcode(&mut first).await, OP_LOGINREQUEST);
+            .expect("first login");
         let id = 0x0100_0001u32;
         first
             .write_all(&proto::frame(OP_IDCHANGE, &id.to_le_bytes()))
@@ -1305,11 +1317,9 @@ mod tests {
         wait_for_id(&client, id).await;
         drop(first);
 
-        let (mut second, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        let mut second = tokio::time::timeout(Duration::from_secs(3), next_login(&listener))
             .await
-            .expect("automatic reconnect")
-            .expect("accept");
-        assert_eq!(read_opcode(&mut second).await, OP_LOGINREQUEST);
+            .expect("automatic reconnect");
         second
             .write_all(&proto::frame(OP_IDCHANGE, &id.to_le_bytes()))
             .await
@@ -1321,7 +1331,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 RECONNECT_INITIAL_DELAY + Duration::from_millis(300),
-                listener.accept()
+                next_login(&listener)
             )
             .await
             .is_err(),
@@ -1371,27 +1381,23 @@ mod tests {
             ..ClientConfig::default()
         });
         let active = client.begin_task();
-        let (mut first, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        let mut first = tokio::time::timeout(Duration::from_secs(2), next_login(&listener))
             .await
-            .expect("first login")
-            .expect("accept");
-        assert_eq!(read_opcode(&mut first).await, OP_LOGINREQUEST);
+            .expect("first login");
         first
             .write_all(&proto::frame(OP_REJECT, &[]))
             .await
             .expect("reject");
         drop(first);
         assert!(
-            tokio::time::timeout(RECONNECT_INITIAL_DELAY / 2, listener.accept())
+            tokio::time::timeout(RECONNECT_INITIAL_DELAY / 2, next_login(&listener))
                 .await
                 .is_err(),
             "login failure must back off"
         );
-        let (mut second, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        let second = tokio::time::timeout(Duration::from_secs(2), next_login(&listener))
             .await
-            .expect("retry login")
-            .expect("accept");
-        assert_eq!(read_opcode(&mut second).await, OP_LOGINREQUEST);
+            .expect("retry login");
         drop(active);
         drop(second);
     }
