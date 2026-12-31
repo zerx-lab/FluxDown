@@ -116,10 +116,13 @@ export function OptionRow({
   )
 }
 
-/** 选项分组：一张 Card，行间 hairline 分隔（分组表单风格）。 */
+/**
+ * 选项分组：一张 Card，行间 hairline 分隔（分组表单风格）。
+ * `overflow-hidden` 会让最小高度变成 0，必须同时 `shrink-0`，否则在限高的滚动列里会被压扁、裁掉选项。
+ */
 export function OptionGroup({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <Card className={cn('flex w-full flex-col overflow-hidden [&>*+*]:border-t [&>*+*]:border-hairline', className)}>
+    <Card className={cn('flex w-full shrink-0 flex-col overflow-hidden [&>*+*]:border-t [&>*+*]:border-hairline', className)}>
       {children}
     </Card>
   )
