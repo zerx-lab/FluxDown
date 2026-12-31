@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use fluxdown_api::routes::{API_LINK_INFO, API_LINK_TASKS, API_LINK_UNPAIR};
 use fluxdown_api::service::{ApiError, LinkAuthReason, link_unsupported};
+use fluxdown_link::local_net::{self, LocalInterface};
 use fluxdown_link::pairing::{CODE_TTL_SECS, DECISION_WINDOW_SECS};
 use fluxdown_link::{
     DiscoveredPeer, DiscoveryKind, LINK_CONTROL_VERSION, LINK_PROTOCOL_VERSION, LinkEngineEvent,
@@ -38,11 +39,12 @@ use fluxdown_protocol::{
     EventFrame, LinkAddressParams, LinkApproveParams, LinkAuth, LinkCodeResponse,
     LinkControlCredentialDto, LinkControlCredentialParams, LinkDeviceInfo, LinkDeviceParams,
     LinkDiscoveredPeer, LinkDiscoveryParams, LinkDispatchParams, LinkDispatchResult,
-    LinkPairBeginParams, LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest,
-    LinkPairFinishParams, LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse,
-    LinkPairRevealRequest, LinkPairRevealResponse, LinkPairingCodeDto, LinkPairingRequestDto,
-    LinkPingInfo, LinkRenameParams, LinkStopPairingParams, LinkTaskRequest, PathStyle,
-    RpcErrorData, ServiceEvent, method,
+    LinkInterfaceDto, LinkInterfaceSetParams, LinkNetworkDto, LinkPairBeginParams,
+    LinkPairBeginResponse, LinkPairConfirmOutcome, LinkPairConfirmRequest, LinkPairFinishParams,
+    LinkPairFinishResponse, LinkPairHelloRequest, LinkPairHelloResponse, LinkPairRevealRequest,
+    LinkPairRevealResponse, LinkPairingCodeDto, LinkPairingRequestDto, LinkPingInfo,
+    LinkRenameParams, LinkStopPairingParams, LinkTaskRequest, PathStyle, RpcErrorData,
+    ServiceEvent, method,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -505,9 +507,13 @@ fn build_task_request(
 }
 
 /// 本机网关可被局域网设备直连的基址（`http://ip:port`）：只监听回环 → 空；绑定了具体
-/// 非回环地址 → 就是它；绑定通配地址 → 经 UDP 出站网卡探测得到各网段本机 IP。
+/// 非回环地址 → 就是它；绑定通配地址 → 所选网卡（未选则自动）的地址。
 #[must_use]
-pub fn lan_base_urls(bound: SocketAddr) -> Vec<String> {
+pub fn lan_base_urls(
+    bound: SocketAddr,
+    interfaces: &[LocalInterface],
+    selected: Option<&str>,
+) -> Vec<String> {
     let ip = bound.ip();
     if ip.is_loopback() {
         return Vec::new();
@@ -515,23 +521,10 @@ pub fn lan_base_urls(bound: SocketAddr) -> Vec<String> {
     if !ip.is_unspecified() {
         return vec![format!("http://{bound}")];
     }
-    let mut urls: Vec<String> = Vec::new();
-    for target in ["8.8.8.8", "192.168.0.1", "10.0.0.1", "172.16.0.1"] {
-        for candidate in fluxdown_link::discovery::local_direct_addrs(target, bound.port()) {
-            let Ok(addr) = candidate.parse::<SocketAddr>() else {
-                continue;
-            };
-            let unusable = match addr.ip() {
-                IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
-                IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-            };
-            let url = format!("http://{addr}");
-            if !unusable && !urls.contains(&url) {
-                urls.push(url);
-            }
-        }
-    }
-    urls
+    local_net::advertised_addrs(interfaces, selected, bound.port())
+        .into_iter()
+        .map(|addr| format!("http://{addr}"))
+        .collect()
 }
 
 fn mdns_enabled() -> bool {
@@ -810,24 +803,69 @@ impl LinkService {
         }
     }
 
-    /// 本机网关可被局域网设备直连的基址（配对码结果的 `addresses`）：只监听回环 → 空；
-    /// 配置了自报地址覆盖则取覆盖值，否则按监听地址自动探测。
-    fn advertised_base_urls(&self) -> Vec<String> {
+    /// 本机网关可被局域网设备直连的基址与可选网卡：只监听回环 → 空；配置了自报地址覆盖则取
+    /// 覆盖值，绑定了具体地址就是它，这两种情况都没有网卡可选。
+    async fn link_network(&self, manager: &LinkManager) -> LinkNetworkDto {
         let bound = *lock(&self.bound);
         // 配置了自报地址覆盖（反代 / 端口映射 / 容器）时，即使监听回环也对外可达。
-        if bound.ip().is_loopback() && self.network.advertise.is_empty() {
-            return Vec::new();
-        }
         let overridden: Vec<String> = resolved_advertise_entries(&self.network.advertise, bound)
             .iter()
             .filter_map(|entry| PeerAddress::parse(entry).ok())
             .map(|address| address.base_url())
             .collect();
-        if overridden.is_empty() {
-            lan_base_urls(bound)
-        } else {
-            overridden
+        if !overridden.is_empty() {
+            return LinkNetworkDto {
+                addresses: overridden,
+                ..LinkNetworkDto::default()
+            };
         }
+        let interfaces = if bound.ip().is_unspecified() {
+            local_net::interfaces().await
+        } else {
+            Vec::new()
+        };
+        let selected_interface = manager
+            .interface()
+            .filter(|name| interfaces.iter().any(|iface| iface.name == *name));
+        LinkNetworkDto {
+            addresses: lan_base_urls(bound, &interfaces, selected_interface.as_deref()),
+            interfaces: interfaces
+                .into_iter()
+                .map(|iface| LinkInterfaceDto {
+                    name: iface.name,
+                    addresses: iface.addrs.iter().map(ToString::to_string).collect(),
+                    is_virtual: iface.is_virtual,
+                })
+                .collect(),
+            selected_interface,
+        }
+    }
+
+    /// `agent.link.interface.set`：选择对外使用的网卡（`None` = 自动）并持久化。已配对设备手里的
+    /// 回连地址随之过期，因此向在线对端重新交换设备信息。
+    pub async fn set_interface(&self, name: Option<String>) -> Result<LinkNetworkDto, LinkOpError> {
+        let manager = self.manager()?;
+        if let Some(name) = &name {
+            let network = self.link_network(manager).await;
+            if !network.interfaces.iter().any(|iface| iface.name == *name) {
+                return Err(LinkOpError::Invalid("name"));
+            }
+        }
+        let changed = {
+            let mut state = self.state.lock().await;
+            let previous = std::mem::replace(&mut state.link_interface, name.clone());
+            if previous != name
+                && let Err(error) = self.store.save(&state).await
+            {
+                state.link_interface = previous;
+                return Err(LinkError::Store(format!("{error:#}")).into());
+            }
+            manager.set_interface(name)?
+        };
+        if changed {
+            self.spawn_exchange_all();
+        }
+        Ok(self.link_network(manager).await)
     }
 
     /// 加载（或首次生成）本机身份并启动互联。必须在 legacy 迁移完成后调用：迁移可能
@@ -837,6 +875,7 @@ impl LinkService {
             return Ok(());
         }
         let (device_name, cloud_device_id) = self.identity_inputs().await;
+        let interface = self.state.lock().await.link_interface.clone();
         let self_info = SelfInfo {
             name: self.link_name(&device_name),
             platform: Some(if self.server_mode {
@@ -855,6 +894,7 @@ impl LinkService {
             reachable,
             advertise: self.network.mdns,
             advertise_addrs: resolved_advertise_entries(&self.network.advertise, bound),
+            interface,
         };
         let (tx, rx) = mpsc::channel::<LinkEngineEvent>(64);
         let storage = Arc::new(AgentLinkStorage::new(
@@ -1289,13 +1329,16 @@ impl LinkService {
     /// `agent.link.pairingCode`：生成配对码并（局域网可达时）开始 mDNS 广播。
     pub async fn pairing_code(self: &Arc<Self>) -> Result<LinkPairingCodeDto, LinkOpError> {
         let manager = self.manager()?;
+        let network = self.link_network(manager).await;
         let code = self.issue_code(manager);
         Ok(LinkPairingCodeDto {
             code,
             expires_at_unix_ms: now_unix_ms()
                 .saturating_add(i64::try_from(CODE_TTL_SECS * 1000).unwrap_or(120_000)),
             ttl_ms: CODE_TTL_SECS * 1000,
-            addresses: self.advertised_base_urls(),
+            addresses: network.addresses,
+            interfaces: network.interfaces,
+            selected_interface: network.selected_interface,
             fingerprint: manager.fingerprint().to_owned(),
             device_name: manager.self_name().to_owned(),
         })
@@ -1593,6 +1636,10 @@ impl LinkService {
                     self.stop_pairing(params.code.as_deref()),
                     ErrorContext::Local,
                 )
+            }
+            method::AGENT_LINK_INTERFACE_SET => {
+                let params: LinkInterfaceSetParams = parse(params)?;
+                rpc_value(self.set_interface(params.name).await, ErrorContext::Local)
             }
             method::AGENT_LINK_DISCOVERY_SET => {
                 let params: LinkDiscoveryParams = parse(params)?;

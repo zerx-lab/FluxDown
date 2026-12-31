@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fluxdown_api::server::ApiServerConfig;
 use fluxdown_api::service::{ApiError, ApiHost};
+use fluxdown_link::local_net::LocalInterface;
 use fluxdown_link::{LinkError, PeerAddress};
 use fluxdown_protocol::{
     AgentSnapshot, ApplicationErrorCode, CreateTaskRequest, DaemonConfigSnapshot, DaemonSnapshot,
@@ -1214,22 +1215,77 @@ fn remote_file_names_must_be_plain_and_not_reserved_device_names() {
 #[test]
 fn advertised_addresses_follow_the_bound_interface() {
     // 桌面默认只监听回环：没有任何局域网可达地址。
-    assert!(lan_base_urls("127.0.0.1:17800".parse().unwrap()).is_empty());
-    assert!(lan_base_urls("[::1]:17800".parse().unwrap()).is_empty());
+    let interfaces = [
+        LocalInterface {
+            name: "en0".to_owned(),
+            addrs: vec![Ipv4Addr::new(192, 168, 1, 5)],
+            is_virtual: false,
+        },
+        LocalInterface {
+            name: "utun4".to_owned(),
+            addrs: vec![Ipv4Addr::new(198, 18, 0, 1)],
+            is_virtual: true,
+        },
+    ];
+    let urls = |bound: &str, selected| lan_base_urls(bound.parse().unwrap(), &interfaces, selected);
+    assert!(urls("127.0.0.1:17800", None).is_empty());
+    assert!(urls("[::1]:17800", Some("en0")).is_empty());
     // 绑定了具体网卡地址：就是它。
     assert_eq!(
-        lan_base_urls("192.168.1.20:17800".parse().unwrap()),
-        vec!["http://192.168.1.20:17800".to_owned()]
+        urls("192.168.1.20:17800", None),
+        ["http://192.168.1.20:17800"]
     );
-    // 通配地址：只会给出可路由的本机地址，绝不含回环 / 通配。
-    for url in lan_base_urls("0.0.0.0:17800".parse().unwrap()) {
-        let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
-        assert!(
-            !addr.ip().is_loopback() && !addr.ip().is_unspecified(),
-            "{url}"
-        );
-        assert_eq!(addr.port(), 17800);
-    }
+    // 通配地址：自动时避开代理 / VPN 网卡，选定后用所选网卡。
+    assert_eq!(urls("0.0.0.0:17800", None), ["http://192.168.1.5:17800"]);
+    assert_eq!(urls("[::]:17800", None), ["http://192.168.1.5:17800"]);
+    assert_eq!(
+        urls("0.0.0.0:17800", Some("utun4")),
+        ["http://198.18.0.1:17800"]
+    );
+}
+
+#[tokio::test]
+async fn choosing_an_interface_is_persisted_and_can_be_reset() {
+    let node = Node::start_custom("desk", true, Vec::new()).await;
+    let set = |name: serde_json::Value| {
+        node.service.rpc(
+            fluxdown_protocol::method::AGENT_LINK_INTERFACE_SET,
+            Some(serde_json::json!({ "name": name })),
+        )
+    };
+    // 不存在的网卡：拒绝，且不改动已有选择。
+    let error = set("no-such-interface".into()).await.unwrap_err();
+    assert_eq!(error.field.as_deref(), Some("name"));
+    assert_eq!(node.state.lock().await.link_interface, None);
+
+    // 没有任何网卡的隔离环境（离线容器）里没有可选项。
+    let Some(iface) = fluxdown_link::local_net::interfaces().await.pop() else {
+        return;
+    };
+    let network = set(iface.name.clone().into()).await.unwrap();
+    assert_eq!(network["selectedInterface"], iface.name.as_str());
+    let expected: Vec<String> = iface
+        .addrs
+        .iter()
+        .map(|ip| format!("http://{ip}:{}", node.addr.port()))
+        .collect();
+    assert_eq!(network["addresses"], serde_json::json!(expected));
+    // 新配对码沿用选择；状态文件里也有。
+    let code = node.service.pairing_code().await.unwrap();
+    assert_eq!(code.addresses, expected);
+    assert_eq!(
+        code.selected_interface.as_deref(),
+        Some(iface.name.as_str())
+    );
+    let persisted = node.store.load().await.unwrap();
+    assert_eq!(
+        persisted.link_interface.as_deref(),
+        Some(iface.name.as_str())
+    );
+
+    let network = set(serde_json::Value::Null).await.unwrap();
+    assert!(network.get("selectedInterface").is_none());
+    assert_eq!(node.state.lock().await.link_interface, None);
 }
 
 #[test]

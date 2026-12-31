@@ -20,7 +20,7 @@ fn control_allowed(granted: bool, revoked: bool) -> bool {
 }
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -39,6 +39,7 @@ use super::crypto::{
 use super::discovery::{self, BrowseEvent, MdnsAdvertiser, MdnsBrowser};
 use super::error::{LinkError, LinkResult};
 use super::identity::LinkIdentity;
+use super::local_net::{self, LocalInterface};
 use super::pairing::{
     HelloRequest, HelloResponse, PAIRING_PROTOCOL_VERSION, PairingInitiator, PairingResponder,
     RevealRequest, RevealResponse, SETTLED_TTL, SelfInfo, Settled,
@@ -270,6 +271,9 @@ pub struct LinkOptions {
     /// 容器 / NAS / 多网卡下自动探测到的往往是对端连不通的内部地址。每条是 `host:port` 或完整
     /// URL，至多 [`MAX_DIRECT_CANDIDATES`] 条；运行期可经 [`LinkManager::set_advertise_addrs`] 改。
     pub advertise_addrs: Vec<String>,
+    /// 用户选定的网卡名：自报地址与 mDNS 广播只用它；`None` 或该网卡不在时自动选择。运行期经
+    /// [`LinkManager::set_interface`] 改。
+    pub interface: Option<String>,
 }
 
 impl LinkOptions {
@@ -281,6 +285,7 @@ impl LinkOptions {
             reachable: true,
             advertise: true,
             advertise_addrs: Vec::new(),
+            interface: None,
         }
     }
 }
@@ -298,6 +303,8 @@ pub struct LinkManager {
     advertise: bool,
     /// 覆盖自报的回连地址（候选形态，已规范化）。
     advertise_addrs: RwLock<Vec<String>>,
+    /// 用户选定的网卡名（见 [`LinkOptions::interface`]）。
+    interface: RwLock<Option<String>>,
     events: mpsc::Sender<LinkEngineEvent>,
     advertiser: Mutex<Option<MdnsAdvertiser>>,
     /// 配对窗口（配对码有效期内）：广播让发起方能发现本机。
@@ -338,6 +345,54 @@ pub struct LinkManager {
     /// 与 [`Self::discovered`] 一起，是发起方配对时比对对端身份的“发现指纹”来源，见
     /// [`Self::known_fingerprints`]。带 TTL 与条数上限。
     probed: Mutex<HashMap<String, (String, std::time::Instant)>>,
+}
+
+/// 合并朝向对端的出站地址与本机网卡地址，至多 [`MAX_DIRECT_CANDIDATES`] 条：
+/// - 对端就在本机（回环），或出站地址属于物理网卡：只报出站地址。
+/// - 出站走虚拟网卡：可能是组网软件（对端连得到），也可能是代理的 TUN（连不到），因此后面再补上
+///   物理网卡的地址；fake-IP 一定连不到，直接去掉。
+/// - 用户选定了网卡：它的地址排在最前。
+fn merge_self_addrs(
+    outbound: Vec<String>,
+    interfaces: &[LocalInterface],
+    selected: Option<&str>,
+    port: u16,
+) -> Vec<String> {
+    let ips: Vec<IpAddr> = outbound
+        .iter()
+        .filter_map(|addr| addr.parse::<SocketAddr>().ok())
+        .map(|addr| addr.ip())
+        .collect();
+    if ips.iter().any(IpAddr::is_loopback) {
+        return outbound;
+    }
+    let chosen = selected.is_some_and(|name| interfaces.iter().any(|iface| iface.name == name));
+    let physical = |ip: &IpAddr| {
+        interfaces.iter().any(|iface| {
+            !iface.is_virtual && iface.addrs.iter().any(|addr| IpAddr::V4(*addr) == *ip)
+        })
+    };
+    if !chosen && ips.iter().any(physical) {
+        return outbound;
+    }
+    let reachable = outbound
+        .into_iter()
+        .zip(&ips)
+        .filter(|(_, ip)| !matches!(ip, IpAddr::V4(v4) if local_net::is_fake_ip(*v4)))
+        .map(|(addr, _)| addr);
+    let local = local_net::advertised_addrs(interfaces, selected, port);
+    let ordered: Vec<String> = if chosen {
+        local.into_iter().chain(reachable).collect()
+    } else {
+        reachable.chain(local).collect()
+    };
+    let mut merged: Vec<String> = Vec::with_capacity(MAX_DIRECT_CANDIDATES);
+    for addr in ordered {
+        if merged.len() < MAX_DIRECT_CANDIDATES && !merged.contains(&addr) {
+            merged.push(addr);
+        }
+    }
+    merged
 }
 
 /// 清洗宿主给出的本机自报信息：设备名剔除控制 / 双向控制字符并限长（空则用 `FluxDown`），
@@ -397,6 +452,7 @@ impl LinkManager {
             reachable: options.reachable,
             advertise: options.advertise,
             advertise_addrs: RwLock::new(normalize_advertised(&options.advertise_addrs)),
+            interface: RwLock::new(options.interface),
             events,
             advertiser: Mutex::new(None),
             pairing_open: AtomicBool::new(false),
@@ -525,6 +581,39 @@ impl LinkManager {
         }
         *current = next;
         true
+    }
+
+    /// 用户选定的网卡名；`None` = 自动。
+    #[must_use]
+    pub fn interface(&self) -> Option<String> {
+        match self.interface.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// 改选网卡（见 [`LinkOptions::interface`]），正在进行的 mDNS 广播随之换到新网卡；返回是否有变化。
+    pub fn set_interface(&self, interface: Option<String>) -> LinkResult<bool> {
+        {
+            let mut current = match self.interface.write() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if *current == interface {
+                return Ok(false);
+            }
+            *current = interface;
+        }
+        let was_advertising = self
+            .advertiser
+            .lock()
+            .map_err(|_| LinkError::Unavailable)?
+            .take()
+            .is_some();
+        if was_advertising {
+            self.ensure_advertising();
+        }
+        Ok(true)
     }
 
     /// 更新实际 API 端口及已开启的 mDNS 广播；不改变可达范围、身份、配对或浏览状态。
@@ -742,6 +831,7 @@ impl LinkManager {
             &me.name,
             me.platform.as_deref(),
             me.app_version.as_deref(),
+            self.interface().as_deref(),
         ) {
             Ok(a) => *guard = Some(a),
             Err(e) => {
@@ -1127,8 +1217,8 @@ impl LinkManager {
         self.advertised_addrs(Some(peer)).await
     }
 
-    /// 本机自报的可回连地址：覆盖地址（[`LinkOptions::advertise_addrs`]）优先；否则朝向
-    /// `towards`（对端地址）做出站网卡探测，没有对端地址可参照时按各常见网段的默认出站网卡。
+    /// 本机自报的可回连地址：覆盖地址（[`LinkOptions::advertise_addrs`]）优先；否则由朝向
+    /// `towards`（对端地址）的出站地址与本机网卡地址组成，见 [`merge_self_addrs`]。
     /// 本机 API 局域网不可达、或对端是 https 站点时为空。
     async fn advertised_addrs(&self, towards: Option<&PeerAddress>) -> Vec<String> {
         if !self.reachable || towards.is_some_and(|peer| peer.is_https()) {
@@ -1142,9 +1232,16 @@ impl LinkManager {
             return configured;
         }
         let port = self.api_port.load(Ordering::Relaxed);
-        let Some(peer) = towards else {
-            return discovery::default_route_addrs(port);
+        let outbound = match towards {
+            Some(peer) => Self::outbound_addrs(peer, port).await,
+            None => Vec::new(),
         };
+        let interfaces = local_net::interfaces().await;
+        merge_self_addrs(outbound, &interfaces, self.interface().as_deref(), port)
+    }
+
+    /// 本机朝向 `peer` 的出站地址（`ip:port`）。
+    async fn outbound_addrs(peer: &PeerAddress, port: u16) -> Vec<String> {
         let host = peer.host();
         let ip_text = if host.parse::<IpAddr>().is_ok() {
             host.to_string()

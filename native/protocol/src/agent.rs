@@ -1245,8 +1245,51 @@ pub struct LinkPairingCodeDto {
     pub ttl_ms: u64,
     /// 本机可被对端直连的地址（`http(s)://host:port`），供对端手动输入。
     pub addresses: Vec<String>,
+    /// 可供选择的网卡（语义同 [`LinkNetworkDto::interfaces`]）；旧主机没有此字段。
+    #[serde(default)]
+    pub interfaces: Vec<LinkInterfaceDto>,
+    /// 当前生效的所选网卡（语义同 [`LinkNetworkDto::selected_interface`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_interface: Option<String>,
     pub fingerprint: String,
     pub device_name: String,
+}
+
+/// 本机一块可用于局域网直连的网卡。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkInterfaceDto {
+    /// 系统网卡名，也是 `agent.link.interface.set` 的选择键。
+    pub name: String,
+    /// 本网卡的 IPv4 地址。
+    pub addresses: Vec<String>,
+    /// VPN / 代理隧道、容器与虚拟机网卡：自动选择时不用，除非没有物理网卡。
+    pub is_virtual: bool,
+}
+
+/// 本机对外直连的地址与网卡选择（`agent.link.interface.set` 的结果）。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkNetworkDto {
+    /// 本机可被对端直连的地址（`http(s)://host:port`）。
+    pub addresses: Vec<String>,
+    /// 可供选择的网卡，物理网卡在前；网关只监听回环 / 指定地址，或配置了自报地址覆盖时为空
+    /// （选择不起作用）。
+    pub interfaces: Vec<LinkInterfaceDto>,
+    /// 当前生效的所选网卡；自动选择、或所选网卡当前不在时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_interface: Option<String>,
+}
+
+/// `agent.link.interface.set` 参数：`name` 省略或为 `null` = 自动选择。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LinkInterfaceSetParams {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// `agent.link.stopPairing` 参数。带 `code` 时只有它仍是当前展示的配对码才作废（多个客户端

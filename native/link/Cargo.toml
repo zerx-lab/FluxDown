@@ -15,6 +15,7 @@ ed25519-dalek = "3.0.0"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+if-addrs = "0.15"
 mdns-sd = "0.20.2"
 rand = "0.9"
 serde = { version = "1.0.219", features = ["derive"] }

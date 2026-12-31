@@ -51,7 +51,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// `AgentSnapshot.gameMode` 与 `AgentEvent::GameModeChanged`。
 /// v37 增加按客户端能力过滤的批量捕获通知 `AgentEvent::CaptureBatchTasksStarted`。
 /// v38 增加 `daemon.plugin.view.image`（纯增量）。
-pub const PROTOCOL_VERSION: u32 = 38;
+/// v39 增加局域网直连的网卡选择：`agent.link.interface.set` 与
+/// `LinkPairingCodeDto.{interfaces,selectedInterface}`（纯增量）。
+pub const PROTOCOL_VERSION: u32 = 39;
 /// 旧客户端不能解析 v19 起的协议语义，必须在握手时拒绝混用。
 ///
 /// 手机的更新专用连接例外（`native/mobile/src/host_update.rs`）：它以 v8 为下限握手，好让新应用

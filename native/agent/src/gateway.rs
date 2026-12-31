@@ -1004,6 +1004,7 @@ impl GatewayService {
             }
             method::AGENT_LINK_PAIRING_CODE
             | method::AGENT_LINK_STOP_PAIRING
+            | method::AGENT_LINK_INTERFACE_SET
             | method::AGENT_LINK_DISCOVERY_SET
             | method::AGENT_LINK_PROBE
             | method::AGENT_LINK_PAIR_BEGIN

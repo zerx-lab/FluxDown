@@ -428,6 +428,8 @@ pub const AGENT_REMOTE_COMMAND_MANY: &str = "agent.remote.commandMany";
 pub const AGENT_LINK_PAIRING_CODE: &str = "agent.link.pairingCode";
 /// 停止展示配对码 / 停止配对广播。
 pub const AGENT_LINK_STOP_PAIRING: &str = "agent.link.stopPairing";
+/// `LinkInterfaceSetParams` → `LinkNetworkDto`：选择局域网直连对外使用的网卡（本机持久化）。
+pub const AGENT_LINK_INTERFACE_SET: &str = "agent.link.interface.set";
 /// `LinkDiscoveryParams`：开关 mDNS 发现；结果经 `LinkDiscoveredChanged` 推送。
 pub const AGENT_LINK_DISCOVERY_SET: &str = "agent.link.discovery.set";
 /// `LinkAddressParams` → `LinkDiscoveredPeer`：手动地址探测。
@@ -935,6 +937,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_REMOTE_COMMAND_MANY,
     AGENT_LINK_PAIRING_CODE,
     AGENT_LINK_STOP_PAIRING,
+    AGENT_LINK_INTERFACE_SET,
     AGENT_LINK_DISCOVERY_SET,
     AGENT_LINK_PROBE,
     AGENT_LINK_PAIR_BEGIN,

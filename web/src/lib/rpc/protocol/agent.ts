@@ -428,8 +428,27 @@ export interface LinkPairingCodeDto {
   ttlMs?: number;
   /** 空数组 = 网关仅监听 127.0.0.1，需开启局域网访问。 */
   addresses: string[];
+  /** 可供选择的网卡，物理网卡在前；旧主机省略。 */
+  interfaces?: LinkInterfaceDto[];
+  /** 当前生效的所选网卡；自动选择时省略。 */
+  selectedInterface?: string;
   fingerprint: string;
   deviceName: string;
+}
+
+/** 本机一块可用于局域网直连的网卡。 */
+export interface LinkInterfaceDto {
+  name: string;
+  addresses: string[];
+  /** VPN / 代理隧道、容器与虚拟机网卡。 */
+  isVirtual: boolean;
+}
+
+/** `agent.link.interface.set` 的结果。 */
+export interface LinkNetworkDto {
+  addresses: string[];
+  interfaces: LinkInterfaceDto[];
+  selectedInterface?: string;
 }
 
 export interface LinkPairBeginResponse {

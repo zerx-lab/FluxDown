@@ -6,8 +6,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useT } from '../../../../i18n'
 import { copyText } from '../../../../lib/copy'
 import { rpc, useAgent } from '../../../../lib/rpc'
-import type { LinkDeviceInfo, LinkDiscoveredPeer, LinkPairBeginResponse, LinkPairingCodeDto } from '../../../../lib/rpc'
-import { Button, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, SegmentedTabs, Spinner, Tooltip, toast } from '../../../../ui'
+import type { LinkDeviceInfo, LinkDiscoveredPeer, LinkNetworkDto, LinkPairBeginResponse, LinkPairingCodeDto } from '../../../../lib/rpc'
+import { Button, ConfirmFooter, Dialog, FieldError, FieldHint, Form, FormField, Icon, Input, SegmentedTabs, Select, Spinner, Tooltip, toast } from '../../../../ui'
 import { accountErrorKey } from './errorText'
 import { isManualAddressValid, isPairingCodeComplete, localDeadlineMs, normalizePairingCode, peerAddress, renewDelayMs, secondsUntil, unpairedPeers } from './pairing'
 import { useCountdown } from './useCountdown'
@@ -29,6 +29,50 @@ function AccountTab() {
         <FieldError>{t('addDeviceLoginRequired')}</FieldError>
       )}
       <FieldHint>{t('addDeviceAccountFooter')}</FieldHint>
+    </div>
+  )
+}
+
+/** 「自动」在下拉框里的值；网卡名加前缀，不会与它相同。 */
+const AUTO_INTERFACE = 'auto'
+const INTERFACE_PREFIX = 'if:'
+
+/** 本机对外使用的网卡；只有一块网卡或旧主机时没有可选的，不显示。 */
+function InterfacePicker({ own, onChange, onError }: { own: LinkPairingCodeDto; onChange: (network: LinkNetworkDto) => void; onError: (key: string | null) => void }) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const interfaces = own.interfaces ?? []
+  if (interfaces.length < 2) return null
+  const select = async (value: string) => {
+    setBusy(true)
+    onError(null)
+    try {
+      onChange(await rpc.agent.link.interfaceSet({ name: value === AUTO_INTERFACE ? null : value.slice(INTERFACE_PREFIX.length) }))
+    } catch (error) {
+      onError(accountErrorKey(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="flex flex-col gap-1 text-xs text-muted-foreground">
+      <span>{t('localPairingInterface')}</span>
+      <Select
+        aria-label={t('localPairingInterface')}
+        value={own.selectedInterface === undefined ? AUTO_INTERFACE : INTERFACE_PREFIX + own.selectedInterface}
+        disabled={busy}
+        onValueChange={(value) => void select(value)}
+        options={[
+          { value: AUTO_INTERFACE, label: t('localPairingInterfaceAuto') },
+          ...interfaces.map((item) => {
+            const address = item.addresses.join(', ')
+            return {
+              value: INTERFACE_PREFIX + item.name,
+              label: item.isVirtual ? t('localPairingInterfaceVirtual', { name: item.name, address }) : `${item.name} · ${address}`,
+            }
+          }),
+        ]}
+      />
     </div>
   )
 }
@@ -145,6 +189,11 @@ function OwnCodePanel() {
                 </Tooltip>
               </div>
               <FieldHint>{t('linkControlPairCodeHint')}</FieldHint>
+              <InterfacePicker
+                own={own}
+                onError={setErrorKey}
+                onChange={({ addresses, interfaces, selectedInterface }) => setOwn((current) => current && { ...current, addresses, interfaces, selectedInterface })}
+              />
               {own.addresses.length > 0 ? (
                 <div className="flex flex-col gap-0.5 text-xs text-muted-foreground">
                   <span>{t('localPairingMyAddresses')}</span>

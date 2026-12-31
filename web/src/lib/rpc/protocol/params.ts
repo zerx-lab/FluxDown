@@ -626,6 +626,11 @@ export interface LinkStopPairingParams {
   code?: string;
 }
 
+/** `agent.link.interface.set`：`name` 为 `null` = 自动选择网卡。 */
+export interface LinkInterfaceSetParams {
+  name: string | null;
+}
+
 /** 接受 `host`、`host:port`、`http(s)://host[:port][/base]`。 */
 export interface LinkAddressParams {
   address: string;

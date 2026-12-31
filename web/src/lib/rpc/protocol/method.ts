@@ -278,6 +278,7 @@ export const METHOD = {
   AGENT_SYNC_REVERT: 'agent.sync.revert',
   AGENT_LINK_PAIRING_CODE: 'agent.link.pairingCode',
   AGENT_LINK_STOP_PAIRING: 'agent.link.stopPairing',
+  AGENT_LINK_INTERFACE_SET: 'agent.link.interface.set',
   AGENT_LINK_DISCOVERY_SET: 'agent.link.discovery.set',
   AGENT_LINK_PROBE: 'agent.link.probe',
   AGENT_LINK_PAIR_BEGIN: 'agent.link.pairBegin',

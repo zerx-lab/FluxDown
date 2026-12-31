@@ -118,6 +118,7 @@ import type {
   LinkDeviceParams,
   LinkDiscoveredPeer,
   LinkDiscoveryParams,
+  LinkInterfaceSetParams,
   LinkStopPairingParams,
   LinkDispatchParams,
   LinkDispatchResult,
@@ -126,6 +127,7 @@ import type {
   LinkPairFinishParams,
   LinkPairFinishResponse,
   LinkRenameParams,
+  LinkNetworkDto,
   LinkPairingCodeDto,
   RemoteCommandManyParams,
   RemoteCommandManyResult,
@@ -280,6 +282,7 @@ const link = (call: RpcCall) => ({
   /** 展示本机配对码并开始广播。 */
   pairingCode: () => call<LinkPairingCodeDto>(METHOD.AGENT_LINK_PAIRING_CODE),
   stopPairing: (params?: LinkStopPairingParams) => call<OkResult>(METHOD.AGENT_LINK_STOP_PAIRING, params),
+  interfaceSet: (params: LinkInterfaceSetParams) => call<LinkNetworkDto>(METHOD.AGENT_LINK_INTERFACE_SET, params),
   discoverySet: (params: LinkDiscoveryParams) =>
     call<OkResult>(METHOD.AGENT_LINK_DISCOVERY_SET, params),
   probe: (params: LinkAddressParams) => call<LinkDiscoveredPeer>(METHOD.AGENT_LINK_PROBE, params),
