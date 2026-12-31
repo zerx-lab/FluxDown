@@ -45,7 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = ["stream", "r
 # 与 gpui-shell 同一 Longbridge `quickjs-jit` 分叉（rquickjs API；以 `rquickjs` 名引用）。禁止叠加
 # `rust-alloc` / `allocator`（`set_memory_limit` 会静默失效）；`parallel` 必带（Async* 的 Send/Sync）。
 # 不用 `full-async`：它带的 `dyn-load`（加载原生模块）引擎用不到，且依赖的 dlopen2 在 Android 上编译不过。
-rquickjs = { package = "quickjs-jit", version = "0.15.3", features = ["futures", "parallel"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "0.15.5", features = ["futures", "parallel"], optional = true }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -99,7 +99,7 @@ russh-sftp = { version = "4.0.0", default-features = false }
 
 # quickjs-jit 没有 Android / iOS 的预生成绑定，编译时由 bindgen 生成（用 NDK / Xcode 自带的 libclang）。
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-rquickjs = { package = "quickjs-jit", version = "0.15.3", features = ["bindgen"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "0.15.5", features = ["bindgen"], optional = true }
 
 [dev-dependencies]
 http = "1.4.0"

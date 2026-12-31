@@ -267,16 +267,19 @@ fn download_table_starts_at_latest_task_after_empty_frame() -> Result<(), I18nEr
 fn grouped_header_respects_the_projected_table_background(cx: &mut gpui::TestAppContext) {
     let catalog = I18nCatalog::load_embedded().expect("i18n");
     let snapshot = grouped_snapshot();
+    // Once, as the app does: a second `init` reloads the component theme over the projection.
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        fluxdown_ui_theme::init(cx);
+    });
     for translucent in [false, true] {
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            fluxdown_ui_theme::init(cx);
-            if translucent {
-                // Mirrors the component theme projection for a translucent window.
+        if translucent {
+            // Mirrors the component theme projection for a translucent window.
+            cx.update(|cx| {
                 gpui_component::Theme::global_mut(cx).tokens.table_head =
                     gpui::transparent_black().into();
-            }
-        });
+            });
+        }
         let (_, window_cx) = cx.add_window_view(|window, cx| {
             let translator = cx.new(|_| catalog.translator("en"));
             Host(cx.new(|cx| {

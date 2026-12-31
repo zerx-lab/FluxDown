@@ -17,11 +17,11 @@
 # ── Stage 1: Web 前端（Vite SPA，bun 锁文件；产物架构无关，跑在构建机架构）──
 # 插件界面运行时由 NSH 命令行构建，版本与哈希同 .github/actions/setup-nsh（版本源 app/scripts/fetch-sdk.ts）。
 FROM scratch AS nsh-amd64
-ADD --checksum=sha256:518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287 \
-    https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-x86_64.tar.gz /nsh.tar.gz
+ADD --checksum=sha256:51bfac1ad4a0cda659142aa786fb90de2f141ef26c8c93571348c13a9a693cb0 \
+    https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-linux-x86_64.tar.gz /nsh.tar.gz
 FROM scratch AS nsh-arm64
-ADD --checksum=sha256:c2b75bdb91ee7eb65af74b26f2a74f7e446e73c6675ef7db9666caea1b7040de \
-    https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-arm64.tar.gz /nsh.tar.gz
+ADD --checksum=sha256:f944b07238214d1e625d49dde7a15652d838f759e44524fbe62a3a9ba0d3cbf3 \
+    https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-linux-arm64.tar.gz /nsh.tar.gz
 ARG BUILDARCH
 FROM nsh-${BUILDARCH} AS nsh
 

@@ -7,7 +7,7 @@ use crate::{DrawCoordinator, SafeHwnd, WindowsWindow, WindowsWindowInner};
 use gpui::{DispatchEventResult, PlatformInput, WindowVisibility};
 use gpui_util::ResultExt;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -68,9 +68,41 @@ const NO_DEVICE_NOTIFICATION_POLL: Duration = Duration::from_secs(1);
 pub(crate) struct FrameWake {
     pending: parking_lot::Mutex<bool>,
     changed: parking_lot::Condvar,
+    pace: parking_lot::Mutex<Pace>,
+}
+
+/// How long after a frame the next one stays on VSync: one refresh at 60 Hz. A faster display
+/// only makes a wake in this time wait for its own, shorter refresh.
+const IDLE_GAP: Duration = Duration::from_micros(16_667);
+
+/// What the VSync worker needs to know to pace the next frame. All windows share it, so a frame
+/// in one window can keep another's on VSync.
+#[derive(Clone, Copy, Default)]
+struct Pace {
+    drawing: bool,
+    queued_paint: Option<Instant>,
+    /// When a painted window last asked for another frame during its draw, or a hidden window's
+    /// request was put off. A draw that presents, is throttled or fails asks again; the empty
+    /// paint that ends an animation does not.
+    last_frame: Option<Instant>,
+}
+
+impl Pace {
+    fn waits_for_vsync(&self, now: Instant) -> bool {
+        let recent =
+            |at: Option<Instant>| at.is_some_and(|at| now.saturating_duration_since(at) < IDLE_GAP);
+        self.drawing || recent(self.queued_paint) || recent(self.last_frame)
+    }
 }
 
 impl FrameWake {
+    fn note_request(&self) {
+        let mut pace = self.pace.lock();
+        if pace.drawing {
+            pace.last_frame = Some(Instant::now());
+        }
+    }
+
     pub(crate) fn request(&self) {
         *self.pending.lock() = true;
         // A replacement GPU thread may start before the previous one exits.
@@ -148,6 +180,7 @@ impl FrameRequest {
     }
 
     pub(crate) fn request(&self) {
+        self.wake.note_request();
         // A request already pending has woken the worker, which has yet to take it.
         if self.state.fetch_or(PENDING, Ordering::AcqRel) & PENDING == 0 {
             self.wake.request();
@@ -250,24 +283,34 @@ impl FrameRequest {
 /// that lets it sleep without polling for device loss.
 pub(crate) struct Worker {
     wake: Arc<FrameWake>,
-    device_wake: Option<DeviceWake>,
+    device_wake: RefCell<Option<DeviceWake>>,
 }
 
 impl Worker {
     pub(crate) fn new(wake: Arc<FrameWake>, device: &ID3D11Device) -> Self {
-        let device_wake = DeviceWake::start(device, &wake);
+        let device_wake = RefCell::new(DeviceWake::start(device, &wake));
         Self { wake, device_wake }
     }
 
     pub(crate) fn wait(&self, stopped: &AtomicBool) -> bool {
         let poll_deferred = HAS_DEFERRED.replace(false);
         self.wake
-            .wait_inner(stopped, self.device_wake.is_some(), poll_deferred)
+            .wait_inner(stopped, self.device_wake.borrow().is_some(), poll_deferred)
     }
 
     /// Registers for removal of the device that replaced a lost one.
     pub(crate) fn watch(&mut self, device: &ID3D11Device) {
-        self.device_wake = DeviceWake::start(device, &self.wake);
+        self.device_wake = RefCell::new(DeviceWake::start(device, &self.wake));
+    }
+
+    /// Drops the registration of a lost device, and with it the device: the windows are rebuilt
+    /// from inside the device monitor, before [`Self::watch_recovered`], and a swap chain of
+    /// the lost device would still occupy its window.
+    fn release_lost_device(&self) {
+        let mut device_wake = self.device_wake.borrow_mut();
+        if device_wake.as_ref().is_some_and(DeviceWake::device_lost) {
+            *device_wake = None;
+        }
     }
 
     /// After the session's device monitor ran: registers for removal of the device it
@@ -319,6 +362,10 @@ pub(crate) fn frame_wake(coordinator: &DrawCoordinator) -> Arc<FrameWake> {
 /// windows do not poll and instead wake via visibility/restore notifications.
 pub(crate) fn discard_request(request: &FrameRequest) {
     let discarded = request.discard();
+    if discarded {
+        // App updates may ask again at any rate for a hidden window that stays dirty.
+        request.wake.pace.lock().last_frame = Some(Instant::now());
+    }
     if request.has_deferred() {
         if discarded && request.is_presentable() {
             request.resume_deferred();
@@ -334,14 +381,24 @@ pub(crate) fn take_request(hwnd: HWND, request: &FrameRequest) -> bool {
     crate::fast::native_tests::before_frame_request(hwnd);
     // The main thread may destroy a window while the VSync thread still holds its handle;
     // skip it instead of letting the caller call RedrawWindow on an invalid HWND.
-    request.take() && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+    let taken = request.take() && unsafe { IsWindow(Some(hwnd)) }.as_bool();
+    if taken {
+        request.wake.pace.lock().queued_paint = Some(Instant::now());
+    }
+    taken
 }
 
-/// A gap longer than this between frames means the worker woke from idle.
-const IDLE_GAP: std::time::Duration = std::time::Duration::from_millis(40);
+pub(crate) fn begin_draw(coordinator: &DrawCoordinator) {
+    let mut pace = coordinator.fast_frame_wake.pace.lock();
+    pace.drawing = true;
+    pace.queued_paint = None;
+}
+
+pub(crate) fn end_draw(coordinator: &DrawCoordinator) {
+    coordinator.fast_frame_wake.pace.lock().drawing = false;
+}
 
 thread_local! {
-    static LAST_FRAME: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     /// Set by `discard_request` during a worker sweep whenever at least one live
     /// DWM-cloaked window still holds a `DEFERRED` frame; consumed and reset
     /// by `Worker::wait` before sleeping.
@@ -351,17 +408,21 @@ thread_local! {
 /// Waits for the VSync that paces the next frame on the VSync worker thread.
 ///
 /// A worker woken from idle draws at once: DWM has nothing queued for the window, so the
-/// Present lands at the next composition anyway, while `DwmFlush` after an idle period tends
-/// to return early and fall back to sleeping a full interval. Frames that follow closely stay
-/// on VSync, so continuous animation cannot spin.
-pub(crate) fn next(vsync: &crate::vsync::VSyncProvider) -> gpui::FrameRequestSource {
-    let idle = LAST_FRAME.get().is_none_or(|at| at.elapsed() > IDLE_GAP);
-    let source = if idle {
-        gpui::FrameRequestSource::LocalSchedule
-    } else {
+/// Present lands at the next composition anyway, while `DwmFlush` would hold it for up to
+/// another refresh. A frame asked for by a draw, or soon after one, stays on VSync, so neither
+/// continuous animation nor a throttled window can spin.
+pub(crate) fn next(
+    worker: &Worker,
+    vsync: &crate::vsync::VSyncProvider,
+) -> gpui::FrameRequestSource {
+    let pace = *worker.wake.pace.lock();
+    let source = if pace.waits_for_vsync(Instant::now()) {
         vsync.wait_for_vsync()
+    } else {
+        gpui::FrameRequestSource::LocalSchedule
     };
-    LAST_FRAME.set(Some(Instant::now()));
+    // The device monitor runs next.
+    worker.release_lost_device();
     source
 }
 
@@ -691,6 +752,71 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "deferred poll wait should wake within its bounded timeout"
         );
+    }
+
+    #[test]
+    fn frames_wait_for_vsync_until_idle() {
+        use super::{IDLE_GAP, Pace};
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let waits = |pace: Pace, after: Duration| pace.waits_for_vsync(start + after);
+
+        assert!(!waits(Pace::default(), Duration::ZERO));
+        for pace in [
+            Pace {
+                queued_paint: Some(start),
+                ..Pace::default()
+            },
+            Pace {
+                last_frame: Some(start),
+                ..Pace::default()
+            },
+        ] {
+            assert!(waits(pace, Duration::ZERO));
+            assert!(waits(pace, IDLE_GAP - Duration::from_micros(1)));
+            assert!(!waits(pace, IDLE_GAP));
+        }
+        let drawing = Pace {
+            drawing: true,
+            ..Pace::default()
+        };
+        assert!(waits(drawing, IDLE_GAP * 10));
+    }
+
+    #[test]
+    fn a_draw_that_asks_again_or_a_deferred_request_keeps_the_next_frame_on_vsync() {
+        use super::{IDLE_GAP, begin_draw, discard_request, end_draw};
+        use crate::DrawCoordinator;
+        use std::time::Instant;
+
+        let coordinator = DrawCoordinator::new();
+        let wake = &coordinator.fast_frame_wake;
+        let request = FrameRequest::new(wake.clone());
+        let waits = || wake.pace.lock().waits_for_vsync(Instant::now());
+
+        request.request();
+        assert!(!waits());
+
+        wake.pace.lock().queued_paint = Some(Instant::now());
+        begin_draw(&coordinator);
+        assert!(waits());
+        end_draw(&coordinator);
+        assert!(!waits());
+
+        // The request is still pending, as when a throttled window asks again.
+        let stale = Some(Instant::now() - IDLE_GAP);
+        wake.pace.lock().last_frame = stale;
+        begin_draw(&coordinator);
+        request.request();
+        end_draw(&coordinator);
+        assert!(wake.pace.lock().last_frame > stale);
+
+        // A hidden window's request, put off on each wake of the worker.
+        wake.pace.lock().last_frame = stale;
+        discard_request(&request);
+        assert!(request.has_deferred());
+        assert!(wake.pace.lock().last_frame > stale);
     }
 
     #[cfg(feature = "d3d11")]

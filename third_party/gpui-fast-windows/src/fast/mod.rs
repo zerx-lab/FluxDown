@@ -25,6 +25,8 @@ pub(crate) mod native_tests;
 pub(crate) mod page_wheel;
 pub(crate) mod pointer_exit;
 pub(crate) mod popup_host;
+pub(crate) mod resize_background;
 pub(crate) mod synthetic_italic;
 pub(crate) mod teardown;
+pub(crate) mod text_format_cache;
 pub(crate) mod winrt_factory;

@@ -1,5 +1,5 @@
 // 浮层宿主：对话框栈、抽屉、toast，画在根视图之上。
-import { type Accessor, type JSX, Scroll, Text, View, type ViewStyle } from "nsh";
+import { type Accessor, type JSX, Scroll, Text, View, type ViewStyle, windowSize } from "nsh";
 import { Dialog as BaseDialog } from "nsh/base";
 import { theme as uiTheme, withAlpha } from "../../ui";
 import type { Style } from "../style";
@@ -43,8 +43,8 @@ function DialogLayer(props: { dialog: Dialog; ink: Accessor<Style> }) {
       onOpenChange={({ open }) => {
         if (!open) closeDialog(dialog);
       }}
-      // 随内容定宽；超出窗口时横向、纵向都可滚。
-      style={{ ...panel(), margin: "auto", flexDirection: "column", maxWidth: "95%", maxHeight: "95%", padding: 16, overflow: "hidden" }}
+      // 随内容定宽；超出窗口时横向、纵向都可滚。高度上限写像素：NSH 0.12 的 Dialog 里百分比 `maxHeight` 不起作用。
+      style={{ ...panel(), margin: "auto", flexDirection: "column", maxWidth: "95%", maxHeight: Math.round(windowSize().height * 0.95), padding: 16, overflow: "hidden" }}
     >
       <Scroll style={{ flexShrink: 1, minHeight: 0, maxWidth: "100%" }}>
         <Scroll horizontal style={{ flexShrink: 0 }}>

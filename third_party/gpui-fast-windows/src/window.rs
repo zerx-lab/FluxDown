@@ -71,6 +71,7 @@ pub(crate) struct WindowsWindowState {
     pub(crate) mouse_tracking: Cell<bool>,
     pub(crate) last_visibility: Cell<Option<WindowVisibility>>,
     pub(crate) fast_teardown: crate::fast::teardown::Teardown,
+    pub(crate) fast_resize_background: crate::fast::resize_background::ResizeBackground,
     pub(crate) direct_manipulation: DirectManipulationHandler,
 
     pub(crate) renderer: RefCell<GraphicsRenderer>,
@@ -200,6 +201,7 @@ impl WindowsWindowState {
             mouse_tracking: Cell::new(false),
             last_visibility: Cell::new(None),
             fast_teardown: crate::fast::teardown::Teardown::default(),
+            fast_resize_background: Default::default(),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,

@@ -47,7 +47,7 @@ interruptMode: never
 
 ## 插件界面宿主契约（`packages/plugin-ui/src/protocol.ts`：参数、事件、`fluxdown.*` / `portable.*` 调用）
 
-→ PC `crates/plugin_ui/src/nsh/{calls,mod}.rs` ↔ Web `web/src/pages/plugins/nsh/{bridge,capabilities}.ts`（手机经 `app/src/shared/pluginView.ts` 直接引用）：权限检查、跳转目标、外部链接协议、能力授予（如 `audio`）、审计动作名三端同规则；新增调用名要同时加进 Android `app/plugins/PluginComponent.kt` 与 iOS `Controls/PluginSurface.swift` 的已知名单，否则手机上直接被拒；两端外壳的包校验（路径、丢弃的文件名、能力过滤）逐条相同，见 `app/CONTRACT.md` §3.13；应用侧 `packages/plugin-ui/src/app/`（随 SDK 以 `fluxdown-plugin-sdk/nsh` 发布）与兼容层 `src/gpui/fluxdown.ts`。NSH 版本四处同步：根 `Cargo.toml` 的 `nsh-*`、`app/scripts/fetch-sdk.ts`、`.github/actions/setup-nsh`、`docker/server.Dockerfile`
+→ PC `crates/plugin_ui/src/nsh/{calls,mod}.rs` ↔ Web `web/src/pages/plugins/nsh/{bridge,capabilities}.ts`（手机经 `app/src/shared/pluginView.ts` 直接引用）：权限检查、跳转目标、外部链接协议、能力授予（如 `audio`）、审计动作名三端同规则；新增调用名要同时加进 Android `app/plugins/PluginComponent.kt` 与 iOS `Controls/PluginSurface.swift` 的已知名单，否则手机上直接被拒；两端外壳的包校验（路径、丢弃的文件名、能力过滤）逐条相同，见 `app/CONTRACT.md` §3.13；应用侧 `packages/plugin-ui/src/app/`（随 SDK 以 `fluxdown-plugin-sdk/nsh` 发布）与兼容层 `src/gpui/fluxdown.ts`。NSH 版本四处同步：根 `Cargo.toml` 的 `nsh-*`、`app/scripts/fetch-sdk.ts`、`.github/actions/setup-nsh`、`docker/server.Dockerfile`。根 `Cargo.toml` 升级时，`nsh-js` 锁定的 `quickjs-jit` 版本要与 gpui-kit fork、引擎、`third_party/quickjs-jit-runtime` 对齐（见 `rule://workspace-patches`）
 
 ## 插件脚本抛出的原因（`native/daemon/src/plugin_host_rpc.rs::host_error`：错误码 `invalidArgument` + `pluginDetail.scriptError`；超时、内存超限是 `internal`，不算脚本抛出）
 

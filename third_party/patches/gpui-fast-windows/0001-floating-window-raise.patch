@@ -3,10 +3,10 @@ Subject: windows: raise floating windows once without keeping them topmost
 Floating windows rise once on Windows without retaining the topmost style.
 
 diff --git a/src/window.rs b/src/window.rs
-index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12a1e5821e 100644
+index 0c56e27d8407d93eb48cd3360a54e370b1fb43d8..63d75e42f542f7ce182b92d525a61a4afc299443 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -115,6 +115,7 @@ pub(crate) struct WindowsWindowInner {
+@@ -116,6 +116,7 @@ pub(crate) struct WindowsWindowInner {
      pub(crate) is_movable: bool,
      pub(crate) is_resizable: bool,
      pub(crate) is_minimizable: bool,
@@ -14,7 +14,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
      pub(crate) executor: ForegroundExecutor,
      pub(crate) validation_number: usize,
      pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
-@@ -322,6 +323,7 @@ impl WindowsWindowInner {
+@@ -324,6 +325,7 @@ impl WindowsWindowInner {
              is_movable: context.is_movable,
              is_resizable: context.is_resizable,
              is_minimizable: context.is_minimizable,
@@ -22,7 +22,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
              executor: context.executor.clone(),
              validation_number: context.validation_number,
              main_receiver: context.main_receiver.clone(),
-@@ -403,6 +405,13 @@ impl WindowsWindowInner {
+@@ -405,6 +407,13 @@ impl WindowsWindowInner {
          unsafe {
              let _ = ShowWindow(self.hwnd, show);
          }
@@ -36,7 +36,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
      }
  
      pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
-@@ -434,6 +443,7 @@ struct WindowCreateContext {
+@@ -436,6 +445,7 @@ struct WindowCreateContext {
      is_movable: bool,
      is_resizable: bool,
      is_minimizable: bool,
@@ -44,7 +44,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
      min_size: Option<Size<Pixels>>,
      executor: ForegroundExecutor,
      current_cursor: Option<HCURSOR>,
-@@ -585,6 +595,7 @@ impl WindowsWindow {
+@@ -587,6 +597,7 @@ impl WindowsWindow {
              is_movable: params.is_movable,
              is_resizable: params.is_resizable,
              is_minimizable: params.is_minimizable,
@@ -52,7 +52,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
              min_size: params.window_min_size,
              executor,
              current_cursor,
-@@ -907,6 +918,7 @@ impl PlatformWindow for WindowsWindow {
+@@ -909,6 +920,7 @@ impl PlatformWindow for WindowsWindow {
                      // request can grant permission with AllowSetForegroundWindow.
                      let _ = SetForegroundWindow(hwnd);
                  }
@@ -60,7 +60,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
              })
              .detach();
      }
-@@ -1897,6 +1909,28 @@ pub(crate) fn set_window_composition_attribute(
+@@ -1899,6 +1911,28 @@ pub(crate) fn set_window_composition_attribute(
      }
  }
  
@@ -89,7 +89,7 @@ index e1e6857355470a4cb5c91de166d43e573537d311..94d255d286dc61430bd39a5f47d75b12
  // When the platform title bar is hidden, Windows may think that our application is meant to appear 'fullscreen'
  // and will stop the taskbar from appearing on top of our window. Prevent this.
  // https://devblogs.microsoft.com/oldnewthing/20250522-00/?p=111211
-@@ -1932,11 +1966,109 @@ fn is_cloaked(hwnd: HWND) -> bool {
+@@ -1934,11 +1968,109 @@ fn is_cloaked(hwnd: HWND) -> bool {
  mod tests {
      use super::{
          ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,

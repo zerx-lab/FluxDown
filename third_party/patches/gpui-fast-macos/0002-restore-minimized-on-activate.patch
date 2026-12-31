@@ -1,7 +1,7 @@
 Subject: fix(macos): restore minimized windows on activation
 
 diff --git a/src/window.rs b/src/window.rs
-index 8585a7f2111cd6b638f0cfd98a0696984282fdd6..48152926d7d866fdf6a9cce0e096681f95c361cc 100644
+index 9d867f38021281002d9bd73d4f1d016086c24577..dbafc2052b6a99c83ac981a7f1d139dd9f70044a 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -1930,6 +1930,13 @@ impl PlatformWindow for MacWindow {

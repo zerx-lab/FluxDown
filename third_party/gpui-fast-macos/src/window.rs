@@ -3119,7 +3119,10 @@ extern "C" fn handle_key_event(
                 || (key_down_event.keystroke.key_char.is_none()
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
-                    && !key_down_event.keystroke.modifiers.platform)
+                    && !key_down_event.keystroke.modifiers.platform
+                    && !crate::fast::ime_key::navigation_key_skips_ime(
+                        &key_down_event.keystroke,
+                    ))
             {
                 {
                     let mut lock = window_state.as_ref().lock();

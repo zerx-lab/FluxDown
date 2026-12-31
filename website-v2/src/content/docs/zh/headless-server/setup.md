@@ -30,7 +30,7 @@ agent 会拉起同级的 `fluxdownd`,由后者打开自己的 SQLite(或 Postgre
 
 只有自己编译服务器时才需要这一步——官方发行二进制与 Docker 镜像已经内含界面。
 
-Web 界面是 `web/` 目录下独立的 SPA(React 19 + TanStack,用 [Bun](https://bun.sh) 构建)。它的构建产物在**编译期**被嵌入 `fluxdown-agent`,所以必须在编译 agent **之前**就存在。构建它还需要 `PATH` 中的 [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.11.0)(版本必须是 0.11.0,用于构建插件界面运行时):
+Web 界面是 `web/` 目录下独立的 SPA(React 19 + TanStack,用 [Bun](https://bun.sh) 构建)。它的构建产物在**编译期**被嵌入 `fluxdown-agent`,所以必须在编译 agent **之前**就存在。构建它还需要 `PATH` 中的 [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.12.0)(版本必须是 0.12.0,用于构建插件界面运行时):
 
 ```bash
 cd web

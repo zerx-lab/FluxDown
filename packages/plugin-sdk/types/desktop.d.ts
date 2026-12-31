@@ -1,6 +1,6 @@
 // Auto-generated — add `gpui-kit.d.ts` to your .gitignore.
 //
-// The built-in modules, as TypeScript declarations, for gpui-shell 1.1.0.
+// The built-in modules, as TypeScript declarations, for gpui-shell 1.2.0.
 // Do not edit: gpui-shell rewrites this on every run, in every directory that
 // imports one of them, from the runtime that is about to execute the script. A
 // committed copy could only ever be the stale one.
@@ -962,7 +962,8 @@ declare module "gpui-kit" {
      * of it runs — the script is the only thing that can move the value, and it
      * moves it with `state.set_value(...)`.
      *
-     * Both the step buttons and the Up and Down keys report through it.
+     * The step buttons and the Up and Down keys report through it. Page Up and
+     * Page Down call it ten times, so read the current value on each call.
      */
     on_step<Self extends Element>(this: Self, handler: (action: "increment" | "decrement", cx: Context) => void): Self;
     /**
@@ -1248,8 +1249,9 @@ declare module "gpui-kit" {
      * Semantic only: it does **not** lay the group out. A group is a plain
      * block until the script says `.flex().flex_row()` or `.flex_col()`, so set
      * both — the axis for what a screen reader says, the layout for what is
-     * drawn. Omitted, each container keeps its own default: `RadioGroup` is
-     * vertical, `ToggleGroup` horizontal.
+     * drawn. A `ToggleGroup` also moves focus along it: Left and Right when
+     * horizontal, Up and Down when vertical. Omitted, each container keeps its
+     * own default: `RadioGroup` is vertical, `ToggleGroup` horizontal.
      */
     axis<Self extends Element>(this: Self, value: Axis): Self;
     /**
@@ -21553,6 +21555,8 @@ declare module "gpui-base" {
     selected_range(): InputRange;
     /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
+    /** Moves the keyboard into the field. */
+    focus(): void;
     value(): string;
     /** Plain text, or a content snapshot to restore its tokens as well. */
     set_value(next: string | InputContent): void;
@@ -21623,6 +21627,8 @@ declare module "gpui-base" {
     selected_range(): InputRange;
     /** Replaces the selection with `text`, as typing would (one undo step). */
     replace(text: string): void;
+    /** Moves the keyboard into the field. */
+    focus(): void;
     value(): string;
     /** Plain text, or a content snapshot to restore its tokens as well. */
     set_value(next: string | InputContent): void;
@@ -22197,6 +22203,7 @@ declare module "gpui-component" {
     set_selected_range(range: InputRange): void;
     selected_range(): InputRange;
     replace(text: string): void;
+    focus(): void;
     /** `change`, `submit` (Enter), `focus` or `blur`, as on `gpui-base`'s `InputState`. */
     on(event: "change" | "submit" | "focus" | "blur", handler: (event: InputEvent, cx: Context) => void): boolean;
     /** Releases the state and its subscriptions now rather than with the application. Returns `false` when it was already released; a method called afterwards throws. Not allowed during render. */
@@ -22278,6 +22285,7 @@ declare module "gpui-component" {
     set_selected_range(range: InputRange): void;
     selected_range(): InputRange;
     replace(text: string): void;
+    focus(): void;
     /** `change`, `submit` (Enter), `focus` or `blur`, as on `gpui-base`'s `InputState`. */
     on(event: "change" | "submit" | "focus" | "blur", handler: (event: InputEvent, cx: Context) => void): boolean;
     /** Releases the state and its subscriptions now rather than with the application. Returns `false` when it was already released; a method called afterwards throws. Not allowed during render. */
@@ -26756,7 +26764,7 @@ declare module "gpui-component" {
      */
     aria_label(label: string): InputElement;
     /**
-     * Controls whether the form control accepts interaction.
+     * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): InputElement;
     /**
@@ -26825,7 +26833,7 @@ declare module "gpui-component" {
      */
     accessibility_label(label: string): NumberInputElement;
     /**
-     * Controls whether the form control accepts interaction.
+     * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): NumberInputElement;
     /**
@@ -26874,7 +26882,7 @@ declare module "gpui-component" {
      */
     groups(groups: number): OtpInputElement;
     /**
-     * Controls whether the form control accepts interaction.
+     * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): OtpInputElement;
     /**
@@ -26931,7 +26939,7 @@ declare module "gpui-component" {
      */
     accessibility_label(label: string): SliderElement;
     /**
-     * Controls whether the form control accepts interaction.
+     * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): SliderElement;
     /**
@@ -27082,7 +27090,7 @@ declare module "gpui-component" {
      */
     placeholder(placeholder: string): DatePickerElement;
     /**
-     * Controls whether the form control accepts interaction.
+     * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): DatePickerElement;
     /**
@@ -27127,7 +27135,7 @@ declare module "gpui-component" {
    */
   export type TimeFieldElement = Omit<NativeElement, "disabled" | "selected" | "on_click" | "role" | "transition" | "spring" | "loop" | "frames" | "spin"> & {
     /**
-     * Controls whether the form control accepts interaction.
+     * Controls whether this component accepts interaction.
      */
     disabled(disabled: boolean): TimeFieldElement;
     /**
@@ -27487,7 +27495,7 @@ declare module "gpui-component" {
     /**
      * Marks the start of each hunk.
      */
-    hunk_separator(hunk_separator: "metadata" | "line_info" | "simple"): DiffElement;
+    hunk_separator(hunk_separator: "metadata" | "line_info" | "simple" | "none"): DiffElement;
     /**
      * Marks changed lines beside the code.
      */
@@ -30231,9 +30239,15 @@ declare module "crypto" {
 }
 declare module "zlib" {
   export function deflateSync(data: string | Uint8Array): import("buffer").Buffer;
-  export function inflateSync(data: Uint8Array): import("buffer").Buffer;
+  /**
+   * Throws a `RangeError` once the output is longer than `maxOutputLength`
+   * bytes. There is no limit by default, so pass one for data that comes from
+   * outside: a few MiB of input can expand to several GiB.
+   */
+  export function inflateSync(data: Uint8Array, options?: { maxOutputLength?: number }): import("buffer").Buffer;
   export function gzipSync(data: string | Uint8Array): import("buffer").Buffer;
-  export function gunzipSync(data: Uint8Array): import("buffer").Buffer;
+  /** Takes the same `maxOutputLength` as `inflateSync`. */
+  export function gunzipSync(data: Uint8Array, options?: { maxOutputLength?: number }): import("buffer").Buffer;
 }
 interface Console {
   debug(...values: unknown[]): void;

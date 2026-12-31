@@ -477,7 +477,7 @@ function create(dir: string, flags: Record<string, string>): void {
     name,
     id: `com.fluxdown.plugin.${slug(identity)}`,
     entry: "dashboard.tsx",
-    nsh: ">=0.11, <0.12",
+    nsh: ">=0.11, <0.13",
     capabilities: { host: ["fluxdown.*"] },
   };
   const uiTsconfig = {

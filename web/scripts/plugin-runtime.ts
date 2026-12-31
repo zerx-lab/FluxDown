@@ -55,7 +55,7 @@ interface PackagedPage {
 
 const nsh = Bun.which('nsh')
 if (nsh === null) {
-  console.error('plugin-ui: 找不到 `nsh`。插件界面运行时由它打包，安装 0.11 版后重试。')
+  console.error('plugin-ui: 找不到 `nsh`。插件界面运行时由它打包，安装 0.12 版后重试。')
   process.exit(1)
 }
 

@@ -11,7 +11,7 @@
 #   --out      产物目录，默认 app/android/build/package
 # 产物：FluxDown-<version>-android-native-{universal,<abi>}.apk + SHA256SUMS.txt
 # 前置：JDK 17+（未设 JAVA_HOME 时回退 Android Studio 自带 JBR）、Android SDK（ANDROID_HOME 或 local.properties 的 sdk.dir）、
-#       bun、nsh 0.11 CLI（界面包）、rustup target add <各 ABI 对应三元组>、cargo install cargo-ndk。
+#       bun、nsh 0.12 CLI（界面包）、rustup target add <各 ABI 对应三元组>、cargo install cargo-ndk。
 #       NSH 嵌入 SDK 由 Gradle 任务 fetchNshSdk 下载并校验。
 #       可选 FLUXCLOUD_BASE_URL（编译期写入核心；空串会被 option_env! 当成已设置，脚本会清掉）。
 set -euo pipefail

@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 /** 界面字节码由 CLI 生成、由 SDK 执行，两者必须是同一版本（build-ui.ts 会核对）。 */
-export const NSH_VERSION = "0.11.0";
+export const NSH_VERSION = "0.12.0";
 
 const RELEASE = `https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}`;
 const SDK_DIR = resolve(import.meta.dir, "../.sdk");
@@ -27,12 +27,12 @@ interface Sdk {
 const SDKS: Record<string, Sdk> = {
   android: {
     archive: "nsh-embed-android",
-    sha256: "b241c14a66efad45cc1ae0eab13db18245f201ba8e853934e26f4dd0cce7820b",
+    sha256: "ee26cd193524c8117a3e01326942d1c3b61872ddf0dd88f1b31b57998711cf1c",
     entries: ["nsh.aar", "nsh-dev.aar"],
   },
   ios: {
     archive: "nsh-embed-ios",
-    sha256: "3f0803d82c8cc8b9d795c52a884b7a3de4a7d8b7dfe9e7292c8c60e2edc9ecf2",
+    sha256: "9fced4e1a3a887438ed2b417531c5bc59ad8ec2d256e342da302373efbad9d20",
     entries: ["NativeShell.xcframework", "NativeShellDev.xcframework"],
   },
 };

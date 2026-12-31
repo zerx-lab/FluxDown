@@ -2,6 +2,6 @@
   "name": "Feature Demo",
   "id": "com.fluxdown.plugin.fluxdown-feature-demo",
   "entry": "panel.tsx",
-  "nsh": ">=0.11, <0.12",
+  "nsh": ">=0.11, <0.13",
   "capabilities": { "host": ["fluxdown.*"] }
 }

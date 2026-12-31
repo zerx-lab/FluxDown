@@ -1,6 +1,6 @@
 // 声明式 Dialog / AlertDialog / Sheet：触发按钮 + `nsh/base` Dialog（焦点圈定、Escape、焦点归还由它负责）。
 // 外观与 `render/overlays.tsx` 的命令式对话框一致。
-import { keymap, Scroll, signal, Text, View, type ViewStyle } from "nsh";
+import { keymap, Scroll, signal, Text, View, type ViewStyle, windowSize } from "nsh";
 import { Dialog as BaseDialog } from "nsh/base";
 import { theme as uiTheme } from "../../../ui";
 import type { Element } from "../../element";
@@ -90,7 +90,7 @@ function EffectView(props: DrawProps & { kind: Kind }) {
         style={
           kind === "Sheet"
             ? { ...panel(), borderRadius: 0, position: "absolute", flexDirection: "column", padding: 16, rowGap: 12, ...SHEET[(p().placement as string | undefined) ?? "right"] }
-            : { ...panel(), margin: "auto", flexDirection: "column", width: 420, maxWidth: "90%", maxHeight: "90%", padding: 16, rowGap: 12, overflow: "hidden" }
+            : { ...panel(), margin: "auto", flexDirection: "column", width: 420, maxWidth: "90%", maxHeight: Math.round(windowSize().height * 0.9), padding: 16, rowGap: 12, overflow: "hidden" }
         }
       >
         <If when={open()}>

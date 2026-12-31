@@ -1,7 +1,7 @@
 Subject: fix(macos): avoid UniformTypeIdentifiers for macOS 10.15 compatibility
 
 diff --git a/Cargo.toml b/Cargo.toml
-index 7619803f828e7a9ac89fea5f2c219c92d8944ba4..471755d80f50401467d3f66096effd379a2b9678 100644
+index 01d8326c76283a7359c050f6267a29e65a6186eb..a5abc888e9acdae259b49a03c39a7f79561d4ff9 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -185,7 +185,6 @@ features = [
@@ -29,7 +29,7 @@ index 7619803f828e7a9ac89fea5f2c219c92d8944ba4..471755d80f50401467d3f66096effd37
  version = "0.3"
  features = [
 diff --git a/src/window.rs b/src/window.rs
-index 6bacd9f6f02565ccfdfb54c297bd3fd301ddc06b..8585a7f2111cd6b638f0cfd98a0696984282fdd6 100644
+index d7e87990e1cb2fec3a1cc1de0b2d23e7a5cf2b56..9d867f38021281002d9bd73d4f1d016086c24577 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -30,7 +30,7 @@ use futures::channel::oneshot;

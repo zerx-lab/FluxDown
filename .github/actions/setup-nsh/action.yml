@@ -16,11 +16,11 @@ runs:
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
           Linux-X64)
             archive=nsh-linux-x86_64
-            sha256=518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287
+            sha256=51bfac1ad4a0cda659142aa786fb90de2f141ef26c8c93571348c13a9a693cb0
             ;;
           macOS-ARM64)
             archive=nsh-macos-arm64
-            sha256=0a226c02f5fed9f2259394f8aabd0ffb5bbdbdf226711ea4be429639ca91761c
+            sha256=630bf19f5a5c056029a3d6d87053ba3432773b0d5abc936663c8932dd75ed5b2
             ;;
           *)
             echo "::error::setup-nsh 没有登记 ${RUNNER_OS}-${RUNNER_ARCH} 的安装包"

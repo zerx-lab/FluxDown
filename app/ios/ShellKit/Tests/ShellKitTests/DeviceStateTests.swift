@@ -89,7 +89,7 @@ struct DevicePrefsTests {
 }
 
 struct EngineFaultTests {
-    /// 前三条是 NSH 0.11 停机时的原文片段；普通异常只报告，引擎继续运行。
+    /// 前三条是 NSH 0.12 停机时的原文片段；普通异常只报告，引擎继续运行。
     @Test(arguments: [
         ("the app used more than its memory limit (512 MB) and was stopped. Keep large data out of JS", true),
         ("the app created more than 2147483647 views and was stopped: NSH node ids ran out.", true),

@@ -1,7 +1,7 @@
 use rquickjs_core::{
     context::EvalOptions,
     loader::{ImportAttributes, Loader, Resolver},
-    qjs, ArrayBuffer, Context, Ctx, Error, Function, Module, Object, Runtime, Value,
+    qjs, Context, Ctx, Error, Function, Module, Object, Runtime, Value,
 };
 use rquickjs_jit::{
     correctness::{
@@ -13,7 +13,9 @@ use rquickjs_jit::{
     JitConfig, JitRuntime, JitTierPolicy,
 };
 use std::{
-    env, fs,
+    env,
+    ffi::CString,
+    fs,
     path::{Path, PathBuf},
     process::ExitCode,
     ptr,
@@ -61,7 +63,7 @@ struct JitEligibleCase {
 
 type AfterEvaluate<'a> = &'a dyn Fn(&Context) -> Result<(), String>;
 
-const TEST262_REVISION: &str = "d5e73fc8d2c663554fb72e2380a8c2bc1a318a33";
+const TEST262_REVISION: &str = "5ef1e5723be95296f36afb0386676fed0205869c";
 
 struct Test262Modules;
 
@@ -72,6 +74,61 @@ fn host_eval_script<'js>(ctx: Ctx<'js>, source: String) -> rquickjs_core::Result
     options.promise = false;
     options.filename = ctx.globals().get("__qjsjitFilename").ok();
     ctx.eval_with_options(source.as_bytes(), options)
+}
+
+/// Evaluates (or only compiles) a global script through `JS_Eval` directly.
+///
+/// `Ctx::eval` takes its source through a `CString` and so rejects the literal
+/// U+0000 that some Test262 files contain. `JS_Eval` takes an explicit length
+/// and only needs a terminator after it.
+fn run_script(
+    ctx: &Ctx<'_>,
+    source: &str,
+    filename: &str,
+    strict: bool,
+    compile_only: bool,
+) -> rquickjs_core::Result<()> {
+    let filename = CString::new(filename)?;
+    let mut terminated = Vec::with_capacity(source.len() + 1);
+    terminated.extend_from_slice(source.as_bytes());
+    terminated.push(0);
+    let mut flags = qjs::JS_EVAL_TYPE_GLOBAL;
+    if strict {
+        flags |= qjs::JS_EVAL_FLAG_STRICT;
+    }
+    if compile_only {
+        flags |= qjs::JS_EVAL_FLAG_COMPILE_ONLY;
+    }
+    // SAFETY: `terminated` holds `source.len()` bytes followed by NUL, both
+    // buffers outlive the call, and the returned value is owned and freed here.
+    unsafe {
+        let value = qjs::JS_Eval(
+            ctx.as_raw().as_ptr(),
+            terminated.as_ptr().cast(),
+            source.len() as _,
+            filename.as_ptr(),
+            flags as i32,
+        );
+        if qjs::JS_IsException(value) {
+            return Err(Error::Exception);
+        }
+        qjs::JS_FreeValue(ctx.as_raw().as_ptr(), value);
+    }
+    Ok(())
+}
+
+/// Detaches `buffer`; like the C runner, detaching it again is a no-op.
+fn host_detach_array_buffer<'js>(ctx: Ctx<'js>, buffer: Value<'js>) {
+    // SAFETY: `JS_DetachArrayBuffer` ignores values that are not an attached
+    // ArrayBuffer.
+    unsafe { qjs::JS_DetachArrayBuffer(ctx.as_raw().as_ptr(), buffer.as_raw()) }
+}
+
+/// The `/`-separated form used by filters, the manifests and the QuickJS
+/// baselines, whatever the host's separator is.
+fn corpus_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn host_print(_: String) {}
@@ -293,10 +350,8 @@ fn execute(
         // cases instead of excluding those cases from the corpus.
         let host =
             Object::new(ctx.clone()).map_err(|error| (NegativePhase::Runtime, detail(error)))?;
-        let detach = Function::new(ctx.clone(), |mut buffer: ArrayBuffer<'_>| {
-            buffer.detach();
-        })
-        .map_err(|error| (NegativePhase::Runtime, detail(error)))?;
+        let detach = Function::new(ctx.clone(), host_detach_array_buffer)
+            .map_err(|error| (NegativePhase::Runtime, detail(error)))?;
         host.set("detachArrayBuffer", detach)
             .map_err(|error| (NegativePhase::Runtime, detail(error)))?;
         let eval_script = Function::new(ctx.clone(), host_eval_script)
@@ -327,7 +382,7 @@ fn execute(
             let parsed = if module {
                 Module::declare(ctx.clone(), filename.as_str(), program.as_bytes()).map(|_| ())
             } else {
-                ctx.compile(program.as_bytes(), filename.as_bytes(), strict)
+                run_script(&ctx, &program, &filename, strict, true)
             };
             return parsed.map_err(|error| (NegativePhase::Parse, detail(error)));
         }
@@ -345,12 +400,7 @@ fn execute(
                 .finish::<()>()
                 .map_err(|error| (NegativePhase::Runtime, detail(error)))
         } else {
-            let mut options = EvalOptions::default();
-            options.global = true;
-            options.strict = strict;
-            options.promise = false;
-            options.filename = Some(filename.clone());
-            ctx.eval_with_options::<(), _>(program.as_bytes(), options)
+            run_script(&ctx, &program, &filename, strict, false)
                 .map_err(|error| (NegativePhase::Runtime, detail(error)))
         }
     });
@@ -418,7 +468,7 @@ fn run(options: Options) -> Result<SuiteReport, String> {
     });
     let discovered_files = paths.len();
     if let Some(filter) = &options.filter {
-        paths.retain(|path| path.to_string_lossy().contains(filter));
+        paths.retain(|path| corpus_path(path).contains(filter));
     }
     paths = paths
         .into_iter()
@@ -459,11 +509,7 @@ fn run(options: Options) -> Result<SuiteReport, String> {
     ))
     .map_err(|error| format!("invalid JIT eligibility manifest: {error}"))?;
     for path in paths {
-        let relative = path
-            .strip_prefix(&options.root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
+        let relative = corpus_path(path.strip_prefix(&options.root).unwrap_or(&path));
         let source =
             fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         let case = match parse_test262(&relative, &source) {
@@ -480,13 +526,14 @@ fn run(options: Options) -> Result<SuiteReport, String> {
         let feature_disposition =
             classify_features_with_config(case.features(), &feature_registry, &quickjs_config)?;
         for &variant in case.variants() {
+            // Only the forced modes replay an eligible function until it enters
+            // native code. Automatic tiering may rightly keep it interpreted.
+            let forced = matches!(options.mode, RunMode::ForceTier1 | RunMode::ForceTier2);
             let jit_case = jit_eligibility
                 .cases
                 .iter()
-                .find(|entry| entry.path == relative);
-            if matches!(options.mode, RunMode::ForceTier1 | RunMode::ForceTier2)
-                && jit_case.is_none()
-            {
+                .find(|entry| forced && entry.path == relative);
+            if forced && jit_case.is_none() {
                 reports.push(CaseReport {
                     path: relative.clone(),
                     variant,

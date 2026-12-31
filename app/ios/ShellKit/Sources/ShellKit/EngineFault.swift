@@ -3,7 +3,7 @@
 /// 事件处理器里的异常与单次调用超时只报告、引擎继续跑；内存耗尽或超过配额会停掉引擎，画面留在原地但不再响应，
 /// 外壳要重新载入界面。
 public enum EngineFault {
-    /// NSH 0.11 停机消息的固定片段。
+    /// NSH 0.12 停机消息的固定片段。
     private static let markers = ["was stopped", "out of memory"]
 
     public static func isFatal(_ message: String) -> Bool {

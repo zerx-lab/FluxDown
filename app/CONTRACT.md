@@ -5,7 +5,7 @@
 ## 1. 分层
 
 ```
-TSX 界面（app/src，NSH 0.11，跑在 NshView / NshAppView 内）
+TSX 界面（app/src，NSH 0.12，跑在 NshView / NshAppView 内）
    │  host.call / host.on（JSON）
 薄原生外壳（app/android、app/ios）：系统能力、后台、通知、凭据
    │  UniFFI
@@ -15,7 +15,7 @@ native/mobile（Rust）：会话、游标、重同步、重连、内嵌 daemon +
 - TSX 用协议原样 JSON，类型与归约器来自 `web/src`（经 `app/src/shared`），不另写镜像。
 - 界面引擎可能随 Activity 重建或系统回收而消失。**下载、通知、前台服务、外部静默下载、更新检查不得依赖 TSX 存活**；外壳用自己的 `next_signal` 消费者驱动它们。
 - 外壳不含业务界面。例外只有系统要求原生的部分：启动画面、系统通知、磁贴、系统选择器。
-- 嵌入 SDK：`bun app/scripts/fetch-sdk.ts <android|ios>...` 把 NSH 0.11.0 发行包解到 `app/.sdk/<平台>/`（不入库）。版本与哈希只写在这个脚本里；NSH 命令行必须与 SDK 同版本。
+- 嵌入 SDK：`bun app/scripts/fetch-sdk.ts <android|ios>...` 把 NSH 0.12.0 发行包解到 `app/.sdk/<平台>/`（不入库）。版本与哈希只写在这个脚本里；NSH 命令行必须与 SDK 同版本。
 - 词典：`bun app/scripts/sync-i18n.ts` 由仓库 `assets/i18n` 生成 `app/assets/i18n/<语言>.json` 和 `app/src/i18n/tables.gen.ts`（都不入库）。首次检出和改动词条后要跑一次；外壳的原生文案也取自 `app/assets/i18n`。
 - 界面能直接联网的只有图片（头像、订阅配图），`nsh.json` 只放行 GET。其余请求都经 `core.invoke` 或外壳调用。远程图片一律准备加载失败时的样子：地址可能失效，iOS 也不加载公网的 http 图片。
 - 界面包：`bun app/scripts/build-ui.ts --flavor full|store --out <目录>` 先同步词典再构建，输出 `bundle.nshc`、`app.json`、`capabilities.json`、`assets/`；`full` 另有 `plugins/{portable,gpui}/`，是旧插件界面的运行时（JS 源码）。两个外壳的构建都调它。

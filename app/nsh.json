@@ -6,7 +6,7 @@
   "locales": [
     "en", "zh", "de", "es", "fr", "id", "it", "ja", "ko", "nl", "pl", "pt-BR", "ru", "th", "tr", "vi", "zh-TW"
   ],
-  "nsh": ">=0.11, <0.12",
+  "nsh": ">=0.12, <0.13",
   "statusBar": { "foreground": "auto" },
   "capabilities": {
     "network": { "http": [{ "host": "*", "methods": ["GET"], "schemes": ["http", "https"] }] },

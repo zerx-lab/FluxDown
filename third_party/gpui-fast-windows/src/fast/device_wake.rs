@@ -66,6 +66,10 @@ impl DeviceWake {
             })
         }
     }
+
+    pub(crate) fn device_lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
 }
 
 unsafe extern "system" fn wake_scheduler(context: *mut c_void, _: bool) {

@@ -110,6 +110,7 @@ pub(crate) fn draw(window: &WindowsWindow, scene: &Scene) {
     }
     #[cfg(test)]
     super::native_tests::about_to_draw(window);
+    super::resize_background::frame_drawn(window, scene);
     window
         .state
         .renderer

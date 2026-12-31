@@ -29,7 +29,7 @@ The agent spawns its sibling `fluxdownd`, which opens its own SQLite (or Postgre
 
 Only needed when you build the server yourself — official release binaries and Docker images already contain the UI.
 
-The Web UI is a separate SPA in `web/` (React 19 + TanStack, built with [Bun](https://bun.sh)). Its build output is embedded into `fluxdown-agent` **at compile time**, so it must exist *before* you build the agent. The build also needs the [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.11.0) on `PATH` — exactly version 0.11.0, it builds the plugin view runtime:
+The Web UI is a separate SPA in `web/` (React 19 + TanStack, built with [Bun](https://bun.sh)). Its build output is embedded into `fluxdown-agent` **at compile time**, so it must exist *before* you build the agent. The build also needs the [NSH CLI](https://github.com/longbridge/nsh/releases/tag/v0.12.0) on `PATH` — exactly version 0.12.0, it builds the plugin view runtime:
 
 ```bash
 cd web

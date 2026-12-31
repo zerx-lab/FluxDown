@@ -3,7 +3,7 @@ import type { App } from "nsh/test";
 import type { PrefValues } from "../../../../bridge";
 import { createFakeHost, type FakeHost } from "../../../../bridge/fake/host";
 import { openFixture, type ScreenOptions, type Shell } from "../../../../shell/__tests__/harness";
-import { MemoryFiles } from "../../__tests__/files";
+import { inDataDir, MemoryFiles } from "../../__tests__/files";
 import type { PageNavigation } from "../../component";
 import { HISTORY_FILE } from "../history";
 import { BOOKMARKS_KEY, describePages, type SavedPage } from "../library";
@@ -84,7 +84,7 @@ export function savedPref(fake: FakeHost, key: string): unknown {
 
 /** 存在手机上的书签与历史的标题，按保存的次序。 */
 export const savedBookmarks = (fake: FakeHost): string[] => titlesIn(savedPref(fake, BOOKMARKS_KEY));
-export const savedVisits = (files: MemoryFiles): string[] => titlesIn(files.contents.get(HISTORY_FILE));
+export const savedVisits = (files: MemoryFiles): string[] => titlesIn(files.contents.get(inDataDir(HISTORY_FILE)));
 
 const titlesIn = (text: unknown): string[] =>
   typeof text === "string" ? text.split("\n").map((line) => (JSON.parse(line) as SavedPage).title) : [];

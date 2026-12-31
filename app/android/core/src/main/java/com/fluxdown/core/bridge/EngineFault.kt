@@ -5,7 +5,7 @@ package com.fluxdown.core.bridge
  * 内存耗尽或超过配额会停掉引擎，画面留在原地但不再响应，外壳要重新载入界面。
  */
 object EngineFault {
-    /** NSH 0.11 停机消息的固定片段。 */
+    /** NSH 0.12 停机消息的固定片段。 */
     private val MARKERS = listOf("was stopped", "out of memory")
     private const val SUMMARY_LENGTH = 200
 
