@@ -119,6 +119,7 @@
 
 - **Windows 回环端口拒绝可能晚于 Auto 换路的错峰计时**：本机实测关闭的端口约 2 秒后才给 `ConnectionRefused`，1 秒错峰先放出备选，此时胜出标签为 `proxy:sampled:system`、尚未报错的直连仍是备选；「拒绝后立即接管」的回归在 Windows 上跳过，错峰接管由 `silent_direct_yields_to_proxy_after_stagger_and_stays_alternate` 覆盖 → `native/engine/src/auto_probe.rs::refused_direct_is_taken_over_by_proxy_without_waiting`。
 - **Auto 代理竞速测试须在计时前完成生产起飞准备**：`nextest` 每个用例独立进程；夹具用生产路径构建直连客户端并读取路由先验，避免把首次读取系统根证书、同步探测系统代理的耗时计入错峰断言 → `native/engine/src/auto_probe.rs::tests::race_params`。
+- **断言「这段时间没有连接」的测试不能把任意 `accept` 当成被测客户端**：并行的拒连用例会连刚释放的随机端口，系统可能已把它分给本用例。只认发来预期首帧的连接，其余忽略 → `native/engine/src/ed2k/client.rs::tests::next_login`。
 - **SQLite 测试 URL 不得把 Windows 盘符放在 `sqlite://` 的主机位**：`sqlite://C:\...` 经 SQLx Any 的 URL 解析会把 `C` 当主机、丢掉盘符冒号，打开错误的相对路径（SQLite 14）；文件型测试库一律用 `db::sqlite_url` 生成 URL → 各下载器测试的文件库夹具。
 - **规范化路径不能直接拼成 SQLite URL**：Windows `\\?\` 中的问号会被 SQLx Any 当作查询起点。Windows 也不会规范化这类路径，把 `\` 换成 `/` 就打不开（SQLite 14）。`db::sqlite_url` 转义 `%`、`?`、`#`，`\\?\` 开头的路径把反斜杠编码为 `%5C`，其余路径仍换成 `/` → `native/engine/src/db/open.rs::sqlite_url`，回归 `verbatim_windows_paths_reach_sqlite_unchanged`。
 - **Windows 上测试删目录前，先关掉所有持有文件的对象**：只 `drop` 不够——BT 会话要 `shutdown`、SQLx 池要 `close`，在途 runtime 与常驻连接都可能还占着文件（`Os { code: 32 }`）；不需要跨重启持久化的测试直接用内存库 → `bt_downloader.rs` 的选择夹具、`tests/engine/bt_guard/e2e.rs::a_failed_startup_load_is_retried_when_the_next_bt_session_starts`、`tests/engine/hls_live_recording.rs::setup`。
