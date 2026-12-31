@@ -3,6 +3,7 @@
 //! 只负责会话、校验与回执；账号令牌与发往控制面的 HTTP 请求由宿主经 [`Control`] 完成。
 
 mod cloud;
+mod crew;
 mod disk;
 mod downloads;
 mod keys;
@@ -111,7 +112,7 @@ pub struct Debt {
 pub struct MatchRequest {
     pub binding: ContentBinding,
     pub limit: usize,
-    /// 本任务已经用过或没有连上的对端。
+    /// 本任务正连着的，以及刚离开或没有连上、还不到再试时间的对端。
     pub exclude: Vec<PeerId>,
 }
 

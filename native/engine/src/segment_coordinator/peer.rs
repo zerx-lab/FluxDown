@@ -50,8 +50,10 @@ const SEARCH_MIN: Duration = Duration::from_secs(60);
 const SEARCH_MAX: Duration = Duration::from_secs(900);
 /// HTTP 已无事可做时，持有分段超过此时长的通道交还分段。
 const STRAGGLER_AFTER: Duration = Duration::from_secs(2);
-/// 连续失败这么多次后本次运行不再使用对端。
-const MAX_FAILURES: u32 = 8;
+/// 连续失败这么多次后暂停领取，之后再试；仍然失败时间隔逐次加倍。
+const MAX_FAILURES: u32 = if cfg!(test) { 2 } else { 8 };
+const REST_MIN: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
+const REST_MAX: Duration = Duration::from_secs(300);
 
 pub(super) enum LaneEnd {
     Done,
@@ -105,6 +107,9 @@ pub(super) struct PeerLanes {
     tasks: JoinSet<LaneEnd>,
     running: HashMap<Id, Running>,
     failures: u32,
+    /// 不早于此刻再领取；`None` = 随时可以。
+    rest_until: Option<Instant>,
+    rest: Duration,
 }
 
 impl PeerLanes {
@@ -128,6 +133,28 @@ impl PeerLanes {
             tasks: JoinSet::new(),
             running: HashMap::new(),
             failures: 0,
+            rest_until: None,
+            rest: REST_MIN,
+        }
+    }
+
+    fn resting(&self) -> bool {
+        self.rest_until.is_some_and(|until| until > Instant::now())
+    }
+
+    /// 对端可用：之前的失败不再算数。
+    fn recovered(&mut self) {
+        self.failures = 0;
+        self.rest_until = None;
+        self.rest = REST_MIN;
+    }
+
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        // 歇过之后只要再失败一次就接着歇；同时结束的几条通道只算一次。
+        if self.failures >= MAX_FAILURES && !self.resting() {
+            self.rest_until = Some(Instant::now() + self.rest);
+            self.rest = (self.rest * 2).min(REST_MAX);
         }
     }
 
@@ -174,7 +201,7 @@ impl PeerLanes {
                 if self.marked.is_empty() || self.content == content {
                     self.content = content;
                     self.file = Some(file);
-                    self.failures = 0;
+                    self.recovered();
                     self.search_at = Some(Instant::now() + REOPEN_GAP);
                     self.search_pause = SEARCH_MIN;
                 } else {
@@ -223,7 +250,7 @@ impl PeerLanes {
         protected: Option<i32>,
     ) -> Option<(i32, i32)> {
         let file = self.file.as_ref()?;
-        if self.failures >= MAX_FAILURES
+        if self.resting()
             || total != self.total
             || self.running.len() >= file.lanes().min(MAX_LANES)
         {
@@ -346,8 +373,8 @@ impl PeerLanes {
                 continue;
             };
             match end {
-                LaneEnd::Done => self.failures = 0,
-                LaneEnd::Released if !lane.cancel.is_cancelled() => self.failures += 1,
+                LaneEnd::Done => self.recovered(),
+                LaneEnd::Released if !lane.cancel.is_cancelled() => self.failed(),
                 LaneEnd::Released | LaneEnd::Fatal(_) => {}
             }
             return (lane.seg_index, end);

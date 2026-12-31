@@ -45,6 +45,8 @@ enum Reads {
     Work,
     Fail,
     Panic,
+    /// 前这么多次读取失败，之后恢复。
+    FailFirst(u64),
     /// 第一次打开的读过一块就关闭。
     CloseFirst,
 }
@@ -58,6 +60,7 @@ struct FakePeer {
     query: Mutex<Option<PeerQuery>>,
     completed: Mutex<Option<PeerQuery>>,
     opened: AtomicU64,
+    failed_reads: AtomicU64,
     /// 重新打开之后的读取次数。
     reopened_reads: AtomicU64,
 }
@@ -72,6 +75,7 @@ impl FakePeer {
             query: Mutex::default(),
             completed: Mutex::default(),
             opened: AtomicU64::default(),
+            failed_reads: AtomicU64::default(),
             reopened_reads: AtomicU64::default(),
         })
     }
@@ -138,6 +142,11 @@ impl PeerFile for Handle {
                     self.closed.store(true, Ordering::SeqCst);
                 } else {
                     self.peer.reopened_reads.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Reads::FailFirst(count) => {
+                if self.peer.failed_reads.fetch_add(1, Ordering::SeqCst) < count {
+                    return Err(PeerReadError("gone".to_owned()));
                 }
             }
             Reads::Fail => return Err(PeerReadError("gone".to_owned())),
@@ -384,6 +393,20 @@ async fn a_peer_that_always_fails_leaves_the_download_to_the_origin() {
         assert_eq!(peer.written.load(Ordering::SeqCst), 0);
         fixture.finish().await;
     }
+}
+
+#[tokio::test]
+async fn peers_are_used_again_after_every_connection_failed_for_a_while() {
+    let content = content(11);
+    let fixture = Fixture::slow(content.clone()).await;
+    let peer = FakePeer::new(
+        content.clone(),
+        Reads::FailFirst(u64::from(super::MAX_FAILURES) + 1),
+    );
+    assert_eq!(fixture.run(Some(&peer)).await.unwrap(), TOTAL as i64);
+    assert!(std::fs::read(fixture.dest()).unwrap() == content);
+    assert!(peer.written.load(Ordering::SeqCst) > 0);
+    fixture.finish().await;
 }
 
 #[tokio::test]
