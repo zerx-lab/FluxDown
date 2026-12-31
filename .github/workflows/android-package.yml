@@ -133,7 +133,8 @@ jobs:
           umask 077
           echo "$ANDROID_NATIVE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
 
-      # NDK：runner 预装于 $ANDROID_HOME/ndk/<版本>，:bridge 自动取最高版本。
+      # NDK 由 :bridge 按 ANDROID_NDK_HOME 选取。NSH 重写版的 QuickJS 绑定要用 NDK 自带的 libclang，
+      # runner 默认的 NDK 27 在 lib/ 下没有它，改用预装的最新版（同 ci.yml 的 app-android）。
       - name: Build, sign and verify
         env:
           FLUXDOWN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_NATIVE_KEYSTORE_PASSWORD }}
@@ -143,6 +144,7 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           ABIS: ${{ steps.meta.outputs.abis }}
         run: |
+          if [ "$PROJECT_DIR" = app/android ]; then export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"; fi
           FLUXDOWN_ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks" \
             "$PROJECT_DIR/scripts/package.sh" --version "$VERSION" --abis "$ABIS" --out "$RUNNER_TEMP/apk"
           {

@@ -606,7 +606,7 @@
 - **iOS 商店版抽查可执行文件时别用协议里也有的词**：错误码 `PluginPackageTooLarge` 会让 `PluginPackage` 误报 → `app/ios/scripts/testflight.sh`。
 - **iOS 面板的 `footer` 只放按钮**：它没有底色，靠按钮自带的玻璃，勾选框和文字会与滚过的内容叠在一起；放到内容末尾 → `app/src/features/plugins/manage/ConsentSheet.tsx`。
 - **插件入口顶层抛错时，NSH 只给一段文字、不给类别**：外壳认不出是停机，界面一直空白。没画出过内容的报错等 1 秒复查，仍没内容就算打不开（首帧与报错的先后不定，不能只等一轮主循环）→ `PluginComponent.kt`、`PluginSurface.swift`。
-- **quickjs-jit 没有 Android / iOS 的预生成绑定**：要开 `bindgen`，并把 NDK / Xcode 的 libclang 与 sysroot 指给它；NDK 30 起目标还须带 API 级别。`full-async` 带的 `dyn-load` 在 Android 编译不过，引擎只用 `futures` → `native/engine/Cargo.toml`、`app/android/bridge/build.gradle.kts`、`app/ios/scripts/build-core.sh`。
+- **quickjs-jit 没有 Android / iOS 的预生成绑定**：要开 `bindgen`，并把 NDK / Xcode 的 libclang 与 sysroot 指给它；NDK 30 起目标还须带 API 级别。GitHub runner 默认的 NDK 27 没有可用的 libclang，CI 与打包都要设 `ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME`（`ci.yml::app-android`、`android-package.yml`）。`full-async` 带的 `dyn-load` 在 Android 编译不过，引擎只用 `futures` → `native/engine/Cargo.toml`、`app/android/bridge/build.gradle.kts`、`app/ios/scripts/build-core.sh`。
 - **iOS 系统分段控件是半透明的**：钉在滚动内容上面时，滚过的文字会从底下透出来，深色下与选项叠在一起。`Tabs` 在它下面垫了同形状的页面底色；别处要钉住它也得垫 → `app/src/ui/ios/controls.tsx::SystemSegmented` 的 `pinned`。
 - **行尾的装饰图标放进 `Row` 的 `control` 会变成点不动的死区**：`control` 在按钮之外，只放能点的控件；勾选、复制这类提示用 `accessory` → `app/src/ui/Row.tsx`。
 - **随数据变化的文字不能靠 `flex-wrap` 决定排版**：速度从 9.9 变成 10.5 就会换行，下面的内容跟着跳；大字号按 `isLargeText()` 固定分行 → `app/src/features/task/HeroCard.tsx::ProgressBlock`。
