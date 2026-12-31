@@ -21,6 +21,7 @@ use super::magnet::normalize_magnet;
 use super::magnet::source_with_resolved_metadata;
 use super::peer_backoff;
 use super::peer_connection_options;
+use super::piece_layers;
 use super::same_stage_path;
 use super::selection::BtSelectionStrategy;
 use super::selection::discard_failed_bt_selection;
@@ -2093,6 +2094,87 @@ impl SharedBtSession {
         upload_limit_bps: u64,
         parts_factory: Option<crate::bt_partfile::PartsSeedStorageFactory>,
     ) -> Result<BtHandle, String> {
+        let readd = || {
+            self.readd_once(
+                task_id,
+                &source,
+                output_folder.clone(),
+                only_files.clone(),
+                upload_limit_bps,
+                parts_factory.clone(),
+            )
+        };
+        let uncached = source.is_magnet() && self.cached_magnet_metadata(&source).await.is_none();
+        let result = readd().await;
+        // 刚向节点取到的元数据没有 v2 分片层，第一次校验必然失败；它已留在缓存里，补齐后再来一次。
+        if uncached
+            && result.is_err()
+            && let Some((bytes, _)) = self.cached_magnet_metadata(&source).await
+            && piece_layers::is_missing(&bytes)
+        {
+            return readd().await;
+        }
+        result
+    }
+
+    /// 补齐种子缺少的 v2 分片层（见 [`piece_layers`]）；不缺或补不到时原样返回。
+    async fn with_piece_layers(
+        &self,
+        task_id: &str,
+        bytes: Vec<u8>,
+        opts: &AddTorrentOptions,
+        parts: Option<crate::bt_partfile::PartsSeedStorageFactory>,
+    ) -> Result<Vec<u8>, String> {
+        if !piece_layers::is_missing(&bytes) {
+            return Ok(bytes);
+        }
+        let Some(hash) = TorrentSource::TorrentFileBytes(bytes.clone()).info_hash_hex() else {
+            return Ok(bytes);
+        };
+        let cached = self.torrent_path(&hash);
+        let folder = PathBuf::from(opts.output_folder.clone().unwrap_or_default());
+        let only_files = opts.only_files.clone();
+        let renames = opts.renamed_files.clone();
+        let closing = self.closing.clone();
+        let filled = tokio::task::spawn_blocking(move || {
+            let cached = std::fs::read(cached).ok();
+            let path_of = |index: usize, name: PathBuf| {
+                if only_files.as_ref().is_some_and(|ids| !ids.contains(&index)) {
+                    return None;
+                }
+                if let Some(parts) = &parts {
+                    return parts.selected_path(index).map(Path::to_path_buf);
+                }
+                let name = renames.get(&index).cloned().unwrap_or(name);
+                crate::bt_types::torrent_relative_path_is_safe(&name, cfg!(windows))
+                    .then(|| folder.join(name))
+            };
+            let filled = piece_layers::fill(&bytes, cached.as_deref(), path_of, || {
+                closing.is_cancelled()
+            });
+            filled.map_or((bytes, false), |filled| (filled, true))
+        })
+        .await;
+        let (bytes, filled) =
+            filled.map_err(|error| format!("piece layer worker failed: {error:#}"))?;
+        log_info!(
+            "[BT] task={} torrent lacks v2 piece layers (restored={})",
+            short_id(task_id),
+            filled
+        );
+        Ok(bytes)
+    }
+
+    async fn readd_once(
+        &self,
+        task_id: &str,
+        source: &TorrentSource,
+        output_folder: String,
+        only_files: Option<Vec<usize>>,
+        upload_limit_bps: u64,
+        parts_factory: Option<crate::bt_partfile::PartsSeedStorageFactory>,
+    ) -> Result<BtHandle, String> {
+        let parts = parts_factory.clone();
         let mut opts = AddTorrentOptions {
             overwrite: true,
             output_folder: Some(output_folder),
@@ -2106,8 +2188,9 @@ impl SharedBtSession {
             ..Default::default()
         };
         self.apply_task_options(task_id, &mut opts).await;
-        let add_input = match self.cached_magnet_metadata(&source).await {
+        let add_input = match self.cached_magnet_metadata(source).await {
             Some((bytes, magnet)) => {
+                let bytes = self.with_piece_layers(task_id, bytes, &opts, parts).await?;
                 // 磁力链接自带的 tracker 仍要带上（缓存文件不保证带 announce）；
                 // 私有种子不追加会话 tracker，与 `add_input` 对种子文件的处理一致。
                 let mut trackers = magnet_trackers(&normalize_magnet(&magnet));
@@ -2130,7 +2213,15 @@ impl SharedBtSession {
                 );
                 AddTorrent::from_bytes(Bytes::from(bytes))
             }
-            None => self.add_input(&source, &mut opts),
+            None => match source {
+                TorrentSource::TorrentFileBytes(bytes) => {
+                    let bytes = self
+                        .with_piece_layers(task_id, bytes.clone(), &opts, parts)
+                        .await?;
+                    self.add_input(&TorrentSource::TorrentFileBytes(bytes), &mut opts)
+                }
+                TorrentSource::Magnet(_) => self.add_input(source, &mut opts),
+            },
         };
         // 没有缓存元数据的磁力链接要向节点取，可能永远等不到：在途挂载会保住会话。
         let response = tokio::time::timeout(
