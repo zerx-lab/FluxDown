@@ -68,6 +68,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 /// DHT 路由表（`dht.json`）的落盘间隔。
@@ -205,6 +206,10 @@ pub(super) fn probe_listener_port(port: u16) -> std::io::Result<()> {
 
 /// 配置的监听端口全部不可用时，改用系统分配端口的尝试次数（探测后到绑定前可能被抢走）。
 const SYSTEM_PORT_ATTEMPTS: usize = 4;
+
+/// 同时通读落盘文件的任务数上限：librqbit 的初检与挂载前按文件算 v2 分片层各自按它限流，
+/// 免得多个任务一起恢复时在机械硬盘上来回寻道。
+pub(super) const DISK_CHECK_CONCURRENCY: usize = 3;
 
 /// 在一个端口上创建会话的结果。
 enum PortAttempt {
@@ -389,6 +394,8 @@ pub struct SharedBtSession {
     /// 下一次加入会话跳过初检的任务（本机做种时用户声明数据可信，或种子刚由这份数据
     /// 生成）：librqbit 只核对文件长度。由 [`Self::apply_task_options`] 取走，只生效一次。
     pub(super) skip_check_once: Mutex<HashSet<String>>,
+    /// 按落盘文件算 v2 分片层的名额，见 [`DISK_CHECK_CONCURRENCY`]。
+    pub(super) piece_layer_permits: Arc<Semaphore>,
     /// 改文件优先级 / 重命名与「进入完成收尾」之间的互斥：收尾按进入那一刻的选择搬移
     /// 文件，之后再改选择会让搬移计划与实际下载的内容对不上。
     pub(super) file_ops_lock: Mutex<()>,
@@ -758,7 +765,7 @@ impl SharedBtSession {
             fastresume: true,
             // Limit concurrent torrent initialisation to 3 to prevent
             // DHT/tracker storms when many BT tasks start at once.
-            concurrent_init_limit: Some(3),
+            concurrent_init_limit: Some(DISK_CHECK_CONCURRENCY),
             mse_mode: bt_config.mse_mode.into(),
             peer_backoff: Some(peer_backoff()),
             // 连接中与已连接共用此上限，见 `BT_PEER_LIMIT`。
@@ -989,6 +996,7 @@ impl SharedBtSession {
             file_renames: Mutex::new(HashMap::new()),
             web_seeds: Mutex::new(HashMap::new()),
             skip_check_once: Mutex::new(HashSet::new()),
+            piece_layer_permits: Arc::new(Semaphore::new(DISK_CHECK_CONCURRENCY)),
             file_ops_lock: Mutex::new(()),
             finishing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             persistence_folder,
@@ -2118,6 +2126,8 @@ impl SharedBtSession {
     }
 
     /// 补齐种子缺少的 v2 分片层（见 [`piece_layers`]）；不缺或补不到时原样返回。
+    ///
+    /// 跳过初检的任务只从缓存的种子补，不读文件：用户已声明数据可信，下次正常挂载时再算。
     async fn with_piece_layers(
         &self,
         task_id: &str,
@@ -2136,10 +2146,24 @@ impl SharedBtSession {
         let only_files = opts.only_files.clone();
         let renames = opts.renamed_files.clone();
         let closing = self.closing.clone();
+        let trusted = opts.skip_initial_check;
+        let permit = if trusted {
+            None
+        } else {
+            let permits = self.piece_layer_permits.clone();
+            Some(
+                permits
+                    .acquire_owned()
+                    .await
+                    .map_err(|error| format!("piece layer worker unavailable: {error:#}"))?,
+            )
+        };
         let filled = tokio::task::spawn_blocking(move || {
+            // 等待方被取消时读盘还没停，名额要占到读完。
+            let _permit = permit;
             let cached = std::fs::read(cached).ok();
             let path_of = |index: usize, name: PathBuf| {
-                if only_files.as_ref().is_some_and(|ids| !ids.contains(&index)) {
+                if trusted || only_files.as_ref().is_some_and(|ids| !ids.contains(&index)) {
                     return None;
                 }
                 if let Some(parts) = &parts {

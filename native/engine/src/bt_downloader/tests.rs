@@ -372,6 +372,9 @@ mod selection_save_lifecycle {
             file_renames: Mutex::new(HashMap::new()),
             web_seeds: Mutex::new(HashMap::new()),
             skip_check_once: Mutex::new(HashSet::new()),
+            piece_layer_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::bt_downloader::session::DISK_CHECK_CONCURRENCY,
+            )),
             file_ops_lock: Mutex::new(()),
             finishing: Arc::new(std::sync::Mutex::new(HashSet::new())),
             persistence_folder,
@@ -405,6 +408,102 @@ mod selection_save_lifecycle {
         .expect("create local torrent")
         .as_bytes()
         .expect("serialize local torrent")
+    }
+
+    /// 缺分片层的 v2 种子要按文件计算，名额用完时排队；跳过初检的任务不读文件，不占名额，
+    /// 缓存的种子也不会被补上分片层。
+    #[test]
+    fn computing_piece_layers_is_limited_and_skipped_for_trusted_data() {
+        let fixture = tempfile::tempdir().expect("fixture directory");
+        let root = fixture.path().to_owned();
+        let save = root.join("save");
+        std::fs::create_dir_all(&save).expect("save directory");
+        let shared_bt = local_session(&root);
+        shared_bt.runtime_handle.block_on(async {
+            let mut sources = Vec::new();
+            for (name, seed) in [("checked.bin", 1u8), ("trusted.bin", 2)] {
+                let path = save.join(name);
+                let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8 ^ seed).collect();
+                std::fs::write(&path, payload).expect("payload");
+                let torrent = librqbit::create_torrent(
+                    &path,
+                    librqbit::CreateTorrentOptions {
+                        piece_length: Some(32 * 1024),
+                        version: librqbit::TorrentVersion::V2,
+                        ..Default::default()
+                    },
+                    &librqbit::spawn_utils::BlockingSpawner::new(1),
+                )
+                .await
+                .expect("create torrent")
+                .as_bytes()
+                .expect("serialize torrent");
+                let parsed = librqbit::torrent_from_bytes(&torrent).expect("parse torrent");
+                let stripped = [b"d4:info", parsed.info.raw_bytes.as_ref(), b"e"].concat();
+                assert!(crate::bt_downloader::piece_layers::is_missing(&stripped));
+                sources.push(TorrentSource::TorrentFileBytes(stripped));
+            }
+            let trusted = sources.pop().expect("trusted source");
+            let checked = sources.pop().expect("checked source");
+            let folder = save.to_string_lossy().into_owned();
+            let cached = |source: &TorrentSource| {
+                let hash = source.info_hash_hex().expect("info hash");
+                std::fs::read(shared_bt.torrent_path(&hash)).expect("cached torrent")
+            };
+
+            let permits = shared_bt
+                .piece_layer_permits
+                .clone()
+                .acquire_many_owned(crate::bt_downloader::session::DISK_CHECK_CONCURRENCY as u32)
+                .await
+                .expect("take every permit");
+            shared_bt.skip_next_check("trusted").await;
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                shared_bt.readd_for_seeding(
+                    "trusted",
+                    trusted.clone(),
+                    folder.clone(),
+                    None,
+                    0,
+                    None,
+                ),
+            )
+            .await
+            .expect("trusted data does not wait for a permit")
+            .expect("trusted data seeds without its piece layers");
+            assert!(crate::bt_downloader::piece_layers::is_missing(&cached(
+                &trusted
+            )));
+
+            let readd = shared_bt.readd_for_seeding(
+                "checked",
+                checked.clone(),
+                folder.clone(),
+                None,
+                0,
+                None,
+            );
+            tokio::pin!(readd);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), &mut readd)
+                    .await
+                    .is_err(),
+                "reading the file must wait for a permit"
+            );
+            drop(permits);
+            tokio::time::timeout(Duration::from_secs(30), readd)
+                .await
+                .expect("a free permit lets the check go on")
+                .expect("intact file seeds");
+            assert!(!crate::bt_downloader::piece_layers::is_missing(&cached(
+                &checked
+            )));
+            assert_eq!(
+                shared_bt.piece_layer_permits.available_permits(),
+                crate::bt_downloader::session::DISK_CHECK_CONCURRENCY
+            );
+        });
     }
 
     fn inner_params(
