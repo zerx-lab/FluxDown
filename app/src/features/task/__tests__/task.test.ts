@@ -455,6 +455,16 @@ describe("日志", () => {
     expect(lines[0]).toMatch(/记录 1$/);
   });
 
+  test("详情里的日志卡片直接复制全部日志，不只是显示的几条", async () => {
+    const entries = Array.from({ length: PAGE + 20 }, (_, index) => entry(index + 1));
+    const { app, fake } = await openTask("t-iso", (core) => journal(core, entries));
+    await app.press("id:task-tab-log");
+    await app.press("id:task-log-copy");
+    await app.waitUntil(() => fake.argsOf("clipboard.write").length === 1);
+    const [{ text }] = fake.argsOf<{ text: string }>("clipboard.write");
+    expect(text.split("\n")).toHaveLength(entries.length);
+  });
+
   test("更早的记录取不到时停下转圈，点重试接着取", async () => {
     const { app, fake, says, until } = await openFullLog();
     const queries = () => fake.argsOf(METHOD.DAEMON_TASK_ACTIVITY).length;
