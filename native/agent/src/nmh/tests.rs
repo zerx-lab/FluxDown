@@ -446,6 +446,33 @@ async fn native_capture_receipt_separates_rejection_lost_reply_and_legacy_creati
         .expect("client closed");
 }
 
+/// 任务行太宽时 daemon 拒绝整页，浮窗列表改用更小的页，而不是报错。
+#[tokio::test]
+async fn task_list_retries_with_smaller_pages_when_rows_are_too_wide() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use fluxdown_protocol::{ApplicationErrorCode, RpcErrorData, RpcErrorObject, method};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let daemon = Arc::new(crate::daemon_client::DaemonClient::answering({
+        let calls = Arc::clone(&calls);
+        move |name| {
+            assert_eq!(name, method::DAEMON_TASK_LIST);
+            if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                return Err(RpcErrorObject::application(
+                    "too large",
+                    RpcErrorData::new(ApplicationErrorCode::InvalidArgument, false),
+                ));
+            }
+            Ok(json!([]))
+        }
+    }));
+    let (service, _) = service_with_silent_download(daemon);
+    let reply = serde_json::to_value(service.task_list(1).await).expect("reply");
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
 #[tokio::test]
 async fn download_reply_carries_transaction_ids_and_capture_status_follows_resolution() {
     let daemon = Arc::new(crate::daemon_client::DaemonClient::disconnected());

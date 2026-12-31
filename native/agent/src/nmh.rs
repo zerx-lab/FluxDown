@@ -804,7 +804,7 @@ impl NmhService {
     async fn task_list(&self, msg_id: u64) -> PipeResponse {
         // 大任务表不能一次取回：分页拉取，每页只留简报需要的行（未完成的全部 + 最近完成的
         // 若干），内存与任务总数无关。
-        let limit = fluxdown_protocol::TASK_PAGE_MAX_LIMIT;
+        let mut limit = fluxdown_protocol::TASK_PAGE_MAX_LIMIT;
         let mut kept: Vec<TaskDto> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -818,6 +818,11 @@ impl NmhService {
                 .await
             {
                 Ok(page) => page,
+                // 行太宽，一页装不进单帧：减半重试，直到单行。
+                Err(error) if error.code == ApplicationErrorCode::InvalidArgument && limit > 1 => {
+                    limit /= 2;
+                    continue;
+                }
                 Err(error) => return PipeResponse::error(msg_id, format!("{:?}", error.code)),
             };
             let last = page.len() < limit;
