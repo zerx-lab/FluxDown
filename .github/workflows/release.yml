@@ -517,11 +517,8 @@ jobs:
           FLUXDOWN_ANALYTICS_APP_KEY: ${{ secrets.ANALYTICS_APP_KEY }}
         run: |
           if ($env:FLUXCLOUD_BASE_URL_SECRET) { $env:FLUXCLOUD_BASE_URL = $env:FLUXCLOUD_BASE_URL_SECRET }
-          # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
-          cargo build --locked --release --target ${{ matrix.target }} -p fluxdown_ui_app --bins
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release --target ${{ matrix.target }} `
-            -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh `
+            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh `
             --features fluxdown_agent/desktop --bins
 
       # MSVC CRT 随应用目录分发：干净系统（无 VCRedist）上否则 STATUS_DLL_NOT_FOUND。
@@ -1008,10 +1005,8 @@ jobs:
           FLUXDOWN_ANALYTICS_APP_KEY: ${{ secrets.ANALYTICS_APP_KEY }}
         run: |
           if [ -n "$FLUXCLOUD_BASE_URL_SECRET" ]; then export FLUXCLOUD_BASE_URL="$FLUXCLOUD_BASE_URL_SECRET"; fi
-          # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
-          cargo build --locked --release -p fluxdown_ui_app --bins
           cargo build --locked --release \
-            -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
+            -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
             --features fluxdown_agent/desktop --bins
 
       - name: Download appimagetool

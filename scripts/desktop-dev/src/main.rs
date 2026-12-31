@@ -6,11 +6,10 @@ use std::process::{Command, ExitCode, ExitStatus};
 #[cfg(target_os = "macos")]
 mod macos;
 
-/// 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，
-/// 同一次 cargo 调用会合并 feature。
-const BUILD_UI: &[&str] = &["build", "-p", "fluxdown_ui_app", "--bins"];
-const BUILD_SERVICES: &[&str] = &[
+const BUILD: &[&str] = &[
     "build",
+    "-p",
+    "fluxdown_ui_app",
     "-p",
     "fluxdown_agent",
     "-p",
@@ -75,17 +74,15 @@ fn run() -> io::Result<u8> {
     }
     eprintln!("desktop-dev: building UI, agent, daemon and browser relay...");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for arguments in [BUILD_UI, BUILD_SERVICES] {
-        let mut build = Command::new(&cargo);
-        build.current_dir(&root).args(arguments);
-        no_console_window(&mut build);
-        let status = build.status()?;
-        if !status.success() {
-            eprintln!(
-                "desktop-dev: build failed; no UI launched. On Windows, exit running binaries before rebuilding them."
-            );
-            return Ok(exit_code(status));
-        }
+    let mut build = Command::new(cargo);
+    build.current_dir(&root).args(BUILD);
+    no_console_window(&mut build);
+    let status = build.status()?;
+    if !status.success() {
+        eprintln!(
+            "desktop-dev: build failed; no UI launched. On Windows, exit running binaries before rebuilding them."
+        );
+        return Ok(exit_code(status));
     }
     fs::write(&marker, binary_stamp(&desktop)?)?;
     if !build_only && activate_existing(&desktop)? {

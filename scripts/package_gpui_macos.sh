@@ -72,13 +72,10 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   for arch in $ARCHS; do
     triple=$(triple_of "$arch")
     echo "== build $triple (min macOS $(min_of "$arch"))"
-    # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
-    for packages in "-p fluxdown_ui_app" \
-      "-p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop"; do
-      # shellcheck disable=SC2086
-      FLUXDOWN_APP_VERSION="${FLUXDOWN_APP_VERSION:-$VERSION}" MACOSX_DEPLOYMENT_TARGET=$(min_of "$arch") \
-        cargo build --locked --release --target "$triple" $packages --bins
-    done
+    FLUXDOWN_APP_VERSION="${FLUXDOWN_APP_VERSION:-$VERSION}" MACOSX_DEPLOYMENT_TARGET=$(min_of "$arch") \
+      cargo build --locked --release --target "$triple" \
+      -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh \
+      --features fluxdown_agent/desktop --bins
   done
 fi
 

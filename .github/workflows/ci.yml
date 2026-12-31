@@ -252,10 +252,7 @@ jobs:
 
       # 测试代码同样过 clippy：测试里允许 unwrap/expect（clippy.toml），其余 lint 一视同仁。
       - name: cargo clippy
-        # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
-        run: |
-          cargo clippy --workspace --exclude fluxdown_ui_app --exclude fluxdown_ui_plugin_ui --all-targets -- -D warnings
-          cargo clippy -p fluxdown_ui_app -p fluxdown_ui_plugin_ui --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # 插件桌面类型由 gpui-shell 组件目录 + fluxdown 宿主模块生成，入库副本必须与生成结果一致。
       - name: plugin desktop typings drift
@@ -282,10 +279,7 @@ jobs:
       # 只有这条组合能暴露。check 不做代码生成，几分钟内完成。
       - &linux-desktop-check
         name: release desktop build combination (check)
-        # 桌面端单独构建：engine 给 quickjs-jit 开 `parallel`，NSH 在该 feature 下编译不过，同一次 cargo 调用会合并 feature。
-        run: |
-          cargo check --locked -p fluxdown_ui_app --bins
-          cargo check --locked -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
+        run: cargo check --locked -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
 
   macos-compat:
     name: macOS deployment targets and imports
