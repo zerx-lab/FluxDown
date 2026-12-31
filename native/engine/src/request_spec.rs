@@ -138,6 +138,9 @@ pub enum RequestBodyDecoded {
 pub struct RequestSpec {
     pub method: reqwest::Method,
     pub cookies: String,
+    /// `cookies` 与 Authorization 归属的地址；`None` = 归属请求地址自身。直链音轨沿用画面的
+    /// 身份时设为画面地址，跨站的音轨地址因此收不到画面站点的登录状态。运行期字段，不落库。
+    pub credential_origin: Option<String>,
     /// HLS 任务的会话，和捕获的请求身份一起换代，不进入持久化快照。
     #[doc(hidden)]
     pub session_cookies: Option<SessionCookies>,

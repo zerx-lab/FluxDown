@@ -132,12 +132,13 @@ impl<'s> HttpRequest<'s> {
         self
     }
 
+    /// 凭据归属：请求级锚点优先，其次是整份身份的归属地址，最后才是请求自身的地址。
     fn credential_anchor(&self, url: &Url) -> Option<Url> {
-        match &self.anchor {
-            Some(Anchor::Credentials(source) | Anchor::CachedRedirect(source)) => {
-                Url::parse(source).ok()
-            }
-            None => Some(url.clone()),
+        match (&self.anchor, &self.spec.credential_origin) {
+            (Some(Anchor::Credentials(source)), _)
+            | (_, Some(source))
+            | (Some(Anchor::CachedRedirect(source)), None) => Url::parse(source).ok(),
+            (None, None) => Some(url.clone()),
         }
     }
 
@@ -168,12 +169,12 @@ impl<'s> HttpRequest<'s> {
                 .await?);
         };
         let anchor = self.credential_anchor(&url);
-        let delivery_source = match &self.anchor {
-            Some(Anchor::CachedRedirect(_)) => anchor.as_ref(),
-            _ => Some(&url),
+        let redirect_source = match &self.anchor {
+            Some(Anchor::CachedRedirect(source)) => Url::parse(source).ok(),
+            _ => Some(url.clone()),
         };
         let delivery = self.spec.offline_delivery.as_deref().and_then(|sources| {
-            let issued = delivery_source?.as_str();
+            let issued = redirect_source.as_ref()?.as_str();
             sources.iter().find(|source| source.url == issued)
         });
         let delivery_url = delivery.and_then(|source| Url::parse(&source.url).ok());
@@ -945,6 +946,18 @@ mod tests {
             .unwrap();
         assert_eq!(cached.status(), reqwest::StatusCode::PARTIAL_CONTENT);
         assert_eq!(cached.text().await.unwrap(), "video");
+        // 音轨身份的凭据归属画面地址，不改变缓存跳转所用的投递凭据。
+        let anchored = RequestSpec {
+            credential_origin: Some(audio.clone()),
+            ..spec.clone()
+        };
+        let cached = build_request(&client, target.as_str(), reqwest::Method::GET, &anchored)
+            .header("Range", "bytes=0-4")
+            .cached_redirect_from(&video)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.text().await.unwrap(), "video");
         let direct_audio = range_request(&audio).anchor(&video).send().await.unwrap();
         assert_eq!(direct_audio.text().await.unwrap(), "audio");
         assert_eq!(
@@ -952,7 +965,7 @@ mod tests {
                 .iter()
                 .map(|hop| hop.path.as_str())
                 .collect::<Vec<_>>(),
-            ["/video", "/media", "/media", "/media"]
+            ["/video", "/media", "/media", "/media", "/media"]
         );
     }
 

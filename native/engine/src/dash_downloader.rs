@@ -250,14 +250,19 @@ impl SegmentDownloadContext<'_> {
 
 /// 音频轨的请求身份：沿用当前凭据，但 UA 脱困、刷新次数与成功记录独立于视频轨。
 /// 两轨常在不同主机，视频轨成功不能证明音频轨的首个 403 与 UA 无关。
+///
+/// 凭据仍归属画面地址：音轨地址可能由网页给出，跨站时不能收到画面站点的登录状态。
 fn audio_identity(p: &DownloadParams, video: &DownloadSpec) -> Arc<DownloadSpec> {
     Arc::new(
-        DownloadSpec::new((*video.current()).clone())
-            .with_connection_cap(p.connection_cap)
-            .with_refresher(crate::intercept::Refresher::for_params(
-                p,
-                crate::url_kind::ProtocolKind::Dash,
-            )),
+        DownloadSpec::new(RequestSpec {
+            credential_origin: Some(p.url.clone()),
+            ..(*video.current()).clone()
+        })
+        .with_connection_cap(p.connection_cap)
+        .with_refresher(crate::intercept::Refresher::for_params(
+            p,
+            crate::url_kind::ProtocolKind::Dash,
+        )),
     )
 }
 
@@ -1082,8 +1087,8 @@ async fn probe_track(
     url: &str,
     saved_video: Option<(&Path, &DashRawVideo)>,
 ) -> Result<TrackProbe, DownloadError> {
-    // 轨自身即同源基准：探测按该轨的请求身份发出，不做跨源凭据过滤。
-    let ctx = request_ctx(p, spec, url);
+    // 两轨都以画面地址为凭据基准：画面即它自己，跨站的音轨收不到画面站点的登录状态。
+    let ctx = request_ctx(p, spec, &p.url);
     match ctx.send(DashRequest::TrackProbe, url, Some("0-0")).await {
         Ok(resp) if resp.status().is_success() => {
             let mut probe = track_probe_from_headers(resp.status(), resp.headers());
@@ -4381,6 +4386,80 @@ mod tests {
             b"another task's paused partial"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_pair_audio_on_another_site_never_receives_the_video_credentials() {
+        const BODY: usize = 4 * 1024 * 1024;
+        // 支持 Range：音轨走探测 + 分段的完整路径。
+        let (address, hits) = serve_with_headers(|request| {
+            let range = request.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                let (start, end) = name
+                    .eq_ignore_ascii_case("range")
+                    .then(|| value.trim().strip_prefix("bytes=")?.split_once('-'))??;
+                let end = end.parse().unwrap_or(BODY - 1).min(BODY - 1);
+                Some((start.parse::<usize>().ok()?, end))
+            });
+            let (start, end) = range.unwrap_or((0, BODY - 1));
+            let headers = format!(
+                "Accept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{BODY}\r\nContent-Type: audio/mp4\r\n"
+            );
+            (206, headers, vec![b'a'; end - start + 1])
+        })
+        .await;
+        for (audio_host, expected) in [("localhost", false), ("127.0.0.1", true)] {
+            hits.lock().unwrap().clear();
+            let dir = scratch_dir("pair_credentials");
+            let db = dash_db(&dir).await;
+            let mut p = dash_params(
+                &format!("http://127.0.0.1:{}/video", address.port()),
+                &dir,
+                &db,
+                std::sync::Arc::new(crate::intercept::NoopInterceptor),
+                false,
+            );
+            p.segment_count = 4;
+            p.spec.cookies = "session=secret".to_owned();
+            p.spec
+                .extra_headers
+                .insert("Authorization".to_owned(), "Basic c2VjcmV0".to_owned());
+            let audio_url = format!("http://{audio_host}:{}/audio", address.port());
+            p.audio_url = Some(audio_url.clone());
+            let spec = run_spec(&p);
+            let mut failed_audio = false;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                super::run_track_pair_inner(&p, &spec, &audio_url, &mut failed_audio),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+
+            let requests = hits.lock().unwrap().clone();
+            let carries = |request: &str| {
+                let request = request.to_ascii_lowercase();
+                (
+                    request.contains("\r\ncookie: session=secret"),
+                    request.contains("\r\nauthorization: basic"),
+                )
+            };
+            let of = |target: &str| {
+                requests
+                    .iter()
+                    .filter(|request| request_target(request) == target)
+                    .map(|request| carries(request))
+                    .collect::<Vec<_>>()
+            };
+            let (video, audio) = (of("/video"), of("/audio"));
+            assert!(video.iter().all(|sent| *sent == (true, true)), "{video:?}");
+            assert!(audio.len() > 1, "probe and body: {audio:?}");
+            assert!(
+                audio.iter().all(|sent| *sent == (expected, expected)),
+                "{audio_host}: {audio:?}"
+            );
+        }
     }
 
     #[tokio::test]
