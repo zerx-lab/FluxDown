@@ -447,6 +447,7 @@
 
 ## Web SPA
 
+- **带 `overflow-hidden` 的卡片放进限高的滚动列必须加 `shrink-0`**：`overflow` 非 visible 时弹性子项的自动最小高度变成 0，内容超高时先压扁它而不是出现滚动，选项整块消失（#1533，Webhook 高级选项高度为 0）→ `web/src/ui/Form.tsx::OptionGroup`，回归 `Form.test.ts`。
 - **录制预览不从 URL 猜文件名**：Web `dialogs/model.ts::recordingFileName` 与引擎 `download_manager.rs` 的显式 FLV 命名一致。未改名用 `live.flv`，用户输入缺 `.flv` 时分类按补齐后的名称预测。普通下载的 URL 推名会让预览、分类和成品不一致。
 - **NSH 显式 HTTP-FLV 不是普通 URL 导入**：不做 URL 分词/批量探测，独立调用录制方法；未知方法或回执丢失不能回落普通创建、也不能无确认再发一次。结束留给录制状态机，不给旧流普通重下入口。见 `app/src/features/newtask/{formLinks,readiness,submit}.ts` 与 `app/src/features/downloads/actions/{commands,rules}.ts`。
 - **直接运行调试版 headless 要带仓库的栈设置**：从 `target/debug` 启动 agent 不会自动读取 `.cargo/config.toml`，需继承 `RUST_MIN_STACK=8388608` 或从 Cargo 启动。登录报密钥拒绝时先看隔离目录 `fluxdownd.stderr.log` 和 supervisor 日志；daemon 栈溢出反复重启会中断迁移和密钥采纳。
