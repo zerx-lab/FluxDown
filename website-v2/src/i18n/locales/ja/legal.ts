@@ -25,7 +25,7 @@ export default {
     },
     eyebrow: "法的事項・プライバシー",
     title: "プライバシーポリシー<em></em>",
-    updated: "2026年12月29日",
+    updated: "December 31, 2026",
     intro:
       'FluxDown（以下、「当社」または「本ソフトウェア」といいます）は、お客様のプライバシーの保護に努めております。本プライバシーポリシーでは、FluxDownデスクトップアプリケーション、iOSおよびAndroid向けのモバイルアプリ、ブラウザー拡張機能、オプションのFluxDownアカウント、および本ウェブサイトをご利用いただく際に、当社がどのような情報を収集し、どのような情報を収集しないのか、またお客様のデータがどのように取り扱われるのかについて説明します。',
     sections: [
@@ -86,16 +86,17 @@ export default {
       {
         id: "community",
         title: "コミュニティ高速化",
-        body: "サインインしていて、アカウントが対象である場合、FluxDownはダウンロードを速くするために、同じ公開ファイルの一部を他のユーザーの端末から取得します。これはアカウントの機能として自動的に適用され、サインアウトすると停止します。この機能が使われる場合、当社は次の情報を取り扱います。",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. When it is used, we process:",
         items: [
-          "<strong>当社に送信される情報：</strong>同じファイルを見つけるための、公開ダウンロードのアドレス、サイズ、バージョンタグ（ETag）。および、双方を接続し、貢献量を数えるための、この機能で使う端末識別子、お使いのネットワークアドレス、転送バイト数。アドレスは、一致するものが見つかるかどうかにかかわらず送信されます。当社はお使いのIPアドレスから、地域と通信事業者を推定します。プライベートなアドレス、認証情報を含むアドレス、プロキシ経由のダウンロードが送信されることはありません。",
+          "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads that use a proxy set in FluxDown are never sent.",
+          "<strong>System proxies and VPNs:</strong> community connections, and the requests to FluxCloud that set them up, bypass your system proxy (including TUN mode) and VPN and use your physical network directly, so other users and FluxCloud can see your real public IP address even while one is on. To learn its public address and network type, the app also contacts public STUN servers run by third parties (such as Cloudflare, Bilibili and Xiaomi) the same way, and they see that address too. Downloads from the origin server still follow FluxDown's proxy settings and your system's routing. To check that a file is public, the app may look up its domain name through a public DNS service (such as AliDNS or Cloudflare).",
           "<strong>ダウンロード結果：</strong>コミュニティを利用したダウンロードが終了すると、アプリはその結果をFluxDownのサーバー（FluxCloud）に報告します。内容は、ダウンロードアドレス、ファイルサイズ、ファイルのチェックサム、配信元サーバーから取得したバイト数とコミュニティから取得したバイト数、開始時刻、終了時刻、所要時間、ファイル検査の結果です。当社はこれを、誤ったファイル記録を見つけ、ダウンロードの割り振り方を改善するために使います。",
           "<strong>接続結果：</strong>他の端末への接続を試みるたびに、アプリは接続できたかどうか、どのように接続したか、失敗した段階、ネットワークの種類（NAT）、各段階にかかった時間を報告します。当社のサーバーには集計した件数のみが保存され、お使いのアカウント、端末、アドレスとは関連付けられません。",
           "<strong>コミュニティのデータが一致しない場合：</strong>コミュニティから取得したデータが配信元サーバーのものと異なる場合、アプリはコミュニティのデータを破棄し、代わりに配信元サーバーからダウンロードします。",
           "<strong>他のユーザーに見える情報：</strong>お使いのパブリックIPアドレス、上記の端末識別子、使用しているアプリ、ネットワークの種類（NAT）、やり取りしているファイル。同じパブリックアドレスを使っているユーザーには、お使いのローカルネットワークアドレスも見えます。この識別子は機能を使い続けている間は変わらないため、他の人が同じ端末の活動を結び付けるのに利用できます。7日間使わないと、新しいものに置き換えられます。2台の端末は直接接続します。",
-          "<strong>他のユーザーを手伝う：</strong>初期設定ではオフです。アカウントページからオンにします。オンにすると、FluxDownは、お使いの端末でダウンロードし、今もダウンロードフォルダーにある公開ファイルを報告してアップロードします。これにはアップロードの帯域幅とデータ通信量が使われ、インターネット事業者が通信速度を制限する可能性があります。ファイル名はダウンロードアドレスから取得され、端末内のファイル名やパスが送信されることはありません。いつでもオフにできます。",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown helps in two ways: it reports and uploads public files you downloaded that are still in the download folder, and it downloads parts of public files from the origin server for other users, including files you have never downloaded. Those parts are passed on without being saved on your device, and the origin server sees your public IP address. Helping uses bandwidth and data in both directions, and your internet provider may slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
           "<strong>アップロードの上限：</strong>アップロード速度と1日のアップロード量は、ご自身で設定します。FluxCloudがこれらを制限することも、勝手に引き上げることもありません。",
-          "<strong>保存期間：</strong>転送記録は、標準で180日間保存されます。ファイル自体に関する情報（アドレス、サイズ、チェックサム、検査結果）はお使いのアカウントと関連付けられず、同じファイルを再び見つけられるよう、より長く保存されます。アカウントを削除した後も、監査と不正利用への対応のため、一部の転送記録は保存期間が終わるまで残ります。",
+          "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. If you turn on helping other users, the record of which files your devices reported is kept until you delete your account. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
         ],
       },
       {
@@ -177,6 +178,7 @@ export default {
         items: [
           "アプリのアカウント設定で、いつでもサインアウトしたり、個々のデバイスをアカウントから削除したりできます。",
           "設定で、設定の同期、クラウド通知、および匿名の利用状況カウンターのオン／オフを切り替えられます。",
+          "Turn community acceleration, and helping other users, on or off separately on the account page.",
           "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
           'FluxDown アカウントは、アプリ内でいつでも削除できます：設定 → アカウント → アカウントの削除（パスワードまたはメールコードによる確認が必要です）。これにより、アカウント、サインイン済みのデバイス、同期済みの設定、送信したリンク、通知設定、プライベート拡張機能の権限が完全に削除され、プライベート拡張機能のダウンロード記録も消去されます。管理者によるアクセス権の付与・取り消しに関する操作ログはセキュリティ監査のために保持されますが、それ以降はお客様のアカウントとは関連付けられなくなります。注文記録は、法令で義務付けられている場合にのみ保持されます。ダウンロードしたファイルはデバイス上に残ります。アプリにアクセスできない場合は、アカウントに登録されているメールアドレスから <a href="{feedback}">フィードバックページ</a> までご連絡ください。',
         ],
@@ -226,7 +228,7 @@ export default {
     },
     eyebrow: "法律・利用規約",
     title: "<em>サービス</em>利用規約",
-    updated: "2026年12月29日",
+    updated: "December 31, 2026",
     intro:
       'FluxDownのソフトウェア、ブラウザー拡張機能、FluxCloudクラウドサービス、およびウェブサイト（以下、総称して「本サービス」）をご利用になる前に、本利用規約（以下、「本規約」）をよくお読みください。本サービスをご利用いただくことで、お客様は本規約に拘束されることに同意したものとみなされます。',
     sections: [
@@ -260,12 +262,12 @@ export default {
       {
         id: "community",
         title: "コミュニティ高速化",
-        body: "サインインしていて、アカウントが対象である場合、FluxDownはダウンロードを速くするために、同じ公開ファイルの一部を他のユーザーの端末から取得します。これはアカウントの機能として自動的に適用され、サインアウトすると停止します。この機能を利用することで、次の事項に同意したことになります。",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. By using it you accept the following:",
         items: [
           "<strong>FluxDownに送信されるデータ：</strong>公開ダウンロードのアドレス、サイズ、バージョンタグ、この機能で使う端末識別子、お使いのネットワークアドレス、転送バイト数。コミュニティを利用したダウンロードが終了すると、アプリはその結果も報告します。内容は、ダウンロードアドレス、ファイルサイズ、ファイルのチェックサム、配信元サーバーから取得したバイト数とコミュニティから取得したバイト数、開始時刻、終了時刻、所要時間、ファイル検査の結果で、当社はこれを誤ったファイル記録の発見と割り振り方の改善に使います。他の端末への接続を試みるたびに、アプリは接続できたかどうかとその方法、失敗した段階、ネットワークの種類（NAT）、各段階にかかった時間を報告します。保存されるのは集計した件数のみで、お使いのアカウント、端末、アドレスとは関連付けられません。",
           "<strong>他のユーザーに見える情報：</strong>お使いのパブリックIPアドレス、上記の端末識別子、使用しているアプリ、ネットワークの種類（NAT）、やり取りしているファイル。同じパブリックアドレスを使っているユーザーには、お使いのローカルネットワークアドレスも見えます。2台の端末は直接接続します。",
           "<strong>一致しないデータ：</strong>コミュニティから取得したデータが配信元サーバーのものと異なる場合、アプリはそのデータを破棄し、代わりに配信元サーバーからダウンロードします。",
-          "<strong>他のユーザーを手伝う：</strong>初期設定ではオフです。アカウントページからオンにでき、いつでもオフにできます。オンにすると、FluxDownは、お使いの端末でダウンロードし、今もダウンロードフォルダーにある公開ファイルを報告してアップロードします。これにはアップロードの帯域幅とデータ通信量が使われ、インターネット事業者が通信速度を制限する可能性があります。",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, and downloads parts of public files from the origin server for other users, including files you have never downloaded; the origin server then sees your public IP address. This uses bandwidth and data in both directions and may lead your internet provider to slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use.",
           "<strong>アップロードの上限：</strong>アップロード速度と1日のアップロード量は、ご自身で設定します。FluxCloudがこれらを制限することも、勝手に引き上げることもありません。",
           'このデータの取り扱い方法と保存期間については、<a href="{privacy}#community">プライバシーポリシー</a>に記載しています。',
         ],

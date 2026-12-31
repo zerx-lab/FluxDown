@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Standardmäßig privat",
     title: "Downloads sind <em>dein</em> Geschäft.",
-    lede: "Kein Konto, keine Werbung, kein Tracking deiner Downloads. Die Nutzungsanalytik besteht aus zwei anonymen Zählern — Installation und Aktivität heute — und du kannst sie ausschalten. Alles andere verlässt dein Gerät nur, wenn du eine Funktion aktivierst, die es benötigt.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Lokal zuerst", v: "Aufgaben, Verlauf und Einstellungen werden in einer lokalen SQLite-Datenbank gespeichert; Server können PostgreSQL verwenden." },
       { k: "Open Source", v: "AGPL-3.0. Lies jede Codezeile, die mit deinem Netzwerk interagiert." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "App_installiert", note: "einmal", sent: true, v: "anonym" },
       { k: "App_aktiv", note: "täglich", sent: true, v: "anonym · kann deaktiviert werden" },
-      { k: "Downloadverlauf", note: "", sent: false, v: "nie" },
-      { k: "Dateinamen & URLs", note: "", sent: false, v: "nur mit aktivierten Cloud-Funktionen" },
+      { k: "Downloadverlauf", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "Dateinamen & URLs", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "BT-Leecher-Beweismeldung", note: "Opt-in", sent: false, v: "standardmäßig aus · keine Dateinamen" },
       { k: "Konto / Identität", note: "", sent: false, v: "nicht erforderlich für den Download" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

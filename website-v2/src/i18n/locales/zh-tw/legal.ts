@@ -25,7 +25,7 @@ export default {
     },
     eyebrow: "法律 · 隱私",
     title: "隱私權<em>政策</em>",
-    updated: "2026 年 12 月 29 日",
+    updated: "December 31, 2026",
     intro:
       'FluxDown（「我們」、「我們的」或「本軟體」）致力於保護您的隱私權。本隱私權政策說明了當您使用 FluxDown 桌上型應用程式、iOS 和 Android 版 FluxDown 行動應用程式、瀏覽器擴充功能、選用的 FluxDown 帳號，以及本網站時，我們會收集哪些資訊、不會收集哪些資訊，以及您的資料將如何被處理。',
     sections: [
@@ -86,16 +86,17 @@ export default {
       {
         id: "community",
         title: "社群加速",
-        body: "當您已登入且帳號符合資格時，FluxDown 會從其他使用者的裝置取得同一個公開檔案的部分內容，以加快下載速度。此功能隨您的帳號自動套用，並在您登出時停止。使用此功能時，我們會處理：",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. When it is used, we process:",
         items: [
-          "<strong>傳送給我們的內容：</strong>公開下載項目的位址、大小及版本標籤（ETag），用於尋找相同的檔案；以及此功能使用的裝置識別碼、您的網路位址和已傳輸的位元組數，用於讓雙方連線並計算貢獻量。無論是否找到相符的檔案，位址都會傳送。我們使用您的 IP 位址推斷您所在的地區和網路業者。私人位址、含有帳號密碼等登入憑證的位址，以及透過代理伺服器進行的下載，一律不會傳送。",
+          "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads that use a proxy set in FluxDown are never sent.",
+          "<strong>System proxies and VPNs:</strong> community connections, and the requests to FluxCloud that set them up, bypass your system proxy (including TUN mode) and VPN and use your physical network directly, so other users and FluxCloud can see your real public IP address even while one is on. To learn its public address and network type, the app also contacts public STUN servers run by third parties (such as Cloudflare, Bilibili and Xiaomi) the same way, and they see that address too. Downloads from the origin server still follow FluxDown's proxy settings and your system's routing. To check that a file is public, the app may look up its domain name through a public DNS service (such as AliDNS or Cloudflare).",
           "<strong>下載結果：</strong>當使用過社群加速的下載結束時，應用程式會向 FluxDown 的伺服器（FluxCloud）回報結果：下載位址、檔案大小、檔案校驗碼、來自原始伺服器和來自社群的位元組數、開始時間、結束時間與持續時間，以及檔案檢查的結果。我們利用這些資料找出錯誤的檔案紀錄，並改善下載的排程方式。",
           "<strong>連線結果：</strong>每次嘗試連線至其他裝置後，應用程式會回報是否連線成功、連線方式、失敗的階段、網路類型（NAT）以及各階段花費的時間。我們的伺服器只保留彙總後的次數，這些次數不會與您的帳號、裝置或位址建立關聯。",
           "<strong>如果社群資料不相符：</strong>當來自社群的資料與原始伺服器不同時，應用程式會捨棄社群資料，改從原始伺服器下載。",
           "<strong>其他使用者可以看到的內容：</strong>您的公用 IP 位址、該裝置識別碼、您使用的應用程式、您的網路類型（NAT）以及正在交換的檔案；位於相同公用位址後方的使用者還可以看到您的區域網路位址。只要您持續使用此功能，識別碼就不會改變，因此他人可以利用它將同一裝置的活動串連起來；識別碼在 7 天未使用後會更換。兩部裝置之間直接連線。",
-          "<strong>協助他人：</strong>預設為關閉；您可以從帳號頁面開啟。開啟後，FluxDown 會回報並上傳您下載過且仍在下載資料夾中的公開檔案。這會使用上傳頻寬和數據流量，您的網路服務供應商可能會降低您的連線速度。檔案名稱取自下載位址；本機檔案名稱和路徑一律不會傳送。您可以隨時關閉此功能。",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown helps in two ways: it reports and uploads public files you downloaded that are still in the download folder, and it downloads parts of public files from the origin server for other users, including files you have never downloaded. Those parts are passed on without being saved on your device, and the origin server sees your public IP address. Helping uses bandwidth and data in both directions, and your internet provider may slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
           "<strong>上傳限制：</strong>上傳速度和每日上傳量由您自行設定。FluxCloud 不會限制這些設定，也不會替您調高。",
-          "<strong>保存期限：</strong>傳輸紀錄預設保存 180 天。關於檔案本身的資訊（位址、大小、校驗碼和檢查結果）不會與您的帳號建立關聯，且保存時間較長，以便能再次找到相同的檔案。您刪除帳號後，部分傳輸紀錄仍會保留至保存期限屆滿，供稽核和處理濫用行為之用。",
+          "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. If you turn on helping other users, the record of which files your devices reported is kept until you delete your account. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
         ],
       },
       {
@@ -177,6 +178,7 @@ export default {
         items: [
           "隨時在應用程式的帳號設定中登出，或從帳號中移除個別裝置。",
           "在設定中開啟或關閉設定同步、雲端通知以及匿名使用計數器。",
+          "Turn community acceleration, and helping other users, on or off separately on the account page.",
           "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
           '隨時在應用程式中刪除你的 FluxDown 帳號：設定 → 帳號 → 刪除帳號（需以密碼或電子郵件代碼確認）。此操作將永久刪除你的帳號、已登入的裝置、已同步的設定、已傳送的連結、通知設定及私人擴充套件授權，並清除你的私人擴充套件下載記錄。管理員授予與撤銷存取權的操作日誌會保留以供安全審核，但不再與你的帳號相關聯。訂單記錄僅在法律要求下予以保留。你已下載的檔案仍會保留在裝置上。若無法存取應用程式，請透過你的帳號電子郵件，於 <a href="{feedback}">意見回饋頁面</a> 與我們聯絡。',
         ],
@@ -226,7 +228,7 @@ export default {
     },
     eyebrow: "法律 · 條款",
     title: "<em>服務</em>條款",
-    updated: "2026 年 12 月 29 日",
+    updated: "December 31, 2026",
     intro:
       '請在使用 FluxDown 軟體、瀏覽器外掛程式、FluxCloud 雲端服務及網站（統稱「本服務」）前，仔細閱讀本服務條款（「條款」）。使用本服務即表示您同意受本條款約束。',
     sections: [
@@ -260,12 +262,12 @@ export default {
       {
         id: "community",
         title: "社群加速",
-        body: "當您已登入且帳號符合資格時，FluxDown 會從其他使用者的裝置取得同一個公開檔案的部分內容，以加快下載速度。此功能隨您的帳號自動套用，並在您登出時停止。使用此功能即表示您接受以下事項：",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. By using it you accept the following:",
         items: [
           "<strong>傳送給 FluxDown 的資料：</strong>公開下載項目的位址、大小及版本標籤、此功能使用的裝置識別碼、您的網路位址和已傳輸的位元組數。當使用過社群加速的下載結束時，應用程式也會回報結果：下載位址、檔案大小、檔案校驗碼、來自原始伺服器和來自社群的位元組數、開始時間、結束時間與持續時間，以及檔案檢查的結果，我們利用這些資料找出錯誤的檔案紀錄並改善排程。每次嘗試連線至其他裝置後，應用程式會回報是否連線成功及連線方式、失敗的階段、網路類型（NAT）以及各階段花費的時間；僅保留彙總後的次數，且不會與您的帳號、裝置或位址建立關聯。",
           "<strong>其他使用者可見的內容：</strong>您的公用 IP 位址、該裝置識別碼、您使用的應用程式、您的網路類型（NAT）以及正在交換的檔案；位於相同公用位址後方的使用者還可以看到您的區域網路位址。兩部裝置之間直接連線。",
           "<strong>不相符的資料：</strong>當來自社群的資料與原始伺服器不同時，應用程式會捨棄該資料，改從原始伺服器下載。",
-          "<strong>協助他人：</strong>預設為關閉；您可以從帳號頁面開啟，並可隨時關閉。開啟後，FluxDown 會回報並上傳您下載過且仍在下載資料夾中的公開檔案，這會使用上傳頻寬和數據流量，並可能導致您的網路服務供應商降低您的連線速度。",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, and downloads parts of public files from the origin server for other users, including files you have never downloaded; the origin server then sees your public IP address. This uses bandwidth and data in both directions and may lead your internet provider to slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use.",
           "<strong>上傳限制：</strong>上傳速度和每日上傳量由您自行設定。FluxCloud 不會限制這些設定，也不會替您調高。",
           '這些資料的處理方式和保存期限，請參閱<a href="{privacy}#community">隱私權政策</a>。',
         ],

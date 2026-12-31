@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Privato per impostazione predefinita",
     title: "I tuoi download sono <em>affari tuoi</em>.",
-    lede: "Nessun account, nessuna pubblicità, nessun tracciamento di ciò che scarichi. Le analisi sull'utilizzo sono composte da due contatori anonimi — installazioni e attività odierna — e puoi disattivarli. Qualsiasi altra informazione lascia il tuo dispositivo solo quando attivi una funzionalità che ne ha bisogno.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Local-first", v: "Attività, cronologia e impostazioni risiedono in un database SQLite locale; i server possono utilizzare PostgreSQL." },
       { k: "Open source", v: "AGPL-3.0. Leggi ogni riga che interagisce con la tua rete." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "app_installata", note: "una volta", sent: true, v: "anonimo" },
       { k: "app_attiva", note: "giornaliero", sent: true, v: "anonimo · può essere disabilitato" },
-      { k: "cronologia dei download", note: "", sent: false, v: "mai" },
-      { k: "nomi dei file e URL", note: "", sent: false, v: "solo con le funzionalità cloud che abiliti" },
+      { k: "cronologia dei download", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "nomi dei file e URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "prove BT leecher", note: "opt-in", sent: false, v: "disattivato per impostazione predefinita · nessun nome file" },
       { k: "Account / identità", note: "", sent: false, v: "non richiesto per il download" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

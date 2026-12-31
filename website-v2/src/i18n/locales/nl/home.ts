@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Standaard privé",
     title: "Je downloads zijn <em>je</em> zaak.",
-    lede: "Geen account, geen advertenties, geen tracking van wat je downloadt. Gebruiksanalyses bestaan uit twee anonieme tellers — geïnstalleerd en vandaag actief — en je kunt ze uitschakelen. Al het andere verlaat je apparaat alleen wanneer je een functie inschakelt die dat vereist.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Local-first", v: "Taken, geschiedenis en instellingen worden opgeslagen in een lokale SQLite-database; servers kunnen PostgreSQL gebruiken." },
       { k: "Open source", v: "AGPL-3.0. Lees elke regel die met je netwerk communiceert." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "app_geïnstalleerd", note: "eenmaal", sent: true, v: "anoniem" },
       { k: "app_actief", note: "dagelijks", sent: true, v: "anoniem · kan worden uitgeschakeld" },
-      { k: "downloadgeschiedenis", note: "", sent: false, v: "nooit" },
-      { k: "bestandsnamen en URL's", note: "", sent: false, v: "alleen met cloudfuncties schakelt u in" },
+      { k: "downloadgeschiedenis", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "bestandsnamen en URL's", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "BT leech-bewijs", note: "opt-in", sent: false, v: "uitstandaard · geen bestandsnamen" },
       { k: "Account / identiteit", note: "", sent: false, v: "niet vereist om te downloaden" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

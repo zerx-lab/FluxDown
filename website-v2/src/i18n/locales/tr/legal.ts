@@ -25,7 +25,7 @@ export default {
     },
     eyebrow: "Yasal · Gizlilik",
     title: "Gizlilik <em>Politikası</em>",
-    updated: "29 Aralık 2026",
+    updated: "December 31, 2026",
     intro:
       'FluxDown ("biz", "sorumuz" veya "yazılım") gizliliğinizi korumaya kararlıdır. Bu Gizlilik Politikası, FluxDown masaüstü uygulamasını, iOS ve Android için FluxDown mobil uygulamalarını, tarayıcı uzantısını, isteğe bağlı FluxDown hesabını ve bu web sitesini kullandığınızda hangi bilgileri topladığımızı, neyi toplamadığımızı ve verilerinizin nasıl işlendiğini açıklar.',
     sections: [
@@ -86,16 +86,17 @@ export default {
       {
         id: "community",
         title: "Topluluk Hızlandırması",
-        body: "Oturum açtığınızda ve hesabınız uygun olduğunda FluxDown, indirmeyi hızlandırmak için herkese açık aynı dosyanın parçalarını diğer kullanıcıların cihazlarından alır. Hesabınızın bir parçası olarak otomatik uygulanır ve oturumu kapattığınızda durur. Kullanıldığında şunları işleriz:",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. When it is used, we process:",
         items: [
-          "<strong>Bize gönderilenler:</strong> aynı dosyayı bulmak için herkese açık indirmelerin adresi, boyutu ve sürüm etiketi (ETag); iki tarafı birbirine bağlamak ve katkıları saymak için de bu özelliğin kullandığı bir cihaz tanımlayıcısı, ağ adresleriniz ve aktarılan bayt sayıları. Adres, aynı dosya bulunsa da bulunmasa da gönderilir. Bölgenizi ve ağ operatörünüzü tahmin etmek için IP adresinizi kullanırız. Özel adresler, kimlik bilgisi içeren adresler ve proxy üzerinden yapılan indirmeler hiçbir zaman gönderilmez.",
+          "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads that use a proxy set in FluxDown are never sent.",
+          "<strong>System proxies and VPNs:</strong> community connections, and the requests to FluxCloud that set them up, bypass your system proxy (including TUN mode) and VPN and use your physical network directly, so other users and FluxCloud can see your real public IP address even while one is on. To learn its public address and network type, the app also contacts public STUN servers run by third parties (such as Cloudflare, Bilibili and Xiaomi) the same way, and they see that address too. Downloads from the origin server still follow FluxDown's proxy settings and your system's routing. To check that a file is public, the app may look up its domain name through a public DNS service (such as AliDNS or Cloudflare).",
           "<strong>İndirme sonuçları:</strong> topluluğu kullanan bir indirme sona erdiğinde uygulama, sonucunu FluxDown sunucularına (FluxCloud) bildirir: indirme adresi, dosya boyutu, dosya sağlama toplamı, kaynak sunucudan ve topluluktan gelen bayt miktarı, başlangıç zamanı, bitiş zamanı ve süre ile dosya denetiminin sonucu. Bunu hatalı dosya kayıtlarını bulmak ve indirmelerin nasıl planlandığını iyileştirmek için kullanırız.",
           "<strong>Bağlantı sonuçları:</strong> başka bir cihaza bağlanmaya yönelik her denemeden sonra uygulama; bağlanıp bağlanmadığını, nasıl bağlandığını, başarısız olan aşamayı, ağ türünü (NAT) ve her aşamanın ne kadar sürdüğünü bildirir. Sunucularımız yalnızca hesabınızla, cihazınızla veya adresinizle ilişkilendirilmeyen toplu sayıları saklar.",
           "<strong>Topluluk verisi uyuşmazsa:</strong> topluluktan gelen veri kaynak sunucudakinden farklı olduğunda uygulama topluluk verisini atar ve bunun yerine kaynak sunucudan indirir.",
           "<strong>Diğer kullanıcıların görebildikleri:</strong> genel IP adresiniz, söz konusu cihaz tanımlayıcısı, kullandığınız uygulama, ağ türünüz (NAT) ve alınıp verilen dosya; aynı genel adresin arkasındaki kullanıcılar yerel ağ adreslerinizi de görebilir. Özelliği kullanmaya devam ettiğiniz sürece tanımlayıcı değişmez, bu nedenle başkaları aynı cihazdan yapılan etkinlikleri ilişkilendirmek için onu kullanabilir; 7 gün kullanılmadığında yenisiyle değiştirilir. İki cihaz doğrudan bağlanır.",
-          "<strong>Başkalarına yardım etme:</strong> varsayılan olarak kapalıdır; hesap sayfasından siz açarsınız. Açık olduğunda FluxDown, indirdiğiniz ve hâlâ indirme klasöründe bulunan herkese açık dosyaları bildirir ve yükler. Bu, yükleme bant genişliği ve veri kullanır; internet sağlayıcınız bağlantınızı yavaşlatabilir. Dosya adları indirme adresinden alınır; yerel dosya adları ve yolları hiçbir zaman gönderilmez. Bunu istediğiniz zaman kapatabilirsiniz.",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown helps in two ways: it reports and uploads public files you downloaded that are still in the download folder, and it downloads parts of public files from the origin server for other users, including files you have never downloaded. Those parts are passed on without being saved on your device, and the origin server sees your public IP address. Helping uses bandwidth and data in both directions, and your internet provider may slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
           "<strong>Yükleme sınırları:</strong> yükleme hızınızı ve günlük yükleme miktarınızı kendiniz belirlersiniz. FluxCloud bunları kısıtlamaz ve sizin yerinize artırmaz.",
-          "<strong>Saklama süresi:</strong> aktarım kayıtları varsayılan olarak 180 gün saklanır. Dosyanın kendisine ait bilgiler (adres, boyut, sağlama toplamı ve denetim sonucu) hesabınızla ilişkilendirilmez ve aynı dosyanın yeniden bulunabilmesi için daha uzun süre saklanır. Hesabınızı sildikten sonra bazı aktarım kayıtları, denetim ve kötüye kullanımla mücadele amacıyla saklama süresi dolana kadar kalır.",
+          "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. If you turn on helping other users, the record of which files your devices reported is kept until you delete your account. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
         ],
       },
       {
@@ -177,6 +178,7 @@ export default {
         items: [
           "Herhangi bir zamanda oturumu kapatın veya uygulamanın hesap ayarlarından hesabınıza bağlı tekil cihazları kaldırın.",
           "Ayarlar bölümünden eşitleme, bulut bildirimleri ve anonim kullanım sayaçlarını açıp kapatabilirsiniz.",
+          "Turn community acceleration, and helping other users, on or off separately on the account page.",
           "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
           'FluxDown hesabınızı istediğiniz zaman uygulamada silin: Ayarlar → Hesap → Hesabı Sil (parolanızla veya e-posta koduyla onaylanır). Bu işlem hesabınızı, oturum açmış cihazlarınızı, eşitlenen ayarları, gönderilen bağlantıları, bildirim ayarlarını ve özel uzantı yetkilerini kalıcı olarak kaldırır ve özel uzantı indirme kayıtlarınızı siler. Yetki verme ve geri alma işlemlerine ilişkin yönetici işlemleri güvenlik denetimi amacıyla saklanır ancak artık hesabınızla ilişkilendirilmez. Sipariş kayıtları yalnızca yasal zorunluluklar doğrultusunda tutulur. İndirdiğiniz dosyalar cihazınızda kalır. Uygulamaya erişemiyorsanız, hesabınıza ait e-postadan <a href="{feedback}">Geri Bildirim sayfası</a> aracılığıyla bizimle iletişime geçin.',
         ],
@@ -226,7 +228,7 @@ export default {
     },
     eyebrow: "Yasal · Şartlar",
     title: "<em>Hizmet</em> Şartları",
-    updated: "29 Aralık 2026",
+    updated: "December 31, 2026",
     intro:
       'Lütfen FluxDown yazılımını, tarayıcı uzantısını, FluxCloud bulut hizmetlerini ve web sitesini (topluca "Hizmet") kullanmadan önce bu Hizmet Şartlarını ("Şartlar") dikkatlice okuyunuz. Hizmeti kullanarak bu Şartlara tabi olmayı kabul etmiş olursunuz.',
     sections: [
@@ -260,12 +262,12 @@ export default {
       {
         id: "community",
         title: "Topluluk Hızlandırması",
-        body: "Oturum açtığınızda ve hesabınız uygun olduğunda FluxDown, indirmeyi hızlandırmak için herkese açık aynı dosyanın parçalarını diğer kullanıcıların cihazlarından alır. Hesabınızın bir parçası olarak otomatik uygulanır ve oturumu kapattığınızda durur. Bunu kullanarak aşağıdakileri kabul etmiş olursunuz:",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. By using it you accept the following:",
         items: [
           "<strong>FluxDown'a gönderilen veriler:</strong> herkese açık indirmelerin adresi, boyutu ve sürüm etiketi, bu özelliğin kullandığı bir cihaz tanımlayıcısı, ağ adresleriniz ve aktarılan bayt sayıları. Topluluğu kullanan bir indirme sona erdiğinde uygulama ayrıca sonucunu bildirir: indirme adresi, dosya boyutu, dosya sağlama toplamı, kaynak sunucudan ve topluluktan gelen bayt miktarı, başlangıç zamanı, bitiş zamanı ve süre ile dosya denetiminin sonucu; bunları hatalı dosya kayıtlarını bulmak ve planlamayı iyileştirmek için kullanırız. Başka bir cihaza bağlanmaya yönelik her denemeden sonra uygulama; bağlanıp bağlanmadığını ve nasıl bağlandığını, başarısız olan aşamayı, ağ türünü (NAT) ve her aşamanın ne kadar sürdüğünü bildirir; yalnızca hesabınızla, cihazınızla veya adresinizle ilişkilendirilmeyen toplu sayılar saklanır.",
           "<strong>Diğer kullanıcılara görünenler:</strong> genel IP adresiniz, söz konusu cihaz tanımlayıcısı, kullandığınız uygulama, ağ türünüz (NAT) ve alınıp verilen dosya; aynı genel adresin arkasındaki kullanıcılar yerel ağ adreslerinizi de görebilir. İki cihaz doğrudan bağlanır.",
           "<strong>Uyuşmayan veri:</strong> topluluktan gelen veri kaynak sunucudakinden farklı olduğunda uygulama bu veriyi atar ve bunun yerine kaynak sunucudan indirir.",
-          "<strong>Başkalarına yardım etme:</strong> varsayılan olarak kapalıdır; hesap sayfasından siz açarsınız ve istediğiniz zaman kapatabilirsiniz. Açık olduğunda FluxDown, indirdiğiniz ve hâlâ indirme klasöründe bulunan herkese açık dosyaları bildirir ve yükler; bu, yükleme bant genişliği ve veri kullanır ve internet sağlayıcınızın bağlantınızı yavaşlatmasına yol açabilir.",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, and downloads parts of public files from the origin server for other users, including files you have never downloaded; the origin server then sees your public IP address. This uses bandwidth and data in both directions and may lead your internet provider to slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use.",
           "<strong>Yükleme sınırları:</strong> yükleme hızınızı ve günlük yükleme miktarınızı kendiniz belirlersiniz. FluxCloud bunları kısıtlamaz ve sizin yerinize artırmaz.",
           'Bu verilerin nasıl işlendiği ve ne kadar süre saklandığı <a href="{privacy}#community">Gizlilik Politikası</a>\'nda açıklanmaktadır.',
         ],

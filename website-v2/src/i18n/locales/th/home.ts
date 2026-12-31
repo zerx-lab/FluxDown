@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · ส่วนตัวเป็นค่าเริ่มต้น",
     title: "การดาวน์โหลดของคุณเป็นเรื่องของ<em>คุณ</em>",
-    lede: "ไม่ต้องมีบัญชี ไม่มีโฆษณา ไม่มีการติดตามสิ่งที่คุณดาวน์โหลด การวิเคราะห์การใช้งานประกอบด้วยตัวนับสองตัวแบบไม่ระบุตัวตน — จำนวนการติดตั้ง และจำนวนผู้ใช้งานในวันนี้ — และคุณสามารถปิดการใช้งานได้ ส่วนข้อมูลอื่นๆ จะออกจากเครื่องของคุณก็ต่อเมื่อคุณเปิดใช้งานฟีเจอร์ที่จำเป็นเท่านั้น",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "โฟกัสที่อุปกรณ์", v: "งาน ประวัติ และการตั้งค่าทั้งหมดถูกเก็บไว้ในฐานข้อมูล SQLite ภายในเครื่อง; สำหรับเซิร์ฟเวอร์สามารถใช้ PostgreSQL ได้" },
       { k: "โอเพนซอร์ส", v: "AGPL-3.0 อ่านทุกบรรทัดที่เกี่ยวข้องกับเครือข่ายของคุณ" },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "แอปติดตั้งแล้ว", note: "ครั้งเดียว", sent: true, v: "นิรนาม" },
       { k: "แอปใช้งานอยู่", note: "รายวัน", sent: true, v: "นิรนาม · สามารถปิดการใช้งานได้" },
-      { k: "ประวัติการดาวน์โหลด", note: "", sent: false, v: "ไม่เคย" },
-      { k: "ชื่อไฟล์และ URL", note: "", sent: false, v: "เฉพาะเมื่อเปิดใช้งานฟีเจอร์บนคลาวด์เท่านั้น" },
+      { k: "ประวัติการดาวน์โหลด", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "ชื่อไฟล์และ URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "หลักฐานการลีช BT", note: "เลือกเข้าร่วม", sent: false, v: "ปิดตามค่าเริ่มต้น · ไม่มีชื่อไฟล์" },
       { k: "บัญชี / ตัวตน", note: "", sent: false, v: "ไม่จำเป็นต้องมีเพื่อดาวน์โหลด" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

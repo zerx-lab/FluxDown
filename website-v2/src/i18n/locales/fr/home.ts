@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Privé par défaut",
     title: "Vos téléchargements sont <em>votre</em> affaire.",
-    lede: "Pas de compte, pas de publicité, aucun suivi de ce que vous téléchargez. Les analyses d’utilisation se résument à deux compteurs anonymes — installations et activité du jour — et vous pouvez les désactiver. Tout le reste ne quitte votre machine que lorsque vous activez une fonctionnalité qui en a besoin.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Local-first", v: "Les tâches, l’historique et les paramètres sont stockés dans une base de données SQLite locale ; les serveurs peuvent utiliser PostgreSQL." },
       { k: "Open source", v: "AGPL-3.0. Lisez chaque ligne qui touche votre réseau." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "application_installée", note: "une fois", sent: true, v: "anonyme" },
       { k: "application_actif", note: "quotidien", sent: true, v: "anonyme · peut être désactivé" },
-      { k: "historique des téléchargements", note: "", sent: false, v: "jamais" },
-      { k: "noms de fichiers et URL", note: "", sent: false, v: "uniquement avec les fonctionnalités cloud que vous activez" },
+      { k: "historique des téléchargements", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "noms de fichiers et URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "Preuve de leecher BT", note: "opt-in", sent: false, v: "désactivé par défaut · pas de noms de fichiers" },
       { k: "compte / identité", note: "", sent: false, v: "non requis pour télécharger" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

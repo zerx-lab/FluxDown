@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · По умолчанию — приватно",
     title: "Ваши загрузки — это <em>ваше</em> дело.",
-    lede: "Ни аккаунта, ни рекламы, ни отслеживания того, что вы скачиваете. Аналитика использования состоит из двух анонимных счётчиков: установлено и активно сегодня, и их можно отключить. Всё остальное покидает вашу машину только тогда, когда вы включаете функцию, которая этого требует.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Локально в первую очередь", v: "Задачи, история и настройки хранятся в локальной базе данных SQLite; серверы могут использовать PostgreSQL." },
       { k: "Открытый исходный код", v: "AGPL-3.0. Прочтите каждую строку, которая взаимодействует с вашей сетью." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "приложение_установлено", note: "однажды", sent: true, v: "анонимный" },
       { k: "приложение_активно", note: "ежедневно", sent: true, v: "анонимно · может быть отключено" },
-      { k: "история_загрузок", note: "", sent: false, v: "никогда" },
-      { k: "имена_файлов_и_URLs", note: "", sent: false, v: "только при включенных облачных функциях" },
+      { k: "история_загрузок", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "имена_файлов_и_URLs", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "улики BT лич", note: "опционально", sent: false, v: "выкл. по умолчанию · без имен файлов" },
       { k: "аккаунт / идентификация", note: "", sent: false, v: "не требуется для загрузки" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

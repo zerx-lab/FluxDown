@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Privat secara default",
     title: "Unduhan Anda adalah urusan <em>Anda</em>.",
-    lede: "Tidak ada akun, tidak ada iklan, tidak ada pelacakan terhadap apa yang Anda unduh. Analitik penggunaan hanya berupa dua penghitung anonim — jumlah instalasi dan jumlah pengguna aktif hari ini — dan Anda dapat menonaktifkannya. Segala sesuatu lainnya hanya meninggalkan perangkat Anda ketika Anda mengaktifkan fitur yang membutuhkannya.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Lokal pertama", v: "Tugas, riwayat, dan pengaturan disimpan dalam basis data SQLite lokal; server dapat menggunakan PostgreSQL." },
       { k: "Sumber terbuka", v: "AGPL-3.0. Baca setiap baris kode yang berinteraksi dengan jaringan Anda." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "aplikasi_terinstal", note: "sekali", sent: true, v: "anonim" },
       { k: "aplikasi_aktif", note: "setiap hari", sent: true, v: "anonim · dapat dinonaktifkan" },
-      { k: "riwayat unduh", note: "", sent: false, v: "tidak pernah" },
-      { k: "nama berkas & URL", note: "", sent: false, v: "hanya dengan fitur awan yang Anda aktifkan" },
+      { k: "riwayat unduh", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "nama berkas & URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "bukti leech BT", note: "opt-in", sent: false, v: "mati secara bawaan · tanpa nama berkas" },
       { k: "akun / identitas", note: "", sent: false, v: "tidak diperlukan untuk mengunduh" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

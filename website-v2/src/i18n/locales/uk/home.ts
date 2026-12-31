@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Приватність за замовчуванням",
     title: "Ваші завантаження — це <em>ваша</em> справа.",
-    lede: "Жодного облікового запису, жодної реклами, жодного відстеження того, що ви завантажуєте. Аналітика використання складається лише з двох анонімних лічильників — кількості встановлень та активності за сьогодні — і ви можете їх вимкнути. Все інше покидає ваш пристрій лише тоді, коли ви увімкнете функцію, яка цього потребує.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Локальний першочерговий доступ", v: "Завдання, історія та налаштування зберігаються в локальній базі даних SQLite; сервери можуть використовувати PostgreSQL." },
       { k: "Відкритий код", v: "AGPL-3.0. Прочитайте кожен рядок, що стосується вашої мережі." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "додаток_встановлено", note: "одного_разу", sent: true, v: "анонімний" },
       { k: "додаток_активний", note: "щодня", sent: true, v: "анонімно · може бути вимкнено" },
-      { k: "історія завантажень", note: "", sent: false, v: "ніколи" },
-      { k: "назви файлів та URL-адреси", note: "", sent: false, v: "лише за умови ввімкнення хмарних функцій" },
+      { k: "історія завантажень", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "назви файлів та URL-адреси", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "докази завантаження через BT", note: "опція підписки", sent: false, v: "вимкнено за замовчуванням · без імен файлів" },
       { k: "обліковий запис / особистість", note: "", sent: false, v: "не потрібно для завантаження" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

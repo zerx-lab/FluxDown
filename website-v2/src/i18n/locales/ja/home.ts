@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · 既定ではプライベート",
     title: "あなたのダウンロードは<em>あなた</em>のものなのです。",
-    lede: "アカウント不要、広告なし、ダウンロード内容の追跡もありません。使用状況の分析は、インストール回数と本日のアクティブユーザー数という2つの匿名カウンターのみで、それらもオフにできます。その他の情報は、必要な機能を有効にした場合にのみ端末から送信されます。",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "ローカルファースト", v: "タスク、履歴、設定はローカルのSQLiteデータベースに保存されます。サーバーではPostgreSQLを使用できます。" },
       { k: "オープンソース", v: "AGPL-3.0。ネットワークに関わるコードは、すべて確認してください。" },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "アプリがインストール済み", note: "一度だけ", sent: true, v: "匿名" },
       { k: "アプリがアクティブ", note: "毎日", sent: true, v: "匿名・無効化可能" },
-      { k: "ダウンロード履歴", note: "", sent: false, v: "送信しない" },
-      { k: "ファイル名とURL", note: "", sent: false, v: "有効にするのはクラウド機能のみ" },
+      { k: "ダウンロード履歴", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "ファイル名とURL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "BTリーチャーの証拠", note: "オプトイン", sent: false, v: "既定ではオフ · ファイル名なし" },
       { k: "アカウント / ID", note: "", sent: false, v: "ダウンロードに不要" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

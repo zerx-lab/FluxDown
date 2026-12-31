@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Riêng tư theo mặc định",
     title: "Các tải xuống của bạn là <em>công việc</em> của riêng bạn.",
-    lede: "Không cần tài khoản, không quảng cáo, không theo dõi những gì bạn tải xuống. Phân tích sử dụng chỉ bao gồm hai bộ đếm ẩn danh — số lần cài đặt và số lần hoạt động trong ngày — và bạn có thể tắt chúng đi. Mọi dữ liệu khác chỉ rời khỏi máy của bạn khi bạn bật một tính năng yêu cầu nó.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Ưu tiên cục bộ", v: "Tác vụ, lịch sử và cài đặt được lưu trữ trong cơ sở dữ liệu SQLite cục bộ; các máy chủ có thể sử dụng PostgreSQL." },
       { k: "Giấy phép nguồn mở", v: "AGPL-3.0. Đọc kỹ từng dòng mã liên quan đến mạng của bạn." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "đã cài đặt", note: "một lần", sent: true, v: "ẩn danh" },
       { k: "đang hoạt động", note: "hàng ngày", sent: true, v: "ẩn danh · có thể tắt được" },
-      { k: "lịch sử tải xuống", note: "", sent: false, v: "không bao giờ" },
-      { k: "tên tệp & URL", note: "", sent: false, v: "chỉ khi bạn kích hoạt các tính năng đám mây" },
+      { k: "lịch sử tải xuống", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "tên tệp & URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "bằng chứng leech BT", note: "tùy chọn tham gia", sent: false, v: "tắt theo mặc định · không có tên tệp" },
       { k: "tài khoản / danh tính", note: "", sent: false, v: "không bắt buộc để tải xuống" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

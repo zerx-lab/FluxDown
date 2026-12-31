@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Varsayılan olarak özel",
     title: "İndirmeleriniz <em>sizin</em> işinizdir.",
-    lede: "Hesap yok, reklam yok, ne indirdiğiniz takip edilmiyor. Kullanım analizleri yalnızca iki anonim sayaçtan oluşuyor: kurulum sayısı ve bugün aktif olanlar; bunları da kapatabilirsiniz. Başka hiçbir şey, bunu gerektiren bir özelliği etkinleştirmedikçe cihazınızdan ayrılmaz.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Yerel önce", v: "Görevler, geçmiş ve ayarlar yerel bir SQLite veritabanında saklanır; sunucular PostgreSQL kullanabilir." },
       { k: "Açık kaynak", v: "AGPL-3.0. Ağınıza dokunan her satırı okuyun." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "uygulama_yüklendi", note: "bir_kere", sent: true, v: "anonim" },
       { k: "uygulama_etkin", note: "günlük", sent: true, v: "anonim · devre dışı bırakılabilir" },
-      { k: "indirme_geçmişi", note: "", sent: false, v: "hiçbir_zaman" },
-      { k: "dosya_adları_ve_URL'ler", note: "", sent: false, v: "yalnızca etkinleştirdiğiniz bulut özellikleriyle" },
+      { k: "indirme_geçmişi", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "dosya_adları_ve_URL'ler", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "BT leech kanıtı", note: "isteğe bağlı", sent: false, v: "varsayılan olarak kapalı · dosya adları yok" },
       { k: "hesap / kimlik", note: "", sent: false, v: "indirme için gerekli değil" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

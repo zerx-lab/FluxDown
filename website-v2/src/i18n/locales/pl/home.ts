@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Prywatne domyślnie",
     title: "Pliki do pobrania są <em>waszą</em> sprawą.",
-    lede: "Żadnego konta, żadnych reklam, żadnego śledzenia pobieranych plików. Dane analityczne to dwa anonimowe liczniki — liczba instalacji i liczba aktywnych użytkowników dzisiaj — które możesz wyłączyć. Wszystko inne opuszcza twoje urządzenie tylko wtedy, gdy włączysz funkcję, która tego wymaga.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Lokalnie pierwszy", v: "Zadania, historia i ustawienia przechowywane są w lokalnej bazie SQLite; serwery mogą korzystać z PostgreSQL." },
       { k: "Otwarty kod źródłowy", v: "AGPL-3.0. Przeczytaj każdy wiersz, który ma kontakt z siecią." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "aplikacja_zainstalowana", note: "raz", sent: true, v: "anonimowy" },
       { k: "aplikacja_aktywna", note: "codziennie", sent: true, v: "anonimowe · można wyłączyć" },
-      { k: "historia_pobierania", note: "", sent: false, v: "nigdy" },
-      { k: "nazwy_plików_i_URL-y", note: "", sent: false, v: "tylko jeśli włączysz funkcje chmurowe" },
+      { k: "historia_pobierania", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "nazwy_plików_i_URL-y", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "dowody licha w BT", note: "opcjonalne", sent: false, v: "wyłączone domyślnie · brak nazw plików" },
       { k: "konto / tożsamość", note: "", sent: false, v: "nie jest wymagane do pobierania" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

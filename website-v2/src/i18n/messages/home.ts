@@ -162,7 +162,7 @@ export const home = defineMessages("home", {
     privacy: {
       eyebrow: "07 · Private by default",
       title: "Your downloads are <em>your</em> business.",
-      lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you turn on a feature that needs it.",
+      lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
       items: [
         { k: "Local-first", v: "Tasks, history and settings live in a local SQLite database; servers can use PostgreSQL." },
         { k: "Open source", v: "AGPL-3.0. Read every line that touches your network." },
@@ -174,8 +174,8 @@ export const home = defineMessages("home", {
       rows: [
         { k: "app_installed", note: "once", sent: true, v: "anonymous" },
         { k: "app_active", note: "daily", sent: true, v: "anonymous · can be disabled" },
-        { k: "download history", note: "", sent: false, v: "never" },
-        { k: "file names & URLs", note: "", sent: false, v: "only with cloud features you enable and questions you ask the AI assistant" },
+        { k: "download history", note: "", sent: false, v: "never, except community acceleration records" },
+        { k: "file names & URLs", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
         { k: "BT leech evidence", note: "opt-in", sent: false, v: "off by default · no file names" },
         { k: "account / identity", note: "", sent: false, v: "not required to download" },
         { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },
@@ -383,7 +383,7 @@ export const home = defineMessages("home", {
     privacy: {
       eyebrow: "07 · 默认隐私",
       title: "你下载什么，<em>只关你的事。</em>",
-      lede: "无需账号，没有广告，不追踪你下载了什么。使用统计只有两个匿名计数——已安装、今日活跃——而且可以关闭。其余数据只在你开启相应功能后才会离开本机。",
+      lede: "无需账号，没有广告，不追踪你下载了什么。使用统计只有两个匿名计数——已安装、今日活跃——而且可以关闭。其余数据只在你登录或使用相应功能时才会离开本机。",
       items: [
         { k: "本地优先", v: "任务、历史与设置都存在本地 SQLite 数据库里，服务器版可改用 PostgreSQL。" },
         { k: "开源", v: "AGPL-3.0 协议，每一行联网代码都可以审阅。" },
@@ -395,8 +395,8 @@ export const home = defineMessages("home", {
       rows: [
         { k: "app_installed", note: "一次", sent: true, v: "匿名" },
         { k: "app_active", note: "每日", sent: true, v: "匿名 · 可关闭" },
-        { k: "下载历史", note: "", sent: false, v: "从不" },
-        { k: "文件名与链接", note: "", sent: false, v: "仅限你开启的云功能与你主动提出的助手提问" },
+        { k: "下载历史", note: "", sent: false, v: "从不，社区加速的记录除外" },
+        { k: "文件名与链接", note: "", sent: false, v: "仅限登录后的云功能与加速功能，以及你主动提出的助手提问" },
         { k: "BT 防吸血证据", note: "需同意", sent: false, v: "默认关闭 · 不含文件名" },
         { k: "账号 / 身份", note: "", sent: false, v: "下载无需" },
         { k: "AI 助手", note: "仅在提问时", sent: true, v: "你的问题与助手读取的任务信息 · 不提问不发送" },

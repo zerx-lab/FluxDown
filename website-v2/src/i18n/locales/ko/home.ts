@@ -158,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · 기본적으로 비공개",
     title: "귀하의 다운로드는 <em>귀하</em>만의 일입니다.",
-    lede: "계정 없음, 광고 없음, 다운로드 내용 추적도 없습니다. 사용 분석은 설치된 횟수와 오늘 활성 상태인 횟수라는 두 가지 익명의 카운터로 이루어져 있으며, 이를 비활성화할 수도 있습니다. 그 외의 모든 정보는 해당 기능을 활성화했을 때에만 귀하의 기기에서 전송됩니다.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "로컬 우선", v: "작업, 기록 및 설정은 로컬 SQLite 데이터베이스에 저장됩니다; 서버에서는 PostgreSQL을 사용할 수 있습니다." },
       { k: "오픈 소스", v: "AGPL-3.0. 네트워크와 관련된 모든 코드를 꼼꼼히 확인하세요." },
@@ -170,8 +170,8 @@ export default {
     rows: [
       { k: "앱 설치됨", note: "한 번", sent: true, v: "익명" },
       { k: "앱 활성화됨", note: "매일", sent: true, v: "익명 · 비활성화 가능" },
-      { k: "다운로드 기록", note: "", sent: false, v: "절대" },
-      { k: "파일 이름 및 URL", note: "", sent: false, v: "클라우드 기능만 활성화된 경우" },
+      { k: "다운로드 기록", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "파일 이름 및 URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "BT 리처 증거", note: "옵트인", sent: false, v: "기본값: 끄기 · 파일 이름 없음" },
       { k: "계정 / 신원", note: "", sent: false, v: "다운로드에 필요하지 않음" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

@@ -25,7 +25,7 @@ export default {
     },
     eyebrow: "법률 · 개인정보",
     title: "개인정보 <em>처리방침</em>",
-    updated: "2026년 12월 29일",
+    updated: "December 31, 2026",
     intro:
       'FluxDown("당사", "저희" 또는 "본 소프트웨어")는 귀하의 개인정보 보호에 최선을 다하고 있습니다. 본 개인정보 처리방침은 FluxDown 데스크톱 애플리케이션, iOS 및 Android용 FluxDown 모바일 앱, 브라우저 확장 프로그램, 선택적 FluxDown 계정 및 본 웹사이트를 사용할 때 당사가 어떤 정보를 수집하고, 어떤 정보는 수집하지 않으며, 귀하의 데이터가 어떻게 처리되는지를 설명합니다.',
     sections: [
@@ -86,16 +86,17 @@ export default {
       {
         id: "community",
         title: "커뮤니티 가속",
-        body: "로그인한 상태이고 계정이 이용 조건을 충족하면, FluxDown은 다운로드 속도를 높이기 위해 동일한 공개 파일의 일부를 다른 사용자의 기기에서 가져옵니다. 이 기능은 계정의 일부로 자동 적용되며 로그아웃하면 중지됩니다. 이 기능이 사용될 때 당사는 다음을 처리합니다.",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. When it is used, we process:",
         items: [
-          "<strong>당사에 전송되는 정보:</strong> 동일한 파일을 찾기 위해 공개 다운로드의 주소, 크기, 버전 태그(ETag)를 전송합니다. 또한 양쪽을 연결하고 기여량을 집계하기 위해 이 기능에서 사용하는 기기 식별자, 사용자의 네트워크 주소, 전송한 바이트 수를 전송합니다. 주소는 일치하는 파일을 찾았는지와 관계없이 전송됩니다. 당사는 IP 주소를 사용해 사용자의 지역과 통신사를 추정합니다. 비공개 주소, 로그인 정보가 포함된 주소, 프록시를 통한 다운로드는 절대 전송되지 않습니다.",
+          "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads that use a proxy set in FluxDown are never sent.",
+          "<strong>System proxies and VPNs:</strong> community connections, and the requests to FluxCloud that set them up, bypass your system proxy (including TUN mode) and VPN and use your physical network directly, so other users and FluxCloud can see your real public IP address even while one is on. To learn its public address and network type, the app also contacts public STUN servers run by third parties (such as Cloudflare, Bilibili and Xiaomi) the same way, and they see that address too. Downloads from the origin server still follow FluxDown's proxy settings and your system's routing. To check that a file is public, the app may look up its domain name through a public DNS service (such as AliDNS or Cloudflare).",
           "<strong>다운로드 결과:</strong> 커뮤니티를 사용한 다운로드가 끝나면 앱은 그 결과를 FluxDown 서버(FluxCloud)에 보고합니다. 보고 항목은 다운로드 주소, 파일 크기, 파일 체크섬, 원본 웹사이트와 커뮤니티에서 각각 받은 바이트 수, 시작 시각, 종료 시각, 소요 시간, 파일 검사 결과입니다. 당사는 이 정보를 잘못된 파일 기록을 찾아내고 다운로드 배분 방식을 개선하는 데 사용합니다.",
           "<strong>연결 결과:</strong> 다른 기기에 연결을 시도할 때마다 앱은 연결 성공 여부, 연결 방식, 실패한 단계, 네트워크 유형(NAT), 각 단계에 걸린 시간을 보고합니다. 당사 서버는 합산한 횟수만 보관하며, 이는 사용자의 계정, 기기, 주소와 연결되지 않습니다.",
           "<strong>커뮤니티 데이터가 일치하지 않는 경우:</strong> 커뮤니티에서 받은 데이터가 원본 웹사이트의 데이터와 다르면, 앱은 커뮤니티 데이터를 버리고 대신 원본 웹사이트에서 다운로드합니다.",
           "<strong>다른 사용자가 볼 수 있는 정보:</strong> 사용자의 공인 IP 주소, 위의 기기 식별자, 사용 중인 앱, 네트워크 유형(NAT), 주고받는 파일입니다. 같은 공인 주소를 사용하는 사용자는 사용자의 로컬 네트워크 주소도 볼 수 있습니다. 이 식별자는 기능을 계속 사용하는 동안에는 바뀌지 않으므로, 다른 사람이 이를 이용해 같은 기기의 활동을 서로 연관 지을 수 있습니다. 7일 동안 사용하지 않으면 새 식별자로 교체됩니다. 두 기기는 직접 연결됩니다.",
-          "<strong>다른 사용자 돕기:</strong> 기본적으로 꺼져 있으며, 계정 페이지에서 직접 켤 수 있습니다. 켜면 FluxDown은 사용자가 다운로드했고 다운로드 폴더에 아직 남아 있는 공개 파일을 보고하고 업로드합니다. 이때 업로드 대역폭과 데이터가 사용되며, 인터넷 통신사가 연결 속도를 낮출 수 있습니다. 파일 이름은 다운로드 주소에서 가져오며, 기기에 저장된 파일 이름과 경로는 절대 전송되지 않습니다. 언제든지 끌 수 있습니다.",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown helps in two ways: it reports and uploads public files you downloaded that are still in the download folder, and it downloads parts of public files from the origin server for other users, including files you have never downloaded. Those parts are passed on without being saved on your device, and the origin server sees your public IP address. Helping uses bandwidth and data in both directions, and your internet provider may slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
           "<strong>업로드 제한:</strong> 업로드 속도와 하루 업로드 용량은 사용자가 직접 설정합니다. FluxCloud는 이를 제한하지 않으며, 사용자를 대신해 늘리지도 않습니다.",
-          "<strong>보관 기간:</strong> 전송 기록은 기본적으로 180일 동안 보관됩니다. 파일 자체에 관한 정보(주소, 크기, 체크섬, 검사 결과)는 사용자의 계정과 연결되지 않으며, 동일한 파일을 다시 찾을 수 있도록 더 오래 보관됩니다. 계정을 삭제한 후에도 일부 전송 기록은 감사 및 악용 대응을 위해 보관 기간이 끝날 때까지 남습니다.",
+          "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. If you turn on helping other users, the record of which files your devices reported is kept until you delete your account. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
         ],
       },
       {
@@ -177,6 +178,7 @@ export default {
         items: [
           "앱의 계정 설정에서 언제든지 로그아웃하거나, 개별 기기를 계정에서 제거할 수 있습니다.",
           "설정에서 설정 동기화, 클라우드 알림 및 익명 사용 통계를 켜거나 끌 수 있습니다.",
+          "Turn community acceleration, and helping other users, on or off separately on the account page.",
           "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
           '앱에서 언제든지 FluxDown 계정을 삭제할 수 있습니다: 설정 → 계정 → 계정 삭제 (비밀번호 또는 이메일 인증 코드로 확인). 이 작업은 귀하의 계정, 로그인한 기기, 동기화된 설정, 공유된 링크, 알림 설정 및 개인 확장 프로그램 권한을 영구적으로 제거하며, 개인 확장 프로그램 다운로드 기록도 삭제됩니다. 관리자의 접근 권한 부여 및 취소 기록은 보안 감사를 위해 유지되지만 더 이상 귀하의 계정과 연결되지 않습니다. 주문 기록은 법령에 따라 의무적으로 보관되는 경우에만 유지됩니다. 다운로드한 파일은 기기에 그대로 남아 있습니다. 앱에 접근할 수 없는 경우, 계정 이메일로 <a href="{feedback}">피드백 페이지</a>를 통해 문의해 주세요.',
         ],
@@ -226,7 +228,7 @@ export default {
     },
     eyebrow: "법적 고지 · 약관",
     title: "<em>서비스</em> 약관",
-    updated: "2026년 12월 29일",
+    updated: "December 31, 2026",
     intro:
       'FluxDown 소프트웨어, 브라우저 확장 프로그램, FluxCloud 클라우드 서비스 및 웹사이트(이하 통칭하여 "서비스")를 사용하기 전에 본 서비스 약관("약관")을 주의 깊게 읽어 주십시오. 서비스를 이용함으로써 귀하는 본 약관에 구속됨에 동의하게 됩니다.',
     sections: [
@@ -260,12 +262,12 @@ export default {
       {
         id: "community",
         title: "커뮤니티 가속",
-        body: "로그인한 상태이고 계정이 이용 조건을 충족하면, FluxDown은 다운로드 속도를 높이기 위해 동일한 공개 파일의 일부를 다른 사용자의 기기에서 가져옵니다. 이 기능은 계정의 일부로 자동 적용되며 로그아웃하면 중지됩니다. 이 기능을 사용하면 다음 사항에 동의하게 됩니다.",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. By using it you accept the following:",
         items: [
           "<strong>FluxDown에 전송되는 데이터:</strong> 공개 다운로드의 주소, 크기, 버전 태그, 이 기능에서 사용하는 기기 식별자, 사용자의 네트워크 주소, 전송한 바이트 수입니다. 커뮤니티를 사용한 다운로드가 끝나면 앱은 그 결과인 다운로드 주소, 파일 크기, 파일 체크섬, 원본 웹사이트와 커뮤니티에서 각각 받은 바이트 수, 시작 시각, 종료 시각, 소요 시간, 파일 검사 결과도 보고하며, 당사는 이를 잘못된 파일 기록을 찾아내고 다운로드 배분 방식을 개선하는 데 사용합니다. 다른 기기에 연결을 시도할 때마다 연결 성공 여부와 연결 방식, 실패한 단계, 네트워크 유형(NAT), 각 단계에 걸린 시간을 보고합니다. 이 연결 정보는 합산한 횟수만 보관되며 사용자의 계정, 기기, 주소와 연결되지 않습니다.",
           "<strong>다른 사용자에게 보이는 정보:</strong> 사용자의 공인 IP 주소, 위의 기기 식별자, 사용 중인 앱, 네트워크 유형(NAT), 주고받는 파일입니다. 같은 공인 주소를 사용하는 사용자는 사용자의 로컬 네트워크 주소도 볼 수 있습니다. 두 기기는 직접 연결됩니다.",
           "<strong>일치하지 않는 데이터:</strong> 커뮤니티에서 받은 데이터가 원본 웹사이트의 데이터와 다르면, 앱은 해당 데이터를 버리고 대신 원본 웹사이트에서 다운로드합니다.",
-          "<strong>다른 사용자 돕기:</strong> 기본적으로 꺼져 있으며, 계정 페이지에서 직접 켜고 언제든지 끌 수 있습니다. 켜면 FluxDown은 사용자가 다운로드했고 다운로드 폴더에 아직 남아 있는 공개 파일을 보고하고 업로드합니다. 이때 업로드 대역폭과 데이터가 사용되며, 그로 인해 인터넷 통신사가 연결 속도를 낮출 수 있습니다.",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, and downloads parts of public files from the origin server for other users, including files you have never downloaded; the origin server then sees your public IP address. This uses bandwidth and data in both directions and may lead your internet provider to slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use.",
           "<strong>업로드 제한:</strong> 업로드 속도와 하루 업로드 용량은 사용자가 직접 설정합니다. FluxCloud는 이를 제한하지 않으며, 사용자를 대신해 늘리지도 않습니다.",
           '이 데이터의 처리 방법과 보관 기간은 <a href="{privacy}#community">개인정보 처리방침</a>에 설명되어 있습니다.',
         ],

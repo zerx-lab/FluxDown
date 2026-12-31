@@ -25,7 +25,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Privacy",
       title: "Privacy <em>Policy</em>",
-      updated: "December 29, 2026",
+      updated: "December 31, 2026",
       intro:
         'FluxDown ("we", "our", or "the software") is committed to protecting your privacy. This Privacy Policy explains what information we collect, what we do not collect, and how your data is handled when you use the FluxDown desktop application, the FluxDown mobile apps for iOS and Android, the browser extension, the optional FluxDown account, and this website.',
       sections: [
@@ -86,16 +86,17 @@ export const legal = defineMessages("legal", {
         {
           id: "community",
           title: "Community Acceleration",
-          body: "When you are signed in and your account is eligible, FluxDown fetches parts of the same public file from other users' devices to speed up a download. It applies automatically as part of your account and stops when you sign out. When it is used, we process:",
+          body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. When it is used, we process:",
           items: [
-            "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads through a proxy are never sent.",
+            "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads that use a proxy set in FluxDown are never sent.",
+            "<strong>System proxies and VPNs:</strong> community connections, and the requests to FluxCloud that set them up, bypass your system proxy (including TUN mode) and VPN and use your physical network directly, so other users and FluxCloud can see your real public IP address even while one is on. To learn its public address and network type, the app also contacts public STUN servers run by third parties (such as Cloudflare, Bilibili and Xiaomi) the same way, and they see that address too. Downloads from the origin server still follow FluxDown's proxy settings and your system's routing. To check that a file is public, the app may look up its domain name through a public DNS service (such as AliDNS or Cloudflare).",
             "<strong>Download results:</strong> when a download that used the community ends, the app reports its result to FluxDown's servers (FluxCloud): the download address, file size, file checksum, the bytes that came from the origin server and from the community, the start time, end time and duration, and the outcome of the file check. We use this to find wrong file records and to improve how downloads are scheduled.",
             "<strong>Connection results:</strong> after each attempt to connect to another device, the app reports whether it connected, how it connected, the stage that failed, the network type (NAT) and the time each stage took. Our servers keep only aggregated counts, which are not linked to your account, device or address.",
             "<strong>If community data does not match:</strong> when data from the community differs from the origin server, the app discards the community data and downloads from the origin server instead.",
             "<strong>What other users can see:</strong> your public IP address, that device identifier, the app you use, your network type (NAT) and the file being exchanged; users behind the same public address can also see your local network addresses. The identifier does not change while you keep using the feature, so others can use it to link activity from the same device; it is replaced after 7 days without use. The two devices connect directly.",
-            "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder. This uses upload bandwidth and data, and your internet provider may slow your connection. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
+            "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown helps in two ways: it reports and uploads public files you downloaded that are still in the download folder, and it downloads parts of public files from the origin server for other users, including files you have never downloaded. Those parts are passed on without being saved on your device, and the origin server sees your public IP address. Helping uses bandwidth and data in both directions, and your internet provider may slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
             "<strong>Upload limits:</strong> you set your upload speed and daily upload amount yourself. FluxCloud does not restrict them and does not raise them for you.",
-            "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
+            "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. If you turn on helping other users, the record of which files your devices reported is kept until you delete your account. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
           ],
         },
         {
@@ -177,6 +178,7 @@ export const legal = defineMessages("legal", {
           items: [
             "Sign out at any time, or remove individual devices from your account, in the app's account settings.",
             "Turn settings sync, cloud notifications, the anonymous usage counters and the CDN acceleration network on or off in settings.",
+            "Turn community acceleration, and helping other users, on or off separately on the account page.",
             "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
             'Delete your FluxDown account at any time in the app: Settings → Account → Delete Account (confirmed with your password or an email code). This permanently removes your account, signed-in devices, synced settings, sent links, notification settings and private extension grants, and deletes your private extension download records. Administrators\' operation logs of granting and revoking access are kept for security auditing but are no longer linked to your account. Order records are kept only where we are legally required to. Files you downloaded stay on your device. If you cannot access the app, contact us through the <a href="{feedback}">Feedback page</a> from your account email.',
           ],
@@ -226,7 +228,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "Legal · Terms",
       title: "Terms of <em>Service</em>",
-      updated: "December 29, 2026",
+      updated: "December 31, 2026",
       intro:
         'Please read these Terms of Service ("Terms") carefully before using FluxDown software, browser extension, FluxCloud cloud services, and website (collectively, the "Service"). By using the Service, you agree to be bound by these Terms.',
       sections: [
@@ -260,12 +262,12 @@ export const legal = defineMessages("legal", {
         {
           id: "community",
           title: "Community Acceleration",
-          body: "When you are signed in and your account is eligible, FluxDown fetches parts of the same public file from other users' devices to speed up a download. It applies automatically as part of your account and stops when you sign out. By using it you accept the following:",
+          body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. By using it you accept the following:",
           items: [
             "<strong>Data sent to FluxDown:</strong> the address, size and version tag of public downloads, a device identifier used by this feature, your network addresses and transferred byte counts. When a download that used the community ends, the app also reports its result: the download address, file size, file checksum, bytes from the origin server and from the community, start time, end time and duration, and the outcome of the file check, which we use to find wrong file records and to improve scheduling. After each attempt to connect to another device it reports whether and how it connected, the stage that failed, the network type (NAT) and the time each stage took; only aggregated counts are kept, not linked to your account, device or address.",
             "<strong>Visible to other users:</strong> your public IP address, that device identifier, the app you use, your network type (NAT) and the file being exchanged; users behind the same public address can also see your local network addresses. The two devices connect directly.",
             "<strong>Mismatched data:</strong> when data from the community differs from the origin server, the app discards it and downloads from the origin server instead.",
-            "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, which uses upload bandwidth and data and may lead your internet provider to slow your connection.",
+            "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, and downloads parts of public files from the origin server for other users, including files you have never downloaded; the origin server then sees your public IP address. This uses bandwidth and data in both directions and may lead your internet provider to slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use.",
             "<strong>Upload limits:</strong> you set your upload speed and daily upload amount yourself. FluxCloud does not restrict them and does not raise them for you.",
             'How this data is handled and how long it is kept is described in the <a href="{privacy}#community">Privacy Policy</a>.',
           ],
@@ -422,7 +424,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 隐私",
       title: "隐私<em>政策</em>",
-      updated: "2026 年 12 月 29 日",
+      updated: "2026 年 12 月 31 日",
       intro:
         "FluxDown（以下简称「我们」或「本软件」）致力于保护您的隐私。本隐私政策说明了当您使用 FluxDown 桌面应用、iOS 与 Android 移动应用、浏览器扩展、可选的 FluxDown 账户和本网站时，我们收集哪些信息、不收集哪些信息以及如何处理您的数据。",
       sections: [
@@ -483,16 +485,17 @@ export const legal = defineMessages("legal", {
         {
           id: "community",
           title: "社区加速",
-          body: "登录且账号可以使用加速时，FluxDown 会从其他用户的设备取回同一个公开文件的一部分，让下载更快。此功能随账号权益自动生效，退出登录后停止。使用时，我们会处理：",
+          body: "登录且账号可以使用加速时，FluxDown 会通过其他用户的设备取得公开文件的一部分，让下载更快。这些设备可能已有相同的文件，也可能替您从源站下载，后一种情况下它们会收到下载地址。此功能默认开启，可在账户页关闭，退出登录后停止。使用时，我们会处理：",
           items: [
-            "<strong>发送给我们的内容：</strong>公开下载的地址、文件大小与版本标识（ETag），用来查找相同的文件；本功能使用的设备标识、本机网络地址与传输字节数，用来连接双方和统计贡献。不论有没有找到相同的文件，地址都会发送。我们会根据您的 IP 地址判断地区和运营商。私有地址、带凭据的地址以及经过代理的下载不会发送。",
+            "<strong>发送给我们的内容：</strong>公开下载的地址、文件大小与版本标识（ETag），用来查找相同的文件；本功能使用的设备标识、本机网络地址与传输字节数，用来连接双方和统计贡献。不论有没有找到相同的文件，地址都会发送。我们会根据您的 IP 地址判断地区和运营商。私有地址、带凭据的地址以及在 FluxDown 里设置了代理的下载不会发送。",
+            "<strong>系统代理与 VPN：</strong>与其他设备的连接，以及为此发往 FluxCloud 的请求，会绕过系统代理（包括 TUN 模式）和 VPN，直接使用您的物理网络。因此即使开着代理或 VPN，其他用户和 FluxCloud 仍能看到您真实的公网 IP 地址。为得知本机的公网地址与网络类型，应用还会以同样的方式联系第三方的公共 STUN 服务器（如 Cloudflare、哔哩哔哩、小米），它们也会看到这个地址。从源站下载文件仍按 FluxDown 的代理设置和系统路由进行。为确认文件是公开的，应用可能通过公共 DNS 服务（如阿里 DNS、Cloudflare）查询它的域名。",
             "<strong>下载结果：</strong>用到社区的下载结束后，应用会向 FluxDown 服务器（FluxCloud）上报这次下载的结果：下载地址、文件大小、文件校验值、来自源站与来自社区的字节数、起止时间与用时、核对结果。用途是发现错误的文件记录并改进调度。",
             "<strong>连接结果：</strong>每次尝试连接其他设备后，应用会上报连接是否成功、连接方式、失败的阶段、网络类型（NAT）与各阶段用时。云端只保留汇总计数，不与账号、设备或地址关联。",
             "<strong>数据不一致时：</strong>社区数据与源站不一致时，软件会丢弃社区数据，改从源站下载。",
             "<strong>其他用户能看到的内容：</strong>您的公网 IP 地址、上述设备标识、所用的应用、网络类型（NAT），以及正在交换的文件；与您使用同一公网出口的用户还能看到内网地址。该标识长期不变，对方可以用它把同一台设备的多次活动联系起来；连续 7 天不使用后会更换。连接直接在两台设备之间建立。",
-            "<strong>帮助其他用户：</strong>默认关闭，需要您在账户页打开。打开后，FluxDown 会上报并上传您下载过、仍在下载目录里的公开文件，占用上行带宽和流量，家庭宽带可能因此被运营商限速。文件名取自下载地址，不会发送本机文件名或路径。可随时关闭。",
+            "<strong>帮助其他用户：</strong>默认关闭，需要您在账户页打开。打开后，FluxDown 会用两种方式帮忙：上报并上传您下载过、仍在下载目录里的公开文件；替其他用户从源站下载公开文件的一部分，包括您从未下载过的文件。后一种方式边下边传，不保存到您的设备，源站会看到您的公网 IP 地址。帮忙会占用上行和下行带宽与流量，家庭宽带可能因此被运营商限速。非会员能使用多少加速，取决于近 30 天帮助其他用户的流量。文件名取自下载地址，不会发送本机文件名或路径。可随时关闭。",
             "<strong>上传限制：</strong>上传速度与每日上传量由您自己设置，FluxCloud 不限制，也不会代您提高。",
-            "<strong>保存期限：</strong>传输记录默认保留 180 天。文件本身的信息（地址、大小、校验值与核对结果）不与账号关联，保留时间更长，用于再次找到相同的文件。注销账号后，部分传输记录仍会保留到期满，用于审计和处理滥用。",
+            "<strong>保存期限：</strong>传输记录默认保留 180 天。文件本身的信息（地址、大小、校验值与核对结果）不与账号关联，保留时间更长，用于再次找到相同的文件。打开「帮助其他用户」后，您的设备上报过哪些文件的记录会保留到注销账号。注销账号后，部分传输记录仍会保留到期满，用于审计和处理滥用。",
           ],
         },
         {
@@ -574,6 +577,7 @@ export const legal = defineMessages("legal", {
           items: [
             "随时在应用的账户设置中退出登录，或从账户中移除单台设备。",
             "在设置中开启或关闭设置同步、云端推送、匿名使用计数与 CDN 加速网络。",
+            "在账户页分别开启或关闭「使用社区加速」与「帮助其他用户」。",
             "随时在 AI 助手中删除单个或清空全部对话，并可以选择不向助手提问；保留与清理规则见上文「AI 助手」一节。",
             '您可以随时在应用中删除 FluxDown 账户：设置 → 账户 → 删除账户（需验证密码或邮箱验证码）。删除后，账户、已登录设备、同步的设置、发送的链接、推送设置与私有扩展授权将被永久移除，您的私有扩展下载记录也会一并删除；管理员对授权与撤销的操作日志会保留用于安全审计，但不再与您的账户关联；仅在法律要求时保留订单记录。已下载的文件仍保留在您的设备上。如果无法使用应用，请用账户邮箱通过<a href="{feedback}">反馈页面</a>联系我们。',
           ],
@@ -623,7 +627,7 @@ export const legal = defineMessages("legal", {
       },
       eyebrow: "法律 · 条款",
       title: "服务<em>条款</em>",
-      updated: "2026 年 12 月 29 日",
+      updated: "2026 年 12 月 31 日",
       intro:
         "请在使用 FluxDown 软件、浏览器扩展、FluxCloud 云端服务和网站（统称「服务」）前仔细阅读本服务条款（以下简称「条款」）。使用本服务即表示您同意受本条款约束。",
       sections: [
@@ -657,12 +661,12 @@ export const legal = defineMessages("legal", {
         {
           id: "community",
           title: "社区加速",
-          body: "登录且账号可以使用加速时，FluxDown 会从其他用户的设备取回同一个公开文件的一部分，让下载更快。此功能随账号权益自动生效，退出登录后停止。使用即表示您接受以下事项：",
+          body: "登录且账号可以使用加速时，FluxDown 会通过其他用户的设备取得公开文件的一部分，让下载更快。这些设备可能已有相同的文件，也可能替您从源站下载，后一种情况下它们会收到下载地址。此功能默认开启，可在账户页关闭，退出登录后停止。使用即表示您接受以下事项：",
           items: [
             "<strong>发送给 FluxDown 的数据：</strong>公开下载的地址、文件大小与版本标识，本功能使用的设备标识、网络地址与传输字节数。用到社区的下载结束后，应用还会上报这次下载的结果：下载地址、文件大小、文件校验值、来自源站与来自社区的字节数、起止时间与用时、核对结果，用于发现错误的文件记录并改进调度。每次尝试连接其他设备后，会上报连接是否成功、连接方式、失败的阶段、网络类型（NAT）与各阶段用时；云端只保留汇总计数，不与账号、设备或地址关联。",
             "<strong>其他用户能看到的内容：</strong>您的公网 IP 地址、上述设备标识、所用的应用、网络类型（NAT），以及正在交换的文件；与您使用同一公网出口的用户还能看到内网地址。连接直接在两台设备之间建立。",
             "<strong>数据不一致：</strong>社区数据与源站不一致时，软件会丢弃社区数据，改从源站下载。",
-            "<strong>帮助其他用户：</strong>默认关闭，需要您在账户页打开，并可随时关闭。打开后，FluxDown 会上报并上传您下载过、仍在下载目录里的公开文件，占用上行带宽和流量，运营商可能因此对您的网络限速。",
+            "<strong>帮助其他用户：</strong>默认关闭，需要您在账户页打开，并可随时关闭。打开后，FluxDown 会上报并上传您下载过、仍在下载目录里的公开文件，并替其他用户从源站下载公开文件的一部分，包括您从未下载过的文件，源站会看到您的公网 IP 地址。这会占用上行和下行带宽与流量，运营商可能因此对您的网络限速。非会员能使用多少加速，取决于近 30 天帮助其他用户的流量。",
             "<strong>上传限制：</strong>上传速度与每日上传量由您自己设置，FluxCloud 不限制，也不会代您提高。",
             '这些数据的处理方式与保存期限见<a href="{privacy}#community">隐私政策</a>。',
           ],

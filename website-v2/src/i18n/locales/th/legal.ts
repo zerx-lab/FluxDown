@@ -25,7 +25,7 @@ export default {
     },
     eyebrow: "กฎหมาย · ความเป็นส่วนตัว",
     title: "นโยบาย <em>ความเป็นส่วนตัว</em>",
-    updated: "29 ธันวาคม ค.ศ. 2026",
+    updated: "December 31, 2026",
     intro:
       'FluxDown ("เรา" หรือ "ซอฟต์แวร์") มุ่งมั่นที่จะปกป้องความเป็นส่วนตัวของคุณ นโยบายความเป็นส่วนตัวฉบับนี้อธิบายว่าเราเก็บรวบรวมข้อมูลใดบ้าง เราไม่เก็บรวบรวมข้อมูลใด และข้อมูลของคุณถูกจัดการอย่างไร เมื่อคุณใช้งานแอปพลิเคชันเดสก์ท็อป FluxDown, แอปมือถือ FluxDown สำหรับ iOS และ Android, ส่วนขยายเบราว์เซอร์, บัญชี FluxDown (ตามตัวเลือก), และเว็บไซต์นี้',
     sections: [
@@ -86,16 +86,17 @@ export default {
       {
         id: "community",
         title: "การเร่งความเร็วจากชุมชน",
-        body: "เมื่อคุณลงชื่อเข้าใช้และบัญชีของคุณมีสิทธิ์ FluxDown จะดึงบางส่วนของไฟล์สาธารณะเดียวกันจากอุปกรณ์ของผู้ใช้รายอื่นเพื่อให้ดาวน์โหลดเร็วขึ้น ฟีเจอร์นี้ทำงานโดยอัตโนมัติเป็นส่วนหนึ่งของบัญชีคุณ และจะหยุดเมื่อคุณออกจากระบบ เมื่อมีการใช้ฟีเจอร์นี้ เราจะประมวลผลข้อมูลดังนี้:",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. When it is used, we process:",
         items: [
-          "<strong>ข้อมูลที่ส่งถึงเรา:</strong> ที่อยู่ ขนาด และแท็กเวอร์ชัน (ETag) ของการดาวน์โหลดสาธารณะ เพื่อค้นหาไฟล์เดียวกัน รวมถึงรหัสประจำอุปกรณ์ที่ฟีเจอร์นี้ใช้ ที่อยู่เครือข่ายของคุณ และจำนวนไบต์ที่รับส่ง เพื่อเชื่อมต่อทั้งสองฝั่งและนับยอดการช่วยแบ่งปัน ที่อยู่ดาวน์โหลดจะถูกส่งไม่ว่าจะพบไฟล์ที่ตรงกันหรือไม่ เราใช้ที่อยู่ IP ของคุณเพื่ออนุมานภูมิภาคและผู้ให้บริการเครือข่ายของคุณ ที่อยู่ส่วนตัว ที่อยู่ที่มีข้อมูลเข้าสู่ระบบ และการดาวน์โหลดผ่านพร็อกซีจะไม่ถูกส่งเลย",
+          "<strong>What is sent to us:</strong> the address, size and version tag (ETag) of public downloads, to find the same file; and a device identifier used by this feature, your network addresses and transferred byte counts, to connect both sides and count contributions. The address is sent whether or not a match is found. We use your IP address to infer your region and network operator. Private addresses, addresses with credentials and downloads that use a proxy set in FluxDown are never sent.",
+          "<strong>System proxies and VPNs:</strong> community connections, and the requests to FluxCloud that set them up, bypass your system proxy (including TUN mode) and VPN and use your physical network directly, so other users and FluxCloud can see your real public IP address even while one is on. To learn its public address and network type, the app also contacts public STUN servers run by third parties (such as Cloudflare, Bilibili and Xiaomi) the same way, and they see that address too. Downloads from the origin server still follow FluxDown's proxy settings and your system's routing. To check that a file is public, the app may look up its domain name through a public DNS service (such as AliDNS or Cloudflare).",
           "<strong>ผลการดาวน์โหลด:</strong> เมื่อการดาวน์โหลดที่ใช้ชุมชนสิ้นสุดลง แอปจะรายงานผลไปยังเซิร์ฟเวอร์ของ FluxDown (FluxCloud) ได้แก่ ที่อยู่ดาวน์โหลด ขนาดไฟล์ ค่าตรวจสอบความถูกต้องของไฟล์ (checksum) จำนวนไบต์ที่ได้จากเซิร์ฟเวอร์ต้นทางและจากชุมชน เวลาเริ่ม เวลาสิ้นสุด ระยะเวลา และผลการตรวจสอบไฟล์ เราใช้ข้อมูลนี้เพื่อค้นหาบันทึกไฟล์ที่ผิดพลาดและปรับปรุงวิธีจัดลำดับการดาวน์โหลด",
           "<strong>ผลการเชื่อมต่อ:</strong> หลังจากพยายามเชื่อมต่อกับอุปกรณ์อื่นแต่ละครั้ง แอปจะรายงานว่าเชื่อมต่อได้หรือไม่ เชื่อมต่อด้วยวิธีใด ขั้นตอนที่ล้มเหลว ประเภทเครือข่าย (NAT) และเวลาที่ใช้ในแต่ละขั้นตอน เซิร์ฟเวอร์ของเราเก็บเฉพาะยอดรวมเชิงสถิติ ซึ่งไม่เชื่อมโยงกับบัญชี อุปกรณ์ หรือที่อยู่ของคุณ",
           "<strong>หากข้อมูลจากชุมชนไม่ตรงกัน:</strong> เมื่อข้อมูลจากชุมชนแตกต่างจากเซิร์ฟเวอร์ต้นทาง แอปจะทิ้งข้อมูลจากชุมชนและดาวน์โหลดจากเซิร์ฟเวอร์ต้นทางแทน",
           "<strong>สิ่งที่ผู้ใช้รายอื่นมองเห็นได้:</strong> ที่อยู่ IP สาธารณะของคุณ รหัสประจำอุปกรณ์ดังกล่าว แอปที่คุณใช้ ประเภทเครือข่ายของคุณ (NAT) และไฟล์ที่กำลังแลกเปลี่ยน ผู้ใช้ที่อยู่หลังที่อยู่สาธารณะเดียวกันยังมองเห็นที่อยู่เครือข่ายภายในของคุณได้ด้วย รหัสนี้จะไม่เปลี่ยนตราบใดที่คุณยังใช้ฟีเจอร์นี้อยู่ ผู้อื่นจึงอาจใช้รหัสนี้เชื่อมโยงกิจกรรมจากอุปกรณ์เดียวกันได้ รหัสจะถูกเปลี่ยนใหม่เมื่อไม่ได้ใช้งานครบ 7 วัน อุปกรณ์ทั้งสองเชื่อมต่อกันโดยตรง",
-          "<strong>การช่วยเหลือผู้อื่น:</strong> ปิดไว้เป็นค่าเริ่มต้น คุณเปิดได้จากหน้าบัญชี เมื่อเปิดแล้ว FluxDown จะรายงานและอัปโหลดไฟล์สาธารณะที่คุณดาวน์โหลดและยังอยู่ในโฟลเดอร์ดาวน์โหลด การทำเช่นนี้ใช้แบนด์วิดท์อัปโหลดและปริมาณอินเทอร์เน็ต และผู้ให้บริการอินเทอร์เน็ตของคุณอาจลดความเร็วการเชื่อมต่อของคุณ ชื่อไฟล์มาจากที่อยู่ดาวน์โหลด ชื่อไฟล์และตำแหน่งไฟล์ในเครื่องของคุณจะไม่ถูกส่งเลย คุณปิดได้ทุกเมื่อ",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page. When on, FluxDown helps in two ways: it reports and uploads public files you downloaded that are still in the download folder, and it downloads parts of public files from the origin server for other users, including files you have never downloaded. Those parts are passed on without being saved on your device, and the origin server sees your public IP address. Helping uses bandwidth and data in both directions, and your internet provider may slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use. File names come from the download address; local file names and paths are never sent. You can turn it off at any time.",
           "<strong>ขีดจำกัดการอัปโหลด:</strong> คุณกำหนดความเร็วอัปโหลดและปริมาณอัปโหลดต่อวันด้วยตัวเอง FluxCloud ไม่จำกัดค่าเหล่านี้ และไม่ปรับเพิ่มแทนคุณ",
-          "<strong>ระยะเวลาเก็บรักษา:</strong> โดยค่าเริ่มต้น บันทึกการรับส่งข้อมูลจะถูกเก็บไว้ 180 วัน ข้อมูลเกี่ยวกับตัวไฟล์ (ที่อยู่ ขนาด checksum และผลการตรวจสอบ) ไม่เชื่อมโยงกับบัญชีของคุณและถูกเก็บไว้นานกว่านั้น เพื่อให้ค้นหาไฟล์เดียวกันได้อีก หลังจากคุณลบบัญชี บันทึกการรับส่งข้อมูลบางส่วนจะยังคงอยู่จนสิ้นสุดระยะเวลาเก็บรักษา เพื่อการตรวจสอบและจัดการการใช้งานในทางที่ผิด",
+          "<strong>Retention:</strong> transfer records are kept for 180 days by default. Information about the file itself (address, size, checksum and check outcome) is not linked to your account and is kept longer, so the same file can be found again. If you turn on helping other users, the record of which files your devices reported is kept until you delete your account. After you delete your account, some transfer records remain until the retention period ends, for auditing and abuse handling.",
         ],
       },
       {
@@ -177,6 +178,7 @@ export default {
         items: [
           "ออกจากระบบได้ทุกเมื่อ หรือนำอุปกรณ์แต่ละเครื่องออกจากบัญชีของคุณได้ในเมนูการตั้งค่าบัญชีของแอป",
           "เปิดหรือปิดการซิงค์การตั้งค่า การแจ้งเตือนบนคลาวด์ และตัวนับการใช้งานแบบไม่ระบุตัวตนได้ในเมนูการตั้งค่า",
+          "Turn community acceleration, and helping other users, on or off separately on the account page.",
           "Delete a single AI assistant conversation, or clear all of them, at any time, and choose not to ask the assistant anything; see the AI Assistant section above for how long data is kept.",
           'ลบบัญชี FluxDown ของคุณได้ทุกเวลาในแอป: การตั้งค่า → บัญชี → ลบบัญชี (ยืนยันด้วยรหัสผ่านหรือรหัสทางอีเมล) การดำเนินการนี้จะลบบัญชีของคุณ อุปกรณ์ที่ลงชื่อเข้าใช้ การตั้งค่าที่ซิงค์ ลิงก์ที่ส่ง การตั้งค่าการแจ้งเตือน และสิทธิ์การใช้ส่วนขยายส่วนตัวอย่างถาวร รวมทั้งลบประวัติการดาวน์โหลดส่วนขยายส่วนตัวของคุณด้วย บันทึกการดำเนินงานของผู้ดูแลระบบในการให้และเพิกถอนสิทธิ์จะถูกเก็บไว้เพื่อการตรวจสอบความปลอดภัย แต่จะไม่เชื่อมโยงกับบัญชีของคุณอีกต่อไป บันทึกคำสั่งซื้อจะถูกเก็บรักษาตามข้อกำหนดทางกฎหมายเท่านั้น ไฟล์ที่คุณดาวน์โหลดจะยังคงอยู่ในอุปกรณ์ของคุณ หากคุณไม่สามารถเข้าถึงแอป โปรดติดต่อเราผ่าน <a href="{feedback}">หน้าแสดงความคิดเห็น</a> โดยใช้อีเมลที่ลงทะเบียนไว้ในบัญชีของคุณ',
         ],
@@ -226,7 +228,7 @@ export default {
     },
     eyebrow: "กฎหมาย · ข้อกำหนด",
     title: "ข้อกำหนด <em>การให้บริการ</em>",
-    updated: "29 ธันวาคม ค.ศ. 2026",
+    updated: "December 31, 2026",
     intro:
       'โปรดอ่านข้อกำหนดการให้บริการเหล่านี้ ("ข้อกำหนด") อย่างละเอียดก่อนใช้งานซอฟต์แวร์ FluxDown, ส่วนขยายเบราว์เซอร์, บริการคลาวด์ FluxCloud และเว็บไซต์ (เรียกรวมกันว่า "บริการ") เมื่อใช้บริการ คุณยอมรับที่จะผูกพันตามข้อกำหนดเหล่านี้',
     sections: [
@@ -260,12 +262,12 @@ export default {
       {
         id: "community",
         title: "การเร่งความเร็วจากชุมชน",
-        body: "เมื่อคุณลงชื่อเข้าใช้และบัญชีของคุณมีสิทธิ์ FluxDown จะดึงบางส่วนของไฟล์สาธารณะเดียวกันจากอุปกรณ์ของผู้ใช้รายอื่นเพื่อให้ดาวน์โหลดเร็วขึ้น ฟีเจอร์นี้ทำงานโดยอัตโนมัติเป็นส่วนหนึ่งของบัญชีคุณ และจะหยุดเมื่อคุณออกจากระบบ การใช้ฟีเจอร์นี้ถือว่าคุณยอมรับข้อต่อไปนี้:",
+        body: "When you are signed in and your account is eligible, FluxDown gets parts of a public file through other users' devices to speed up a download. Those devices either already have the same file, or download the parts from the origin server for you; in that case they receive the download address. This is on by default. You can turn it off on the account page, and it stops when you sign out. By using it you accept the following:",
         items: [
           "<strong>ข้อมูลที่ส่งถึง FluxDown:</strong> ที่อยู่ ขนาด และแท็กเวอร์ชันของการดาวน์โหลดสาธารณะ รหัสประจำอุปกรณ์ที่ฟีเจอร์นี้ใช้ ที่อยู่เครือข่ายของคุณ และจำนวนไบต์ที่รับส่ง เมื่อการดาวน์โหลดที่ใช้ชุมชนสิ้นสุดลง แอปจะรายงานผลด้วย ได้แก่ ที่อยู่ดาวน์โหลด ขนาดไฟล์ ค่าตรวจสอบความถูกต้องของไฟล์ (checksum) จำนวนไบต์จากเซิร์ฟเวอร์ต้นทางและจากชุมชน เวลาเริ่ม เวลาสิ้นสุด ระยะเวลา และผลการตรวจสอบไฟล์ ซึ่งเราใช้เพื่อค้นหาบันทึกไฟล์ที่ผิดพลาดและปรับปรุงการจัดลำดับการดาวน์โหลด หลังจากพยายามเชื่อมต่อกับอุปกรณ์อื่นแต่ละครั้ง แอปจะรายงานว่าเชื่อมต่อได้หรือไม่และด้วยวิธีใด ขั้นตอนที่ล้มเหลว ประเภทเครือข่าย (NAT) และเวลาที่ใช้ในแต่ละขั้นตอน โดยเก็บเฉพาะยอดรวมเชิงสถิติที่ไม่เชื่อมโยงกับบัญชี อุปกรณ์ หรือที่อยู่ของคุณ",
           "<strong>สิ่งที่ผู้ใช้รายอื่นมองเห็นได้:</strong> ที่อยู่ IP สาธารณะของคุณ รหัสประจำอุปกรณ์ดังกล่าว แอปที่คุณใช้ ประเภทเครือข่ายของคุณ (NAT) และไฟล์ที่กำลังแลกเปลี่ยน ผู้ใช้ที่อยู่หลังที่อยู่สาธารณะเดียวกันยังมองเห็นที่อยู่เครือข่ายภายในของคุณได้ด้วย อุปกรณ์ทั้งสองเชื่อมต่อกันโดยตรง",
           "<strong>ข้อมูลไม่ตรงกัน:</strong> เมื่อข้อมูลจากชุมชนแตกต่างจากเซิร์ฟเวอร์ต้นทาง แอปจะทิ้งข้อมูลนั้นและดาวน์โหลดจากเซิร์ฟเวอร์ต้นทางแทน",
-          "<strong>การช่วยเหลือผู้อื่น:</strong> ปิดไว้เป็นค่าเริ่มต้น คุณเปิดได้จากหน้าบัญชีและปิดได้ทุกเมื่อ เมื่อเปิดแล้ว FluxDown จะรายงานและอัปโหลดไฟล์สาธารณะที่คุณดาวน์โหลดและยังอยู่ในโฟลเดอร์ดาวน์โหลด ซึ่งใช้แบนด์วิดท์อัปโหลดและปริมาณอินเทอร์เน็ต และอาจทำให้ผู้ให้บริการอินเทอร์เน็ตของคุณลดความเร็วการเชื่อมต่อของคุณ",
+          "<strong>Helping others:</strong> off by default; you turn it on from the account page and can turn it off at any time. When on, FluxDown reports and uploads public files you downloaded that are still in the download folder, and downloads parts of public files from the origin server for other users, including files you have never downloaded; the origin server then sees your public IP address. This uses bandwidth and data in both directions and may lead your internet provider to slow your connection. Unless you are a member, the amount you have given in the last 30 days determines how much acceleration you can use.",
           "<strong>ขีดจำกัดการอัปโหลด:</strong> คุณกำหนดความเร็วอัปโหลดและปริมาณอัปโหลดต่อวันด้วยตัวเอง FluxCloud ไม่จำกัดค่าเหล่านี้ และไม่ปรับเพิ่มแทนคุณ",
           'วิธีจัดการข้อมูลนี้และระยะเวลาเก็บรักษาอธิบายไว้ใน<a href="{privacy}#community">นโยบายความเป็นส่วนตัว</a>',
         ],
