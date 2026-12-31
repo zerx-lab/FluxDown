@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# GPUI 客户端 Linux 打包（x64）：tar.gz / AppImage / deb / Arch（.pkg.tar.zst）。
+# GPUI 客户端 Linux 打包：tar.gz / AppImage / deb / Arch（.pkg.tar.zst）。
 #
 # 四个可执行文件必须同目录：fluxdown-desktop 按 current_exe 同级找 fluxdown-agent
 # （crates/app/src/service_bootstrap.rs），agent 同理找 fluxdownd（native/agent/src/supervisor.rs）
 # 与 fluxdown_nmh（native/agent/src/nmh.rs）。所有 UI 资源已编译进二进制，无运行期资源目录。
 #
 # 产物名与 Flutter 时代一致（官网 /api/release 与旧客户端自动更新按后缀匹配）：
-#   FluxDown-<ver>-linux-x64.{tar.gz,AppImage,deb,pkg.tar.zst}
+#   FluxDown-<ver>-linux-<x64|arm64>.{tar.gz,AppImage,deb,pkg.tar.zst}
 # deb / Arch 安装到 /opt/fluxdown，包名恒为 fluxdown：agent 的更新检查按此路径与包名识别官方包，
 # 其它包名（AUR 等）只提示经包管理器更新（native/agent/src/update/install/detect.rs 的 OFFICIAL_PACKAGE）。
 #
 # 用法：VERSION=0.5.0 BIN_DIR=target/x86_64-unknown-linux-gnu/release OUT_DIR=build/installer \
 #       scripts/package_gpui_linux.sh
+# PKG_ARCH=x64（缺省）| arm64，须与 BIN_DIR 里二进制的架构一致。
 # 依赖：dpkg-deb、zstd、tar；APPIMAGETOOL 指向 appimagetool（缺省在 PATH 中找 appimagetool）。
 set -euo pipefail
 
@@ -23,7 +24,13 @@ APPIMAGETOOL=${APPIMAGETOOL:-appimagetool}
 BINS=(fluxdown-desktop fluxdown-agent fluxdownd fluxdown_nmh)
 DESKTOP_FILE="$REPO/packaging/linux/com.fluxdown.app.desktop"
 ICON="$REPO/assets/logo/fluxdown_logo.png"
-BASE="FluxDown-${VERSION}-linux-x64"
+PKG_ARCH=${PKG_ARCH:-x64}
+case "$PKG_ARCH" in
+  x64) DEB_ARCH=amd64 MACHINE=x86_64 ;;
+  arm64) DEB_ARCH=arm64 MACHINE=aarch64 ;;
+  *) echo "unsupported PKG_ARCH: $PKG_ARCH" >&2; exit 2 ;;
+esac
+BASE="FluxDown-${VERSION}-linux-${PKG_ARCH}"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
@@ -38,7 +45,7 @@ stage_bins() {
   done
 }
 
-# ── tar.gz（解压得 FluxDown-<ver>-linux-x64/）──
+# ── tar.gz（解压得 FluxDown-<ver>-linux-<arch>/）──
 # flux_down：Flutter 自动更新器覆盖安装后固定重启 <dir>/flux_down（native/fluxdown_updater），
 # 由它转交 fluxdown-desktop，保证从 Flutter 便携版升级后能直接拉起 GPUI。
 TAR_DIR="$WORK/$BASE"
@@ -87,7 +94,7 @@ while resident; do sleep 5; done
 exit "$status"
 EOF
 chmod 0755 "$APPDIR/AppRun"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" "$APPDIR" "$OUT_DIR/$BASE.AppImage"
+ARCH=$MACHINE APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" "$APPDIR" "$OUT_DIR/$BASE.AppImage"
 
 # ── deb / Arch 共用的文件系统布局 ──
 # /opt/fluxdown/<bins>、/usr/bin 符号链接（Linux current_exe 解析真实路径，兄弟查找不受影响）、
@@ -124,7 +131,7 @@ INSTALLED_KB=$(du -sk "$DEB/opt" "$DEB/usr" | awk '{s+=$1} END {print s}')
 cat >"$DEB/DEBIAN/control" <<EOF
 Package: fluxdown
 Version: ${VERSION/-/\~}
-Architecture: amd64
+Architecture: ${DEB_ARCH}
 Maintainer: FluxDown Team <contact@fluxdown.app>
 Homepage: https://fluxdown.com
 Section: net
@@ -159,7 +166,7 @@ INSTALLED_BYTES=$(du -sb "$ARCHPKG/opt" "$ARCHPKG/usr" | awk '{s+=$1} END {print
   echo "builddate = $(date +%s)"
   echo "packager = FluxDown CI <ci@fluxdown.app>"
   echo "size = ${INSTALLED_BYTES}"
-  echo "arch = x86_64"
+  echo "arch = ${MACHINE}"
   echo "license = custom"
   for dep in gtk3 libayatana-appindicator libxkbcommon libxkbcommon-x11 wayland libx11 \
     vulkan-icd-loader fontconfig freetype2 alsa-lib dbus xdotool; do
