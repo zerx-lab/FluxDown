@@ -15,7 +15,7 @@ impl Drop for WorkDir {
     }
 }
 
-async fn select_extension(leech: &Downloader, extension: &str) {
+pub(super) async fn select_extension(leech: &Downloader, extension: &str) {
     let policy = serde_json::json!({
         "enabled": true,
         "includeExtensions": [extension],

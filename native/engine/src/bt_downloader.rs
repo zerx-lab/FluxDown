@@ -21,6 +21,7 @@ mod completion;
 mod download;
 mod flat_paths;
 mod magnet;
+mod piece_layers;
 pub(crate) mod rule_discovery;
 pub(crate) mod rule_metadata;
 mod selection;

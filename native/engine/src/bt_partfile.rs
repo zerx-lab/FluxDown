@@ -617,6 +617,11 @@ pub(crate) fn original_paths_seed_factory(selected: Option<Vec<usize>>) -> BoxSt
 }
 
 impl PartsSeedStorageFactory {
+    /// 选中文件 `file_id` 的最终磁盘路径。
+    pub(crate) fn selected_path(&self, file_id: usize) -> Option<&Path> {
+        self.inner.selected.get(&file_id).map(PathBuf::as_path)
+    }
+
     /// 供注入 `AddTorrentOptions.storage_factory`。
     pub fn into_boxed(self) -> BoxStorageFactory {
         Box::new(FsMasqueradeFactory::Sidecar(self))
