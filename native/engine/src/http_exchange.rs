@@ -2441,8 +2441,25 @@ pub(crate) async fn resolve_file_info_held_once(
         }
         Ok(Ok(resp)) => resp,
     };
-    // 对无 Range 请求回 206 不合规：响应体起点未知，无法当全量流写盘。
-    if !resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+    // 无 Range 请求返回 206 时，仅接受覆盖完整文件的响应。其余情况不合规：响应体起点未知，无法当全量流写盘。
+    let full_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        && spec.is_get_like()
+        && crate::downloader::parse_content_range(resp.headers())
+            .is_some_and(|(start, end, total)| {
+                let length = resp.headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|&n| n > 0)
+                    .map(|n| n as u64);
+
+                start == 0
+                    && total.is_some()
+                    && end.checked_add(1) == total
+                    && length == total
+            });
+
+    if !resp.status().is_success() || (resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && !full_partial) {
         let desc = probe_status_desc(&resp, &trace, rejected);
         log_info!(
             "[resolve] {} failed: status={}, url={}",
