@@ -105,7 +105,7 @@ async fn request_context_reaches_the_source_on_the_first_hop() {
 }
 
 /// 302 里 `Set-Cookie` 下发的值与租约里的 Cookie 按名合并（新值优先）后带到下一跳；没有显式 `Referer` 时
-/// 下一跳以上一跳作 `Referer`。每个请求（探测与分片）都从租约里的原始地址重新走一遍跳转链。
+/// 同站的下一跳以上一跳作 `Referer`。每个请求（探测与分片）都从租约里的原始地址重新走一遍跳转链。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_cookie_on_a_redirect_merges_into_the_next_hop() {
     let source = sample_bytes(mib(2) + 9);

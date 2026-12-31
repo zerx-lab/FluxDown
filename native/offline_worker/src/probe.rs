@@ -58,6 +58,8 @@ pub async fn probe_http(url: &str, proxy_url: &str) -> ProbeOutcome {
     let client = match reqwest::Client::builder()
         .proxy(proxy)
         .redirect(reqwest::redirect::Policy::limited(5))
+        // reqwest 默认把上一跳完整地址写进 Referer：签名会交给第三方，防盗链 CDN 还会回 403（#1532）。
+        .referer(false)
         .connect_timeout(HTTP_PROBE_TIMEOUT)
         .user_agent(USER_AGENT)
         .build()
@@ -208,7 +210,74 @@ pub async fn run_probe(env: TaskEnv, leased: LeasedTask) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::*;
+
+    /// 应答一条 SOCKS5 隧道：`openlist.test` 302 到 `cdn.example`，后者像防盗链 CDN 一样拒绝任何 Referer。
+    /// 返回 `(目标主机, 小写的请求头)`。
+    async fn answer_tunnel(mut stream: TcpStream) -> (String, String) {
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        let mut methods = vec![0u8; usize::from(greeting[1])];
+        stream.read_exact(&mut methods).await.unwrap();
+        stream.write_all(&[5, 0]).await.unwrap();
+
+        // VER CMD RSV ATYP LEN，`socks5h` 的目标是域名（ATYP = 3）；域名后跟 2 字节端口。
+        let mut connect = [0u8; 5];
+        stream.read_exact(&mut connect).await.unwrap();
+        assert_eq!(connect[3], 3);
+        let mut target = vec![0u8; usize::from(connect[4]) + 2];
+        stream.read_exact(&mut target).await.unwrap();
+        target.truncate(usize::from(connect[4]));
+        let host = String::from_utf8(target).unwrap();
+        stream
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let response = if host == "openlist.test" {
+            "HTTP/1.1 302 Found\r\nLocation: http://cdn.example/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else if head.contains("\r\nreferer:") {
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"
+        };
+        stream.write_all(response.as_bytes()).await.unwrap();
+        (host, head)
+    }
+
+    #[tokio::test]
+    async fn http_probe_sends_no_referer_across_a_cross_site_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("socks5h://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let request = answer_tunnel(stream).await;
+                log.lock().unwrap().push(request);
+            }
+        });
+
+        let outcome = probe_http("http://openlist.test/d/file?sign=secret", &proxy_url).await;
+        server.abort();
+
+        assert!(outcome.ok, "{outcome:?}");
+        let seen = seen.lock().unwrap();
+        let hosts: Vec<_> = seen.iter().map(|(host, _)| host.as_str()).collect();
+        assert_eq!(hosts, ["openlist.test", "cdn.example"]);
+        assert!(!seen[1].1.contains("\r\nreferer:"), "{}", seen[1].1);
+    }
 
     #[test]
     fn origin_root_keeps_only_scheme_host_and_port() {
