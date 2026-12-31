@@ -3,7 +3,7 @@ title: 插件 API 参考
 description: 全部入口函数、flux.* 接口、JavaScript 运行环境、运行时限制，以及插件会遇到的错误信息。
 section: plugins
 order: 11
-sourceHash: "fc20707ea595"
+sourceHash: "30ead3cc32d0"
 ---
 
 本页列出插件脚本能看到的一切：FluxDown 会调用的入口函数、注入的 `flux` 对象、JavaScript 运行环境、运行时限制，以及开发中会遇到的错误信息。这是一份参考手册；分步教程请看[你的第一个插件](/docs/zh/plugins/your-first-plugin/)、[TypeScript 项目](/docs/zh/plugins/typescript-project/)、[事件钩子指南](/docs/zh/plugins/hooks-guide/)、[账号登录指南](/docs/zh/plugins/auth-guide/)、[订阅源指南](/docs/zh/plugins/subscription-guide/)和[插件界面](/docs/zh/plugins/interface/)；旧写法见[可移植界面指南](/docs/zh/plugins/ui-guide/)和[桌面原生界面指南](/docs/zh/plugins/desktop-ui-guide/)。
@@ -649,7 +649,7 @@ globalThis.resolve = async (ctx) => {
 | `flux.rpc.handle(name, handler, opts?)` | `handler(args, ctx)`。你自己的插件界面可以调用它（[NSH](/docs/zh/plugins/interface/) 用 `invoke(name, args)`，桌面脚本用 `fluxdown.invoke(name, args)`），此时 `ctx` 为 `{ caller: "desktop" }`。把 `{ page: true }` 作为 `opts` 传入，还会向你的[页面脚本](/docs/zh/plugins/page-scripts-guide/)暴露该处理函数：页面脚本用 `fluxdown.invoke(name, args)` 调用，`ctx` 为 `{ caller: "page", pageUrl }`。没有带 `page: true` 注册的处理函数会在页面调用时被拒绝，错误为 `rpc not exposed to page: <name>`。`pageUrl` 与 `args` 都来自网页，请当作不可信输入。只接收 `args` 的旧处理函数照常工作。 |
 | `flux.events.on(name, handler)` | `name` 是钩子名（`onStart`、`onDone`、`onError`、`onMetaProbed`、`onCancel`），必须列在 `main.events` 中。这类投递**不受** `hooks.match.urls` 过滤。处理器抛异常会被记录并跳过。之后已打开的视图会重新渲染。 |
 | `flux.timers.setTimeout(fn, ms)` / `setInterval(fn, ms)` / `clear(id)` | 最多 64 个存活的定时器（`too many timers (max 64)`）。有视图会话打开时，间隔被限制为 ≥ 1 秒，否则 ≥ 60 秒。它们**不是**全局的 `setTimeout` / `setInterval`。 |
-| `flux.tasks.list()` / `get(id)` / `create(params)` / `pause(id)` / `resume(id)` / `remove(id, deleteFiles?)` | 需要权限 `tasks`。它们调用 daemon 的 `daemon.task.list` / `get` / `create` / `pause` / `resume` / `delete`，参数和结果与 [RPC API](/docs/zh/api/overview/) 相同（`create` 接受 `{ request: { url, … } }`；`get` / `pause` / `resume` / `remove` 接受任务 id 字符串）。`list()` 无参返回全部任务，任务数超过 5000 时会被拒绝；此时传 `list({ cursor, limit })` 按 `taskId` 升序分页（`cursor` = 上一页最后一个 `taskId`，`limit` ≤ 5000，返回数不足 `limit` 即末页）。只能调用这六个方法。`create` 限制为**每个插件每 60 秒 20 次**（`tasks.create rate limited`）。每次调用都会写入审计日志。 |
+| `flux.tasks.list()` / `get(id)` / `create(params)` / `pause(id)` / `resume(id)` / `remove(id, deleteFiles?)` | 需要权限 `tasks`。它们调用 daemon 的 `daemon.task.list` / `get` / `create` / `pause` / `resume` / `delete`，参数和结果与 [RPC API](/docs/zh/api/overview/) 相同（`create` 接受 `{ request: { url, … } }`；`get` / `pause` / `resume` / `remove` 接受任务 id 字符串）。`list()` 无参返回全部任务，任务数超过 5000 时会被拒绝；此时传 `list({ cursor, limit })` 按 `taskId` 升序分页（`cursor` = 上一页最后一个 `taskId`，`limit` ≤ 5000，返回数不足 `limit` 即末页）。应答超过约 32 MiB 时同样会被拒绝，带 `limit` 时也一样，请减小 `limit` 重试。只能调用这六个方法。`create` 限制为**每个插件每 60 秒 20 次**（`tasks.create rate limited`）。每次调用都会写入审计日志。 |
 | `flux.settings.update({ key: "value" })` | 写入你自己插件的设置。**值必须是字符串**；会按 `manifest.settings` 校验，键或值不合法则 reject。 |
 | `flux.ffmpeg`、`flux.ffprobe`、`flux.ytdlp`、`flux.auth` | 见[矩阵](#各入口里有哪些-flux-接口)。`flux.ffmpeg.run` 在 `main` 里要带已完成任务的 `taskId`，并同时有 `tasks` 权限。 |
 

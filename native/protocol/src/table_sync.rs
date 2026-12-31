@@ -707,8 +707,8 @@ mod tests {
         row
     }
 
-    /// #1535：几十个 1 MB 的 `data:` 任务远不到行数上限，却曾挤进同一页、超过接收端单帧
-    /// 上限，agent 从此连不上 daemon。
+    /// 行数远不到上限、但每行很宽的任务表也按字节分页：每页都装得进接收端单帧，且不丢、
+    /// 不重复任务。
     #[test]
     fn wide_rows_split_pages_by_bytes() {
         let mut server = Server::new(Vec::new());

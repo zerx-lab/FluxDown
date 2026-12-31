@@ -516,7 +516,8 @@ pub enum DaemonEvent {
     TaskRuntimeChanged(crate::TaskRuntimeDto),
     TaskActivityAdded(crate::TaskActivityDto),
     SnapshotReplaced(DaemonSnapshot),
-    /// 任务表 / 队列位置表整表替换且行数超过 [`TABLE_INLINE_LIMIT`]：线上不内嵌整表，只宣告
+    /// 任务表 / 队列位置表整表替换且行数超过 [`TABLE_INLINE_LIMIT`]，或任务行字节超过
+    /// [`crate::TASK_ROWS_BYTE_BUDGET`]：线上不内嵌整表，只宣告
     /// 对应表（`Some(总行数)`）已失效，客户端据此进入加载态，经 `system.taskPage` 重新分页
     /// 载入（拉取期间到达的帧缓冲后回放）。服务端内部仍以 `WsServerMsg::TasksSnapshot` /
     /// `QueuePositionsChanged` 整表事件维护投影，只在广播边界转成本事件（见
