@@ -3693,6 +3693,7 @@
  "gpui-base.InputState": "full",
  "gpui-base.InputState.new": "full",
  "gpui-base.InputState.content": "full",
+ "gpui-base.InputState.focus": "full",
  "gpui-base.InputState.on": "full",
  "gpui-base.InputState.release": "full",
  "gpui-base.InputState.replace": "full",
@@ -3715,6 +3716,7 @@
  "gpui-base.TextareaState": "full",
  "gpui-base.TextareaState.new": "full",
  "gpui-base.TextareaState.content": "full",
+ "gpui-base.TextareaState.focus": "full",
  "gpui-base.TextareaState.on": {
   "level": "degraded",
   "reason": "原生输入框不上报回车的修饰键：submit 事件的 shift 恒为 false；set_submit_on_enter(true) 时 Shift+Enter 只换行、不发 submit"
@@ -3939,6 +3941,7 @@
  "gpui-component.InputState.new": "full",
  "gpui-component.InputState.__gpuiComponentState": "full",
  "gpui-component.InputState.content": "full",
+ "gpui-component.InputState.focus": "full",
  "gpui-component.InputState.on": "full",
  "gpui-component.InputState.release": "full",
  "gpui-component.InputState.replace": "full",
@@ -3990,6 +3993,7 @@
  "gpui-component.TextareaState.new": "full",
  "gpui-component.TextareaState.__gpuiComponentState": "full",
  "gpui-component.TextareaState.content": "full",
+ "gpui-component.TextareaState.focus": "full",
  "gpui-component.TextareaState.on": "full",
  "gpui-component.TextareaState.release": "full",
  "gpui-component.TextareaState.replace": "full",
