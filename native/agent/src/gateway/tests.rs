@@ -683,6 +683,12 @@ impl TestGateway {
             state.clone(),
             store.clone(),
         ));
+        let sniff_base = cloud_api.clone();
+        let sniff_rules = Arc::new(crate::sniff_rules::SniffRuleStore::new(
+            dir.join("sniff-rules"),
+            crate::egress::Egress::system_default(),
+            Arc::new(move || sniff_base.endpoint().base_url),
+        ));
         let mut gateway = GatewayService::new(
             daemon,
             events.clone(),
@@ -704,7 +710,8 @@ impl TestGateway {
         .with_server_mode(server_mode)
         .with_assistant(assistant)
         .with_offline(offline)
-        .with_community(community);
+        .with_community(community)
+        .with_sniff_rules(sniff_rules);
         if attach_link {
             gateway = gateway.with_link(link.clone());
         }

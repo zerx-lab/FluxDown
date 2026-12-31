@@ -8,8 +8,9 @@
 import type { DashManifest } from "./dash-manifest";
 import type { DetectedResource } from "./resource-types";
 import { extractFilenameFromUrl, isStreamingUrl } from "./resource-types";
-import { hostMatches } from "@/rules/glob";
-import { extractExtension } from "@/rules/url";
+// app/ 直接引用本模块，没有扩展的 `@/` 别名，只能用相对路径。
+import { hostMatches } from "../rules/glob";
+import { extractExtension } from "../rules/url";
 import { normalizeDashManifest, SEGMENT_PLACEHOLDER } from "./dash-manifest";
 import { HLS_MIME, hasHlsExtension, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
 import { hlsDirectoryOwner, hlsReferences, type KeyLookup } from "./hls-ownership";
