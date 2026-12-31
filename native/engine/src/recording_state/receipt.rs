@@ -20,15 +20,18 @@ pub(crate) struct FileProof {
 }
 
 impl FileProof {
-    pub(crate) fn verifies(&self, actual: &Self) -> bool {
+    /// `volatile`: the volume renumbers files, so matching content of the same
+    /// length stands in for the inode, device, mtime and birthtime.
+    pub(crate) fn verifies(&self, actual: &Self, volatile: bool) -> bool {
         self.path == actual.path
             && ((self.version == actual.version
                 && self.created.is_none_or(|time| actual.created == Some(time))
                 && self.digest.is_none_or(|hash| actual.digest == Some(hash)))
-                || ((self.version.same_media(&actual.version)
-                    || (self.created.is_some()
-                        && self.version.remount_candidate(&actual.version)))
-                    && self.created == actual.created
+                || (((volatile && self.version.len() == actual.version.len())
+                    || ((self.version.same_media(&actual.version)
+                        || (self.created.is_some()
+                            && self.version.remount_candidate(&actual.version)))
+                        && self.created == actual.created))
                     && self.digest.is_some()
                     && self.digest == actual.digest))
     }

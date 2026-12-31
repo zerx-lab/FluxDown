@@ -277,7 +277,7 @@ pub(super) enum RecordingPartial {
     #[default]
     Ordinary,
     Unverified,
-    Verified(Box<crate::file_hash::PersistentFileVersion>),
+    Verified(Box<crate::recording::store::Proof>),
 }
 
 impl RecordingPartial {
@@ -301,8 +301,8 @@ impl RecordingPartial {
                 };
             };
             let key = format!("{prefix}{}", task.task_id);
-            crate::recording::store::committed_version(&task.task_id, &key, raw)
-                .map_or(Self::Unverified, |v| Self::Verified(Box::new(v)))
+            crate::recording::store::committed_proof(&task.task_id, &key, raw)
+                .map_or(Self::Unverified, |proof| Self::Verified(Box::new(proof)))
         };
         let main = proof(task.main_resume.as_deref(), "hls_resume_", task.record_flv);
         let audio = proof(
@@ -313,15 +313,30 @@ impl RecordingPartial {
         [main, audio]
     }
 
-    async fn matches(&self, path: &Path) -> std::io::Result<bool> {
+    /// `read_until` 见 [`recording_read_deadline`]；`None` 时不读内容。
+    async fn matches(
+        &self,
+        path: &Path,
+        read_until: Option<std::time::Instant>,
+    ) -> Result<bool, crate::error::DownloadError> {
         match self {
             Self::Ordinary => Ok(true),
             Self::Unverified => Ok(false),
-            Self::Verified(version) => Ok(crate::file_hash::PersistentFileVersion::capture(path)
-                .await?
-                .is_some_and(|current| version.same_media(&current))),
+            Self::Verified(proof) => proof.allows_removal(path, read_until).await,
         }
     }
+}
+
+/// 编号变过的录制文件要读内容确认归属，最迟读到什么时候。比清理期限早一点停下，
+/// 才来得及报出原因，而不是笼统的超时。
+fn recording_read_deadline(cleanup: Option<tokio::time::Instant>) -> std::time::Instant {
+    const REPORT_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+    let deadline =
+        cleanup.unwrap_or_else(|| tokio::time::Instant::now() + DELETE_FILE_CLEANUP_TIMEOUT);
+    deadline
+        .checked_sub(REPORT_MARGIN)
+        .unwrap_or(deadline)
+        .into_std()
 }
 
 #[derive(Default)]
@@ -709,6 +724,17 @@ pub(super) async fn remove_deleted_task_files(
         Ok(())
     };
     let mut first_error = None;
+    // 只删记录时不读内容：确认不了归属的文件留在盘上。
+    let read_until = matches!(
+        files.mode,
+        BatchDeleteMode::Files | BatchDeleteMode::Unfinished
+    )
+    .then(|| recording_read_deadline(deadline));
+    // 先确认独立音轨，再删任何文件：确认不了时整个录制原样保留。
+    let owns_audio_partial = match &files.audio_paths[0] {
+        Some(audio) if !files.is_bt => files.recording_proofs[1].matches(audio, read_until).await?,
+        _ => false,
+    };
     if !files.is_bt {
         check_deadline()?;
         downloader::clean_http_restart_for_task(Path::new(&files.save_dir), task_id).await;
@@ -748,7 +774,9 @@ pub(super) async fn remove_deleted_task_files(
             // a retained name may have been replaced since this download stopped.
             let owned = partial_owned_for_cleanup(files.checksum_claim.as_ref(), &temp_path)
                 .await?
-                && files.recording_proofs[0].matches(&temp_path).await?;
+                && files.recording_proofs[0]
+                    .matches(&temp_path, read_until)
+                    .await?;
             if owned {
                 check_deadline()?;
                 keep_first_cleanup_error(
@@ -763,7 +791,7 @@ pub(super) async fn remove_deleted_task_files(
         }
         for (index, path) in files.audio_paths.iter().enumerate() {
             let Some(audio) = path else { continue };
-            if index == 0 && !files.recording_proofs[1].matches(audio).await? {
+            if index == 0 && !owns_audio_partial {
                 continue;
             }
             check_deadline()?;
@@ -1042,7 +1070,13 @@ impl DownloadManager {
         delete_files: bool,
     ) -> Result<(), DeleteTaskError> {
         let result = self.delete_task_inner(task_id, delete_files).await;
-        if result.is_err() {
+        if let Err(error) = &result {
+            if let DeleteTaskError::Cleanup(
+                reason @ crate::error::DownloadError::RecordingUnconfirmed(_),
+            ) = error
+            {
+                self.warn_recording_kept(task_id, &reason.to_string()).await;
+            }
             self.settle_undeleted_task(task_id).await;
         }
         result
@@ -1284,10 +1318,11 @@ impl DownloadManager {
             if let Err(error) = crate::recording::journal::reconcile(&self.db, task_id).await {
                 self.park_undeleted_worker(task_id, false).await;
                 self.drain_queue().await;
+                let message =
+                    format!("{error}; remove only the task record to keep all recording files");
+                self.warn_recording_kept(task_id, &message).await;
                 return Err(DeleteTaskError::Cleanup(
-                    crate::error::DownloadError::Other(format!(
-                        "{error}; remove only the task record to keep all recording files"
-                    )),
+                    crate::error::DownloadError::Other(message),
                 ));
             }
             false
@@ -1801,19 +1836,7 @@ impl DownloadManager {
                     isolated_recordings.insert(requested.clone());
                 } else {
                     let message = "recording delivery is unresolved; remove only the task record to keep all recording files";
-                    tracing::warn!(task_id = id, %message, "refused recording file deletion");
-                    if let Err(error) = crate::task_activity::record(
-                        &self.db,
-                        self.sink.as_ref(),
-                        id,
-                        "warning",
-                        message,
-                        None,
-                    )
-                    .await
-                    {
-                        tracing::warn!(task_id = id, %error, "could not persist recording deletion warning");
-                    }
+                    self.warn_recording_kept(id, message).await;
                     timed_out.insert(requested.as_str());
                 }
             }
@@ -2042,6 +2065,9 @@ impl DownloadManager {
                         "clean up task before batch deletion",
                         &error,
                     );
+                    if matches!(error, crate::error::DownloadError::RecordingUnconfirmed(_)) {
+                        self.warn_recording_kept(task_id, &error.to_string()).await;
+                    }
                     files_in_use |= is_file_in_use_error(&error);
                     failed += 1;
                     undeleted.push(task_id);
@@ -2149,6 +2175,23 @@ impl DownloadManager {
         })
     }
 
+    /// 批量删除只回报保留了几个任务，单个删除在客户端只显示固定文案；原因写进该任务的动态。
+    async fn warn_recording_kept(&self, task_id: &str, message: &str) {
+        tracing::warn!(task_id, %message, "refused recording file deletion");
+        if let Err(error) = crate::task_activity::record(
+            &self.db,
+            self.sink.as_ref(),
+            task_id,
+            "warning",
+            message,
+            None,
+        )
+        .await
+        {
+            tracing::warn!(task_id, %error, "could not persist recording deletion warning");
+        }
+    }
+
     async fn unlink_shared_batch_outputs(
         &self,
         deferred: HashMap<(String, String), DeferredDeleteFile>,
@@ -2191,7 +2234,10 @@ impl DownloadManager {
                     Arc::clone(permits),
                     |deadline| async move {
                         if partial_owned_for_cleanup(file.checksum_claim.as_ref(), &path).await?
-                            && file.recording.matches(&path).await?
+                            && file
+                                .recording
+                                .matches(&path, Some(recording_read_deadline(Some(deadline))))
+                                .await?
                         {
                             unlink_batch_output(&path, file.allow_directory, deadline).await?;
                         }
