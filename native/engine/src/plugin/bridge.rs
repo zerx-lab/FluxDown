@@ -269,9 +269,11 @@ impl reqwest::dns::Resolve for GuardResolver {
 
 /// DNS 应答过滤：
 /// - 含可全局路由地址：只保留这些（混合应答里的内网地址丢弃）；
-/// - 全落在 198.18.0.0/15：这是 TUN 代理（Clash / sing-box 等）的 fake-ip 应答，该段正是
-///   经 TUN 入隧道、由代理软件还原域名的地址，原样交给连接器；丢弃会让连接器拿到空地址表，
-///   报 "tcp connect error: Network unreachable"，TUN 下直连必败；
+/// - 有 198.18.0.0/15 的地址，其余（如有）全是 IPv6 ULA：这是 TUN 代理（Clash / sing-box /
+///   v2ray 等）的 fake-ip 应答，该段正是经 TUN 入隧道、由代理软件还原域名的地址；丢弃会让
+///   连接器拿到空地址表，报 "tcp connect error: Network unreachable"，TUN 下直连必败。代理的
+///   IPv6 fake-ip 池取自 ULA（`fc00::/18`、`fdfe:dcba:9876::/64` 等），与真实内网无从区分，
+///   所以只交出 198.18.0.0/15 的那些；
 /// - 其余全是内网 / 保留段：[`GuardError::BlockedHost`]；
 /// - 空应答：原样返回空表（由连接器报错，与解析失败同属网络故障）。
 fn guard_filter(resolved: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, GuardError> {
@@ -286,8 +288,13 @@ fn guard_filter(resolved: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, GuardError
     if !routable.is_empty() {
         return Ok(routable);
     }
-    if resolved.iter().all(|sa| is_fake_ip(sa.ip())) {
-        return Ok(resolved);
+    let (fake, rest): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        resolved.into_iter().partition(|sa| is_fake_ip(sa.ip()));
+    let only_ula = rest
+        .iter()
+        .all(|sa| matches!(sa.ip(), IpAddr::V6(v6) if v6.is_unique_local()));
+    if !fake.is_empty() && only_ula {
+        return Ok(fake);
     }
     Err(GuardError::BlockedHost)
 }
@@ -2532,9 +2539,24 @@ mod tests {
             vec![sa("127.0.0.1"), sa("192.168.1.5")],
             // fake-ip 与内网混合不构成 TUN 应答，仍拦截
             vec![sa("198.18.0.1"), sa("10.0.0.1")],
+            vec![sa("198.18.0.1"), sa("::1")],
+            vec![sa("198.18.0.1"), sa("fe80::1")],
             vec![sa("::1")],
+            // 只有 ULA 时与真实内网无从区分
+            vec![sa("fc00::1")],
         ] {
             assert!(matches!(guard_filter(set), Err(GuardError::BlockedHost)));
+        }
+    }
+
+    #[test]
+    fn guard_filter_drops_ipv6_fake_ip_but_keeps_ipv4_one() {
+        // 双栈 fake-ip：v2ray / sing-box 的 fc00::/18，mihomo 的 fdfe:dcba:9876::/64
+        for v6 in ["fc00::42", "fdfe:dcba:9876::42"] {
+            assert_eq!(
+                guard_filter(vec![sa(v6), sa("198.18.0.42")]).ok(),
+                Some(vec![sa("198.18.0.42")])
+            );
         }
     }
 
