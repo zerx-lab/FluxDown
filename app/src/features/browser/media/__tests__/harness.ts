@@ -47,7 +47,7 @@ export const requestDownload = (app: App, id: string, patch?: Partial<CaptureReq
   app.nativeEvent(WEB, "download", webCapture(id, patch));
 
 export const longPress = (app: App, press: Partial<PagePress>): Promise<void> =>
-  app.nativeEvent(WEB, "longPress", { link: null, image: null, media: null, text: null, ...press });
+  app.nativeEvent(WEB, "longPress", { link: null, image: null, imageInMemory: false, media: null, text: null, ...press });
 
 /** 面板里的勾选框，从上到下：读屏名称与是否勾上。 */
 export function rows(app: App): { label: string; checked: boolean }[] {

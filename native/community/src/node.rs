@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::crew::Crew;
 use crate::downloads::{Download, Downloads};
 use crate::keys::KeyRing;
 use crate::ledger;
@@ -52,10 +53,8 @@ const TARGET_PEERS: usize = 8;
 /// 还缺对端时，多久看一次有没有空出来的位置。
 const REFILL: Duration = Duration::from_secs(5);
 /// 没有找到或没有连上时再撮合的间隔，逐次加倍（FLH-LIMIT-08）。
-const REMATCH_MIN: Duration = Duration::from_secs(30);
+const REMATCH_MIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 const REMATCH_MAX: Duration = Duration::from_secs(300);
-/// 控制面单次接受的排除数。
-const MAX_EXCLUDED: usize = 256;
 /// 等本机应用到票据要求的策略版本。
 const POLICY_LIMIT: Duration = Duration::from_secs(5);
 const POLICY_EPOCH_FLOOR: u64 = 0;
@@ -435,7 +434,7 @@ impl PeerSource for Source {
         let binding = inner.control.lookup(&resource).await.ok()??;
         if !inner.downloads.recognise(&query.task_id, binding)
             || binding.content_id.total_bytes != total
-            || inner.books.records.rejected.contains(&binding)
+            || inner.books.rejected.contains(&binding)
         {
             return None;
         }
@@ -447,7 +446,6 @@ impl PeerSource for Source {
             Local {
                 scratch: inner.scratch.clone(),
                 books: Arc::clone(&inner.books),
-                file_name: resource.file_name(),
                 task_id: query.task_id,
                 downloads: Arc::clone(&inner.downloads),
             },
@@ -470,7 +468,7 @@ impl PeerSource for Source {
     }
 }
 
-/// 让文件保持有足够的对端，直到它不再被使用。
+/// 让文件保持有足够的对端，直到它不再被使用。没有连上或离开的对端过一段时间会再试。
 ///
 /// 撮合请求一旦发出，服务端就可能签出票据，因此取得与存盘不随文件取消，只有等待和连接会。
 async fn recruit(
@@ -479,7 +477,7 @@ async fn recruit(
     stop: CancellationToken,
     binding: ContentBinding,
 ) {
-    let mut excluded: Vec<PeerId> = Vec::new();
+    let mut crew = Crew::default();
     let mut backoff = REMATCH_MIN;
     let _using = Using::new(&inner);
     // 控制面只为公告过的节点撮合。
@@ -499,10 +497,11 @@ async fn recruit(
             }
             continue;
         }
+        let asked = tokio::time::Instant::now();
         let request = MatchRequest {
             binding,
             limit: missing,
-            exclude: excluded.clone(),
+            exclude: crew.excluded(asked),
         };
         let matched = match inner.control.matching(request).await {
             Ok(matched) => matched,
@@ -514,12 +513,13 @@ async fn recruit(
                 }
             }
         };
-        let claims = accept(&inner, binding, matched.offers);
-        excluded.extend(claims.iter().map(|lead| responder(&lead.claim)));
-        excluded.drain(..excluded.len().saturating_sub(MAX_EXCLUDED));
+        let leads = accept(&inner, binding, matched.offers);
+        for lead in &leads {
+            crew.offered(responder(&lead.claim), asked);
+        }
         let joined = match inner.ledger.save().await {
             Ok(()) => {
-                let connecting = connect(&inner, &file, claims, matched.policy);
+                let connecting = connect(&inner, &file, leads, matched.policy, &mut crew);
                 stop.run_until_cancelled(connecting).await
             }
             Err(error) => {
@@ -539,10 +539,18 @@ async fn recruit(
             backoff = REMATCH_MIN;
             continue;
         }
-        if pause(backoff.saturating_sub(rest)).await.is_none() {
-            return;
-        }
-        backoff = (backoff * 2).min(REMATCH_MAX);
+        let waiting = async {
+            tokio::select! {
+                () = tokio::time::sleep(backoff.saturating_sub(rest)) => false,
+                () = crew.vacancy() => true,
+            }
+        };
+        backoff = match stop.run_until_cancelled(waiting).await {
+            // 用着的对端离开了，不等完剩下的间隔。
+            Some(true) => REMATCH_MIN,
+            Some(false) => (backoff * 2).min(REMATCH_MAX),
+            None => return,
+        };
     }
 }
 
@@ -574,7 +582,13 @@ fn accept(inner: &Inner, binding: ContentBinding, offers: Vec<Offer>) -> Vec<Lea
 }
 
 /// 逐个连接。返回是否每个对端都连上了；没有对端时为 `false`。
-async fn connect(inner: &Inner, file: &Weak<RemoteFile>, leads: Vec<Lead>, policy: u64) -> bool {
+async fn connect(
+    inner: &Inner,
+    file: &Weak<RemoteFile>,
+    leads: Vec<Lead>,
+    policy: u64,
+    crew: &mut Crew,
+) -> bool {
     if leads.is_empty() {
         return false;
     }
@@ -591,7 +605,8 @@ async fn connect(inner: &Inner, file: &Weak<RemoteFile>, leads: Vec<Lead>, polic
         let Some(file) = file.upgrade() else {
             return false;
         };
-        file.join(session, claim, connection);
+        let peer = responder(&claim);
+        crew.joined(peer, file.join(session, claim, connection));
     }
     all
 }

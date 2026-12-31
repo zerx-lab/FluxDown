@@ -4,45 +4,71 @@ import { fmt, t } from "../../../i18n";
 import { siteOf } from "../address";
 import type { PageResource } from "../component";
 import { extensionOf, isPlaylist } from "./family";
-import type { MediaItem, Source } from "./grouping";
+import { isTrack, type MediaItem, type Source } from "./grouping";
 import { chosenSource, type PageMedia } from "./resources";
 
 export interface MediaName {
   text: string;
-  /** 用的是网页标题：下载时也存成这个名字；否则由外壳从地址识别。 */
-  titled: boolean;
+  /** 下载时用的文件名；null 时由外壳从地址识别。 */
+  fileName: string | null;
 }
 
-/** 播放清单没有名字，不少视频的文件名只是编号：主要内容这时用网页标题，几个都用时加序号。 */
+const urlExtension = (url: string): string => extensionOf(url.replace(/[?#].*$/, "").split("/").at(-1) ?? "");
+
+/** 地址里的扩展名不能当成品的扩展名时，该用哪个；带音轨的合成后是 MP4。 */
+function containerOf({ url, kind, audioUrl }: Source["resource"]): string | null {
+  if (audioUrl !== null) return "mp4";
+  if (urlExtension(url) !== "m4s") return null;
+  return kind === "audio" ? "m4a" : "mp4";
+}
+
+/** 播放清单没有名字，不少视频的文件名只是编号或某一条轨的：主要内容这时用网页标题，几个都用时加序号。 */
 export function namesOf(page: PageMedia, title: string): ReadonlyMap<string, MediaName> {
   const names = new Map<string, MediaName>();
-  let titled = 0;
+  /** 视频与它的音轨各自从头编号。 */
+  const titled = new Map<MediaItem["kind"], number>();
   for (const item of page.items) {
-    const { resource, vague } = chosenSource(page, item);
+    const source = chosenSource(page, item);
+    const { resource, vague } = source;
     const { url, name } = resource;
-    if (name !== null && !vague) {
-      names.set(item.key, { text: name, titled: false });
-    } else if (item.main && title !== "") {
-      titled += 1;
-      names.set(item.key, { text: titled === 1 ? title : `${title} ${titled}`, titled: true });
+    const track = isTrack(resource);
+    let text: string;
+    let fromTitle = false;
+    // 带音轨或分组的资源，名字只在规则或网页明说时才有（从地址推出的外壳不给），有就用它。
+    if (name !== null && (track || !vague)) {
+      text = name;
+    } else if ((item.main || track) && title !== "") {
+      const count = (titled.get(item.kind) ?? 0) + 1;
+      titled.set(item.kind, count);
+      text = count === 1 ? title : `${title} ${count}`;
+      fromTitle = true;
     } else {
-      names.set(item.key, { text: name ?? siteOf(url), titled: false });
+      text = name ?? siteOf(url);
     }
+    const container = containerOf(resource);
+    const fileName =
+      container === null ? (fromTitle ? text : null) : `${text.replace(/\.(?:mp4|m4a|m4s|webm)$/i, "")}.${container}`;
+    names.set(item.key, { text, fileName });
   }
   return names;
 }
 
-export const linkOf = ({ url, size }: Pick<PageResource, "url" | "size">, name: MediaName | undefined): CaptureLink => ({
-  url,
-  fileName: name?.titled ? name.text : null,
-  size,
+/** 带音轨的只知道画面那一份的大小，不当作整个文件的大小。 */
+const totalSize = ({ size, audioUrl }: Pick<PageResource, "size" | "audioUrl">): number | null => (audioUrl === null ? size : null);
+
+/** 音轨由外壳按地址补上。 */
+export const linkOf = (resource: Pick<PageResource, "url" | "size" | "audioUrl">, name: MediaName | undefined): CaptureLink => ({
+  url: resource.url,
+  fileName: name?.fileName ?? null,
+  size: totalSize(resource),
 });
 
 /** 如 `MP4`、`HLS`；认不出时为空。 */
-function formatOf({ url, kind, mime }: Source["resource"]): string {
+function formatOf(resource: Source["resource"]): string {
+  const { url, kind, mime } = resource;
   if (kind === "hls" || kind === "dash") return kind.toUpperCase();
-  const file = url.replace(/[?#].*$/, "").split("/").at(-1) ?? "";
-  const extension = extensionOf(file);
+  if (resource.audioUrl !== null) return "MP4";
+  const extension = urlExtension(url);
   return (/^[a-z0-9]{2,4}$/.test(extension) ? extension : (/^(?:video|audio)\/([a-z0-9]{2,4})$/.exec(mime ?? "")?.[1] ?? "")).toUpperCase();
 }
 
@@ -61,7 +87,7 @@ export function detailOf(item: MediaItem, source: Source): string {
   const { resource, lines } = source;
   const quality = lines === null ? "" : isPlaylist(resource) ? t("appMediaUpTo", { quality: `${lines}p` }) : `${lines}p`;
   const length = item.durationMs === null ? "" : fmt.duration(item.durationMs / 1000);
-  return joined([kindText(item, source), quality, length, sizeText(resource.size), siteOf(resource.url)]);
+  return joined([kindText(item, source), quality, length, sizeText(totalSize(resource)), siteOf(resource.url)]);
 }
 
 /** 画质按钮上的字。 */
@@ -69,4 +95,4 @@ export const qualityText = ({ resource, lines }: Source): string => (lines === n
 
 /** 画质菜单里的说明。 */
 export const qualityDetail = ({ resource }: Source): string =>
-  joined([formatOf(resource), isPlaylist(resource) ? t("appMediaLater") : sizeText(resource.size)]);
+  joined([formatOf(resource), isPlaylist(resource) ? t("appMediaLater") : sizeText(totalSize(resource))]);

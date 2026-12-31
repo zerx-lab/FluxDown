@@ -38,6 +38,12 @@ export interface PageResource {
   durationMs: number | null;
   /** 受 DRM 保护。 */
   protected: boolean;
+  /** 声音在另一个文件里；下载时外壳一起交给引擎，合成一个。 */
+  audioUrl: string | null;
+  /** 相同的是同一个视频的几种画质；null 时按地址归类。 */
+  group: string | null;
+  /** 主框架自己见过这一项，且没有把它当成别的条目的音轨：别的条目把它报成音轨不算数。 */
+  standalone: boolean;
 }
 
 export interface PageProblem {
@@ -53,6 +59,8 @@ export interface PageProblem {
 export interface PagePress {
   link: string | null;
   image: string | null;
+  /** 图片是网页在内存里生成的：`image` 只是凭据，只能原样交给 `browser.download`。 */
+  imageInMemory: boolean;
   media: string | null;
   text: string | null;
 }
@@ -68,6 +76,14 @@ export interface ExternalRequest {
   byUser: boolean;
 }
 
+/** 插件脚本调用 `fluxdown.*`；`message` 是脚本给出的 JSON，不可信，其余由外壳给出。 */
+export interface ScriptCall {
+  id: string;
+  identity: string;
+  url: string;
+  message: string;
+}
+
 export interface PageEvents {
   navigation: PageNavigation;
   resources: { reset: boolean; added: PageResource[] };
@@ -76,6 +92,9 @@ export interface PageEvents {
   /** 要关掉这个标签页。`blank`：从未显示过网页，只触发了下载；其余是网页或用户在弹窗里要求的。 */
   close: { blank: boolean };
   longPress: PagePress;
+  /** 点了视频上的下载按钮；这个视频正在用的地址，认不出时为空。 */
+  mediaTap: { urls: string[] };
+  scriptCall: ScriptCall;
   external: ExternalRequest;
   scroll: { direction: "up" | "down" | "end" };
   fullscreen: { on: boolean };
@@ -93,6 +112,8 @@ export const WebPage = nativeComponent<PageProps, PageEvents>("fluxdown.browser"
     "openTab",
     "close",
     "longPress",
+    "mediaTap",
+    "scriptCall",
     "external",
     "scroll",
     "fullscreen",
@@ -114,6 +135,10 @@ export interface PageCommands {
   proceedCertificate: undefined;
   openExternal: { id: string; allow: boolean };
   exitFullscreen: undefined;
+  /** 答复 `scriptCall`；`reply` 是 JSON，每个 `id` 只答一次。 */
+  scriptReply: { id: string; reply: string };
+  /** 把插件脚本找到的音视频加进本页的资源。 */
+  addMedia: { items: { url: string; title: string | null; mime: string | null }[] };
 }
 
 export function command<K extends keyof PageCommands>(

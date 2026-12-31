@@ -4,6 +4,7 @@
 use std::net::Ipv4Addr;
 
 use fluxlink_path::native::Totals;
+use fluxlink_proto::ticket::AuditTraceId;
 
 use super::*;
 use crate::testing::{Cloud, Fixture, GROUP, LIMIT, URL, node, node_with, policy, query, ticket};
@@ -15,6 +16,15 @@ fn offer(node: &Node, fixture: &Fixture, to: PeerId, serial: u8, at: SocketAddr)
         relayed: false,
         nat: Some(Nat::Open),
     }
+}
+
+/// 同一个对端的又一次撮合：与续签不同，控制面换一个编号。
+fn offer_again(node: &Node, fixture: &Fixture, to: PeerId, serial: u8, at: SocketAddr) -> Offer {
+    let mut offered = offer(node, fixture, to, serial, at);
+    let mut payload = offered.ticket.payload;
+    payload.audit_trace_id = AuditTraceId([serial; 16]);
+    offered.ticket = SignedTicket::sign("issuer".into(), payload, &crate::testing::issuer());
+    offered
 }
 
 /// 节点查到文件，并连上一个一直供数的对端。
@@ -138,6 +148,98 @@ async fn tickets_that_lead_nowhere_are_accounted_for() {
     let connections = cloud.connections.lock().unwrap().clone();
     assert_eq!(connections.len(), 1, "没有去连的不算");
     assert!(connections[0].result.is_err() && connections[0].closed.is_none());
+}
+
+/// 应答一个会话，直到 `leave`。
+async fn serve_until(
+    remote: &crate::testing::Host,
+    fixture: &Fixture,
+    leave: impl Future<Output = ()>,
+) {
+    let served = async {
+        let session = remote.endpoint.accept().await.unwrap();
+        let exchange = fluxlink_xfer::swarm::Exchange::new(&session).unwrap();
+        let serving = async {
+            while session.ticket().is_ok() {
+                if exchange.serve(Arc::clone(&fixture.seed)).await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        tokio::select! {
+            () = serving => {}
+            () = leave => {}
+        }
+    };
+    let served = tokio::time::timeout(Duration::from_secs(60), served).await;
+    assert!(served.is_ok(), "the peer is not connected");
+}
+
+async fn lanes(file: &Arc<dyn PeerFile>, count: usize) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while file.lanes() != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("lanes");
+}
+
+#[tokio::test]
+async fn the_only_peer_is_connected_again_after_it_left() {
+    let fixture = Fixture::new(5);
+    let cloud = Arc::new(Cloud::default());
+    let node = node(&fixture, &cloud, 60);
+    let remote = crate::testing::host(8);
+    let address = remote.endpoint.local_addr().unwrap();
+    *cloud.binding.lock().unwrap() = Some(fixture.binding);
+    let first = offer(&node, &fixture, remote.id, 8, address);
+    cloud.offers.lock().unwrap().push(first);
+    let file = node.source().open(query(&fixture, URL)).await.unwrap();
+    let using = async {
+        lanes(&file, 1).await;
+        file.read(0, GROUP).await.unwrap().written();
+        let second = offer_again(&node, &fixture, remote.id, 18, address);
+        cloud.offers.lock().unwrap().push(second);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    };
+    serve_until(&remote, &fixture, using).await;
+    lanes(&file, 0).await;
+    let using = async {
+        lanes(&file, 1).await;
+        file.read(GROUP, GROUP).await.unwrap().written();
+    };
+    serve_until(&remote, &fixture, using).await;
+}
+
+#[tokio::test]
+async fn a_peer_that_could_not_be_reached_is_tried_again() {
+    let fixture = Fixture::new(5);
+    let cloud = Arc::new(Cloud::default());
+    let node = node(&fixture, &cloud, 60);
+    let remote = crate::testing::host(8);
+    let gone = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    *cloud.binding.lock().unwrap() = Some(fixture.binding);
+    let nowhere = offer(&node, &fixture, remote.id, 8, gone.local_addr().unwrap());
+    cloud.offers.lock().unwrap().push(nowhere);
+    let file = node.source().open(query(&fixture, URL)).await.unwrap();
+    let failed = async {
+        while cloud.connections.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(40), failed)
+        .await
+        .expect("the first attempt fails");
+    assert!(cloud.connections.lock().unwrap()[0].result.is_err());
+    let address = remote.endpoint.local_addr().unwrap();
+    let again = offer_again(&node, &fixture, remote.id, 18, address);
+    cloud.offers.lock().unwrap().push(again);
+    let using = async {
+        lanes(&file, 1).await;
+        file.read(0, GROUP).await.unwrap().written();
+    };
+    serve_until(&remote, &fixture, using).await;
 }
 
 #[tokio::test]
@@ -290,9 +392,6 @@ async fn a_file_that_contradicts_the_origin_is_not_offered_again_after_a_restart
     let other = fixture.dir.path().join("other");
     std::fs::write(&other, vec![0; fixture.data.len()]).unwrap();
     assert!(!file.verify(&other, GROUP).await.unwrap());
-    // 不一致的文件也能举报。
-    let listed = crate::received(&fixture.dir.path().join("60")).unwrap();
-    assert_eq!(listed.len(), 1);
     let again = first.source().open(query(&fixture, URL)).await;
     assert!(again.is_none());
     drop(file);

@@ -15,16 +15,16 @@
 mod page;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, FluxIcon, StateLayer, color_transition, dialog_scroll_body,
-    dialog_title, dropdown_trigger, level_transition, segmented_tabs, tooltip_view,
+    ButtonVariant, ControlExt as _, FluxIcon, MenuAlign, StateLayer, color_transition,
+    dialog_scroll_body, dialog_title, dropdown_trigger, level_transition, segmented_tabs,
+    select_menu, tooltip_view,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Div, ElementId, FontWeight, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Div, ElementId, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -33,7 +33,7 @@ use gpui_component::{
     button::Button,
     h_flex,
     input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::PopupMenuItem,
     switch::Switch,
     v_flex,
 };
@@ -766,19 +766,11 @@ fn render_control(
     }
 }
 
-thread_local! {
-    /// 下拉按钮最近一次 prepaint 的宽度（按按钮 id）；只在打开菜单时读取，不参与 render。
-    static DROPDOWN_TRIGGER_WIDTHS: RefCell<HashMap<SharedString, Pixels>> =
-        RefCell::new(HashMap::new());
-}
-
 /// 下拉选择按钮：当前值显示为 label，菜单项带勾选态；供 [`Control::Dropdown`]
 /// 与需要自定义值映射的分区（如 User-Agent 预设）共用同一视觉。
 /// `min_width`：最小宽度（文案更长时自然撑开）；`None` 占满父容器。
 /// 展开的菜单右缘与按钮对齐（同原生 select）：至少与按钮等宽，选项文案更长时向左加宽到
-/// 容得下最长项（上限沿用菜单默认最大宽度）。按钮宽度在 prepaint 时按 `id` 记入
-/// [`DROPDOWN_TRIGGER_WIDTHS`]，打开菜单时读取。不能用本次 render 新建的 `Rc`：点击后
-/// 菜单在下一帧的 render 阶段构建，那时本帧的 prepaint 还没跑，读到的是空值。
+/// 容得下最长项（上限沿用菜单默认最大宽度），高度见 [`select_menu`]。
 pub(crate) fn dropdown_button(
     id: impl Into<SharedString>,
     options: &[(SharedString, SharedString)],
@@ -797,51 +789,39 @@ pub(crate) fn dropdown_button(
     let button = Button::new(ElementId::from(id.clone()))
         .outline()
         .control(cx);
-    let button = dropdown_trigger(button, label, cx)
-        .disabled(disabled)
-        .map(|this| match min_width {
-            Some(width) => this.min_w(width),
-            None => this.w_full(),
-        })
-        .dropdown_menu_with_anchor(Anchor::TopRight, {
-            let id = id.clone();
-            move |menu, _, _| {
-                let width = DROPDOWN_TRIGGER_WIDTHS
-                    .with_borrow(|widths| widths.get(&id).copied())
-                    .unwrap_or(px(0.));
-                let menu = if width > px(0.) {
-                    menu.min_w(width)
-                } else {
-                    menu
-                };
-                let current = current.clone();
-                let set = set.clone();
-                options.iter().fold(menu, |menu, (value, label)| {
-                    let checked = *value == current;
-                    let value = value.clone();
-                    let set = set.clone();
-                    menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(checked)
-                            .on_click(move |_, _, cx| set(value.clone(), cx)),
-                    )
-                })
-            }
-        });
+    let button =
+        dropdown_trigger(button, label, cx)
+            .disabled(disabled)
+            .map(|this| match min_width {
+                Some(width) => this.min_w(width),
+                None => this.w_full(),
+            });
     // 有最小宽度时 h_flex 不拉伸按钮、保留内容宽度；占满父容器时用块级 div，与原布局一致。
-    match min_width {
+    let container = match min_width {
         Some(_) => h_flex(),
         None => div().w_full(),
-    }
-    .on_children_prepainted(move |bounds, _, _| {
-        if let Some(bounds) = bounds.first() {
-            DROPDOWN_TRIGGER_WIDTHS.with_borrow_mut(|widths| {
-                widths.insert(id.clone(), bounds.size.width);
-            });
-        }
-    })
-    .child(button)
-    .into_any_element()
+    };
+    let rows = options.len();
+    select_menu(
+        id,
+        button,
+        MenuAlign::End,
+        rows,
+        container,
+        cx,
+        move |menu| {
+            options.iter().fold(menu, |menu, (value, label)| {
+                let checked = *value == current;
+                let value = value.clone();
+                let set = set.clone();
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(checked)
+                        .on_click(move |_, _, cx| set(value.clone(), cx)),
+                )
+            })
+        },
+    )
 }
 
 struct InputSlot {

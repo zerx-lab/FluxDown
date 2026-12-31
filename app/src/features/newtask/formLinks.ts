@@ -25,6 +25,8 @@ export interface LinkSeed {
   streams?: readonly string[];
   /** 要用 POST 提交的链接与它的 urlencoded 请求体。 */
   forms?: readonly (readonly [url: string, body: string])[];
+  /** 声音在另一个文件里的链接与它的音轨地址。 */
+  audios?: readonly (readonly [url: string, audioUrl: string])[];
 }
 
 export interface FormLink {
@@ -42,6 +44,8 @@ export interface FormLink {
   readonly stream: boolean;
   /** 要用 POST 提交的 urlencoded 请求体；null 是普通的 GET。 */
   readonly form: string | null;
+  /** 音轨的地址，下载后与画面合成一个文件；null 是没有单独的音轨。 */
+  readonly audioUrl: string | null;
   /** 来源已经知道的字节数。 */
   readonly size: number | null;
 }
@@ -98,6 +102,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents, recording: A
   const sizes = new Map(initial.sizes);
   const streams = new Set(initial.streams);
   const forms = new Map(initial.forms);
+  const audios = new Map(initial.audios);
 
   const recognition = computed(() => {
     if (!recording()) return recognize({ text: text(), literalUrls: literal() });
@@ -120,6 +125,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents, recording: A
           checksum,
           stream: streams.has(url),
           form: forms.get(url) ?? null,
+          audioUrl: audios.get(url) ?? null,
           size: sizes.get(url) ?? null,
         };
       });
@@ -232,6 +238,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents, recording: A
           sizes: [...sizes].filter(([url]) => present.has(url)),
           streams: [...streams].filter((url) => present.has(url)),
           forms: [...forms].filter(([url]) => present.has(url)),
+          audios: [...audios].filter(([url]) => present.has(url)),
         };
       }),
   };

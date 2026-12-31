@@ -2,6 +2,8 @@
 import { t } from "../../../i18n";
 import { registerSettingsPage, type SettingsKeyword } from "../../../shell";
 import { ENGINES } from "../address";
+import { COMMUNITY_RULES, VIDEO_BUTTON } from "../rules/sync";
+import { PAGE_SCRIPTS } from "../scripts/controls";
 import { CLEAR_ON_EXIT } from "./clearing";
 import { SEARCH_ENGINE, searchEngine } from "./engine";
 import { saveVisitsInBackground } from "./history";
@@ -27,6 +29,9 @@ export function registerLibrary(available: () => boolean): void {
       { text: t("appBrowserIcon"), focus: BROWSER_ICON },
       { text: t("appBrowserEngine"), focus: SEARCH_ENGINE },
       ...aliases(Object.values(ENGINES).map((engine) => t(engine.label)).join(","), SEARCH_ENGINE),
+      { text: t("appBrowserVideoButton"), focus: VIDEO_BUTTON },
+      { text: t("appBrowserCommunityRules"), focus: COMMUNITY_RULES },
+      { text: t("appBrowserScripts"), focus: PAGE_SCRIPTS },
       { text: t("appBrowserThirdParty"), focus: THIRD_PARTY_COOKIES },
       { text: t("appBrowserPopups"), focus: POPUPS },
       { text: t("appBrowserClearOnExit"), focus: CLEAR_ON_EXIT },

@@ -9,22 +9,18 @@ use fluxdown_protocol::{
     CommunityStateDto, RpcErrorData, method,
 };
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, DialogIntent, FluxIcon, card, dialog_footer, dialog_title,
-    loading_button, size_units, tabular_numbers, toast,
+    ButtonVariant, ControlExt as _, DialogIntent, FluxIcon, MenuAlign, card, dialog_footer,
+    dialog_title, loading_button, select_menu, size_units, tabular_numbers, toast,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, div,
+    App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Task, Window,
+    div,
 };
 use gpui_component::{
-    Disableable as _, WindowExt as _,
-    button::Button,
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
-    switch::Switch,
+    Disableable as _, WindowExt as _, button::Button, h_flex, menu::PopupMenuItem, switch::Switch,
     v_flex,
 };
 
@@ -250,8 +246,15 @@ impl CommunityView {
 }
 
 /// 开启前说明会公开哪些信息、占用什么；确认后才提交。
-fn confirm_sharing(view: Entity<CommunityView>, window: &mut Window, cx: &mut App) {
-    let translator = view.read(cx).host.read(cx).translator().read(cx);
+///
+/// 在本 view 的事件回调里调用，此时 entity 正被更新，再 `read` 它会 panic，所以只收 `host`。
+fn confirm_sharing(
+    host: &Entity<AccountHost>,
+    view: Entity<CommunityView>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let translator = host.read(cx).translator().read(cx);
     let title = t(translator, "communityConsentTitle");
     let description = t(translator, "communityConsentDesc");
     let ok = t(translator, "communityConsentOk");
@@ -384,12 +387,7 @@ fn row(cx: &App) -> Div {
         .py(spacing.sm)
 }
 
-fn acceleration_row(
-    translator: &Translator,
-    account: &CommunityAccountDto,
-    disabled: bool,
-    cx: &mut Context<CommunityView>,
-) -> Div {
+fn acceleration_row(translator: &Translator, account: &CommunityAccountDto, cx: &App) -> Div {
     let theme = active_theme(cx);
     let tokens = theme.tokens().clone();
     let (warning, success) = (
@@ -414,7 +412,6 @@ fn acceleration_row(
                 .child(heading(t(translator, "communityAccelTitle"), cx))
                 .child(small(line_text(translator, line), muted, cx))
                 .children(message.map(|message| small(message.into(), warning, cx)))
-                .child(small(t(translator, "communityPrivacy"), muted, cx))
                 .child(
                     h_flex().child(
                         small(t(translator, "communityPrivacyLink"), primary, cx)
@@ -423,18 +420,7 @@ fn acceleration_row(
                             .hover(|style| style.underline())
                             .on_click(|_, _, cx| cx.open_url(PRIVACY_URL)),
                     ),
-                )
-                .children((!disabled).then(|| {
-                    h_flex().child(
-                        small(t(translator, "communityReportLink"), primary, cx)
-                            .id("community-report")
-                            .cursor_pointer()
-                            .hover(|style| style.underline())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                crate::dialogs::community_report::open(&view.host, window, cx);
-                            })),
-                    )
-                })),
+                ),
         )
         .child(
             small(
@@ -457,8 +443,10 @@ fn sharing_row(
         .account
         .as_ref()
         .is_some_and(|account| account.blocked.is_some());
-    row(cx)
-        .child(row_icon(&tokens, FluxIcon::CloudUpload, cx))
+    let row = row(cx);
+    #[cfg(test)]
+    let row = row.debug_selector(|| "community-sharing-row".into());
+    row.child(row_icon(&tokens, FluxIcon::CloudUpload, cx))
         .child(
             v_flex()
                 .flex_1()
@@ -478,7 +466,7 @@ fn sharing_row(
                 .disabled(disabled || (blocked && !state.sharing))
                 .on_click(cx.listener(|view, checked: &bool, window, cx| {
                     if *checked {
-                        confirm_sharing(cx.entity(), window, cx);
+                        confirm_sharing(&view.host, cx.entity(), window, cx);
                     } else {
                         view.set_sharing(false, window, cx);
                     }
@@ -525,6 +513,39 @@ fn limit_picker(
         .map(|bytes| (bytes, label(bytes)))
         .collect();
     let view = cx.weak_entity();
+    let button = Button::new(id)
+        .outline()
+        .control(cx)
+        .label(label(current))
+        .disabled(disabled)
+        .dropdown_caret(true)
+        .w_full();
+    let rows = options.len();
+    let picker = select_menu(
+        id,
+        button,
+        MenuAlign::Start,
+        rows,
+        div().w_full(),
+        cx,
+        move |menu| {
+            options.iter().fold(menu, |menu, (bytes, label)| {
+                let (view, bytes) = (view.clone(), *bytes);
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(bytes == current)
+                        .on_click(move |_, window, cx| {
+                            let Ok(()) = view.update(cx, |view, cx| {
+                                view.set_limit(limit, bytes, window, cx);
+                            }) else {
+                                // 账户页已释放。
+                                return;
+                            };
+                        }),
+                )
+            })
+        },
+    );
     v_flex()
         .flex_1()
         .min_w_0()
@@ -534,32 +555,7 @@ fn limit_picker(
             tokens.colors.muted_foreground,
             cx,
         ))
-        .child(
-            Button::new(id)
-                .outline()
-                .control(cx)
-                .label(label(current))
-                .disabled(disabled)
-                .dropdown_caret(true)
-                .w_full()
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                    options.iter().fold(menu, |menu, (bytes, label)| {
-                        let (view, bytes) = (view.clone(), *bytes);
-                        menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(bytes == current)
-                                .on_click(move |_, window, cx| {
-                                    let Ok(()) = view.update(cx, |view, cx| {
-                                        view.set_limit(limit, bytes, window, cx);
-                                    }) else {
-                                        // 账户页已释放。
-                                        return;
-                                    };
-                                }),
-                        )
-                    })
-                }),
-        )
+        .child(picker)
 }
 
 impl Render for CommunityView {
@@ -612,12 +608,9 @@ impl Render for CommunityView {
             .flex_col()
             .child(div().w_full().p(tokens.spacing.md).child(summary));
         if let Some(account) = account {
-            body = body.child(ui::row_divider(cx)).child(acceleration_row(
-                &translator,
-                account,
-                stale,
-                cx,
-            ));
+            body =
+                body.child(ui::row_divider(cx))
+                    .child(acceleration_row(&translator, account, cx));
         }
         if let Some(state) = &self.state {
             body = body
@@ -687,5 +680,121 @@ impl Render for CommunityView {
                     ),
             )
             .child(body)
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use fluxdown_protocol::{
+        AgentSnapshot, ApplicationErrorCode, CommunityStateDto, RpcErrorData, method,
+    };
+    use fluxdown_ui_i18n::I18nCatalog;
+    use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, px};
+    use gpui_component::{Root, WindowExt as _};
+
+    use super::CommunityView;
+    use crate::{AccountCommand, AccountPort, PortFuture, host::AccountHost};
+
+    /// 记下每次开关请求，并按请求的值应答。
+    #[derive(Default)]
+    struct SharingPort(Mutex<Vec<bool>>);
+
+    impl SharingPort {
+        fn requests(&self) -> Vec<bool> {
+            self.0.lock().expect("requests").clone()
+        }
+    }
+
+    impl AccountPort for SharingPort {
+        fn execute(&self, command: AccountCommand) -> PortFuture<serde_json::Value> {
+            let AccountCommand::Community { method, params } = command else {
+                return Box::pin(async {
+                    Err(RpcErrorData::new(ApplicationErrorCode::Unavailable, false))
+                });
+            };
+            assert_eq!(method, method::AGENT_COMMUNITY_SET_SHARING);
+            let sharing = params
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .expect("enabled");
+            self.0.lock().expect("requests").push(sharing);
+            Box::pin(async move {
+                Ok(serde_json::json!(CommunityStateDto {
+                    signed_in: true,
+                    sharing,
+                    ..Default::default()
+                }))
+            })
+        }
+
+        fn fetch_avatar(&self, _: String) -> PortFuture<Vec<u8>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn click_switch(cx: &mut VisualTestContext) {
+        cx.refresh().expect("draw");
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("community-sharing-row")
+            .expect("sharing row");
+        // 开关贴着行的右侧内边距。
+        let mut at = row.center();
+        at.x = row.right() - px(24.);
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn dialog_open(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    #[gpui::test]
+    fn sharing_switch_asks_before_turning_on_and_turns_off_directly(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+        });
+        let translator = I18nCatalog::load_embedded().expect("i18n").translator("en");
+        let port = Arc::new(SharingPort::default());
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let translator = cx.new(|_| translator);
+            let host = cx.new(|cx| {
+                let mut host = AccountHost::new(translator, port.clone(), cx);
+                host.controller.replace_snapshot(&AgentSnapshot::default());
+                host
+            });
+            let view = cx.new(|cx| {
+                let mut view = CommunityView::new(host, cx);
+                view.state = Some(CommunityStateDto {
+                    signed_in: true,
+                    ..Default::default()
+                });
+                view
+            });
+            Root::new(view, window, cx)
+        });
+
+        click_switch(cx);
+        assert!(dialog_open(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!dialog_open(cx));
+        assert!(port.requests().is_empty());
+
+        click_switch(cx);
+        assert!(dialog_open(cx));
+        assert!(port.requests().is_empty());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!dialog_open(cx));
+        assert_eq!(port.requests(), [true]);
+
+        click_switch(cx);
+        assert!(!dialog_open(cx));
+        assert_eq!(port.requests(), [true, false]);
     }
 }

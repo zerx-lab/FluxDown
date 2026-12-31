@@ -6,7 +6,7 @@
  */
 import { emptySyncState } from "./model";
 import type { PageScriptsSyncState, PluginApproval, PluginApprovals } from "./model";
-import { worldIdOf } from "./registration";
+import { worldIdOf } from "./ids";
 import { MAX_STORAGE_BYTES } from "./wire";
 
 export const APPROVALS_KEY = "fluxdown_page_script_approvals";

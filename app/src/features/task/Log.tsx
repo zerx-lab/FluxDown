@@ -89,8 +89,30 @@ function LogPlaceholder(props: { activity: Activity }): JSX.Element {
   );
 }
 
+/** 复制全部日志，先取齐更早的页。 */
+function useLogCopy(activity: Activity) {
+  const host = usePageHost();
+  const copying = signal(false);
+  const copy = async () => {
+    if (untracked(copying)) return;
+    copying.set(true);
+    try {
+      const lines = (await activity.all()).map(
+        (entry) => `${dayText(entry.timestampMs)} ${clockText(entry.timestampMs)} ${describeEntry(entry).text}`,
+      );
+      await copyText(lines.join("\n"));
+    } catch (error) {
+      toast.show({ tone: "error", text: t("appLogCopyFailed", { reason: reasonOf(error, untracked(host.name)) }) });
+    } finally {
+      copying.set(false);
+    }
+  };
+  return { copying, copy };
+}
+
 export function LogSection(props: { taskId: string }): JSX.Element {
   const activity = useActivity(() => props.taskId);
+  const { copying, copy } = useLogCopy(activity);
   const recent = computed(() => withDays(activity.entries().slice(-PREVIEW)));
   const more = () => activity.entries().length > PREVIEW || activity.state().hasOlder;
   return (
@@ -98,15 +120,26 @@ export function LogSection(props: { taskId: string }): JSX.Element {
       <Section
         title={t("appLogRecent")}
         action={
-          more() ? (
+          <View class="flex-row flex-wrap justify-end">
             <Button
               variant="ghost"
               size="sm"
-              label={t("appLogAll")}
-              onPress={() => router.push({ name: "taskLog", taskId: props.taskId })}
-              testID="task-log-all"
+              icon="copy"
+              label={t("appLogCopy")}
+              busy={copying()}
+              onPress={() => void copy()}
+              testID="task-log-copy"
             />
-          ) : undefined
+            <If when={more()}>
+              <Button
+                variant="ghost"
+                size="sm"
+                label={t("appLogAll")}
+                onPress={() => router.push({ name: "taskLog", taskId: props.taskId })}
+                testID="task-log-all"
+              />
+            </If>
+          </View>
         }
         testID="task-log"
       >
@@ -126,23 +159,8 @@ export function LogPage(props: { params: { taskId: string } }): JSX.Element {
 }
 
 function FullLog(props: { taskId: string }): JSX.Element {
-  const host = usePageHost();
   const activity = useActivity(() => props.taskId);
-  const copying = signal(false);
-  const copy = async () => {
-    if (untracked(copying)) return;
-    copying.set(true);
-    try {
-      const lines = (await activity.all()).map(
-        (entry) => `${dayText(entry.timestampMs)} ${clockText(entry.timestampMs)} ${describeEntry(entry).text}`,
-      );
-      await copyText(lines.join("\n"));
-    } catch (error) {
-      toast.show({ tone: "error", text: t("appLogCopyFailed", { reason: reasonOf(error, untracked(host.name)) }) });
-    } finally {
-      copying.set(false);
-    }
-  };
+  const { copying, copy } = useLogCopy(activity);
   return (
     <Page
       variant="pushed"

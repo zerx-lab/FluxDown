@@ -127,10 +127,17 @@ function groupsOf(form: NewTaskForm, defaults: HostDefaults, startPaused: boolea
   for (const link of links) {
     const { group: shared, checksum } = draftOf(form.optionsOf(link.url));
     let group = shared;
-    if (link.form !== null) {
-      // 成批添加时带不了各自的表单内容，单独成组就会单独建。
-      group = { items: [], common: { ...shared.common, method: "POST", body: { kind: "urlencoded", raw: link.form } } };
-      groups.set(`form ${link.url}`, group);
+    if (link.form !== null || link.audioUrl !== null) {
+      // 成批添加时带不了各自的表单内容与音轨，单独成组就会单独建。
+      group = {
+        items: [],
+        common: {
+          ...shared.common,
+          ...(link.form === null ? {} : { method: "POST", body: { kind: "urlencoded", raw: link.form } }),
+          ...(link.audioUrl === null ? {} : { audioUrl: link.audioUrl }),
+        },
+      };
+      groups.set(`own ${link.url}`, group);
     }
     group.items.push({
       key: link.url,
@@ -332,8 +339,8 @@ async function sendLinks(
     try {
       const wanted = wantedOf(item, place, submission.timing);
       hooks.onSending();
-      // 主机的批量接口不收表单内容；同一个地址换了表单就是另一个文件，也不能按地址认作重复。
-      const separate = item.request.body !== undefined || (single && how.again && !known);
+      // 主机的批量接口不收表单内容与音轨；同一个地址换了表单就是另一个文件，也不能按地址认作重复。
+      const separate = item.request.body !== undefined || item.request.audioUrl !== undefined || (single && how.again && !known);
       const made = separate ? await createSeparately(target, item, wanted) : await createOnce(target, wanted);
       if (made.changes === "finished") {
         const text = t("appNewFinishedBefore", { name: nameOf(item.key) });
@@ -420,7 +427,7 @@ function wantedOf({ request, hlsHint = false, nameIsHint = false }: BatchItem, p
   };
 }
 
-/** 用户明确要再下一份，或带着表单内容。这种请求没有编号，没有答复时只能请用户自己看列表。 */
+/** 用户明确要再下一份，或带着表单内容、音轨。这种请求没有编号，没有答复时只能请用户自己看列表。 */
 async function createSeparately({ rpc }: TargetSession, item: BatchItem, { params, timing }: Wanted): Promise<Made> {
   const { hlsHint = false, nameIsHint = false } = item;
   const route = params.categoryRoute === undefined ? {} : { categoryRoute: params.categoryRoute };

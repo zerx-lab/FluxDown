@@ -10,7 +10,7 @@ import type { LibraryPart } from "./library";
 import { resourceCount } from "./media";
 import { type BrowserTab, isLoading, send, tabs } from "./tabs";
 
-export type BrowserSheet = "tabs" | LibraryPart | "resources";
+export type BrowserSheet = "tabs" | LibraryPart | "resources" | "links";
 
 export interface ToolbarProps {
   tab: BrowserTab | null;
@@ -51,7 +51,13 @@ export function Toolbar(props: ToolbarProps): JSX.Element {
       </If>
       <ResourcesButton tab={props.tab} disabled={blank()} onPress={() => props.onSheet("resources")} />
       <TabsButton onPress={() => props.onSheet("tabs")} />
-      <MoreMenu tab={props.tab} onFind={() => props.onFind()} onLibrary={() => props.onSheet("bookmarks")} onLeave={() => props.onLeave()} />
+      <MoreMenu
+        tab={props.tab}
+        onFind={() => props.onFind()}
+        onLinks={() => props.onSheet("links")}
+        onLibrary={() => props.onSheet("bookmarks")}
+        onLeave={() => props.onLeave()}
+      />
     </View>
   );
 }

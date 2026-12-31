@@ -84,4 +84,6 @@ Kotlin / Swift 不实现界面规则；界面用到的算法只放 TSX。
 
 - `background/resource-policy.ts` 的 `computeConfidence` 与 `utils/resource-types.ts` 由 `app/src/shared/sniffing.ts` 转出，决定资源列表里哪些收进「其他」。它们及其依赖不得引入 `browser.*` 或 DOM；改阈值后在 `app/` 跑 `features/browser` 的资源测试。
 - 同一文件的签名参数名单（只有签名或有效期不同的地址算一项）：`app/src/features/browser/media/family.ts` 的 `SIGNATURE_PARAM` ↔ Android `core/.../browser/PageResources.kt`。
-- `page/hooks.ts` 与规则快照由 `app/scripts/build-sniffer.ts` 打成网页脚本注入。钩子只能用网页自己的 API，与扩展后台的消息格式变化时同步 Android `browser/` 的接收端。
+- `page/{hooks,dom-scan,media-tracker}.ts`、`rules/engine.ts` 与规则快照由 `app/scripts/build-sniffer.ts` 打成网页脚本 `sniffer.js` 注入。它们只能用网页自己的 API（没有 `browser.*`），与扩展后台的消息格式变化时同步 `app/scripts/sniffer/` 与 Android `core/.../browser/PageReport.kt`。
+- `background/page-scripts/{runtime-core,wire}.ts` 打成 `page-script.js`，`{bridge,ids,model}.ts` 经 `app/src/shared/pageScripts.ts` 转出：`fluxdown` 对象、校验、大小与限流两处同一份，改动后跑 `bun test app/scripts/sniffer` 与 `app` 的 `features/browser/scripts` 测试。匹配网站由手机自己判断（`app/scripts/sniffer/match-pattern.ts`），语义以 Chrome match pattern 为准。
+- `rules/{validate,apply}.ts` 经 `app/src/shared/sniffRules.ts` 转出，规则合并、吊销与防回滚两处同一份。

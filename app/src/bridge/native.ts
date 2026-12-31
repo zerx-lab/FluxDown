@@ -89,6 +89,9 @@ export interface Native {
     available: Invoke<"browser.available">;
     features: Invoke<"browser.features">;
     download: Invoke<"browser.download">;
+    links: Invoke<"browser.links">;
+    configure: Invoke<"browser.configure">;
+    setScripts: Invoke<"browser.setScripts">;
     saveFile: Invoke<"browser.saveFile">;
     discardFile: Invoke<"browser.discardFile">;
     entry: Invoke<"browser.entry">;
@@ -203,6 +206,9 @@ export function createNative(port: HostPort): Native {
       available: quick("browser.available"),
       features: quick("browser.features"),
       download: quick("browser.download"),
+      links: quick("browser.links"),
+      configure: quick("browser.configure"),
+      setScripts: quick("browser.setScripts"),
       saveFile: waiting("browser.saveFile"),
       discardFile: quick("browser.discardFile"),
       entry: quick("browser.entry"),

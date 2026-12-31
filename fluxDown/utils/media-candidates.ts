@@ -8,8 +8,9 @@
 import type { DashManifest } from "./dash-manifest";
 import type { DetectedResource } from "./resource-types";
 import { extractFilenameFromUrl, isStreamingUrl } from "./resource-types";
-import { hostMatches } from "@/rules/glob";
-import { extractExtension } from "@/rules/url";
+// app/ 直接引用本模块，没有扩展的 `@/` 别名，只能用相对路径。
+import { hostMatches } from "../rules/glob";
+import { extractExtension } from "../rules/url";
 import { normalizeDashManifest, SEGMENT_PLACEHOLDER } from "./dash-manifest";
 import { HLS_MIME, hasHlsExtension, isHlsMime, type HlsPlaylistEntry, type HlsPlaylistInfo } from "./hls-playlist";
 import { hlsDirectoryOwner, hlsReferences, type KeyLookup } from "./hls-ownership";
@@ -402,7 +403,7 @@ export function trackFileKey(url: string): string {
 }
 
 /** 泛用文件名（index / video / playlist / segment… 或过短）：不同媒体也常同名，不能单凭它认定同一文件。 */
-function isGenericFileKey(fileKey: string): boolean {
+export function isGenericFileKey(fileKey: string): boolean {
   const base = (fileKey.split("/").pop() ?? "").replace(/\.[a-z0-9]{1,5}$/i, "");
   return base.length <= 3 ||
     /^(?:index|video|audio|playlist|master|manifest|segment|init|stream|media|chunk|main|output|file|default|track)[-_]?\d{0,4}$/i

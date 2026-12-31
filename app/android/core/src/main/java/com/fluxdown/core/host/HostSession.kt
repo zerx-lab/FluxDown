@@ -97,4 +97,6 @@ data class CreateTaskRequest(
     val form: String? = null,
     /** 文件名只是建议，解析器可以替换。 */
     val nameIsHint: Boolean = false,
+    /** 分开的音轨，引擎下完两个合成一个。 */
+    val audioUrl: String? = null,
 )

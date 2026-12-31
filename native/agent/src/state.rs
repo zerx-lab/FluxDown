@@ -301,6 +301,8 @@ pub struct AgentState {
     pub gateway_user_token: String,
     pub link_identity: Option<serde_json::Value>,
     pub linked_devices: Vec<serde_json::Value>,
+    /// 局域网直连对外使用的网卡名；`None` = 自动选择。设备本地，不同步。
+    pub link_interface: Option<String>,
     pub remote_tasks: Vec<RemoteTaskDto>,
     /// 已接单的远程任务 → 本机 daemon 任务；持久化以防重启后重复建任务，并恢复进度绑定。
     pub remote_bindings: BTreeMap<String, String>,

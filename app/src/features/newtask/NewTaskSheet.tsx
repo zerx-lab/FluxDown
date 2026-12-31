@@ -11,6 +11,7 @@ import {
   localFolderProblem,
   type NewTaskSource,
   newTaskSources,
+  newTaskNotice,
   openInBrowser,
   type PickedFiles,
   reasonOf,
@@ -693,6 +694,16 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
     props.sheet.onClose();
     openInBrowser(url);
   };
+  const HostNotice = newTaskNotice();
+  /** 任务要建在哪台主机上；发给只收链接的设备时为 null。 */
+  const taskHost = (): string | null => {
+    const destination = form.destination();
+    return destination.kind === "host" ? destination.hostId : null;
+  };
+  const openHostSettings = (page: string) => {
+    const hostId = untracked(taskHost);
+    if (hostId !== null) void leaveForSettings({ kind: "settings", hostId, page });
+  };
   const showTask = (taskId: string) => {
     props.sheet.onClose();
     router.open({ name: "task", taskId }, "downloads");
@@ -837,6 +848,14 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           <Banner tone="success" title={t("appNewLateTitle")} message={late.notes().join("\n")} onClose={late.dismiss} />
         </If>
         <DeliveryNotes form={form} />
+        {HostNotice === undefined ? null : (
+          <HostNotice
+            hostId={taskHost()}
+            data={taskHost() === null ? null : form.target.data()}
+            separateAudio={form.links().some((link) => link.audioUrl !== null)}
+            openSettings={launch.surface === "capture" ? undefined : openHostSettings}
+          />
+        )}
         <UnusedText issues={unused} />
         <ResultsSection form={form} duplicates={duplicates} onBrowse={launch.surface === "capture" ? undefined : browse} />
         <SummaryRows form={form} />

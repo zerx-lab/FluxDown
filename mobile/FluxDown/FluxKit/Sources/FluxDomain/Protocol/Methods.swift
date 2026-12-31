@@ -291,6 +291,8 @@ public enum HostMethod {
     public static let agentLinkPairingCode = "agent.link.pairingCode"
     /// 停止展示配对码 / 停止配对广播。
     public static let agentLinkStopPairing = "agent.link.stopPairing"
+    /// `LinkInterfaceSetParams` → `LinkNetworkDto`：选择局域网直连对外使用的网卡（本机持久化）。
+    public static let agentLinkInterfaceSet = "agent.link.interface.set"
     /// `LinkDiscoveryParams`：开关 mDNS 发现；结果经 `LinkDiscoveredChanged` 推送。
     public static let agentLinkDiscoverySet = "agent.link.discovery.set"
     /// `LinkAddressParams` → `LinkDiscoveredPeer`：手动地址探测。

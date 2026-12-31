@@ -88,13 +88,17 @@ async fn ensure_direct_route(egress: &Egress, url: &Url) -> anyhow::Result<()> {
 
 /// Keeps the public addresses of a resolved image host.
 fn vet_resolved(resolved: Vec<SocketAddr>) -> anyhow::Result<Vec<SocketAddr>> {
-    let any_resolved = !resolved.is_empty();
-    let all_fake = resolved.iter().all(|address| is_fake_ip(address.ip()));
+    // Dual-stack TUN proxies add an IPv6 fake-ip from their ULA pool.
+    let all_fake = resolved.iter().any(|address| is_fake_ip(address.ip()))
+        && resolved.iter().all(|address| match address.ip() {
+            IpAddr::V6(ip) => ip.is_unique_local(),
+            ip => is_fake_ip(ip),
+        });
     let public: Vec<_> = resolved
         .into_iter()
         .filter(|address| public_ip(address.ip()))
         .collect();
-    if public.is_empty() && any_resolved && all_fake {
+    if public.is_empty() && all_fake {
         // TUN-mode proxies (Clash / Surge fake-ip) answer every domain from
         // 198.18.0.0/15 and pick the real destination themselves.
         return Err(ProxyDestinationUnverifiable.into());
@@ -313,6 +317,14 @@ mod tests {
         let error = vet_resolved(vec![fake]).expect_err("fake-ip only");
         assert!(error.is::<ProxyDestinationUnverifiable>());
         assert_eq!(vet_resolved(vec![fake, public])?, vec![public]);
+        // Dual-stack fake-ip: v2ray / sing-box and mihomo pools.
+        for v6 in ["[fc00::7]:443", "[fdfe:dcba:9876::7]:443"] {
+            let v6: std::net::SocketAddr = v6.parse()?;
+            let error = vet_resolved(vec![v6, fake]).expect_err("fake-ip only");
+            assert!(error.is::<ProxyDestinationUnverifiable>());
+            let error = vet_resolved(vec![v6]).expect_err("a real private network");
+            assert!(!error.is::<ProxyDestinationUnverifiable>());
+        }
         let error = vet_resolved(vec![fake, private]).expect_err("no public address");
         assert!(!error.is::<ProxyDestinationUnverifiable>());
         let error = vet_resolved(Vec::new()).expect_err("nothing resolved");

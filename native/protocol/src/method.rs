@@ -299,8 +299,6 @@ pub const DAEMON_COMMUNITY_CONFIGURE: &str = "daemon.community.configure";
 pub const DAEMON_COMMUNITY_CALLS: &str = "daemon.community.calls";
 /// 送回一个控制面请求的应答（`CommunityAnswerParams`）。
 pub const DAEMON_COMMUNITY_ANSWER: &str = "daemon.community.answer";
-/// `CommunityFilesParams` -> `CommunityFilesDto`；只供本机 agent 使用。
-pub const DAEMON_COMMUNITY_FILES: &str = "daemon.community.files";
 
 pub const DAEMON_BT_TRACKER_SUBSCRIPTION_REFRESH: &str = "daemon.bt.trackerSubscription.refresh";
 /// BT 监听端口与端口映射实况（无参 → `BtPortStatusDto`），供设置页轮询。
@@ -428,6 +426,8 @@ pub const AGENT_REMOTE_COMMAND_MANY: &str = "agent.remote.commandMany";
 pub const AGENT_LINK_PAIRING_CODE: &str = "agent.link.pairingCode";
 /// 停止展示配对码 / 停止配对广播。
 pub const AGENT_LINK_STOP_PAIRING: &str = "agent.link.stopPairing";
+/// `LinkInterfaceSetParams` → `LinkNetworkDto`：选择局域网直连对外使用的网卡（本机持久化）。
+pub const AGENT_LINK_INTERFACE_SET: &str = "agent.link.interface.set";
 /// `LinkDiscoveryParams`：开关 mDNS 发现；结果经 `LinkDiscoveredChanged` 推送。
 pub const AGENT_LINK_DISCOVERY_SET: &str = "agent.link.discovery.set";
 /// `LinkAddressParams` → `LinkDiscoveredPeer`：手动地址探测。
@@ -472,6 +472,10 @@ pub const AGENT_PRIVATE_PLUGIN_LIST: &str = "agent.privatePlugin.list";
 /// `PrivatePluginInstallRequest` → `InstalledPlugin`：download 票据 → 拉包 → sha256 钉住 →
 /// daemon blob → `daemon.plugin.installPrivate`。
 pub const AGENT_PRIVATE_PLUGIN_INSTALL: &str = "agent.privatePlugin.install";
+/// `{ have?: { official?, community?, revocations? } }` → `{ official, community, revocations, status }`：
+/// FluxCloud 的嗅探规则与吊销列表，供移动端内置浏览器使用（浏览器扩展经 NMH 取同一份缓存）。
+/// 只给出比 `have` 序号新的文档，其余为 null；立即返回已有缓存，到期时在后台刷新。
+pub const AGENT_SNIFF_RULES_QUERY: &str = "agent.sniffRules.query";
 /// FluxCloud 主题市场：已上架主题 → `CloudThemeListDto`（公开，免登录）。
 pub const AGENT_CLOUD_THEME_LIST: &str = "agent.cloudTheme.list";
 /// `CloudThemeGetParams` → `CloudThemeContentDto`：已上架主题与其原文（公开，免登录）。
@@ -504,10 +508,6 @@ pub const AGENT_COMMUNITY_REFRESH: &str = "agent.community.refresh";
 pub const AGENT_COMMUNITY_SET_SHARING: &str = "agent.community.setSharing";
 /// `CommunityLimitsParams` -> `CommunityStateDto`：上传速度与每日上限（设备本地）。
 pub const AGENT_COMMUNITY_SET_LIMITS: &str = "agent.community.setLimits";
-/// `{}` -> `CommunityFilesDto`：最近含有社区数据的下载。
-pub const AGENT_COMMUNITY_FILES: &str = "agent.community.files";
-/// `CommunityReportParams` -> `{ ok }`：举报其中一个。
-pub const AGENT_COMMUNITY_REPORT: &str = "agent.community.report";
 
 /// 云端推送状态 → `CloudNotifyStateDto`（读本机缓存；过期时后台刷新并经 `CloudNotifyChanged` 推送）。
 pub const AGENT_CLOUD_NOTIFY_GET: &str = "agent.cloudNotify.get";
@@ -850,7 +850,6 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_COMMUNITY_CONFIGURE,
     DAEMON_COMMUNITY_CALLS,
     DAEMON_COMMUNITY_ANSWER,
-    DAEMON_COMMUNITY_FILES,
     DAEMON_BT_GUARD_STATE,
     DAEMON_BT_GUARD_ENTRIES_LIST,
     DAEMON_BT_GUARD_ENTRIES_ADD,
@@ -931,6 +930,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_REMOTE_COMMAND_MANY,
     AGENT_LINK_PAIRING_CODE,
     AGENT_LINK_STOP_PAIRING,
+    AGENT_LINK_INTERFACE_SET,
     AGENT_LINK_DISCOVERY_SET,
     AGENT_LINK_PROBE,
     AGENT_LINK_PAIR_BEGIN,
@@ -955,6 +955,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_PLUGIN_FAVORITE_SET,
     AGENT_PRIVATE_PLUGIN_LIST,
     AGENT_PRIVATE_PLUGIN_INSTALL,
+    AGENT_SNIFF_RULES_QUERY,
     AGENT_CLOUD_THEME_LIST,
     AGENT_CLOUD_THEME_GET,
     AGENT_CLOUD_THEME_SHARE,
@@ -970,8 +971,6 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_COMMUNITY_REFRESH,
     AGENT_COMMUNITY_SET_SHARING,
     AGENT_COMMUNITY_SET_LIMITS,
-    AGENT_COMMUNITY_FILES,
-    AGENT_COMMUNITY_REPORT,
     AGENT_CLOUD_NOTIFY_GET,
     AGENT_CLOUD_NOTIFY_REFRESH,
     AGENT_CLOUD_NOTIFY_SET_REPORTING,

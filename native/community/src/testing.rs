@@ -236,11 +236,16 @@ impl Control for Cloud {
         Ok(*self.binding.lock().unwrap())
     }
 
-    async fn matching(&self, _: MatchRequest) -> Result<Matched, Failed> {
+    async fn matching(&self, request: MatchRequest) -> Result<Matched, Failed> {
         self.matching.notify_one();
         tokio::time::sleep(self.delay).await;
+        let mut waiting = self.offers.lock().unwrap();
+        let (kept, offers) = std::mem::take(&mut *waiting)
+            .into_iter()
+            .partition(|offer| request.exclude.contains(&offer.ticket.payload.responder_pk));
+        *waiting = kept;
         Ok(Matched {
-            offers: std::mem::take(&mut *self.offers.lock().unwrap()),
+            offers,
             policy: self.policy,
             ..Matched::default()
         })
@@ -473,7 +478,6 @@ impl Fixture {
             crate::remote::Local {
                 scratch: self.dir.path().join("scratch"),
                 books: Arc::new(Books::open(self.dir.path()).unwrap()),
-                file_name: "a.iso".into(),
                 task_id: "t".into(),
                 downloads: Arc::default(),
             },

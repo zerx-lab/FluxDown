@@ -94,12 +94,56 @@ class PageGuardsTest {
         assertFalse(guard.isMuted)
     }
 
+    @Test fun aTapStartsNoMoreThanAPageDownloadCould() {
+        val touch = UserTouch()
+        assertFalse("没有碰过网页", touch.tap(1_000))
+        touch.touched(10_000)
+        assertTrue(touch.tap(10_100))
+        assertFalse("一次触碰只放行一次", touch.tap(10_200))
+        assertFalse("用掉的触碰也不能再让下载直接开始", touch.use())
+        touch.touched(20_000)
+        assertTrue("网页的下载先用掉了这次触碰", touch.use())
+        assertFalse(touch.tap(20_100))
+        touch.touched(30_000)
+        assertFalse("隔得太久", touch.tap(31_000))
+        assertTrue("没放行的 tap 不耗掉触碰", touch.use())
+    }
+
+    @Test fun repeatedTapsAreRateLimited() {
+        val touch = UserTouch()
+        val allowed = (0..5).count {
+            touch.touched(it * 10L)
+            touch.tap(it * 10L)
+        }
+        assertEquals(2, allowed)
+    }
+
     @Test fun messageFloodsAreDropped() {
         val limit = RateLimit(burst = 3, perSecond = 2)
         assertEquals(3, (1..10).count { limit.allow(1_000) })
         assertFalse(limit.allow(1_400))
         assertTrue(limit.allow(1_500))
         assertEquals(3, (1..10).count { limit.allow(60_000) })
+    }
+
+    @Test fun aRedirectedDownloadLinkIsClaimedByTheNextDownloadOnly() {
+        val clicked = ClickedDownload()
+        fun click(at: Long = 0, name: String = "a.zip") = clicked.clicked("https://a.test/get?id=1", name, at)
+
+        assertNull("没有点过", clicked.take("https://a.test/swdl/x", 0))
+        click()
+        assertEquals("a.zip", clicked.take("https://a.test/files/a.zip", 100))
+        assertNull("只认一次", clicked.take("https://a.test/swdl/x", 200))
+        click(name = "")
+        assertEquals("没写名字也算下载链接", "", clicked.take("https://a.test/files/1", 100))
+        click()
+        assertNull("过期", clicked.take("https://a.test/swdl/x", 5_000))
+        // 跨源的下载不是这个链接换来的，但也不能让标记留给再下一个。
+        click()
+        assertNull(clicked.take("https://b.test/file", 100))
+        assertNull(clicked.take("https://a.test/swdl/x", 200))
+        clicked.clicked("blob:https://a.test/1", "b.txt", 0)
+        assertNull("内存里的内容不会重定向", clicked.take("https://a.test/swdl/x", 100))
     }
 
     @Test fun severalPostedAddressesAreRemembered() {

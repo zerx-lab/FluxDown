@@ -11,7 +11,8 @@ import type {
   RuleRef,
   RuleStatus,
 } from "@/rules/engine";
-import type { RulePack, RevocationDoc, SniffRuleV1 } from "@/rules/schema";
+import type { RulePackStore } from "@/rules/apply";
+import type { SniffRuleV1 } from "@/rules/schema";
 import type { RulesListItem } from "./rule-view";
 import type { DashManifest } from "@/utils/dash-manifest";
 import type { DownloadNameHints } from "@/utils/download-name-hints";
@@ -150,14 +151,7 @@ export interface HostCapabilities {
 }
 
 /** 本地已存的规则包（storage.local `fluxdown_rule_packs`）；只放包本身，同步元信息见 {@link StoredSyncMeta}。 */
-export interface StoredRulePacks {
-  official?: RulePack;
-  community?: RulePack;
-  plugin?: RulePack;
-  /** `plugin` 包所属的桌面端 epoch；变化说明桌面端数据库被重置，plugin 层须整体替换。 */
-  pluginEpoch?: string;
-  revocations?: RevocationDoc;
-}
+export type StoredRulePacks = RulePackStore;
 
 /** 同步问题代码（稳定，UI 本地化；`detail` 仅作补充）。 */
 export type RuleSyncProblemCode =

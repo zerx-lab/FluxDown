@@ -53,14 +53,15 @@ export function InputBox(props: InputBoxProps): JSX.Element {
 /**
  * 错误行：图标加文字，出现时读屏播报。
  * `selectable`：长按可选中文字。放在能点或能长按的行里不要给：Android 长按时会同时弹出菜单与文字选择条。
+ * `lines`：最多几行，不给就写全；读屏总是念全文。
  */
-export function ErrorLine(props: { text: string; selectable?: boolean }): JSX.Element {
+export function ErrorLine(props: { text: string; selectable?: boolean; lines?: number }): JSX.Element {
   return (
     <View class="flex-row items-start gap-1.5" accessible accessibilityLiveRegion="polite" accessibilityLabel={props.text}>
       <View class="pt-0.5">
         <Icon name="circle-alert" size={16} tone="destructive" />
       </View>
-      <Text variant="meta" tone="destructive" class="shrink" selectable={props.selectable}>
+      <Text variant="meta" tone="destructive" class="shrink" selectable={props.selectable} lines={props.lines}>
         {props.text}
       </Text>
     </View>

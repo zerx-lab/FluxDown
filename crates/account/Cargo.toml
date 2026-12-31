@@ -16,5 +16,8 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 log = "0.4"
 serde_json = "1"
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

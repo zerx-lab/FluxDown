@@ -127,6 +127,7 @@ export function TaskRow(props: {
           title={name()}
           description={commandText(props.task, props.device.name) ?? (props.task.status === "failed" ? undefined : detailOf(props.task, view(), live()))}
           error={failureOf(props.task)}
+          errorLines={2}
           leading={<FileIcon name={name()} kind={view().kind} />}
           control={
             <If when={primary()}>

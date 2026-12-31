@@ -184,7 +184,7 @@ type PermissionName = "notifications" | "allFiles" | "localNetwork" | "batteryUn
 interface CaptureRequest {
   id: string;
   source: "url" | "share" | "tile" | "shortcut" | "notification" | "browser";
-  links: { url: string; fileName: string | null; size: number | null }[]; text: string | null;   // size：来源已经知道的字节数
+  links: { url: string; fileName: string | null; size: number | null; audioUrl?: string | null }[]; text: string | null;   // size：来源已经知道的字节数；audioUrl：与 url 分开的音轨，下载后合成一个文件，只有内置浏览器会给
   saveDir: string | null; saveDirState: "none" | "ready" | "confirm" | "unwritable";
   userAgent: string | null; referer: string | null; cookies: string | null; headers: Record<string, string>;
   hlsHint: boolean; torrentTokens: { token: string; name: string; size: number }[];
@@ -311,13 +311,22 @@ interface BrowserResource {
   id: string; url: string; kind: "video" | "audio" | "hls" | "dash" | "file";
   name: string | null; mime: string | null; size: number | null;
   width: number | null; height: number | null; durationMs: number | null; protected: boolean;
+  audioUrl: string | null;  // 声音在另一个文件里；下载时两个一起取，合成一个
+  group: string | null;     // 相同的是同一个视频的几种画质；网页自己给出的，只在本页内有意义
+  standalone: boolean;      // 主框架脚本见过这一项且没有把它当别的条目的音轨：别的条目的 audioUrl 指向它时仍单独列出。只凭请求看到的不算；主框架后来报了配对则变回 false 并随 resources 重发
+}
+interface BrowserScript {   // 插件声明的一条页面脚本，字段同协议 PluginPageScriptDto，加上源码
+  identity: string; id: string; version: string; matches: string[]; excludeMatches: string[];
+  runAt: "document_start" | "document_end" | "document_idle"; world: "isolated" | "main"; allFrames: boolean; code: string;
 }
 组件事件 navigation  { url, title, loading, progress, canGoBack, canGoForward, security: "secure" | "insecure" | "invalid" } // progress 0–100
 组件事件 resources   { reset: boolean; added: BrowserResource[] }        // 合并后每 300 ms 至多一次
 组件事件 download    CaptureRequest                                      // source = "browser"
 组件事件 openTab     { url, foreground: boolean }                        // 网页迟迟不来时（约 400 ms）先发，此时还不知道是网页还是文件
 组件事件 close       { blank: boolean }                                  // 请界面关掉这个标签页；blank = 从未显示过网页，只触发了下载
-组件事件 longPress   { link: string | null; image: string | null; media: string | null; text: string | null }
+组件事件 longPress   { link: string | null; image: string | null; imageInMemory: boolean; media: string | null; text: string | null } // imageInMemory：图片是网页在内存里生成的，image 只是凭据，只能原样交给 browser.download
+组件事件 mediaTap    { urls: string[] }                                  // 点了视频上的下载按钮；这个视频正在用的地址，认不出时为空。网页可伪造：用户刚碰过网页、这次触碰还没换来过下载才发，并限频
+组件事件 scriptCall  { id, identity, url, message: string }              // 隔离环境里的插件脚本调用 fluxdown.*；message 是 JSON，url 由外壳给出，不取脚本自报的
 组件事件 external    { id, url, appLabel: string | null, mainFrame: boolean, byUser: boolean } // mainFrame = false：由内嵌的框架发起，多为广告；byUser：这次跳转由点按引起，拒绝过也照样询问
 组件事件 scroll      { direction: "up" | "down" | "end" }                // 只在方向变化时发；`down` 只算手指、滚轮或按键引起的滚动
 组件事件 fullscreen  { on: boolean }
@@ -325,14 +334,18 @@ interface BrowserResource {
 组件事件 error       { code: "dns" | "connect" | "timeout" | "certificate" | "http" | "crashed" | "other"; message; text?; url }
 组件命令 load {url} · reload · stop · back · forward · find {text} · findNext {forward} · clearFind
          · proceedCertificate · openExternal {id, allow} · exitFullscreen
+         · scriptReply {id, reply: string} · addMedia {items: { url, title: string | null, mime: string | null }[]}
 
 // 标签页没有组件时代替组件事件，只发给主界面；标签页已经 closeTab 之后仍可能收到 browser.captured
 事件 "browser.captured" { tabId, request: CaptureRequest }
 事件 "browser.closed"   { tabId, blank: boolean }
 
 "browser.available" {}                         → { available: boolean } // 有没有可用的系统 WebView；不载入它，启动时可调，决定入口是否出现
-"browser.features"  {}                         → { incognito: boolean; proxy: boolean; pageSniffer: boolean; webViewVersion: string } // 会载入 WebView，进入浏览器时再调
-"browser.download"  { tabId, items: { url: string; fileName: string | null; size: number | null }[] } → null // 用户在资源列表与长按菜单里点了「下载」
+"browser.features"  {}                         → { incognito: boolean; proxy: boolean; pageSniffer: boolean; pageScripts: boolean; webViewVersion: string } // 会载入 WebView，进入浏览器时再调
+"browser.download"  { tabId, items: { url: string; fileName: string | null; size: number | null; referer?: string; headers?: Record<string, string> }[] } → null // 用户在资源列表与长按菜单里点了「下载」，或插件脚本要求下载
+"browser.links"     { tabId }                  → { links: { url: string; text: string; tag: string }[] } // 本页（含内嵌框架）里的链接，去重后最多 5000 条
+"browser.configure" { sniffer: string }        → null                    // 嗅探脚本的配置（JSON 文本，形状见 app/scripts/sniffer/config.ts），之后打开的网页生效；最长 1 MiB
+"browser.setScripts" { scripts: BrowserScript[] } → null                 // 整体替换用户已同意的插件脚本，之后打开的网页生效
 "browser.closeTab"  { tabId }                  → null                    // 删除该标签页保存的状态
 "browser.clearData" { cookies, storage, cache } → null
 "browser.saveFile"    { id } → { hostId, taskId }   // 保存 CaptureRequest.file；任务总在本机主机上，失败后可以再试
@@ -361,7 +374,12 @@ interface BrowserResource {
 - `error.message`：`http` 是状态码，`certificate` 是 `expired` / `notYetValid` / `hostMismatch` / `untrusted` / `dateInvalid` / `invalid`。出错时外壳隐藏网页，由界面说明。
 - 本设备偏好 `mobile.browser_third_party_cookies`、`mobile.browser_popups`（布尔，缺省 `false` 即拦截），外壳读，设置页写。
 - `browser.features` 的 `proxy`：网页能否与下载走同一个代理。没有指定代理时为 `true`；系统不支持，或 WebView 用不了当前代理（带密码的 SOCKS）时为 `false`。跟随这台手机的代理设置，与当前主机无关。
-- 资源识别用扩展的现成代码：`fluxDown/page/hooks.ts` 及其规则由构建脚本打成单个脚本，在文档开始时注入；请求观察（`shouldInterceptRequest`）只记录、恒返回 `null`，不改写流量。规则先用随包快照。
+- 资源识别用扩展的现成代码：`fluxDown/page/hooks.ts` 及其规则由构建脚本打成单个脚本，在文档开始时注入；请求观察（`shouldInterceptRequest`）只记录、恒返回 `null`，不改写流量。规则由界面组合后经 `browser.configure` 交来：官方与社区规则取自 `agent.sniffRules.query`，插件规则取自 `daemon.plugin.sniffRules`，都向本机主机取；没有取到时用随包快照。
+- `audioUrl` 由外壳按 `url` 从已发现的资源里补进下载请求，`browser.download` 不用带。带它的链接逐个用 `daemon.task.create` 建任务（`createMany` 不收），不能下发到只收链接的设备。
+- Service Worker 自己拼出来的下载（地址是 http(s)，服务器上并没有）同时满足才认定：地址在网页上报的作用域内；系统 WebView 看得到 Worker 发出的请求；网页与 Worker 的 `shouldInterceptRequest` 都没有见过这个地址（在回调线程当场记下，一条记录只对应一次下载）；顶层没有发到网络上、还没换上来的跳转；不是表单结果；不是带 `download` 的链接。任一不满足就直接交给引擎，**绝不向网页试探**：一次性下载地址经不起多请求一次。认定后由同源、被 Worker 接管的网页再要一次内容；取不到按「只有网页里才有的文件」说明，不交给引擎。Service Worker 发出的请求没有所属标签页，按来源归给正在运行的同源网页。已知例外：内嵌框架里的下载重定向到作用域内的地址、以及 navigation preload 不触发请求回调时，会被当成合成，网页多请求一次（一次性地址会被用掉）。
+- 资源的音轨、名称与分组按上报框架认定（监听器回调给出的来源与是否主框架，不取消息内容）：已经写下的只有主框架或写下它的来源能改；主框架脚本见过的项，别的来源的内嵌框架不能往上添，也不能把它当音轨收起（外壳不删，界面按 `standalone` 也不收起）。
+- 插件页面脚本：`isolated` 的每个插件一个独立环境（名字 `fd.<identity>`，`@` 换成 `.`），与网页和其他插件的变量互相看不见；`main` 的在网页自己的环境里运行，没有 `fluxdown`。消息监听按环境注册，来源插件由外壳认定。`fluxdown.*` 的校验与限流用扩展的 `fluxDown/background/page-scripts/bridge.ts`，在界面里运行。系统 WebView 没有 `JS_INJECTION_IN_FRAME_AND_WORLD` 时 `pageScripts` 为 `false`，一律不运行。无痕标签页不运行插件脚本。注入范围由外壳按 `matches` 交给 WebView：不写端口的 `matches` 只匹配默认端口，而清单又不允许写端口，所以非默认端口的网站在手机上不运行页面脚本。
+- `scriptCall` 在标签页没有组件时直接丢弃，外壳答复失败；每个 `id` 只答复一次。
 - 网页发来的内容一律不可信：外壳校验来源、长度与字段，只当作候选，不据此执行动作。
 - `allowFileAccess`、`allowContentAccess` 关闭，禁止混合内容，保留安全浏览；不用 `addJavascriptInterface`。
 - 必须处理 `onRenderProcessGone` 并返回 `true`，否则网页崩溃会带走下载进程。

@@ -311,6 +311,19 @@ export interface PrivatePluginListDto {
 }
 
 /** `version` = 用户确认权限时看到的版本；云端当前可装版本不一致时以 `marketVersionChanged` 拒绝。 */
+/** `agent.sniffRules.query` 参数：已持有的各文档序号，只返回更新的。 */
+export interface SniffRulesQueryParams {
+  have?: { official?: number; community?: number; revocations?: number };
+}
+
+/** `agent.sniffRules.query` 结果；文档是 FluxCloud 的原文，null = 没有更新的或还没有取到。 */
+export interface SniffRulesDto {
+  official: JsonValue;
+  community: JsonValue;
+  revocations: JsonValue;
+  status: { lastFetchUnix: number | null; lastAttemptUnix: number | null; lastError: string | null; refreshing: boolean };
+}
+
 export interface PrivatePluginInstallRequest {
   pluginId: string;
   version: string;
@@ -415,8 +428,27 @@ export interface LinkPairingCodeDto {
   ttlMs?: number;
   /** 空数组 = 网关仅监听 127.0.0.1，需开启局域网访问。 */
   addresses: string[];
+  /** 可供选择的网卡，物理网卡在前；旧主机省略。 */
+  interfaces?: LinkInterfaceDto[];
+  /** 当前生效的所选网卡；自动选择时省略。 */
+  selectedInterface?: string;
   fingerprint: string;
   deviceName: string;
+}
+
+/** 本机一块可用于局域网直连的网卡。 */
+export interface LinkInterfaceDto {
+  name: string;
+  addresses: string[];
+  /** VPN / 代理隧道、容器与虚拟机网卡。 */
+  isVirtual: boolean;
+}
+
+/** `agent.link.interface.set` 的结果。 */
+export interface LinkNetworkDto {
+  addresses: string[];
+  interfaces: LinkInterfaceDto[];
+  selectedInterface?: string;
 }
 
 export interface LinkPairBeginResponse {

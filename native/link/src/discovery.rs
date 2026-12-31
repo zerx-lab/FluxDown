@@ -21,11 +21,12 @@
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::mpsc;
 
 use super::address::PeerAddress;
 use super::error::{LinkError, LinkResult};
+use super::local_net;
 use super::text::{MAX_NAME_CHARS, MAX_PLATFORM_CHARS, MAX_VERSION_CHARS, sanitize_optional};
 use super::types::{DiscoveredPeer, DiscoveryKind};
 use super::wire::{classify_failure, read_json_object, send_failure};
@@ -51,14 +52,28 @@ pub struct MdnsAdvertiser {
 
 impl MdnsAdvertiser {
     /// 开始广播。`port` 为本机 fluxdown API 端口；TXT 携带身份指纹/名称/平台/版本。
+    /// `interface` 限定只在这块网卡上广播；该网卡当前不在时按全部网卡广播。
     pub fn start(
         port: u16,
         fingerprint: &str,
         name: &str,
         platform: Option<&str>,
         app_version: Option<&str>,
+        interface: Option<&str>,
     ) -> LinkResult<Self> {
         let daemon = ServiceDaemon::new().map_err(map_mdns_err)?;
+        if let Some(name) = interface {
+            let present = local_net::enumerate()
+                .map_err(|error| LinkError::Io(error.to_string()))?
+                .iter()
+                .any(|iface| iface.name == name);
+            if present {
+                daemon
+                    .disable_interface(IfKind::All)
+                    .and_then(|()| daemon.enable_interface(IfKind::Name(name.to_owned())))
+                    .map_err(map_mdns_err)?;
+            }
+        }
         let info = Self::service_info(port, fingerprint, name, platform, app_version)?;
         daemon.register(info).map_err(map_mdns_err)?;
         Ok(Self { daemon })
@@ -405,9 +420,8 @@ pub fn local_direct_addrs(peer_host: &str, api_port: u16) -> Vec<String> {
 
 /// 本机各网段的可回连地址（`ip:port`，至多 [`crate::types::MAX_DIRECT_CANDIDATES`] 条）：对几个
 /// 常见目的地（公网 / 192.168 / 10 / 172.16 网段）各做一次出站网卡探测（UDP connect，不发包），
-/// 滤掉回环 / 通配 / link-local 后去重。没有具体对端地址可参照时（响应方在数据面信息交换里
-/// 自报地址）使用；只看得到各目的地的默认出站网卡，多网卡 / 容器 / VPN 环境下用
-/// `FLUXDOWN_LINK_ADVERTISE_ADDR` 覆盖。
+/// 滤掉回环 / 通配 / link-local 后去重。只看得到各目的地的默认出站网卡，因此仅在拿不到网卡列表时
+/// 使用，见 [`local_net::advertised_addrs`]。
 #[must_use]
 pub fn default_route_addrs(api_port: u16) -> Vec<String> {
     let mut addrs: Vec<String> = Vec::new();

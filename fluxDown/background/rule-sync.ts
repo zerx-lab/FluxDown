@@ -4,9 +4,8 @@
  * 不依赖 `browser.*` 与 host：存储、NMH、设置、定时器都经 {@link RuleSyncDeps} 注入，
  * rules-store.ts 负责接线，本模块可直接用假依赖测试。
  */
+import { applyReply } from "@/rules/apply";
 import { effectiveOfficialPack } from "@/rules/engine";
-import type { RevocationDoc, RulePack } from "@/rules/schema";
-import { validatePack } from "@/rules/validate";
 import type { SniffRulesHave, SniffRulesOptions, SniffRulesReply } from "./host";
 import type {
   HostSyncStatus,
@@ -42,33 +41,6 @@ export interface RuleSyncDeps {
   later(run: () => void, delayMs: number): void;
 }
 
-/** 吊销条目的形状：来自 agent 下发的规则文档，但扩展侧仍按畸形输入防御，避免一条坏条目让整个引擎编译失败。 */
-function isRevocationEntry(entry: unknown): boolean {
-  if (!entry || typeof entry !== "object") return false;
-  if (!("ruleId" in entry) || typeof entry.ruleId !== "string") return false;
-  if (!("action" in entry) || (entry.action !== "soft" && entry.action !== "hard")) return false;
-  if ("reason" in entry && entry.reason !== undefined && typeof entry.reason !== "string") return false;
-  if (!("versions" in entry)) return false;
-  const { versions } = entry;
-  if (versions === "*") return true;
-  return (
-    typeof versions === "object" &&
-    versions !== null &&
-    "max" in versions &&
-    typeof versions.max === "number" &&
-    Number.isFinite(versions.max)
-  );
-}
-
-export function isRevocationDoc(value: unknown): value is RevocationDoc {
-  if (!value || typeof value !== "object") return false;
-  if (!("format" in value) || value.format !== "fluxdown-sniff-revocations") return false;
-  if (!("sequence" in value) || !Number.isInteger(value.sequence)) return false;
-  if (!("issuedAt" in value) || typeof value.issuedAt !== "string") return false;
-  if (!("expiresAt" in value) || typeof value.expiresAt !== "string") return false;
-  return "entries" in value && Array.isArray(value.entries) && value.entries.every(isRevocationEntry);
-}
-
 export function haveOf(stored: StoredRulePacks): SniffRulesHave {
   return {
     official: effectiveOfficialPack(stored.official).sequence,
@@ -95,93 +67,6 @@ export function normalizeHostStatus(raw: Partial<HostSyncStatus> | null | undefi
     errors: raw.errors && typeof raw.errors === "object" ? raw.errors : {},
     refreshing: raw.refreshing === true,
   };
-}
-
-/** 校验收到的规则包；不合格返回 false 并记录问题。剔除的规则只计数：存原始包，扩展升级后由编译重新校验恢复。 */
-function acceptPack(
-  incoming: RulePack,
-  tier: "official" | "community" | "plugin",
-  problems: RuleSyncProblem[],
-): boolean {
-  try {
-    const { rejected } = validatePack(incoming, tier);
-    if (rejected.length > 0) problems.push({ code: "rules_rejected", tier, count: rejected.length });
-    return true;
-  } catch (e) {
-    problems.push({ code: "pack_invalid", tier, detail: e instanceof Error ? e.message : String(e) });
-    return false;
-  }
-}
-
-function applyPlugin(next: StoredRulePacks, reply: SniffRulesReply, problems: RuleSyncProblem[]): boolean {
-  // 本轮因体积被推迟，或桌面端没答复 plugin 查询：不改动 plugin 层（不把「查不到」当作「已清空」）。
-  if (reply.deferred?.includes("plugin") || typeof reply.pluginEpoch !== "string") {
-    return false;
-  }
-  if (next.pluginEpoch !== reply.pluginEpoch) {
-    // 桌面端数据库被重置：序号重新计数，倒退不是回滚，整体替换（或清空）plugin 层。
-    if (reply.plugin) {
-      if (!acceptPack(reply.plugin, "plugin", problems)) return false;
-      next.plugin = reply.plugin;
-    } else if (reply.pluginSequence === 0) {
-      delete next.plugin;
-    } else {
-      return false;
-    }
-    next.pluginEpoch = reply.pluginEpoch;
-    return true;
-  }
-  const incoming = reply.plugin;
-  if (!incoming) return false;
-  const current = next.plugin;
-  if (current && incoming.sequence === current.sequence) return false;
-  if (current && incoming.sequence < current.sequence) {
-    problems.push({ code: "rollback", tier: "plugin" });
-    return false;
-  }
-  if (!acceptPack(incoming, "plugin", problems)) return false;
-  next.plugin = incoming;
-  return true;
-}
-
-export interface AppliedReply {
-  next: StoredRulePacks;
-  /** 规则包存储内容是否发生变化（决定要不要写 storage、触发重编译）。 */
-  changed: boolean;
-  problems: RuleSyncProblem[];
-}
-
-/** 把一次应答合进已存规则包；输入不变，只在真正有变化时 `changed`。`remote=false` 只处理 plugin 层。 */
-export function applyReply(stored: StoredRulePacks, reply: SniffRulesReply, remote: boolean): AppliedReply {
-  const next: StoredRulePacks = { ...stored };
-  const problems: RuleSyncProblem[] = [];
-  let changed = false;
-  if (remote) {
-    for (const tier of ["official", "community"] as const) {
-      const incoming = reply[tier];
-      if (!incoming) continue;
-      const current = tier === "official" ? effectiveOfficialPack(stored.official) : stored.community;
-      if (current && incoming.sequence === current.sequence) continue;
-      if (current && incoming.sequence < current.sequence) {
-        problems.push({ code: "rollback", tier });
-        continue;
-      }
-      if (!acceptPack(incoming, tier, problems)) continue;
-      next[tier] = incoming;
-      changed = true;
-    }
-    const revocations = reply.revocations;
-    if (revocations) {
-      if (!isRevocationDoc(revocations)) {
-        problems.push({ code: "revocations_invalid", tier: "revocations" });
-      } else if (!stored.revocations || revocations.sequence > stored.revocations.sequence) {
-        next.revocations = revocations;
-        changed = true;
-      }
-    }
-  }
-  if (applyPlugin(next, reply, problems)) changed = true;
-  return { next, changed, problems };
 }
 
 function outcomeOf(remote: boolean, problems: RuleSyncProblem[], host: HostSyncStatus | null): RuleSyncOutcome {

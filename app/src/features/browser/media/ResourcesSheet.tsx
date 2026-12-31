@@ -6,7 +6,8 @@ import { native } from "../../../bridge";
 import { t } from "../../../i18n";
 import { reasonOf, toast } from "../../../shell";
 import { animateNextUpdate } from "../../../theme";
-import { type BarAction, Button, EmptyState, Icon, isLargeText, Sheet, Text } from "../../../ui";
+import { type BarAction, Button, EmptyState, Icon, isLargeText, Row, Sheet, Text } from "../../../ui";
+import { resolvePage, resolverName } from "../resolver";
 import { tabs } from "../tabs";
 import { type Arrangement, arrange, type MediaItem } from "./grouping";
 import { linkOf, type MediaName, namesOf } from "./labels";
@@ -17,6 +18,8 @@ export interface ResourcesSheetProps {
   open: boolean;
   /** 看哪个标签页的资源；没有标签页时为 null。 */
   tabId: string | null;
+  /** 打开时排在最前面的条目：视频按钮认出了不止一个。 */
+  first?: readonly string[];
   onClose: () => void;
 }
 
@@ -39,7 +42,9 @@ export function ResourcesSheet(props: ResourcesSheetProps): JSX.Element {
   const page = computed(() => mediaOf(props.tabId));
   /** 只勾选时不变，列表不用重排。 */
   const items = computed(() => page().items);
-  const names = computed(() => (visible() ? namesOf(page(), tabs().find((tab) => tab.id === props.tabId)?.title ?? "") : NO_NAMES));
+  const tab = () => tabs().find((tab) => tab.id === props.tabId);
+  const names = computed(() => (visible() ? namesOf(page(), tab()?.title ?? "") : NO_NAMES));
+  const resolver = computed(() => (visible() ? resolverName(tab()?.url ?? null) : null));
   let shown: readonly string[] = [];
   const rows = computed((): Arrangement => {
     if (!visible()) return NOTHING;
@@ -61,6 +66,7 @@ export function ResourcesSheet(props: ResourcesSheetProps): JSX.Element {
     if (!props.open) return;
     untracked(() => {
       const { tabId } = props;
+      shown = props.first ?? [];
       visible.set(true);
       // 只有一个可下载时直接勾上，少点一次。
       const [only, ...more] = rows().main.filter((item) => !item.protected);
@@ -151,12 +157,27 @@ export function ResourcesSheet(props: ResourcesSheetProps): JSX.Element {
     </>
   );
 
+  const resolve = () =>
+    untracked(() => {
+      const { tabId, open } = props;
+      const url = tab()?.url ?? null;
+      // 面板退场时还点得到，不再发一次。
+      if (!open || tabId === null || url === null) return;
+      props.onClose();
+      resolvePage(tabId, url);
+    });
+
   return (
     <Sheet
       open={props.open}
       onClose={props.onClose}
       onExited={exited}
       title={t("appMediaTitle")}
+      pinned={
+        resolver() === null ? undefined : (
+          <Row title={t("appBrowserResolve", { name: resolver() ?? "" })} icon="package-2" onPress={resolve} testID="media-resolve" />
+        )
+      }
       size={untracked(() => (isLargeText() || windowSize().height < MIN_HALF_WINDOW ? "full" : "half"))}
       scroll={false}
       padded={false}

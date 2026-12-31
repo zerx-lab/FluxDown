@@ -22,6 +22,7 @@ fn options() -> LinkOptions {
         reachable: true,
         advertise: false,
         advertise_addrs: Vec::new(),
+        interface: None,
     }
 }
 
@@ -1490,6 +1491,7 @@ async fn responder_mgr() -> (Arc<LinkManager>, mpsc::Receiver<LinkEngineEvent>) 
             reachable: false,
             advertise: false,
             advertise_addrs: Vec::new(),
+            interface: None,
         },
         tx,
     )
@@ -1704,6 +1706,44 @@ async fn probed_fingerprints_are_bounded_and_expire() {
     assert!(mgr.known_fingerprints(&newest).is_empty());
     mgr.prune_expired();
     assert!(mgr.probed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn self_reported_addresses_stay_reachable_behind_a_tun_proxy() {
+    let iface = |name: &str, addr: [u8; 4], is_virtual| LocalInterface {
+        name: name.to_owned(),
+        addrs: vec![addr.into()],
+        is_virtual,
+    };
+    let interfaces = [
+        iface("en0", [192, 168, 1, 5], false),
+        iface("en7", [10, 0, 0, 5], false),
+        iface("utun4", [198, 18, 0, 1], true),
+        iface("utun5", [100, 100, 1, 2], true),
+    ];
+    let merge = |outbound: &str, selected| {
+        merge_self_addrs(vec![outbound.to_owned()], &interfaces, selected, 17800)
+    };
+    // 出站就是物理网卡：不多报。
+    assert_eq!(merge("10.0.0.5:17800", None), ["10.0.0.5:17800"]);
+    // TUN 的 fake-IP 换成物理网卡地址。
+    assert_eq!(
+        merge("198.18.0.1:17800", None),
+        ["192.168.1.5:17800", "10.0.0.5:17800"]
+    );
+    // 经组网软件连接的对端：保留隧道地址。
+    assert_eq!(
+        merge("100.100.1.2:17800", None),
+        ["100.100.1.2:17800", "192.168.1.5:17800", "10.0.0.5:17800"]
+    );
+    // 选定网卡排最前；同一地址不重复。
+    assert_eq!(
+        merge("10.0.0.5:17800", Some("en0")),
+        ["192.168.1.5:17800", "10.0.0.5:17800"]
+    );
+    assert_eq!(merge("10.0.0.5:17800", Some("en7")), ["10.0.0.5:17800"]);
+    // 对端就在本机。
+    assert_eq!(merge("127.0.0.1:17800", Some("en0")), ["127.0.0.1:17800"]);
 }
 
 #[tokio::test]

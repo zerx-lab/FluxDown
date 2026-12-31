@@ -4,17 +4,18 @@
 //! `pairBegin` → 核对 SAS → `pairFinish`。对话框存活期间开启发现与配对广播，关闭时收回。
 
 use fluxdown_protocol::{
-    LinkDiscoveryParams, LinkPairBeginParams, LinkPairBeginResponse, LinkPairFinishParams,
-    LinkPairFinishResponse, LinkPairingCodeDto, method,
+    LinkDiscoveryParams, LinkInterfaceSetParams, LinkNetworkDto, LinkPairBeginParams,
+    LinkPairBeginResponse, LinkPairFinishParams, LinkPairFinishResponse, LinkPairingCodeDto,
+    method,
 };
 use fluxdown_ui_components::toast;
 use fluxdown_ui_components::{
-    BusyExt as _, ControlExt as _, dialog_scroll_body, field_error, field_hint, field_label,
-    form_field, input_with_action, segmented_tabs, tabular_numbers,
+    BusyExt as _, ControlExt as _, MenuAlign, dialog_scroll_body, field_error, field_hint,
+    field_label, form_field, input_with_action, segmented_tabs, select_menu, tabular_numbers,
 };
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -23,6 +24,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::PopupMenuItem,
     spinner::Spinner,
     v_flex,
 };
@@ -87,6 +89,9 @@ struct AddDeviceDialog {
     own_code_deadline_ms: i64,
     own_code_busy: bool,
     own_code_error: Option<SharedString>,
+    /// 正在保存网卡选择。
+    interface_busy: bool,
+    interface_error: Option<SharedString>,
     flow: PairFlow,
     error: Option<SharedString>,
     selected_address: Option<String>,
@@ -147,6 +152,8 @@ impl AddDeviceDialog {
             own_code_deadline_ms: 0,
             own_code_busy: false,
             own_code_error: None,
+            interface_busy: false,
+            interface_error: None,
             flow: PairFlow::Form,
             error: None,
             selected_address: None,
@@ -265,6 +272,7 @@ impl AddDeviceDialog {
         }
         let stopped_code = self.own_code.take().map(|code| code.code);
         self.own_code_error = None;
+        self.interface_error = None;
         self.rescanning = false;
         self.selected_address = None;
         let discovery = self.link_call(
@@ -371,6 +379,121 @@ impl AddDeviceDialog {
             };
         })
         .detach();
+    }
+
+    /// 选择对外使用的网卡（`None` = 自动）；配对码不变，只更新可连接地址。
+    fn set_interface(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        let unchanged = self
+            .own_code
+            .as_ref()
+            .is_none_or(|code| code.selected_interface == name);
+        if self.interface_busy || unchanged {
+            return;
+        }
+        self.interface_busy = true;
+        self.interface_error = None;
+        cx.notify();
+        let params = serde_json::to_value(LinkInterfaceSetParams { name }).unwrap_or_default();
+        let future = self.link_call(method::AGENT_LINK_INTERFACE_SET, params, cx);
+        cx.spawn(async move |this, cx| {
+            let result = future.await.and_then(|value| {
+                serde_json::from_value::<LinkNetworkDto>(value).map_err(|_| {
+                    fluxdown_protocol::RpcErrorData::new(
+                        fluxdown_protocol::ApplicationErrorCode::Internal,
+                        false,
+                    )
+                })
+            });
+            let Ok(()) = this.update(cx, |this, cx| {
+                this.interface_busy = false;
+                match result {
+                    Ok(network) => {
+                        if let Some(code) = &mut this.own_code {
+                            code.addresses = network.addresses;
+                            code.interfaces = network.interfaces;
+                            code.selected_interface = network.selected_interface;
+                        }
+                    }
+                    Err(error) => {
+                        this.interface_error = Some(error_text(
+                            this.host.read(cx).translator().read(cx),
+                            &error,
+                            ErrorContext::Pairing,
+                        ));
+                    }
+                }
+                cx.notify();
+            }) else {
+                // 账户视图或窗口已释放，结束回调，不再更新状态。
+                return;
+            };
+        })
+        .detach();
+    }
+
+    /// 网卡下拉框；只有一块网卡时没有可选的，不显示。
+    fn interface_picker(
+        &self,
+        code: &LinkPairingCodeDto,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if code.interfaces.len() < 2 {
+            return None;
+        }
+        let translator = self.host.read(cx).translator().read(cx);
+        let mut options: Vec<(Option<String>, SharedString)> =
+            vec![(None, t(translator, "localPairingInterfaceAuto"))];
+        options.extend(code.interfaces.iter().map(|iface| {
+            let addresses = iface.addresses.join(", ");
+            let label = if iface.is_virtual {
+                t_with(
+                    translator,
+                    "localPairingInterfaceVirtual",
+                    &[("name", &iface.name), ("address", &addresses)],
+                )
+            } else {
+                format!("{} · {addresses}", iface.name).into()
+            };
+            (Some(iface.name.clone()), label)
+        }));
+        let selected = code.selected_interface.clone();
+        let current = options
+            .iter()
+            .find(|(name, _)| *name == selected)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_default();
+        let button = Button::new("add-device-interface")
+            .outline()
+            .control(cx)
+            .label(current)
+            .disabled(self.interface_busy)
+            .dropdown_caret(true)
+            .w_full();
+        let view = cx.weak_entity();
+        Some(select_menu(
+            "add-device-interface",
+            button,
+            MenuAlign::Start,
+            options.len(),
+            div().w_full(),
+            cx,
+            move |menu| {
+                options.iter().fold(menu, |menu, (name, label)| {
+                    let (view, name) = (view.clone(), name.clone());
+                    let checked = name == selected;
+                    menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let Ok(()) =
+                                view.update(cx, |this, cx| this.set_interface(name.clone(), cx))
+                            else {
+                                // 对话框已释放。
+                                return;
+                            };
+                        },
+                    ))
+                })
+            },
+        ))
     }
 
     /// 重新扫描：串行 stop → start，让 agent 重新发起一轮发现。
@@ -768,6 +891,14 @@ impl AddDeviceDialog {
                             ),
                     ),
             );
+            if let Some(picker) = self.interface_picker(code, cx) {
+                section = section
+                    .child(field_label(t(&translator, "localPairingInterface"), cx))
+                    .child(picker);
+            }
+            if let Some(error) = self.interface_error.clone() {
+                section = section.child(field_error(error, cx));
+            }
             if code.addresses.is_empty() {
                 section = section.child(field_hint(t(&translator, "localPairingNoAddress"), cx));
             } else {

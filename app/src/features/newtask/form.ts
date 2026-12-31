@@ -230,10 +230,9 @@ export function useNewTaskForm(initial: FormSeed, capture: CaptureRequest | null
   const answer = useLookup(
     () => {
       const [only, ...rest] = links();
-      // 探测不带表单内容，答复的不是同一个文件。
-      return !recordFlv() && active() && only !== undefined && rest.length === 0 && only.form === null && isHttpUrl(only.url) && target.rpc() !== null
-        ? only.url
-        : null;
+      // 探测不带表单内容，答复的不是同一个文件；带音轨的只能查到画面那一份，大小会报错。
+      const whole = only !== undefined && rest.length === 0 && only.form === null && only.audioUrl === null;
+      return !recordFlv() && active() && whole && isHttpUrl(only.url) && target.rpc() !== null ? only.url : null;
     },
     async (url: string) => {
       const rpc = untracked(() => target.rpc());

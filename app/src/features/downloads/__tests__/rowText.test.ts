@@ -27,6 +27,14 @@ test("完整版：写解释后的原因，不写主机的原文与标签", async
   for (const raw of ["Forbidden", "error sending request", "[net:", "[插件]", "plugin.js"]) expect([raw, says(raw)]).toEqual([raw, false]);
 });
 
+test("错误再长，行高也不超过两行原因", async () => {
+  const { app } = await openDownloads({
+    before: (core) => setTasks(core, [failed(0, `[插件] ${"很长的说明".repeat(60)}`), failed(1, `[插件] ${"两行的说明".repeat(8)}`)]),
+  });
+  const height = (index: number) => app.layout(`id:row-l:n-${index}`)!.height;
+  expect(height(0)).toBe(height(1));
+});
+
 test("商店版的装配：列表行没有插件、BT、eD2K 字样", async () => {
   const fake = createFakeHost({ currentId: "nas", params: { flavor: "store", platform: "ios" } });
   const messages = [

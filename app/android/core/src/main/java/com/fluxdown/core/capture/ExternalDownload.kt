@@ -35,6 +35,8 @@ data class ExternalDownload(
     val size: Long? = null,
     /** 要用 POST 提交的 urlencoded 请求体；null 是普通的 GET。 */
     val form: String? = null,
+    /** 与 [url] 分开的音轨，下载后合成一个文件；只有内置浏览器会给。 */
+    val audioUrl: String? = null,
 ) {
     /** 不自动处理，先交给用户确认（契约 §3.7）。 */
     val needsReview: Boolean get() = hasUnusableRoutingContext || incomplete
@@ -488,6 +490,7 @@ data class SilentCapture(val request: CreateTaskRequest) {
                     headers = download.headers,
                     hlsHint = download.hlsHint,
                     form = download.form,
+                    audioUrl = download.audioUrl,
                 ),
             )
         }

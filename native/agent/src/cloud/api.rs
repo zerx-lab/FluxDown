@@ -601,19 +601,6 @@ impl CloudApi {
     }
 
     /// `GET /fluxlink/me`（账号鉴权）：本账号的社区加速状态与贡献。
-    /// `POST /fluxlink/catalog/complaints`；不要求开启社区功能。
-    pub(crate) async fn fluxlink_complain(
-        &self,
-        report: &fluxdown_protocol::CommunityReportParams,
-    ) -> Result<Value, CloudError> {
-        self.authed(
-            Method::POST,
-            "/api/v1/fluxlink/catalog/complaints",
-            Some(report),
-        )
-        .await
-    }
-
     pub(crate) async fn fluxlink_me<R: serde::de::DeserializeOwned>(
         &self,
         app_id: u32,

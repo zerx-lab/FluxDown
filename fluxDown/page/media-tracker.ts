@@ -5,7 +5,6 @@
  * 500 ms 节流后以 `mediaElementState` 交给 background；同时向浮钮提供矩形命中、
  * 当前播放元素等查询。元素发现来源：初始扫描、MutationObserver、EV_MEDIA 事件目标。
  */
-import { browser } from "wxt/browser";
 import type { ElementState } from "@/background/protocol";
 import type { MediaDetail } from "./bridge";
 
@@ -83,7 +82,9 @@ export function minTargetSize(tag: "video" | "audio"): { w: number; h: number } 
  * `openOrClosedShadowRoot`（Firefox）读取页面自身拿不到的 closed root。
  */
 function shadowRootOf(el: Element): ShadowRoot | null {
-  const dom = browser.dom;
+  // 不经 wxt/browser：Android 内置浏览器的网页脚本也用本模块，那里没有扩展 API。
+  const { chrome } = globalThis as { chrome?: { dom?: { openOrClosedShadowRoot?(el: HTMLElement): unknown } } };
+  const dom = chrome?.dom;
   if (dom && typeof dom.openOrClosedShadowRoot === "function") {
     try {
       const root = dom.openOrClosedShadowRoot(el as HTMLElement);

@@ -1,14 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PageScriptIndexEntry } from "./model";
-import {
-  bootstrapCode,
-  buildRegistration,
-  fingerprintOf,
-  pluginKeyOfRegistration,
-  registrationId,
-  worldIdOf,
-  worldProperties,
-} from "./registration";
+import { fingerprintOf, pluginKeyOfRegistration, registrationId, worldIdOf } from "./ids";
+import { bootstrapCode, buildRegistration, worldProperties } from "./registration";
 import { BOOT_GLOBAL, RUNTIME_FILE, WORLD_CSP } from "./wire";
 
 const SHA = "a".repeat(64);

@@ -181,8 +181,12 @@ describe("自绘控件", () => {
     expect(app.texts("id:log")).toEqual(["saved 4"]);
     await app.press("label:减少 同时下载");
     expect(app.texts("id:log")).toEqual(["saved 3"]);
-    // 长按不会再报告一次点按，保存来自松手。
-    await app.longPress("label:增加 同时下载");
+    // 400 ms 开始连续增减，此后每 90 ms 一次。按 440 ms 正好加一次；longPress 固定按 500 ms，
+    // 与 490 ms 的第二次只差不到一帧，结果会随帧对齐变化。
+    await app.dragAndHold("label:增加 同时下载", { x: 0 }, { hold: 440 });
+    expect(app.texts("id:log")).toEqual(["saved 3"]);
+    // 松手才保存。
+    await app.drop();
     expect(app.texts("id:log")).toEqual(["saved 4"]);
     await app.press("label:增加 同时下载");
     expect(app.texts("id:log")).toEqual(["saved 5"]);

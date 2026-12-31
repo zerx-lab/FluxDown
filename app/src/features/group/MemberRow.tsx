@@ -74,6 +74,7 @@ export function MemberRow(props: { taskId: string; first: boolean }): JSX.Elemen
           title={name()}
           description={detail()}
           error={failure()}
+          errorLines={2}
           leading={<FileIcon name={name()} kind={view()?.kind} />}
           control={
             <If when={action()}>

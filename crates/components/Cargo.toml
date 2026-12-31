@@ -12,3 +12,6 @@ gpui.workspace = true
 gpui-base.workspace = true
 gpui-component.workspace = true
 qrcodegen = "1.8.0"
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

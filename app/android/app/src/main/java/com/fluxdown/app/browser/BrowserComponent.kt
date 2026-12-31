@@ -102,6 +102,8 @@ internal class BrowserComponent(
             "proceedCertificate" -> page?.proceedCertificate()
             "openExternal" -> (fields?.get("id") as? String)?.let { page?.openExternal(it, fields["allow"] == true) }
             "exitFullscreen" -> page?.exitFullscreen()
+            "scriptReply" -> (fields?.get("id") as? String)?.let { page?.scripting?.reply(it, fields["reply"] as? String) }
+            "addMedia" -> (fields?.get("items") as? List<*>)?.let { page?.addMedia(it) }
         }
     }
 

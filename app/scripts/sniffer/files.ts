@@ -1,9 +1,12 @@
-// 引擎自己取不到的下载：网页在内存里生成的文件（`blob:`、`data:`）与提交表单换来的文件。
+// 引擎自己取不到的下载：网页在内存里生成的文件（`blob:`、`data:`）、提交表单换来的文件与
+// Service Worker 拼出来的文件。外壳要本页链接时也从这里答。
 //
 // 外壳得知网页发起下载后，用 `take` 找到持有内容的网页，再用 `read` 一段一段取走。收发的形状见
 // `app/android/core` 的 `PageFileReply`；网页可以伪造这里发出的一切，但得到的也只是它自己的内容。
 
-import { maskAsNative } from "@/page/native-mask";
+import { collectLinks } from "../../../fluxDown/page/dom-scan";
+import { maskAsNative } from "../../../fluxDown/page/native-mask";
+import { linkReplies, takeFromWorker, type WorkerTake } from "./page-fetch";
 
 export interface Shell {
   postMessage(message: string | ArrayBuffer): void;
@@ -13,7 +16,8 @@ export interface Shell {
 type Command =
   | { t: "take"; id: number; url: string; form: boolean }
   | { t: "read"; id: number; offset: number; length: number; binary: boolean }
-  | { t: "drop"; id: number };
+  | { t: "drop"; id: number }
+  | { t: "links"; id: number };
 
 interface PostedForm {
   type: string;
@@ -38,10 +42,29 @@ const createUrl = URL.createObjectURL;
 const revokeUrl = URL.revokeObjectURL;
 const request = globalThis.fetch;
 const later = globalThis.setTimeout;
+const cancel = globalThis.clearTimeout;
+const after = (run: () => void, ms: number): (() => void) => {
+  const timer = later(run, ms);
+  return () => cancel(timer);
+};
 const encode = JSON.stringify;
 const decode = JSON.parse;
 const { slice, arrayBuffer } = Blob.prototype;
 const attribute = Element.prototype.getAttribute;
+/** 沙箱里的框架读取 `navigator.serviceWorker` 会抛错。 */
+const workers = (() => {
+  try {
+    const container = navigator.serviceWorker;
+    return container && { container, registration: container.getRegistration };
+  } catch {
+    return undefined;
+  }
+})();
+// 没有被接管的页面（首次访问尚未 claim、强制刷新）请求走网络，不经过 Worker。
+const workerScope = async (): Promise<string | undefined> =>
+  workers?.container.controller
+    ? ((await Reflect.apply(workers.registration, workers.container, [])) as ServiceWorkerRegistration | undefined)?.scope
+    : undefined;
 
 /** 只留最近的几个。 */
 function remember<T>(known: Map<string, T>, key: string, value: T): void {
@@ -147,7 +170,8 @@ export function connectFiles(shell: Shell, send: (message: Record<string, unknow
       }, 0);
     } else {
       remember(names, href, name);
-      if (name !== "" && /^https?:/i.test(href)) send({ t: "name", url: href, name });
+      // 名字为空也报：有 `download` 属性就说明这是下载链接。
+      if (/^https?:/i.test(href)) send({ t: "name", url: href, name });
     }
   };
   const follow = (link: HTMLAnchorElement): void => {
@@ -213,30 +237,44 @@ export function connectFiles(shell: Shell, send: (message: Record<string, unknow
 
   const reply = (message: Record<string, unknown>): void => post(PREFIX + encode(message));
 
-  const find = async (url: string, form: boolean): Promise<Blob | null> => {
+  const find = async (url: string, form: boolean, pending: () => void): Promise<WorkerTake> => {
+    const named = (blob: Blob): { blob: Blob; name: string } => ({
+      blob,
+      name: names.get(url) || (blob instanceof File ? blob.name : ""),
+    });
     if (form) {
       const posted = forms.get(url);
       if (posted === undefined) return null;
       const response = await submitAgain(url, posted);
-      return response.ok ? await response.blob() : null;
+      return response.ok ? named(await response.blob()) : null;
+    }
+    if (/^https?:/i.test(url)) {
+      const found = await takeFromWorker({ href: location.href, scope: workerScope, fetch: request, after }, url, pending);
+      // 响应头里的名字优先于链接上写的。
+      return found && "blob" in found ? { blob: found.blob, name: found.name || names.get(url) || "" } : found;
     }
     // 在 Worker 里生成的地址没有经过上面的钩子。
-    return blobs.get(url) ?? (await (await request(url)).blob());
+    return named(blobs.get(url) ?? (await (await request(url)).blob()));
   };
 
   const run = async (command: Command): Promise<void> => {
     const { id } = command;
     switch (command.t) {
       case "take": {
-        const blob = await find(command.url, command.form);
-        if (blob === null) {
-          reply({ t: "missing", id });
+        const found = await find(command.url, command.form, () => reply({ t: "pending", id }));
+        if (found === null || !("blob" in found)) {
+          // 带 `unknown` 是本框架判断不了。
+          reply({ t: "missing", id, ...found });
           return;
         }
+        const { blob, name } = found;
         taken.set(id, blob);
-        reply({ t: "found", id, size: blob.size, name: names.get(command.url) || (blob instanceof File ? blob.name : ""), mime: blob.type });
+        reply({ t: "found", id, size: blob.size, name, mime: blob.type });
         return;
       }
+      case "links":
+        for (const message of linkReplies(id, collectLinks())) post(message);
+        return;
       case "read": {
         const blob = taken.get(id);
         if (blob === undefined) {

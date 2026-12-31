@@ -7,6 +7,7 @@ export { receiveDownload, watchDownloads } from "./handoff";
 export { showPressMenu } from "./press";
 export { ResourcesSheet, type ResourcesSheetProps } from "./ResourcesSheet";
 export { forgetTab, receiveResources, resourceCount } from "./resources";
+export { tapMedia } from "./tap";
 
 export function registerMedia(): void {
   registerSheet("pagePress", PressSheet);

@@ -41,9 +41,7 @@ import type {
   CloudNotifyTelegramBindStatusDto,
   CloudNotifyTelegramBindStatusParams,
   CloudNotifyTestResult,
-  CommunityFilesDto,
   CommunityLimitsParams,
-  CommunityReportParams,
   CommunitySharingParams,
   CommunityStateDto,
   AgentLoginResult,
@@ -74,6 +72,8 @@ import type {
   InstalledPlugin,
   PrivatePluginInstallRequest,
   PrivatePluginListDto,
+  SniffRulesDto,
+  SniffRulesQueryParams,
   PluginFavoriteResultDto,
   PluginFavoriteSetRequest,
   PluginFavoritesDto,
@@ -116,6 +116,7 @@ import type {
   LinkDeviceParams,
   LinkDiscoveredPeer,
   LinkDiscoveryParams,
+  LinkInterfaceSetParams,
   LinkStopPairingParams,
   LinkDispatchParams,
   LinkDispatchResult,
@@ -124,6 +125,7 @@ import type {
   LinkPairFinishParams,
   LinkPairFinishResponse,
   LinkRenameParams,
+  LinkNetworkDto,
   LinkPairingCodeDto,
   RemoteCommandManyParams,
   RemoteCommandManyResult,
@@ -278,6 +280,7 @@ const link = (call: RpcCall) => ({
   /** 展示本机配对码并开始广播。 */
   pairingCode: () => call<LinkPairingCodeDto>(METHOD.AGENT_LINK_PAIRING_CODE),
   stopPairing: (params?: LinkStopPairingParams) => call<OkResult>(METHOD.AGENT_LINK_STOP_PAIRING, params),
+  interfaceSet: (params: LinkInterfaceSetParams) => call<LinkNetworkDto>(METHOD.AGENT_LINK_INTERFACE_SET, params),
   discoverySet: (params: LinkDiscoveryParams) =>
     call<OkResult>(METHOD.AGENT_LINK_DISCOVERY_SET, params),
   probe: (params: LinkAddressParams) => call<LinkDiscoveredPeer>(METHOD.AGENT_LINK_PROBE, params),
@@ -346,6 +349,11 @@ const privatePlugin = (call: RpcCall) => ({
   list: () => call<PrivatePluginListDto>(METHOD.AGENT_PRIVATE_PLUGIN_LIST),
   install: (params: PrivatePluginInstallRequest) =>
     call<InstalledPlugin>(METHOD.AGENT_PRIVATE_PLUGIN_INSTALL, params, { timeoutMs: PRIVATE_INSTALL_TIMEOUT_MS }),
+});
+
+/** FluxCloud 的嗅探规则缓存，移动端内置浏览器用；规则包由扩展的 `validatePack` 校验。 */
+const sniffRules = (call: RpcCall) => ({
+  query: (params: SniffRulesQueryParams) => call<SniffRulesDto>(METHOD.AGENT_SNIFF_RULES_QUERY, params),
 });
 
 const capture = (call: RpcCall) => ({
@@ -436,8 +444,6 @@ const cloudNotify = (call: RpcCall) => ({
 /** 社区加速：仅当 hello 带 `agent.community` 能力时可用。 */
 const community = (call: RpcCall) => ({
   get: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_GET),
-  files: () => call<CommunityFilesDto>(METHOD.AGENT_COMMUNITY_FILES),
-  report: (params: CommunityReportParams) => call<unknown>(METHOD.AGENT_COMMUNITY_REPORT, params),
   refresh: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_REFRESH),
   setSharing: (params: CommunitySharingParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_SHARING, params),
   setLimits: (params: CommunityLimitsParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_LIMITS, params),
@@ -501,6 +507,7 @@ export const createAgentMethods = (call: RpcCall) => ({
   referral: referral(call),
   pluginFavorite: pluginFavorite(call),
   privatePlugin: privatePlugin(call),
+  sniffRules: sniffRules(call),
   capture: capture(call),
   downloadDiagnostics: downloadDiagnostics(call),
   diagnostics: diagnostics(call),

@@ -20,7 +20,7 @@ use fluxlink_path::community::{CommunityGuard, CommunityWatch};
 use fluxlink_path::native::{NativeSession, SessionEnd};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ContentId, SessionCloseReason};
-use fluxlink_proto::ticket::ContentBinding;
+use fluxlink_proto::ticket::{ContentBinding, PeerId};
 use fluxlink_xfer::range::{CHUNK_GROUP_SIZE_BYTES, MAX_RANGE_GROUPS};
 use fluxlink_xfer::stream::{PeerRange, StreamError};
 use fluxlink_xfer::swarm::Exchange;
@@ -28,6 +28,8 @@ use fluxlink_xfer::{FileSeed, RangeRequest, XferError};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
@@ -69,6 +71,15 @@ struct Job {
     reply: oneshot::Sender<Result<Delivered, String>>,
 }
 
+/// 一个会话怎样结束的。
+pub(crate) struct Departure {
+    pub(crate) peer: PeerId,
+    /// 送来过数据。
+    pub(crate) delivered: bool,
+    pub(crate) lasted: Duration,
+    pub(crate) at: Instant,
+}
+
 /// 会话池。`idle` 里的会话此刻可以接一个请求；`live` 含正在读取的。
 #[derive(Default)]
 struct Pool {
@@ -82,8 +93,6 @@ struct Pool {
 pub(crate) struct Local {
     pub(crate) scratch: PathBuf,
     pub(crate) books: Arc<Books>,
-    /// 源站给出的文件名。
-    pub(crate) file_name: String,
     pub(crate) task_id: String,
     pub(crate) downloads: Arc<Downloads>,
 }
@@ -209,20 +218,32 @@ impl RemoteFile {
     }
 
     /// 加入一个已建成的会话。会话须属于本文件，否则立即结束。
-    pub(crate) fn join(&self, session: NativeSession, claim: Claim, mut connection: Connection) {
+    pub(crate) fn join(
+        &self,
+        session: NativeSession,
+        claim: Claim,
+        mut connection: Connection,
+    ) -> JoinHandle<Departure> {
         let shared = Arc::clone(&self.shared);
         let control = Arc::clone(&self.control);
         let stop = self.stop.clone();
         let (ledger, trace) = claim.record();
+        let (peer, joined) = (claim.ticket().payload.responder_pk, Instant::now());
         self.tasks.spawn(async move {
             let renewed = |until| ledger.renewed(trace, until);
-            tokio::select! {
-                () = transfer(&shared, &session, claim, &stop) => {}
-                () = keep_renewed(&session, control.as_ref(), renewed) => {}
-            }
+            let delivered = tokio::select! {
+                delivered = transfer(&shared, &session, claim, &stop) => delivered,
+                () = keep_renewed(&session, control.as_ref(), renewed) => false,
+            };
             connection.closed = Some(Closed::of(&session));
             shared.local.books.outbox.connection(connection);
-        });
+            Departure {
+                peer,
+                delivered,
+                lasted: joined.elapsed(),
+                at: Instant::now(),
+            }
+        })
     }
 }
 
@@ -287,13 +308,9 @@ impl PeerFile for RemoteFile {
                 // 先存结果：记下不一致之后不会再核对，也就没有机会再上报。
                 local.conclude(&binding, None, peer_bytes);
                 // 先存盘：引擎得到结果后就会改写这些字节。
-                if let Err(error) = local.books.records.rejected.add(&binding) {
+                if let Err(error) = local.books.rejected.add(&binding) {
                     tracing::warn!(%error, "a mismatched root was not saved");
                 }
-            }
-            // 不一致的也可以举报。
-            if let Err(error) = local.books.records.receive(&binding, &local.file_name) {
-                tracing::warn!(%error, "a file from the community was not recorded");
             }
             io::Result::Ok(same)
         })
@@ -337,30 +354,31 @@ fn request(content: ContentId, start: u64, len: u64) -> Option<RangeRequest> {
 
 // ── 会话 ──
 
-/// 向一个会话取数，直到文件用完、对端不可用或会话结束。
+/// 向一个会话取数，直到文件用完、对端不可用或会话结束。返回它有没有送来过数据。
 async fn transfer(
     shared: &Shared,
     session: &NativeSession,
     mut claim: Claim,
     stop: &CancellationToken,
-) {
+) -> bool {
     let exchange = match Exchange::new(session) {
         Ok(exchange) => exchange,
         Err(error) => {
             tracing::debug!(%error, "peer session is unusable");
             claim.unreachable();
-            return;
+            return false;
         }
     };
     // 从这里起回执由 `exchange` 产生。
     claim.started();
     if exchange.binding() != shared.binding {
         tracing::warn!("peer session is bound to another file");
-        return;
+        return false;
     }
     let (worker, mut jobs) = mpsc::channel::<Job>(1);
     let seat = Seat::take(shared, worker);
     let mut unwritten = FuturesUnordered::new();
+    let delivered = AtomicBool::new(false);
     let serve = async {
         loop {
             let Job { request, mut reply } = tokio::select! {
@@ -386,6 +404,7 @@ async fn transfer(
                 Some(Ok(range)) => {
                     let (written, confirmed) = oneshot::channel();
                     let data = range.data().clone();
+                    delivered.store(true, Ordering::Relaxed);
                     shared.delivered.store(true, Ordering::Relaxed);
                     unwritten.push(async move {
                         if confirmed.await.is_ok()
@@ -434,6 +453,7 @@ async fn transfer(
         exchange.finish(Some(code));
     }
     // 其余情况（包括暂停与取消）丢弃 `exchange`：回执写明中断；对端有过错时，库写的是它的过错。
+    delivered.into_inner()
 }
 
 /// 会话由本端的策略或票据到期结束时的原因。

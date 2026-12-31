@@ -9,7 +9,7 @@ import type {
   PluginApprovals,
   PluginViewState,
 } from "./model";
-import { registrationId } from "./registration";
+import { registrationId } from "./ids";
 
 function stateOf(
   approved: boolean,

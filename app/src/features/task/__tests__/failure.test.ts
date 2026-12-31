@@ -84,6 +84,17 @@ describe("失败的任务", () => {
     expect(app.shows("role:button[更换链接]")).toBe(false);
   });
 
+  test("插件的请求失败：写归类后的原因，原文能一键复制", async () => {
+    const raw =
+      "[插件] fluxdown@youtube-down: 插件运行时错误: Error: 插件运行时错误: fetch 失败: error sending request (https://www.youtube.com): client error (Connect): dns error: blocked: host resolves only to non-routable addresses";
+    const { app, fake, says, until } = await openTask("t-failed", (core) => change(core, "t-failed", { errorMessage: raw }));
+    await until("找不到服务器的地址");
+    expect(says("non-routable")).toBe(false);
+    await app.press("role:button[复制错误信息]");
+    await app.waitUntil(() => fake.argsOf("clipboard.write").length === 1);
+    expect(fake.argsOf("clipboard.write")).toEqual([{ text: raw }]);
+  });
+
   test("商店版不显示主机的原文与 P2P 链接，只能复制", async () => {
     const raw = "BT add torrent failed: bad info dictionary";
     const { app, fake, says, until } = await openTask(
@@ -93,7 +104,7 @@ describe("失败的任务", () => {
     );
     await until("下载中断，原因不明");
     expect([says("torrent"), says("magnet")]).toEqual([false, false]);
-    await app.press("role:button[复制诊断信息]");
+    await app.press("role:button[复制错误信息]");
     await app.waitUntil(() => fake.argsOf("clipboard.write").length === 1);
     expect(fake.argsOf("clipboard.write")).toEqual([{ text: raw }]);
   });

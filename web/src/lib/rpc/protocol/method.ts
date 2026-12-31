@@ -278,6 +278,7 @@ export const METHOD = {
   AGENT_SYNC_REVERT: 'agent.sync.revert',
   AGENT_LINK_PAIRING_CODE: 'agent.link.pairingCode',
   AGENT_LINK_STOP_PAIRING: 'agent.link.stopPairing',
+  AGENT_LINK_INTERFACE_SET: 'agent.link.interface.set',
   AGENT_LINK_DISCOVERY_SET: 'agent.link.discovery.set',
   AGENT_LINK_PROBE: 'agent.link.probe',
   AGENT_LINK_PAIR_BEGIN: 'agent.link.pairBegin',
@@ -309,6 +310,7 @@ export const METHOD = {
   AGENT_PLUGIN_FAVORITE_SET: 'agent.pluginFavorite.set',
   AGENT_PRIVATE_PLUGIN_LIST: 'agent.privatePlugin.list',
   AGENT_PRIVATE_PLUGIN_INSTALL: 'agent.privatePlugin.install',
+  AGENT_SNIFF_RULES_QUERY: 'agent.sniffRules.query',
   AGENT_CLOUD_THEME_LIST: 'agent.cloudTheme.list',
   AGENT_CLOUD_THEME_GET: 'agent.cloudTheme.get',
   AGENT_CLOUD_THEME_SHARE: 'agent.cloudTheme.share',
@@ -324,8 +326,6 @@ export const METHOD = {
   AGENT_COMMUNITY_REFRESH: 'agent.community.refresh',
   AGENT_COMMUNITY_SET_SHARING: 'agent.community.setSharing',
   AGENT_COMMUNITY_SET_LIMITS: 'agent.community.setLimits',
-  AGENT_COMMUNITY_FILES: 'agent.community.files',
-  AGENT_COMMUNITY_REPORT: 'agent.community.report',
 
   // 以下方法读写宿主机路径 / 桌面集成，按连接能力门控（多数 Web 不使用）。
   AGENT_PLATFORM_OPEN_TASK: 'agent.platform.openTask',

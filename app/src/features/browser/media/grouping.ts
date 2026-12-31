@@ -3,9 +3,13 @@ import { computeConfidence, type ResourceType } from "../../../shared/sniffing";
 import type { PageResource } from "../component";
 import { type Identity, identify, isPlaylist, isVague, kindOf, linesOf, type MediaKind, wholeFile } from "./family";
 
-/** 一个资源，加上只算一次的归类结果。 */
+/** 一个资源，加上只算一次的归类结果。`family` 与 `rendition` 是归类实际用的：网页自己分了组的按组归。 */
 export interface Source extends Identity {
   readonly resource: PageResource;
+  /** 只按地址认出的结果。 */
+  readonly identity: Identity;
+  /** 音轨地址认出的画质；没有音轨时为 null。 */
+  readonly audioAddress: string | null;
   readonly lines: number | null;
   /** 没有文件名，或文件名说不出是什么。 */
   readonly vague: boolean;
@@ -27,16 +31,46 @@ export interface MediaItem {
 /** `known` 是同一个资源上一次的结果：地址与名字没变就不再分析。 */
 export function sourceOf(reported: PageResource, known?: Source): Source {
   const resource = wholeFile(reported);
-  const { url, kind, name } = resource;
+  const { url, kind, name, group, audioUrl, width, height } = resource;
   const last = known?.resource;
-  const { family, rendition } = known !== undefined && last?.url === url && last.kind === kind ? known : identify(resource);
+  const identity = known !== undefined && last?.url === url && last.kind === kind ? known.identity : identify(resource);
   return {
     resource,
-    family,
-    rendition,
+    identity,
+    family: group === null ? identity.family : `group|${kindOf(resource)}|${group}`,
+    // 网页给的几种画质常只差在认不出的参数上，加上画面大小才分得开。
+    rendition: group === null ? identity.rendition : `${identity.rendition}|${width}x${height}`,
+    audioAddress:
+      audioUrl === null
+        ? null
+        : known !== undefined && last?.audioUrl === audioUrl
+          ? known.audioAddress
+          : identify({ url: audioUrl, kind: "audio" }).rendition,
     lines: linesOf(resource),
     vague: known !== undefined && last?.name === name ? known.vague : name === null || isVague(name),
   };
+}
+
+/** 网页说明过它是哪个视频的画面或声音：单独观察到的同一个地址不再另列。 */
+export const isTrack = ({ group, audioUrl }: PageResource): boolean => group !== null || audioUrl !== null;
+
+/**
+ * 去掉已经在某一组里的：网络请求里看到的画面轨没有声音，单独列出会被当成完整的视频。
+ * 只凭别的条目的音轨地址收不走主框架的独立条目，否则广告框架能把正片收起来。
+ */
+function unclaimed(sources: readonly Source[]): readonly Source[] {
+  const tracks = new Set<string>();
+  const sounds = new Set<string>();
+  for (const { resource, identity, audioAddress } of sources) {
+    if (!isTrack(resource)) continue;
+    tracks.add(resource.url).add(identity.rendition);
+    if (resource.audioUrl !== null && audioAddress !== null) sounds.add(resource.audioUrl).add(audioAddress);
+  }
+  if (tracks.size === 0) return sources;
+  return sources.filter(({ resource, identity }) => {
+    const claimed = (addresses: ReadonlySet<string>) => addresses.has(resource.url) || addresses.has(identity.rendition);
+    return isTrack(resource) || !(claimed(tracks) || (!resource.standalone && claimed(sounds)));
+  });
 }
 
 // —— 主要内容 ——
@@ -111,8 +145,21 @@ interface Part {
   sources: Source[];
 }
 
-/** 名字相同，但时长明显不同，或同一种画质的大小不同，就不是同一个视频。 */
-function split(family: readonly Source[]): Source[][] {
+/**
+ * 同一种画面大小的两个文件（不只是签名不同），又不是配同一条音轨，就是两个视频。
+ * 配同一条音轨的是帧率或编码不同的两档。
+ */
+const clashes = (left: Source, right: Source): boolean =>
+  left.resource.width === right.resource.width &&
+  left.resource.height === right.resource.height &&
+  left.identity.rendition !== right.identity.rendition &&
+  (left.audioAddress === null || left.audioAddress !== right.audioAddress);
+
+/**
+ * 名字相同，但时长明显不同，或同一种画质的大小不同，就不是同一个视频。
+ * `grouped` 是网页自己分的组，不能全信，同一画质出现两个文件时也要分开。
+ */
+function split(family: readonly Source[], grouped: boolean): Source[][] {
   const parts: Part[] = [];
   for (const source of family) {
     const { rendition } = source;
@@ -121,7 +168,8 @@ function split(family: readonly Source[]): Source[][] {
       const known = other.sizes.get(rendition);
       return (
         (durationMs === null || other.durationMs === null || sameLength(other.durationMs, durationMs)) &&
-        (size === null || known === undefined || known === size)
+        (size === null || known === undefined || known === size) &&
+        !(grouped && other.sources.some((member) => clashes(member, source)))
       );
     });
     if (part === undefined) {
@@ -152,14 +200,18 @@ function distinct(sources: Source[]): Source[] {
 /** 按发现的先后列出。没有变化的条目沿用 `previous` 里的对象，界面上对应的行不用更新。 */
 export function groupSources(sources: Iterable<Source>, previous: readonly MediaItem[]): MediaItem[] {
   const families = new Map<string, Source[]>();
-  for (const source of sources) {
+  for (const source of unclaimed([...sources])) {
     const family = families.get(source.family);
     if (family === undefined) families.set(source.family, [source]);
     else family.push(source);
   }
   const items: Omit<MediaItem, "main">[] = [];
+  /** 有画面的组；同组里只有声音的那一项是它的音轨。 */
+  const videoGroups = new Set<string>();
   for (const [key, family] of families) {
-    for (const [index, part] of (family.length === 1 ? [family] : split(family)).entries()) {
+    const group = family[0]?.resource.group ?? null;
+    if (group !== null && kindOf(family[0]!.resource) === "video") videoGroups.add(group);
+    for (const [index, part] of (family.length === 1 ? [family] : split(family, group !== null)).entries()) {
       const [first] = part;
       if (first === undefined) continue;
       const open = part.filter(({ resource }) => !resource.protected);
@@ -177,7 +229,9 @@ export function groupSources(sources: Iterable<Source>, previous: readonly Media
   const scale = scaleOf(items);
   const known = new Map(previous.map((item) => [item.key, item]));
   return items.map((item) => {
-    const next: MediaItem = { ...item, main: isMain(item, scale) };
+    const group = item.sources[0]?.resource.group ?? null;
+    const soundtrack = item.kind === "audio" && group !== null && videoGroups.has(group);
+    const next: MediaItem = { ...item, main: !soundtrack && isMain(item, scale) };
     const last = known.get(item.key);
     return last !== undefined && isSame(last, next) ? last : next;
   });

@@ -1,6 +1,7 @@
 // 插件市场、站点默认插件与外部组件：「插件」页的子页，以及市场条目的详情与授权面板。
 import { t } from "../../../i18n";
-import { registerSettingsPage, registerSheet } from "../../../shell";
+import { registerNewTaskNotice, registerSettingsPage, registerSheet } from "../../../shell";
+import { AudioNotice } from "./AudioNotice";
 import { ComponentsPage } from "./ComponentsPage";
 import { EntrySheet } from "./EntrySheet";
 import { MarketPage } from "./MarketPage";
@@ -14,6 +15,7 @@ declare module "../../../shell/routes" {
 }
 
 export function register(): void {
+  registerNewTaskNotice(AudioNotice);
   registerSheet("marketPlugin", EntrySheet, { hostScoped: true });
   registerSettingsPage({
     id: "pluginMarket",

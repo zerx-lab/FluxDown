@@ -108,6 +108,8 @@ pub struct GatewayService {
     offline: Option<Arc<crate::offline::OfflineService>>,
     /// 社区加速（`agent.community.*`）；没有数据面的宿主返回 Unsupported，也不宣告能力。
     community: Option<Arc<crate::community::CommunityService>>,
+    /// 官方 / 社区嗅探规则缓存（`agent.sniffRules.query`），与 NMH 共用一份。
+    sniff_rules: Option<Arc<crate::sniff_rules::SniffRuleStore>>,
     /// 访问密钥被改时递增：以旧密钥认证的 `/rpc` 会话据此重新校验，失效即断开。
     access_key_epoch: tokio::sync::watch::Sender<u64>,
     gateway_patch_lock: tokio::sync::Mutex<()>,
@@ -191,6 +193,7 @@ impl GatewayService {
             link: None,
             offline: None,
             community: None,
+            sniff_rules: None,
             access_key_epoch: tokio::sync::watch::Sender::new(0),
             gateway_patch_lock: tokio::sync::Mutex::new(()),
             listener_control: restart::GatewayControl::new(),
@@ -250,6 +253,16 @@ impl GatewayService {
         if !self.hello.capabilities.contains(&capability) {
             self.hello.capabilities.push(capability);
         }
+        self
+    }
+
+    /// 装配嗅探规则缓存（`agent.sniffRules.query`）。
+    #[must_use]
+    pub(crate) fn with_sniff_rules(
+        mut self,
+        store: Arc<crate::sniff_rules::SniffRuleStore>,
+    ) -> Self {
+        self.sniff_rules = Some(store);
         self
     }
 
@@ -623,6 +636,16 @@ impl GatewayService {
                     .await
                     .and_then(to_value)
             }
+            method::AGENT_SNIFF_RULES_QUERY => {
+                let store = self
+                    .sniff_rules
+                    .as_ref()
+                    .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))?;
+                let params = parse_params::<crate::sniff_rules::QueryParams>(Some(
+                    params_or_empty(request.params),
+                ))?;
+                Ok(store.query(&params.have, false).await)
+            }
             method::AGENT_CLOUD_THEME_LIST => cloud_value(self.cloud.cloud_themes().await),
             method::AGENT_CLOUD_THEME_GET => {
                 let request =
@@ -685,24 +708,6 @@ impl GatewayService {
                     .set_limits(params)
                     .await
                     .and_then(to_value)
-            }
-            method::AGENT_COMMUNITY_FILES => {
-                self.community()?;
-                let Some(user_id) = self.cloud.current_user_id().await else {
-                    return to_value(fluxdown_protocol::CommunityFilesDto::default());
-                };
-                self.daemon
-                    .call(
-                        method::DAEMON_COMMUNITY_FILES,
-                        Some(fluxdown_protocol::CommunityFilesParams { user_id }),
-                    )
-                    .await
-            }
-            method::AGENT_COMMUNITY_REPORT => {
-                let params =
-                    parse_params::<fluxdown_protocol::CommunityReportParams>(request.params)?;
-                self.community()?.report(&params).await?;
-                Ok(serde_json::json!({ "ok": true }))
             }
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
@@ -981,6 +986,7 @@ impl GatewayService {
             }
             method::AGENT_LINK_PAIRING_CODE
             | method::AGENT_LINK_STOP_PAIRING
+            | method::AGENT_LINK_INTERFACE_SET
             | method::AGENT_LINK_DISCOVERY_SET
             | method::AGENT_LINK_PROBE
             | method::AGENT_LINK_PAIR_BEGIN
@@ -3801,7 +3807,6 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_COMMUNITY_CONFIGURE
             | method::DAEMON_COMMUNITY_CALLS
             | method::DAEMON_COMMUNITY_ANSWER
-            | method::DAEMON_COMMUNITY_FILES
             | method::DAEMON_DIAGNOSTICS_PROBE
             | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
             | method::DAEMON_THROTTLE_SET

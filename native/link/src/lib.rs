@@ -7,6 +7,7 @@
 //! - [`identity`]：Ed25519 本机身份（设备 ID = 公钥指纹，TOFU 固定）。
 //! - [`address`]：对端地址模型（http/https、域名、反代 base path）。
 //! - [`discovery`]：发现层：mDNS 广播/浏览 + 手动地址 `/ping` 探测。
+//! - [`local_net`]：本机网卡枚举与对外自报地址的选择。
 //! - [`pairing`]：配对协议（一次性码 + 临时公钥承诺-揭示 + X25519 ECDH + SAS + 身份签名）。
 //! - [`transport`]：数据面直连（拨号候选地址 + `/ping` 身份复核）。
 //! - [`storage`]：持久化 trait（身份种子 + 已配对设备名册）。
@@ -18,6 +19,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod error;
 pub mod identity;
+pub mod local_net;
 pub mod manager;
 pub mod pairing;
 pub mod storage;

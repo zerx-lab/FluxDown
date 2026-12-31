@@ -10,7 +10,6 @@ import { useByteFormatter } from '../../../../lib/useFileSizeUnits'
 import { Badge, Button, Icon, Select, Switch, confirmDialog, toast } from '../../../../ui'
 import { formatBytes } from '../../../downloads/model/task'
 import { SettingsCustomRow, SettingsSection } from '../../kit'
-import { CommunityReportDialog } from './CommunityReportDialog'
 import {
   COMMUNITY_PRIVACY_URL,
   DAILY_CHOICES,
@@ -43,7 +42,6 @@ export function CommunityCard({ disabled }: { disabled: boolean }) {
   const [state, setState] = useState<CommunityStateDto | null>(null)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [reporting, setReporting] = useState(false)
   // 每次请求有结果之后重新计时。
   const [settled, setSettled] = useState(0)
   const resetTries = useRef(0)
@@ -182,15 +180,9 @@ export function CommunityCard({ disabled }: { disabled: boolean }) {
             <div className="text-sm font-medium text-foreground">{t('communityAccelTitle')}</div>
             <div className="text-xs text-muted-foreground">{lineText(acceleration.line)}</div>
             {account?.blocked?.message ? <div className="text-xs break-words text-warning">{account.blocked.message}</div> : null}
-            <div className="text-xs text-muted-foreground">
-              {t('communityPrivacy')}{' '}
-              <a className="text-accent-text hover:underline" href={COMMUNITY_PRIVACY_URL} target="_blank" rel="noreferrer">
-                {t('communityPrivacyLink')}
-              </a>
-            </div>
-            <button type="button" className="self-start text-xs text-accent-text hover:underline disabled:opacity-50 coarse:min-h-touch" disabled={disabled} onClick={() => setReporting(true)}>
-              {t('communityReportLink')}
-            </button>
+            <a className="self-start text-xs text-accent-text hover:underline" href={COMMUNITY_PRIVACY_URL} target="_blank" rel="noreferrer">
+              {t('communityPrivacyLink')}
+            </a>
           </div>
           <Badge tone={acceleration.status === 'on' ? 'success' : 'neutral'} className="shrink-0">
             {t(ACCEL_KEYS[acceleration.status])}
@@ -245,7 +237,6 @@ export function CommunityCard({ disabled }: { disabled: boolean }) {
           </label>
         </SettingsCustomRow>
       ) : null}
-      {reporting ? <CommunityReportDialog onClose={() => setReporting(false)} /> : null}
     </SettingsSection>
   )
 }

@@ -151,11 +151,6 @@ async fn revoked_content_ends_the_session_and_fails_verification() {
     let source = fixture.dir.path().join("source");
     assert!(file.verify(&source, GROUP).await.unwrap());
     assert!(file.verify(&source, GROUP).await.unwrap());
-    let received = crate::received(fixture.dir.path()).unwrap();
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].file_name, "a.iso");
-    let mapping = crate::cloud::hex(&fixture.binding.mapping_id);
-    assert_eq!(received[0].mapping_id, mapping);
     let revocation = policy(2, Some(fixture.binding.content_id));
     fixture.local.guard.apply(revocation).unwrap();
     assert!(!file.verify(&source, GROUP).await.unwrap());

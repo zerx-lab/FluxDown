@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fluxdown_engine::peer_source::{PeerFile, PeerQuery, PeerSource};
-use fluxdown_protocol::{CommunityFileDto, CommunitySessionDto};
+use fluxdown_protocol::CommunitySessionDto;
 
 use super::CommunityPlane;
 use super::plane::{Plane, Setup, SetupError};
@@ -64,10 +64,6 @@ impl CommunityPlane for Rehearsal {
 
     async fn configure(&self, session: Option<CommunitySessionDto>) {
         self.plane.configure(session).await;
-    }
-
-    async fn received(&self, user_id: &str) -> std::io::Result<Vec<CommunityFileDto>> {
-        self.plane.received(user_id).await
     }
 
     async fn forget(&self, user_id: &str) -> std::io::Result<()> {

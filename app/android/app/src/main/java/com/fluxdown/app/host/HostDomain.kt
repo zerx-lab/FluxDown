@@ -72,7 +72,8 @@ internal val CONTRACT_CALLS: Set<String> = setOf(
     "lan.browse.start", "lan.browse.stop", "image.pickAvatar", "image.avatarData", "qr.encode", "qr.share",
     "diagnostics.collect", "diagnostics.exportLogs", "diagnostics.sharedLogs", "diagnostics.pickSharedLogs", "log.write",
     // 3.11 内置浏览器
-    "browser.available", "browser.features", "browser.download", "browser.closeTab", "browser.clearData",
+    "browser.available", "browser.features", "browser.download", "browser.links", "browser.configure", "browser.setScripts",
+    "browser.closeTab", "browser.clearData",
     "browser.saveFile", "browser.discardFile", "browser.entry", "browser.requestDefault", "browser.setIcon",
     // 3.13 插件界面
     "plugins.stage", "plugins.staged", "plugins.forget",

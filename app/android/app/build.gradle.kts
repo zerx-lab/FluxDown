@@ -180,7 +180,7 @@ abstract class FetchNshSdk @Inject constructor(private val exec: ExecOperations)
 
 /**
  * 调 `app/scripts/build-ui.ts`（`nsh build --release`）产出界面包，作为 APK 的 `assets/nsh/`；
- * 内置浏览器的网页脚本放在 `assets/browser/`。
+ * 内置浏览器的网页脚本与插件页面脚本的运行时放在 `assets/browser/`。
  */
 abstract class BuildNshUi @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
     @get:Internal
@@ -210,11 +210,15 @@ abstract class BuildNshUi @Inject constructor(private val exec: ExecOperations) 
             commandLine(UiTools.bun(bunBin.orNull), "app/scripts/build-ui.ts", "--flavor", "full", "--out", target.absolutePath)
         }
         check(File(target, "bundle.nshc").isFile) { "build-ui.ts 未产出 nsh/bundle.nshc" }
-        // 内置浏览器注入网页的脚本，取自扩展的嗅探钩子。
+        // 内置浏览器注入网页的脚本：嗅探脚本取自扩展的嗅探钩子，另有插件页面脚本的运行时。
         exec.exec {
             workingDir = repoRoot.get().asFile
             environment("PATH", UiTools.path(bunBin.orNull))
-            commandLine(UiTools.bun(bunBin.orNull), "app/scripts/build-sniffer.ts", "--out", File(out, "browser/sniffer.js").absolutePath)
+            commandLine(
+                UiTools.bun(bunBin.orNull), "app/scripts/build-sniffer.ts",
+                "--out", File(out, "browser/sniffer.js").absolutePath,
+                "--page-script", File(out, "browser/page-script.js").absolutePath,
+            )
         }
     }
 }
@@ -270,7 +274,7 @@ val buildNshUi = tasks.register<BuildNshUi>("buildNshUi") {
         fileTree(repo) {
             include("app/*.tsx", "app/*.json", "app/src/**", "app/assets/**", "app/scripts/**")
             include("web/src/**/*.ts", "web/src/**/*.json", "assets/i18n/*.json", "assets/icon-packs/**")
-            include("fluxDown/page/*.ts", "fluxDown/rules/*", "fluxDown/utils/*.ts")
+            include("fluxDown/page/*.ts", "fluxDown/rules/*", "fluxDown/utils/*.ts", "fluxDown/background/page-scripts/*.ts")
             // 随包的插件界面运行时（`assets/nsh/plugins/`）。
             include("packages/plugin-ui/*.tsx", "packages/plugin-ui/nsh.json", "packages/plugin-ui/src/**")
             include("packages/plugin-ui/scripts/build-runtime.ts")

@@ -79,6 +79,42 @@ class RateLimit(private val burst: Int, private val perSecond: Int) {
     }
 }
 
+/**
+ * 用户对一个网页的触碰，决定网页发起的下载能不能在免打扰时直接开始：一次触碰只放行一次。网页可以伪造任何消息，
+ * 只有触碰是外壳看到的。时间都是毫秒。
+ */
+class UserTouch {
+    /** 上次下载之后用户碰过网页。新窗口沿用打开它的那次操作。 */
+    var unused = false
+
+    private var at: Long? = null
+    private val taps = RateLimit(TAP_BURST, TAPS_PER_SECOND)
+
+    fun touched(now: Long) {
+        unused = true
+        at = now
+    }
+
+    /** 用掉这次触碰；返回之前还在不在。 */
+    fun use(): Boolean = unused.also { unused = false }
+
+    /**
+     * 网页说用户点了视频上的下载按钮。界面据此直接下载，所以不能比网页自己发起下载更宽：要刚刚碰过、
+     * 这次触碰还没有换来过下载，并限频。
+     */
+    fun tap(now: Long): Boolean {
+        val recent = at.let { it != null && now - it < TAP_MATCH_MS }
+        return recent && unused && taps.allow(now) && use()
+    }
+
+    private companion object {
+        /** 点下载按钮到消息送到的间隔。 */
+        const val TAP_MATCH_MS = 1_000L
+        const val TAP_BURST = 2
+        const val TAPS_PER_SECOND = 1
+    }
+}
+
 /** 最近用提交表单等方式请求过的地址：它们换来的文件重新请求拿不到。 */
 class RecentPosts {
     private val urls = LinkedHashSet<String>()
@@ -94,6 +130,36 @@ class RecentPosts {
 
     private companion object {
         const val MAX = 16
+    }
+}
+
+/**
+ * 用户刚点过的带 `download` 的链接（网页脚本的 `name` 消息）。经重定向后下载地址与链接不同，按地址查不到，却同样不经过
+ * Service Worker，所以由紧接着的那一个下载认领。网页可以伪造；认错只会把下载照常交给引擎。时间都是毫秒。
+ */
+class ClickedDownload {
+    private class Link(val origin: String, val name: String, val at: Long)
+
+    private var link: Link? = null
+
+    fun clicked(url: String, name: String, now: Long) {
+        link = BrowserLinks.originOf(url)?.let { Link(it, name, now) }
+    }
+
+    /**
+     * 下载 [url] 用掉这次点击，不管认不认得上。重定向只认同源的：跨源时浏览器不理会 `download` 属性，那是另一个下载。
+     *
+     * @return 认得上时链接写的文件名（没写是空串），否则为 null。
+     */
+    fun take(url: String, now: Long): String? {
+        val clicked = link ?: return null
+        link = null
+        return clicked.name.takeIf { now - clicked.at < TTL_MS && BrowserLinks.originOf(url) == clicked.origin }
+    }
+
+    private companion object {
+        /** 只需要撑到重定向走完、响应头回来。 */
+        const val TTL_MS = 5_000L
     }
 }
 
