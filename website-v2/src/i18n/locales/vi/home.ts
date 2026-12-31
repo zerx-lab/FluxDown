@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Mới",
     badgeText: "Bảo vệ chống leech BT & quy tắc proxy theo từng trang web",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Tải xuống mọi thứ.",
     titleB: "Vận hành nhanh chóng một cách tự nhiên.",
     lede: "FluxDown là trình quản lý tải xuống được hiển thị bằng GPU với công cụ Rust, có khả năng chia nhỏ, tăng tốc và tiếp tục mọi quá trình tải — từ HTTP và FTP đến BitTorrent, eD2K, HLS và DASH. Miễn phí, mã nguồn mở, không có quảng cáo.",

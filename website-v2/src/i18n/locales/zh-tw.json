@@ -549,7 +549,6 @@
   "common.search.docs": "文件",
   "common.search.actions": "動作",
   "common.search.empty": "沒有結果",
-  "common.search.toggleTheme": "切換亮色/深色主題",
   "common.search.switchLang": "切換到簡體中文",
   "common.search.openGithub": "開啟 GitHub 倉儲",
   "common.search.hint": "導航",

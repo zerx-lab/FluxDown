@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "新機能",
     badgeText: "BTリーチャー保護とサイトごとのプロキシルール",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "あらゆるものをダウンロード。",
     titleB: "ネイティブに高速。",
     lede: "FluxDownは、Rustエンジンを備えたGPUレンダリングのダウンロードマネージャーであり、HTTPやFTPからBitTorrent、eD2K、HLS、DASHまで、あらゆる転送を分割・盗用・再開します。無料でオープンソース、広告なし。",

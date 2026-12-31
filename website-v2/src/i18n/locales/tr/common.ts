@@ -67,7 +67,7 @@ export default {
     docs: "Belgelendirme",
     actions: "Eylemler",
     empty: "Sonuç bulunamadı",
-    toggleTheme: "Açık / koyu temayı değiştir",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "切换到简体中文",
     openGithub: "GitHub deposunu aç",
     hint: "gezmek için",

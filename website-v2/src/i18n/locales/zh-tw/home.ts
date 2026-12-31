@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "最新功能",
     badgeText: "BT 私下下載防護與網站專屬代理規則",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "下載任何內容。",
     titleB: "原生快速。",
     lede: "FluxDown 是一款具備 Rust 引擎、採用 GPU 繪製的下載管理員，能將每次傳輸進行分割、搶先下載並恢復——從 HTTP 和 FTP 到 BitTorrent、eD2K、HLS 和 DASH。免費、開源、無廣告。",

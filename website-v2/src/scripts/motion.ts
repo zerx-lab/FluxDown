@@ -6,9 +6,11 @@
  * - `[data-count]`          数字滚动到目标值(data-count="113638")
  * - `.rule`                 首次进入视口加 `.is-in`:扫描光 + 准星锁定(样式见 global.css)
  * - `.spot`                 指针聚光(写入 --mx / --my;`.spot-edge` 同时点亮边框)
- * - `[data-theme-toggle]`   主题切换,支持时以点击点为圆心做 view transition 揭示
+ * - `[data-theme-toggle]`   主题切换(新年 → 深色 → 浅色),支持时以点击点为圆心做 view transition 揭示
  * - 键盘:`D` 跳下载页,`⌘K` / `Ctrl+K` / `/` 打开命令面板(派发 `palette:open`)
  */
+
+import { NEXT_THEME, SEASON, SEASON_KEY, THEME_KEY, TOOLBAR_COLOR, currentTheme, setRootTheme, type SiteTheme } from "../lib/site-theme";
 
 const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -101,10 +103,14 @@ document.addEventListener(
 );
 
 /* ── Theme toggle ───────────────────────────────────────── */
-function applyTheme(next: "light" | "dark") {
-  document.documentElement.dataset.theme = next;
+function applyTheme(next: SiteTheme) {
+  setRootTheme(document.documentElement, next);
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", next === "light" ? TOOLBAR_COLOR.light : TOOLBAR_COLOR.dark);
   try {
-    localStorage.setItem("fluxdown-theme", next);
+    localStorage.setItem(THEME_KEY, next);
+    localStorage.setItem(SEASON_KEY, SEASON);
   } catch {
     // 隐私模式:仅本次会话生效
   }
@@ -114,7 +120,7 @@ function applyTheme(next: "light" | "dark") {
 document.addEventListener("click", (event) => {
   const trigger = (event.target as Element | null)?.closest("[data-theme-toggle]");
   if (!trigger) return;
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  const next = NEXT_THEME[currentTheme(document.documentElement)];
   if (reduced || !document.startViewTransition) {
     applyTheme(next);
     return;

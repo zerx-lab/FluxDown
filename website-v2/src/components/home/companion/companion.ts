@@ -586,6 +586,7 @@ class Companion {
       accent: [accent[0], accent[1], accent[2]],
       pointer: [pointer.x, pointer.y, push],
       night,
+      festive: palette.festive,
       from: [mind.x, mind.y, this.scale],
       to,
       flight: this.flight,

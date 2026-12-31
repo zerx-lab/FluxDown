@@ -22,7 +22,7 @@ const t = film[lang];
 ---
 
 <Layout lang={lang} title={t.title} noindex chrome={false} alternates={[]}>
-  <script is:inline slot="head">document.documentElement.dataset.theme = "dark";</script>
+  <script is:inline slot="head">document.documentElement.dataset.theme = "dark"; delete document.documentElement.dataset.skin; document.querySelector('meta[name="theme-color"]').setAttribute("content", "#07080a");</script>
   <div class="film-viewport">
     <div class="stage" data-stage>
       <div class="stage-grid" aria-hidden="true"></div>

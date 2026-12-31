@@ -7,7 +7,7 @@
  * AI 助手入口(`data-ai-entry`,桌面导航与移动菜单各一处)缺省隐藏,由 `<html data-ai-visible>` 放行,
  * 显隐规则与来源见 `src/lib/account/ai-entry.ts`;显隐变化后顶栏要重新计算收起步骤。
  */
-import { ArrowRight, ChevronDown, Menu, Moon, Search, Sun, UserRound, X, Languages } from "lucide-react";
+import { ArrowRight, ChevronDown, Menu, Moon, PartyPopper, Search, Sun, UserRound, X, Languages } from "lucide-react";
 import { BrandIcon } from "../icons/brand";
 import Logo from "./Logo.astro";
 import { common } from "../../i18n/messages/common";
@@ -189,6 +189,7 @@ const isActive = (links: typeof PRODUCT_LINKS) =>
       <button type="button" class="icon-btn header-theme" data-theme-toggle aria-label={t.theme.toggle}>
         <Sun size={16} strokeWidth={1.75} className="theme-sun" />
         <Moon size={16} strokeWidth={1.75} className="theme-moon" />
+        <PartyPopper size={16} strokeWidth={1.75} className="theme-newyear" />
       </button>
       <a
         href={href("/account", lang)}
@@ -783,7 +784,9 @@ const isActive = (links: typeof PRODUCT_LINKS) =>
       color: var(--fg-muted);
     }
     [data-theme="dark"] .theme-sun,
-    [data-theme="light"] .theme-moon {
+    [data-theme="light"] .theme-moon,
+    [data-skin="newyear"] .theme-moon,
+    html:not([data-skin="newyear"]) .theme-newyear {
       display: none;
     }
     .mobile-nav {

@@ -75,6 +75,8 @@ uniform float uScatter;
 uniform float uHeading;
 uniform float uHover;
 uniform float uNight;
+// 新年主题:红毛、金色受光、金瞳
+uniform float uFestive;
 uniform float uFade;
 // 最近走过的位置(相对现在),每 25 毫秒一个
 uniform vec2 uTrail[16];
@@ -129,24 +131,26 @@ void main() {
   float rim = pow(1.0 - clamp(facing, 0.0, 1.0), 2.5);
   float white = aMix.y;
 
-  vec3 nightFur = mix(uAccent * 0.62, vec3(0.93, 0.96, 1.0), white);
+  // 新年主题受光处仍是正红,只有轮廓泛金
+  vec3 lit = mix(vec3(0.42, 0.78, 1.0), mix(vec3(1.0, 0.2, 0.14), vec3(1.0, 0.74, 0.3), rim), uFestive);
+  vec3 nightFur = mix(mix(uAccent * 0.62, vec3(0.74, 0.03, 0.05), uFestive), mix(vec3(0.93, 0.96, 1.0), vec3(1.0, 0.9, 0.68), uFestive), white);
   vec3 dayFur = mix(vec3(0.085, 0.13, 0.29), vec3(0.58, 0.67, 0.84), white);
   // 受光处偏青、暗处偏蓝:体积靠颜色而不只靠疏密
-  nightFur = mix(nightFur, mix(vec3(0.42, 0.78, 1.0), vec3(1.0), white), light * 0.55 + rim * 0.35);
+  nightFur = mix(nightFur, mix(lit, vec3(1.0), white), light * 0.55 + rim * 0.35);
   dayFur = mix(dayFur, uAccent, (1.0 - white) * (rim * 0.45 + light * 0.16));
   vec3 color = mix(dayFur, nightFur, uNight);
   float alpha = mix(mix(0.92, 0.7, white), mix(0.3, 0.5, white) + 0.55 * light + 0.5 * rim, uNight);
   float radius = mix(0.94 - 0.18 * light, 0.78 + 0.34 * light, uNight);
   vGlow = 0.5 * uNight;
 
-  if (aKind == ${KIND.ear}u) color = mix(vec3(0.95, 0.5, 0.58), vec3(1.0, 0.56, 0.64), uNight);
+  if (aKind == ${KIND.ear}u) color = mix(vec3(0.95, 0.5, 0.58), mix(vec3(1.0, 0.56, 0.64), vec3(1.0, 0.8, 0.36), uFestive), uNight);
   else if (face) {
     // 眨眼:上眼睑从上往下盖
     float lidded = step(aFace.y, 1.02 - uLid);
     alpha = 1.0;
     radius = 0.8;
     if (aKind == ${KIND.iris}u) {
-      color = mix(mix(vec3(0.0, 0.62, 0.55), vec3(0.1, 0.8, 0.62), 1.0 - aFace.y), mix(vec3(0.16, 0.82, 0.98), vec3(0.45, 1.0, 0.78), 1.0 - aFace.y), uNight);
+      color = mix(mix(vec3(0.0, 0.62, 0.55), vec3(0.1, 0.8, 0.62), 1.0 - aFace.y), mix(mix(vec3(0.16, 0.82, 0.98), vec3(1.0, 0.72, 0.12), uFestive), mix(vec3(0.45, 1.0, 0.78), vec3(1.0, 0.93, 0.5), uFestive), 1.0 - aFace.y), uNight);
       alpha = lidded;
       vGlow = 0.35 * uNight;
     } else if (aKind == ${KIND.pupil}u) {
@@ -169,7 +173,7 @@ void main() {
 
   float shown = aKind == ${KIND.whisker}u ? smoothstep(-0.3, 0.1, facing) : smoothstep(0.0, 0.25, facing);
   shown = mix(shown, 1.0, max(arc, uScatter) * 0.8);
-  color = mix(color, mix(vec3(0.42, 0.78, 1.0), vec3(1.0, 0.78, 0.45), step(0.5, a)), arc * 0.6 * uNight);
+  color = mix(color, mix(lit, vec3(1.0, 0.78, 0.45), step(0.5, a)), arc * 0.6 * uNight);
   color += uHover * 0.1 * uNight;
   alpha *= shown * uFade * (1.0 - uScatter);
   alpha *= mix(1.0, 1.0 - lag * 0.8, clamp(length(uTrail[8]) / 90.0, 0.0, 1.0));

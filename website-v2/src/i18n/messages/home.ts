@@ -14,6 +14,8 @@ export const home = defineMessages("home", {
     hero: {
       badge: "New",
       badgeText: "BT leech protection & per-site proxy rules",
+      newYear: "Happy New Year",
+      newYearHint: "Tap for fireworks",
       titleA: "Download anything.",
       titleB: "Natively fast.",
       lede: "FluxDown is a GPU-rendered download manager with a Rust engine that splits, steals and resumes every transfer — from HTTP and FTP to BitTorrent, eD2K, HLS and DASH. Free, open source, no ads.",
@@ -233,6 +235,8 @@ export const home = defineMessages("home", {
     hero: {
       badge: "新",
       badgeText: "BT 防吸血与站点代理规则上线",
+      newYear: "新年快乐",
+      newYearHint: "点击空白处放烟花",
       titleA: "下载一切，",
       titleB: "原生极速。",
       lede: "FluxDown 是 GPU 渲染的原生下载管理器。Rust 引擎在运行时动态分段、互助抢速、断点续传——HTTP、FTP、BitTorrent、eD2K、HLS、DASH 一网打尽。免费开源，没有广告。",

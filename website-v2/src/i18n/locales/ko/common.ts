@@ -67,7 +67,7 @@ export default {
     docs: "문서",
     actions: "작업",
     empty: "결과 없음",
-    toggleTheme: "라이트/다크 테마 전환",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "중국어 간체로 전환",
     openGithub: "GitHub 저장소 열기",
     hint: "이동하려면",

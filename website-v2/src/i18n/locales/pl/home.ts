@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Nowość",
     badgeText: "Ochrona przed liichami BT i reguły proxy dla poszczególnych stron",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Pobieraj wszystko.",
     titleB: "Natywnie szybki.",
     lede: "FluxDown to menadżer pobierania renderowany przez GPU z silnikiem w Rustu, który dzieli, pobiera i wznawia każde pobieranie — od HTTP i FTP po BitTorrent, eD2K, HLS i DASH. Darmowy, otwarty, bez reklam.",

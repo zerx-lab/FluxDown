@@ -549,7 +549,6 @@
   "common.search.docs": "เอกสาร",
   "common.search.actions": "การดำเนินการ",
   "common.search.empty": "ไม่พบผลลัพธ์",
-  "common.search.toggleTheme": "สลับธีมเข้ม / ธีมสว่าง",
   "common.search.switchLang": "切换到简体中文",
   "common.search.openGithub": "เปิดที่เก็บ GitHub",
   "common.search.hint": "เพื่อไปยัง",

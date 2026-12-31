@@ -67,7 +67,7 @@ export default {
     docs: "文件",
     actions: "動作",
     empty: "沒有結果",
-    toggleTheme: "切換亮色/深色主題",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "切換到簡體中文",
     openGithub: "開啟 GitHub 倉儲",
     hint: "導航",

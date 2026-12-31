@@ -7,7 +7,9 @@
  *   神经连线;准星随指针速度张开。
  * - 在空白处按下:冲击波推散粒子,并迸出一簇火花,随后被焦点引力收回。
  * - 悬停下载按钮(`setSurge`):整条流加速增亮,焦点充能。
+ * - 新年主题(`palette.festive`):两侧放烟花,按下时绽放一朵代替火花(fireworks.ts)。
  */
+import { Fireworks } from "./fireworks";
 import { CHANNELS, FOCUS, fitSlice, type Channel } from "./hero-geometry";
 import {
   StrokeBatch,
@@ -94,6 +96,8 @@ export class FluxField implements Scene {
   private energy = 0.25;
   private surge = 0;
   private surgeTarget = 0;
+  private festive = false;
+  private readonly fireworks = new Fireworks();
 
   private readonly thin = new StrokeBatch(1.1);
   private readonly thick = new StrokeBatch(1.9);
@@ -108,6 +112,7 @@ export class FluxField implements Scene {
     this.fit = fitSlice(width, height);
     this.fx = this.fit.x + FOCUS.x * this.fit.scale;
     this.fy = this.fit.y + FOCUS.y * this.fit.scale;
+    this.fireworks.resize(width, height);
     const target = Math.round(Math.min(240, Math.max(70, (width * height) / 4200)));
     while (this.motes.length < target) {
       const m = { channel: CHANNELS[0] } as Mote;
@@ -120,7 +125,8 @@ export class FluxField implements Scene {
   }
 
   press(x: number, y: number) {
-    this.waves.push({ x, y, age: 0 });
+    if (this.festive) this.fireworks.press(x, y);
+    else this.waves.push({ x, y, age: 0 });
     if (this.waves.length > 5) this.waves.shift();
     for (const m of this.motes) {
       const rx = m.x - x;
@@ -131,6 +137,7 @@ export class FluxField implements Scene {
       m.vx += (rx / d) * impulse;
       m.vy += (ry / d) * impulse;
     }
+    if (this.festive) return;
     const count = Math.min(26, MAX_SPARKS - this.sparks.length);
     for (let i = 0; i < count; i++) {
       const a = Math.random() * TAU;
@@ -141,6 +148,7 @@ export class FluxField implements Scene {
 
   frame(ctx: CanvasRenderingContext2D, dt: number, p: Pointer, pal: Palette) {
     this.time += dt;
+    this.festive = pal.festive;
     this.surge += (this.surgeTarget - this.surge) * Math.min(1, dt * 3.5);
     this.energy *= Math.exp(-1.6 * dt);
 
@@ -236,6 +244,7 @@ export class FluxField implements Scene {
     this.drawGlow(ctx, p, pal, tone);
     this.drawLinks(p, pal, tone);
     this.hair.flush(ctx);
+    if (pal.festive) this.fireworks.frame(ctx, dt, this.fx, this.fy);
 
     if (pal.dark) ctx.globalCompositeOperation = "lighter";
     for (const m of this.motes) {

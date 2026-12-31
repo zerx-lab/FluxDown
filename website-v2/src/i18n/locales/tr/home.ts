@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Yeni",
     badgeText: "BT leech koruması ve siteye özel proxy kuralları",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Her şeyi indirin.",
     titleB: "Yerel olarak hızlı.",
     lede: "FluxDown, her türlü aktarımı — HTTP ve FTP'den BitTorrent, eD2K, HLS ve DASH'e kadar — bölen, çalan ve devam ettiren, GPU ile render edilen ve Rust motorlu bir indirme yöneticisidir. Ücretsiz, açık kaynaklı, reklamsız.",

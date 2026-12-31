@@ -1,5 +1,5 @@
 ---
-import { ArrowUpRight, Moon, Sun } from "lucide-react";
+import { ArrowUpRight, Moon, PartyPopper, Sun } from "lucide-react";
 import Logo from "./Logo.astro";
 import { BrandIcon } from "../icons/brand";
 import { common } from "../../i18n/messages/common";
@@ -164,6 +164,7 @@ const columns: { title: string; links: FooterLink[] }[] = [
       <button type="button" class="icon-btn" data-theme-toggle aria-label={common[lang].theme.toggle}>
         <Sun size={15} strokeWidth={1.75} className="theme-sun" />
         <Moon size={15} strokeWidth={1.75} className="theme-moon" />
+        <PartyPopper size={15} strokeWidth={1.75} className="theme-newyear" />
       </button>
     </div>
   </div>

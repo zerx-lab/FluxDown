@@ -137,6 +137,16 @@
     0 0 120px -40px color-mix(in oklch, var(--accent) 30%, transparent);
 }
 
+/* 新年主题:深色底上把品牌蓝换成中国红 + 金(切换规则见 lib/site-theme.ts)。
+   后代选择器覆盖自带 data-theme="dark" 的浮层,它们会重新声明上面的蓝色 token。 */
+:root[data-skin="newyear"],
+:root[data-skin="newyear"] [data-theme="dark"] {
+  --accent: oklch(0.57 0.215 27);
+  --accent-ink: oklch(0.82 0.125 82);
+  --accent-fg: oklch(0.98 0.02 85);
+  --cyan: oklch(0.68 0.2 32);
+}
+
 @theme inline {
   --color-bg: var(--bg);
   --color-elev: var(--bg-elev);

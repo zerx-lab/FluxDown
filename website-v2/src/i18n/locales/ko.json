@@ -549,7 +549,6 @@
   "common.search.docs": "문서",
   "common.search.actions": "작업",
   "common.search.empty": "결과 없음",
-  "common.search.toggleTheme": "라이트/다크 테마 전환",
   "common.search.switchLang": "중국어 간체로 전환",
   "common.search.openGithub": "GitHub 저장소 열기",
   "common.search.hint": "이동하려면",

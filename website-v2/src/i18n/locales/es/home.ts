@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Novedad",
     badgeText: "Protección contra sanguijuelas en BT y reglas de proxy por sitio",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Descarga cualquier cosa.",
     titleB: "Rápidamente, de forma nativa.",
     lede: "FluxDown es un gestor de descargas con renderizado por GPU y motor en Rust que divide, acelera y reanuda cada transferencia, desde HTTP y FTP hasta BitTorrent, eD2K, HLS y DASH. Gratuito, de código abierto, sin anuncios.",

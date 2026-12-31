@@ -67,7 +67,7 @@ export default {
     docs: "Documentatie",
     actions: "Acties",
     empty: "Geen resultaten",
-    toggleTheme: "Licht/donker thema wisselen",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "Schakel over naar het Chinees (Vereenvoudigd)",
     openGithub: "GitHub-repository openen",
     hint: "om te navigeren",

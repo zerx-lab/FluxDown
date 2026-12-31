@@ -19,6 +19,8 @@ export interface Palette {
   /** 页面底色:场景需要遮挡(实心平面)时使用,不参与 StrokeBatch 合批 */
   bg: Rgb;
   dark: boolean;
+  /** 新年主题:首屏放烟花 */
+  festive: boolean;
 }
 
 export interface Pointer {
@@ -126,6 +128,7 @@ export function resolvePalette(): Palette {
     subtle: resolveColor("--fg-subtle", dark ? [118, 122, 133] : [136, 139, 148]),
     bg: resolveColor("--bg", dark ? [12, 13, 16] : [250, 250, 251]),
     dark,
+    festive: document.documentElement.dataset.skin === "newyear",
   };
 }
 

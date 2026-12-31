@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Новое",
     badgeText: "Защита от лич-трекеров в BitTorrent и правила прокси для каждого сайта",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Скачивайте всё.",
     titleB: "Быстро благодаря нативной реализации.",
     lede: "FluxDown — это менеджер загрузок с рендерингом на GPU и движком на Rust, который разделяет, ускоряет и возобновляет любую загрузку — от HTTP и FTP до BitTorrent, eD2K, HLS и DASH. Бесплатно, с открытым исходным кодом, без рекламы.",

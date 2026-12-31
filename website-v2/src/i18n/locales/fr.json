@@ -549,7 +549,6 @@
   "common.search.docs": "Documentation",
   "common.search.actions": "Actions",
   "common.search.empty": "Aucun résultat",
-  "common.search.toggleTheme": "Basculer le thème sombre / clair",
   "common.search.switchLang": "Passer à la version chinoise simplifiée",
   "common.search.openGithub": "Ouvrir le dépôt GitHub",
   "common.search.hint": "pour naviguer",

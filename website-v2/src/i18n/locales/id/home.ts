@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Baru",
     badgeText: "Perlindungan leech BT & aturan proxy per situs",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Unduh apa saja.",
     titleB: "Cepat secara asli.",
     lede: "FluxDown adalah pengelola unduhan dengan rendering GPU yang menggunakan mesin Rust untuk membagi, mencuri, dan melanjutkan setiap transfer — mulai dari HTTP dan FTP hingga BitTorrent, eD2K, HLS, dan DASH. Gratis, open source, tanpa iklan.",

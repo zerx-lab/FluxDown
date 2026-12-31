@@ -67,7 +67,7 @@ export default {
     docs: "ドキュメント",
     actions: "アクション",
     empty: "結果が見つかりませんでした",
-    toggleTheme: "ライト/ダークテーマを切り替え",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "簡体字中国語に切り替え",
     openGithub: "GitHubリポジトリを開く",
     hint: "移動するには",

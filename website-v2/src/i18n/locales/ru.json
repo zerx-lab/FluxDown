@@ -549,7 +549,6 @@
   "common.search.docs": "Документация",
   "common.search.actions": "Действия",
   "common.search.empty": "Нет результатов",
-  "common.search.toggleTheme": "Переключить светлую / тёмную тему",
   "common.search.switchLang": "Переключиться на упрощённый китайский",
   "common.search.openGithub": "Открыть репозиторий на GitHub",
   "common.search.hint": "для навигации",

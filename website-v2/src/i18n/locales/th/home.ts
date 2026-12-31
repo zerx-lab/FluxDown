@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "ใหม่",
     badgeText: "การป้องกันการลีช BT และกฎพร็อกซีเฉพาะไซต์",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "ดาวน์โหลดได้ทุกอย่าง",
     titleB: "ความเร็วระดับเนทีฟ",
     lede: "FluxDown เป็นผู้จัดการดาวน์โหลดที่เรนเดอร์ด้วย GPU พร้อมเอนจิน Rust ซึ่งสามารถแบ่งช่วง, ดึงข้อมูล และฟื้นฟูการถ่ายโอนทุกรูปแบบ — ตั้งแต่ HTTP และ FTP ไปจนถึง BitTorrent, eD2K, HLS และ DASH. ฟรี, เปิดเผยซอร์สโค้ด, ไม่มีโฆษณา.",

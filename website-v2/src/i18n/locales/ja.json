@@ -549,7 +549,6 @@
   "common.search.docs": "ドキュメント",
   "common.search.actions": "アクション",
   "common.search.empty": "結果が見つかりませんでした",
-  "common.search.toggleTheme": "ライト/ダークテーマを切り替え",
   "common.search.switchLang": "簡体字中国語に切り替え",
   "common.search.openGithub": "GitHubリポジトリを開く",
   "common.search.hint": "移動するには",

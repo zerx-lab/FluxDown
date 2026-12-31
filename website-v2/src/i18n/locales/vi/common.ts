@@ -67,7 +67,7 @@ export default {
     docs: "Tài liệu hướng dẫn",
     actions: "Hành động",
     empty: "Không có kết quả",
-    toggleTheme: "Chuyển đổi chủ đề sáng / tối",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "Chuyển sang tiếng Trung giản thể",
     openGithub: "Mở kho lưu trữ GitHub",
     hint: "để điều hướng",

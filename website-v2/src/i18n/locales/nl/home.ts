@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Nieuw",
     badgeText: "BT leech-bescherming en per-site proxy-regels",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Download alles.",
     titleB: "Natuurlijk snel.",
     lede: "FluxDown is een GPU-gerenderde downloadmanager met een Rust-engine die elke overdracht splitst, steelt en hervat — van HTTP en FTP tot BitTorrent, eD2K, HLS en DASH. Gratis, open source, geen advertenties.",

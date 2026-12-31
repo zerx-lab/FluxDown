@@ -22,6 +22,7 @@ import { PRODUCT_LINKS, COMMUNITY_LINKS, SPONSOR_LINK, docsPath, navHref } from 
 import { href, stripLang, switchLang } from "../i18n/routing";
 import AssistantWidget from "../components/assistant/widget/AssistantWidget";
 import { BASE, withBase } from "@/lib/base";
+import { NEW_YEAR_UNTIL, SEASON, SEASON_KEY, THEME_KEY, TOOLBAR_COLOR } from "@/lib/site-theme";
 
 interface Props {
   lang: Lang;
@@ -106,15 +107,26 @@ const loadAnalytics = import.meta.env.PROD && BASE === "";
     {noindex && <meta name="robots" content={nofollow ? "noindex,nofollow" : "noindex"} />}
     {alternates.map((a) => <link rel="alternate" hreflang={a.lang} href={a.href} />)}
 
-    <!-- 主题预绘制:在首帧前确定 data-theme,避免闪烁。默认跟随系统。 -->
-    <script is:inline>
+    <!-- 主题预绘制:在首帧前确定 data-theme / data-skin 与浏览器工具栏颜色,避免闪烁。规则同 src/lib/site-theme.ts::resolveTheme。
+         工具栏颜色须跟页面主题走,不能只看系统:手动选择或新年期间两者可能不同。 -->
+    <meta name="theme-color" content={TOOLBAR_COLOR.dark} />
+    <script is:inline define:vars={{ themeKey: THEME_KEY, seasonKey: SEASON_KEY, season: SEASON, until: NEW_YEAR_UNTIL, lightBar: TOOLBAR_COLOR.light }}>
       (function () {
         var theme = null;
-        try { theme = localStorage.getItem("fluxdown-theme"); } catch (e) {}
-        if (theme !== "light" && theme !== "dark") {
+        var chosen = null;
+        try {
+          theme = localStorage.getItem(themeKey);
+          chosen = localStorage.getItem(seasonKey);
+        } catch (e) {}
+        if (Date.now() < until && chosen !== season) {
+          theme = "newyear";
+        } else if (theme !== "light" && theme !== "dark" && theme !== "newyear") {
           theme = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
         }
-        document.documentElement.dataset.theme = theme;
+        var root = document.documentElement;
+        root.dataset.theme = theme === "light" ? "light" : "dark";
+        if (theme === "newyear") root.dataset.skin = "newyear";
+        if (theme === "light") document.querySelector('meta[name="theme-color"]').setAttribute("content", lightBar);
       })();
     </script>
     <!-- AI 助手入口显隐预设:读上次的结果(localStorage `fd_ai_visible`,值 `<in|out>:<0|1>:<时刻>`)并在首帧前写
@@ -165,8 +177,6 @@ const loadAnalytics = import.meta.env.PROD && BASE === "";
     <link rel="icon" type="image/svg+xml" href={withBase("/favicon.svg")} />
     <link rel="icon" type="image/x-icon" href={withBase("/favicon.ico")} sizes="32x32" />
     <link rel="apple-touch-icon" href={withBase("/logo.png")} />
-    <meta name="theme-color" content="#0d0e11" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#f8f9fa" media="(prefers-color-scheme: light)" />
     <link rel="preload" href={withBase("/fonts/geist-normal-latin.woff2")} as="font" type="font/woff2" crossorigin />
     <link rel="preload" href={withBase("/fonts/geist-mono-normal-latin.woff2")} as="font" type="font/woff2" crossorigin />
     <link rel="preload" href={withBase("/fonts/instrument-serif-italic-latin.woff2")} as="font" type="font/woff2" crossorigin />

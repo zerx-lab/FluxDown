@@ -21,6 +21,8 @@ export interface Frame {
   pointer: Spot;
   /** 0 = 浅色页面上的墨色,1 = 暗处发光 */
   night: number;
+  /** 新年主题的红金毛色 */
+  festive: boolean;
   from: Spot;
   to: Spot;
   flight: number;
@@ -134,6 +136,7 @@ export class Renderer {
     gl.uniform1f(at("uHeading"), frame.heading);
     gl.uniform1f(at("uHover"), frame.hover);
     gl.uniform1f(at("uNight"), frame.night);
+    gl.uniform1f(at("uFestive"), frame.festive ? 1 : 0);
     gl.uniform1f(at("uFade"), frame.fade);
     gl.uniform2fv(at("uTrail"), frame.trail);
     gl.bindVertexArray(this.catArray);

@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "새로운 기능",
     badgeText: "BT 리처 방지 및 사이트별 프록시 규칙",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "무엇이든 다운로드하세요.",
     titleB: "네이티브로 빠릅니다.",
     lede: "FluxDown은 Rust 엔진을 탑재한 GPU 렌더링 다운로드 관리자로, HTTP와 FTP부터 BitTorrent, eD2K, HLS, DASH에 이르기까지 모든 전송을 분할, 스틸링 및 재개합니다. 무료이며 오픈 소스이고 광고가 없습니다.",

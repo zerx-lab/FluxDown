@@ -67,7 +67,7 @@ export default {
     docs: "Dokumentasi",
     actions: "Tindakan",
     empty: "Tidak ada hasil",
-    toggleTheme: "Beralih tema gelap / terang",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "Beralih ke bahasa Mandarin Sederhana",
     openGithub: "Buka repositori GitHub",
     hint: "untuk menavigasi",

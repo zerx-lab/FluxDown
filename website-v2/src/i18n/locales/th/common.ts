@@ -67,7 +67,7 @@ export default {
     docs: "เอกสาร",
     actions: "การดำเนินการ",
     empty: "ไม่พบผลลัพธ์",
-    toggleTheme: "สลับธีมเข้ม / ธีมสว่าง",
+    toggleTheme: "Switch theme: New Year / dark / light",
     switchLang: "切换到简体中文",
     openGithub: "เปิดที่เก็บ GitHub",
     hint: "เพื่อไปยัง",
