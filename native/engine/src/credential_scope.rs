@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | Cookie | 与锚点同一可注册域（公共后缀表 eTLD+1，含私有段）；锚点是 IP 或本身没有可注册域时要求同主机；锚点为 https 时目标也须 https | 浏览器按 Domain 属性匹配（RFC 6265 §5.1.3）。属性未知时取「同站」上界：不越出站点边界，`*.github.io` 等私有后缀下的租户互不相通 |
 //! | Authorization / Proxy-Authorization | 与锚点同源，或同主机由 http 升级到 https（均为默认端口） | Fetch 规范跨源重定向移除 Authorization；curl ≥ 7.58 只发原主机 |
-//! | Referer | 原值保持，目标为 http 而 Referer 为 https 时不发 | RFC 9110 §10.1.3；Go `net/http` 显式 Referer 跨跳保持 |
+//! | Referer | 原值保持，目标为 http 而 Referer 为 https 时不发；没有原值时只在同站重定向用上一跳 URL（[`redirect_referer`]） | RFC 9110 §10.1.3；Go `net/http` 显式 Referer 跨跳保持 |
 //!
 //! ```
 //! use fluxdown_engine::credential_scope::{cookies_apply, merge_cookies};
@@ -97,6 +97,32 @@ pub fn referer_applies(referer: &str, target: &Url) -> bool {
         .get(..6)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https:"));
     !(downgrade && target.scheme() == "http")
+}
+
+/// 没有原始来源页时重定向后一跳的 Referer：同站跳转用上一跳 URL（去掉片段与用户信息），
+/// 跨站或 https→http 不发。浏览器、curl 与 aria2 都不会自造 Referer；跨站带上会被拒绝外站
+/// 来源的 CDN 回 403（#1532），还会把上一跳地址里的签名交给第三方。
+///
+/// ```
+/// use fluxdown_engine::credential_scope::redirect_referer;
+/// use url::Url;
+///
+/// let previous = Url::parse("https://www.example.com/dl#top").unwrap();
+/// let same_site = Url::parse("https://cdn.example.com/f").unwrap();
+/// let cross_site = Url::parse("https://cdn.test/f").unwrap();
+/// assert_eq!(redirect_referer(&previous, &same_site).unwrap().as_str(), "https://www.example.com/dl");
+/// assert!(redirect_referer(&previous, &cross_site).is_none());
+/// ```
+pub fn redirect_referer(previous: &Url, target: &Url) -> Option<Url> {
+    // 与 Cookie 的作用域相同：同站且不从 https 降级到 http。
+    if !cookies_apply(previous, target) {
+        return None;
+    }
+    let mut referer = previous.clone();
+    referer.set_fragment(None);
+    referer.set_username("").ok()?;
+    referer.set_password(None).ok()?;
+    Some(referer)
 }
 
 /// 两个 URL 是否同源（scheme + host + 端口）。

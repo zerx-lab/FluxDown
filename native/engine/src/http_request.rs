@@ -9,7 +9,7 @@
 //! 下载 client 因此一律 `redirect::Policy::none()`，由 [`HttpRequest::send`] 跟随：
 //! - 每一跳按 [`crate::credential_scope`] 对锚点重新判定 Cookie / Authorization /
 //!   Referer，按站点请求头（插件 `originHeaders`）按该跳 URL 重新匹配；没有原始
-//!   Referer 时以上一跳 URL 作 Referer（与浏览器一致）；
+//!   Referer 时只在同站跳转以上一跳 URL 作 Referer，跨站不发；
 //! - 普通请求仅合并当前跳转链内的新 Cookie；HLS 跨请求共享当前凭据代际的独立 Cookie，
 //!   不能用进程 jar 的旧值覆盖捕获值；
 //! - 方法与请求体按 Fetch 规范改写：301 / 302 的 POST 与 303 的非 HEAD 改为无体 GET，
@@ -392,16 +392,9 @@ impl<'s> HttpRequest<'s> {
             }
         } else if let Some(previous) = previous
             && (delivery.is_none() || credential_scope::same_origin(previous, url))
+            && let Some(referer) = credential_scope::redirect_referer(previous, url)
         {
-            // 无原始来源页时与浏览器 / 原 reqwest 一致：以上一跳 URL 作 Referer。
-            let mut referer = previous.clone();
-            referer.set_fragment(None);
-            if referer.set_username("").is_ok()
-                && referer.set_password(None).is_ok()
-                && credential_scope::referer_applies(referer.as_str(), url)
-            {
-                req = req.header(REFERER, referer.as_str());
-            }
+            req = req.header(REFERER, referer.as_str());
         }
 
         if let Some(ua) = user_agent {
@@ -461,7 +454,7 @@ struct Hop<'a> {
     keeps_body: bool,
     anchor: Option<&'a Url>,
     delivery: Option<(&'a std::collections::HashMap<String, String>, &'a Url)>,
-    /// 上一跳 URL：无原始 Referer 时作为 Referer。
+    /// 上一跳 URL：无原始 Referer 且同站时作为 Referer。
     previous: Option<&'a Url>,
     /// 本链内服务器下发的 Cookie（下发方 URL, `name=value`）。
     learned: &'a [(Url, String)],
@@ -2924,6 +2917,86 @@ mod tests {
         assert_eq!(evil.header("authorization"), None);
     }
 
+    /// #1532：OpenList 302 到百度网盘，CDN 拒绝外站 Referer。没有原始来源页时跨站跳转不得
+    /// 自造 Referer（跳转前的地址还可能带签名），第一次请求就要成功且保留用户设置的 UA。
+    #[tokio::test]
+    async fn cross_site_redirect_without_a_source_page_sends_no_referer() {
+        fn route(seen: &Seen, port: u16) -> String {
+            match seen.host.as_str() {
+                "openlist.home.test" => redirect(
+                    "302 Found",
+                    &format!("http://cdn.netdisk.example:{port}/file"),
+                    "",
+                ),
+                _ if seen.header("referer").is_none()
+                    && seen.header("user-agent") == Some("pan.baidu.com") =>
+                {
+                    response(
+                        "200 OK",
+                        "Content-Type: application/octet-stream\r\n",
+                        "data",
+                    )
+                }
+                _ => response("403 Forbidden", "", ""),
+            }
+        }
+        let (port, log) = serve(route).await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let client = configure_download_client(
+            reqwest::Client::builder()
+                .no_proxy()
+                .user_agent("pan.baidu.com")
+                .resolve("openlist.home.test", addr)
+                .resolve("cdn.netdisk.example", addr),
+            false,
+        )
+        .build()
+        .unwrap();
+        let url = format!("http://openlist.home.test:{port}/d/file?sign=secret");
+        let (info, adapted, _) =
+            crate::downloader::resolve_file_info_held(&client, &url, &RequestSpec::empty_get())
+                .await
+                .unwrap();
+        assert_eq!(info.total_bytes, 4);
+        assert!(adapted.is_none());
+        let seen = hops(&log);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].header("referer"), None);
+    }
+
+    /// 跨站目标确实要求来源站 Referer 时，被拒后的自适应重试仍会补上。
+    #[tokio::test]
+    async fn cross_site_target_requiring_the_source_referer_still_resolves() {
+        fn route(seen: &Seen, port: u16) -> String {
+            let source = format!("http://www.source.test:{port}/");
+            if seen.host == "www.source.test" {
+                redirect(
+                    "302 Found",
+                    &format!("http://cdn.hotlink.example:{port}/file"),
+                    "",
+                )
+            } else if seen.header("referer") == Some(source.as_str()) {
+                response(
+                    "200 OK",
+                    "Content-Type: application/octet-stream\r\n",
+                    "data",
+                )
+            } else {
+                response("403 Forbidden", "", "")
+            }
+        }
+        let (port, log) = serve(route).await;
+        let client = client(port, &["www.source.test", "cdn.hotlink.example"]);
+        let url = format!("http://www.source.test:{port}/dl");
+        let (info, adapted, _) =
+            crate::downloader::resolve_file_info_held(&client, &url, &RequestSpec::empty_get())
+                .await
+                .unwrap();
+        assert_eq!(info.total_bytes, 4);
+        assert!(adapted.is_some());
+        assert_eq!(hops(&log).len(), 4);
+    }
+
     /// 302 里 `Set-Cookie` 下发的值要和捕获的 Cookie 一起发往下一跳（同名以新值为准）。
     #[tokio::test]
     async fn cookies_set_during_redirect_merge_with_captured() {
@@ -3015,7 +3088,7 @@ mod tests {
     }
 
     /// 跨请求、跨任务时捕获（或插件刷新）的 Cookie 优先：先前响应下发的同名旧值不得盖掉它；
-    /// 没有原始 Referer 时重定向后一跳以上一跳 URL 作 Referer。
+    /// 没有原始 Referer 时同站重定向的后一跳以上一跳 URL 作 Referer。
     #[tokio::test]
     async fn captured_cookies_win_across_requests_and_referer_falls_back() {
         fn route(seen: &Seen, _: u16) -> String {
