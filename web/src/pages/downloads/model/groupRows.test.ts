@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { GroupDto, TaskDto } from '../../../lib/rpc'
 import { CategoryIndex, builtinDefaults } from './categories'
 import { SELECTION_ALL } from './filters'
-import { buildVisibleRows, contentBucket, dirCollapseKey, dominantCategory, groupRowsByDirectory, groupsMatchingQuery, keysInVisualSpan, selectGroupOnClick, selectedTaskViewsInOrder } from './groupRows'
+import { buildVisibleRows, contentBucket, dirCollapseKey, dominantCategory, directoryView, groupsMatchingQuery, keysInVisualSpan, selectGroupOnClick, selectedTaskViewsInOrder } from './groupRows'
 import type { BucketInfo, GroupFolderRow, VisibleRow, VisibleRowsInput } from './groupRows'
 import { RowEngine } from './rowEngine'
 import type { TaskRow } from './rowEngine'
@@ -116,16 +116,23 @@ test('content grouping collapses recognized episodes independently of save direc
 
 describe('directory row integration', () => {
   test('directory headings wrap top-level tasks and collapse descendants without changing item identity', () => {
-    const visible = build([row('b', { saveDir: '/d/B' }), row('a', { saveDir: '/d/A' })], []).rows
+    const visible = build([row('b', { saveDir: '/d/B' }), row('a', { saveDir: '/d/A' })], [])
     const items = [
       { path: '/d/B', root: '/d', scope: '', scope_label: '', count: 1 },
       { path: '/d/A', root: '/d', scope: '', scope_label: '', count: 1 },
     ]
-    const expanded = groupRowsByDirectory(visible, items, NONE)
+    const view = directoryView(visible, items, NONE)
+    const expanded = view.rows
+    expect(view.sequence()).toEqual(['l:a', 'l:b'])
     const headers = expanded.filter((item) => item.type === 'directory')
     expect(headers.map((item) => item.type === 'directory' ? item.path : '')).toEqual(['/d', '/d/A', '/d/B'])
     expect(expanded.filter((item) => item.type === 'task').map((item) => item.key)).toEqual(['l:a', 'l:b'])
-    const source = visible.find((item) => item.type === 'task' && item.key === 'l:a')
+    const b = headers.find((item) => item.type === 'directory' && item.path === '/d/B')
+    if (!b) throw new Error('missing B')
+    const onlyA = directoryView(visible, items, new Set([b.key]))
+    expect(onlyA.visibleCount).toBe(1)
+    expect(onlyA.sequence()).toEqual(['l:a'])
+    const source = visible.rows.find((item) => item.type === 'task' && item.key === 'l:a')
     if (!source || source.type !== 'task') throw new Error('missing source task')
     source.view = { ...source.view, downloadedBytes: 42 }
     const displayed = expanded.find((item) => item.type === 'task' && item.key === source.key)
@@ -133,8 +140,39 @@ describe('directory row integration', () => {
     expect(displayed.view.downloadedBytes).toBe(42)
     const header = headers[0]
     if (!header || header.type !== 'directory') throw new Error('missing directory header')
-    const collapsed = groupRowsByDirectory(visible, items, new Set([header.key]))
-    expect(collapsed).toEqual([{ ...header, collapsed: true }])
+    const collapsed = directoryView(visible, items, new Set([header.key]))
+    expect(collapsed.rows).toEqual([{ ...header, collapsed: true }])
+    expect(collapsed.visibleCount).toBe(0)
+    expect(collapsed.sequence()).toEqual([])
+  })
+
+  test('Shift follows directory order through a whole group, including during search', () => {
+    const tasks = [
+      row('root', { groupId: 'g', saveDir: '/d/B' }),
+      row('deep', { groupId: 'g', saveDir: '/d/B/sub' }),
+      row('c', { saveDir: '/d/C' }),
+      row('z', { saveDir: '/d/A' }),
+    ]
+    const groups = [group('g', { name: 'a', saveDir: '/d/B' })]
+    for (const searching of [false, true]) {
+      const built = build(tasks, groups, { searching })
+      const items = built.rows.flatMap((item) => {
+        if (item.type !== 'task' && item.type !== 'group') return []
+        const path = item.type === 'task' ? item.view.saveDir : item.group.saveDir
+        return [{ path, root: '/d', scope: '', scope_label: '', count: item.type === 'task' ? 1 : item.members.length }]
+      })
+      const view = directoryView(built, items, NONE)
+      expect(view.visibleCount).toBe(4)
+      expect(view.sequence()).toEqual(['l:z', 'l:root', 'l:deep', 'l:c'])
+      const folder = view.folders.get('g')
+      if (!folder) throw new Error('missing group')
+      expect(folder.expanded).toBe(searching)
+      const result = selectGroupOnClick(
+        { selected: new Set(['l:z']), anchor: 'l:z', multiSelect: false },
+        'g', folder.orderedKeys(), view.sequence(), { shift: true, secondary: false },
+      )
+      expect([...result.selected]).toEqual(['l:z', 'l:root', 'l:deep'])
+    }
   })
 })
 
@@ -239,6 +277,57 @@ describe('expansion and selection sequence', () => {
     expect(keys(folded.rows)).toEqual(['g:g', '1:l:root', 'dir:sub', 'l:solo'])
     expect(folded.sequence()).toEqual(['l:root', 'l:solo'])
     expect(folded.visibleCount).toBe(2)
+  })
+
+  test('Shift across groups ends on the last visible member, without selecting a folded subtree', () => {
+    const grouped = build([
+      row('start', { groupId: 'first', saveDir: '/d/first' }),
+      row('middle'),
+      ...rows.slice(0, 2),
+    ], [group('first', { name: 'a', saveDir: '/d/first' }), group('g', { name: 'z' })], {
+      expanded: new Set(['g']),
+      dirCollapsed: new Set([dirCollapseKey('g', 'sub')]),
+    })
+    const first = grouped.folders.get('first')
+    const target = grouped.folders.get('g')
+    if (!first || !target) throw new Error('missing groups')
+    const sequence = grouped.sequence()
+    expect(sequence).toEqual(['l:start', 'l:middle', 'l:root'])
+    const start = selectGroupOnClick(
+      { selected: NONE, anchor: null, multiSelect: false },
+      'first', first.orderedKeys(), sequence, { shift: false, secondary: false },
+    )
+    const range = selectGroupOnClick(start, 'g', target.orderedKeys(), sequence, { shift: true, secondary: false })
+    expect([...range.selected]).toEqual(['l:start', 'l:middle', 'l:root'])
+    expect(range.anchor).toBe('l:root')
+    const unanchored = selectGroupOnClick(
+      { selected: NONE, anchor: null, multiSelect: false },
+      'g', target.orderedKeys(), sequence, { shift: true, secondary: false },
+    )
+    expect([...unanchored.selected]).toEqual(['l:root'])
+    expect(unanchored.anchor).toBe('l:root')
+    for (const secondary of [false, true]) {
+      const whole = selectGroupOnClick(start, 'g', target.orderedKeys(), sequence, { shift: false, secondary })
+      expect(whole.selected.has('l:deep')).toBe(true)
+      expect(whole.anchor).toBe('l:root')
+      const reverse = selectGroupOnClick(whole, 'first', first.orderedKeys(), sequence, { shift: true, secondary: false })
+      expect([...reverse.selected]).toEqual(['l:start', 'l:middle', 'l:root'])
+    }
+  })
+
+  test('Shift to a fully hidden group retains the current selection and anchor', () => {
+    const built = build(rows.slice(1), groups, {
+      expanded: new Set(['g']),
+      dirCollapsed: new Set([dirCollapseKey('g', 'sub')]),
+    })
+    const target = built.folders.get('g')
+    if (!target) throw new Error('missing group')
+    expect(built.sequence()).toEqual(['l:solo'])
+    const state = { selected: new Set(['l:solo']), anchor: 'l:solo', multiSelect: true }
+    const result = selectGroupOnClick(state, 'g', target.orderedKeys(), built.sequence(), { shift: true, secondary: false })
+    expect([...result.selected]).toEqual(['l:solo'])
+    expect(result.anchor).toBe('l:solo')
+    expect(result.multiSelect).toBe(true)
   })
 
   test('members of a collapsed bucket are not part of the sequence', () => {

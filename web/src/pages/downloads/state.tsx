@@ -34,7 +34,7 @@ import { remoteCan } from './model/batchPlan'
 import { isDownloadable } from './model/actions'
 import type { SidebarCounts } from './model/counts'
 import { useLiveSpeeds } from './model/liveSpeeds'
-import { buildVisibleRows, contentBucket, dirCollapseKey, dominantCategory, groupFullySelected, groupRowsByDirectory, groupsMatchingQuery, keysInVisualSpan, rowIndexOfKey, selectGroupOnClick, selectedTaskViewsInOrder, selectionIsGroup } from './model/groupRows'
+import { buildVisibleRows, contentBucket, dirCollapseKey, dominantCategory, directoryView, groupFullySelected, groupSelectionAnchor, groupsMatchingQuery, keysInVisualSpan, rowIndexOfKey, selectGroupOnClick, selectedTaskViewsInOrder, selectionIsGroup } from './model/groupRows'
 import type { BucketInfo, GroupFolderRow, VisibleRow, VisibleRowsInput } from './model/groupRows'
 import type { DirectoryItem } from './model/directoryTree'
 import { makeAggregate } from './model/groupTree'
@@ -461,7 +461,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
 
   // 可见行：任务组并成文件夹行（按聚合代理排序并入）、分桶、展开成员 / 目录行（O(N)，只在布局或分组归属
   // 字段变化时重算，进度帧不触发；组行聚合在渲染时读成员行的最新视图）。
-  const built = useMemo(
+  const baseRows = useMemo(
     () =>
       buildVisibleRows({
         rows: snapshot.rows,
@@ -477,8 +477,8 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `snapshot.rows` 随 layoutVersion 换身份，groupingVersion 覆盖分组归属字段
     [snapshot.rows, snapshot.groupingVersion, groups, compare, bucketOf, collapsedBuckets, expandedGroups, dirCollapsed, normalizedQuery],
   )
-  const directoryItems = useMemo<DirectoryItem[]>(() => {
-    if (prefs.group_by !== 'directory') return []
+  const built = useMemo(() => {
+    if (prefs.group_by !== 'directory') return baseRows
     const roots = new Map<string, { root: string; label: string }>()
     for (const device of cloudDevices) roots.set(device.deviceId, { root: device.defaultSaveDir ?? '', label: device.name || device.deviceId })
     for (const device of linkedDevices) {
@@ -490,7 +490,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
       })
     }
     const items: DirectoryItem[] = []
-    for (const row of built.rows) {
+    for (const row of baseRows.rows) {
       if (row.type === 'task') {
         const view = row.view
         const device = view.source === 'remote' ? roots.get(view.toDevice) : undefined
@@ -505,17 +505,9 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
         items.push({ path: row.group.saveDir, root: directoryDefaultRoot, scope: '', scope_label: '', count: row.members.length })
       }
     }
-    return items
-  }, [built.rows, prefs.group_by, cloudDevices, linkedDevices, directoryDefaultRoot, t])
-  const directoryCollapsed = useMemo(() => new Set(prefs.collapsed_groups), [prefs.collapsed_groups])
-  const directoryRows = useMemo(
-    () => prefs.group_by === 'directory' ? groupRowsByDirectory(built.rows, directoryItems, directoryCollapsed) : built.rows,
-    [prefs.group_by, built.rows, directoryItems, directoryCollapsed],
-  )
-  const rows: readonly VisibleRow[] = directoryRows
-  const visibleCount = prefs.group_by === 'directory'
-    ? rows.reduce((count, row) => count + (row.type === 'task' || row.type === 'member' ? 1 : row.type === 'group' && !row.expanded ? row.members.length : 0), 0)
-    : built.visibleCount
+    return directoryView(baseRows, items, collapsedBuckets)
+  }, [baseRows, prefs.group_by, cloudDevices, linkedDevices, directoryDefaultRoot, t, collapsedBuckets])
+  const { rows, visibleCount } = built
 
   // 选中集里仍可见的任务数：没有组参与且不分桶时可见集 = 命中集；否则按可见任务序列（折叠桶 / 折叠目录内的不算）。
   const visibleSelected = useMemo(() => {
@@ -524,17 +516,11 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     if (prefs.group_by === 'none' && built.folders.size === 0) {
       for (const key of selected) if (engine.isMatched(key)) count += 1
     } else {
-      const visible = prefs.group_by === 'directory'
-        ? new Set(directoryRows.flatMap((row) =>
-            row.type === 'task' || row.type === 'member' ? [row.key] :
-              row.type === 'group' && !row.expanded ? [...row.orderedKeys()] : [],
-          ))
-        : new Set(built.sequence())
-      for (const key of selected) if (visible.has(key)) count += 1
+      for (const key of built.sequence()) if (selected.has(key)) count += 1
     }
     return count
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 命中集随 matchVersion 变化
-  }, [selected, engine, built, directoryRows, snapshot.matchVersion, prefs.group_by])
+  }, [selected, engine, built, snapshot.matchVersion, prefs.group_by])
 
   // 选中集只保留当前筛选 + 搜索下仍在视图内的任务（折叠分组内的仍属于当前视图）。
   // 任务表载入期间本地任务不完整，「不在视图内」不代表任务被删：跳过，载入完成后再收敛。
@@ -705,9 +691,9 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
         return next
       })
       setMultiSelectMode(true)
-      anchor.current = keys[keys.length - 1] ?? null
+      anchor.current = row.expanded ? groupSelectionAnchor(keys, built.sequence()) : keys[keys.length - 1] ?? null
     },
-    [multiSelect],
+    [multiSelect, built],
   )
 
   const contextSelectGroup = useCallback(
