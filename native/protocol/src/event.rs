@@ -63,6 +63,7 @@ pub struct DaemonSnapshot {
 #[derive(Debug, Default)]
 pub struct TaskIndex {
     ids: HashMap<String, usize>,
+    page_order: std::sync::OnceLock<Vec<usize>>,
     tasks_ptr: usize,
     tasks_len: usize,
 }
@@ -81,6 +82,7 @@ impl DaemonSnapshot {
     }
 
     fn record_index_shape(&mut self) {
+        self.task_index.page_order = Default::default();
         self.task_index.tasks_len = self.tasks.len();
         self.task_index.tasks_ptr = self.tasks.as_ptr() as usize;
     }
@@ -277,6 +279,40 @@ impl DaemonSnapshot {
     #[must_use]
     pub fn task_page(&self, cursor: Option<&str>, limit: usize) -> (Vec<TaskDto>, Option<String>) {
         self.task_page_within(cursor, limit, crate::table_sync::TASK_ROWS_BYTE_BUDGET)
+    }
+
+    /// 事件中心在持锁分页时使用。只缓存行号，进度更新不会复制任务或重排。
+    /// 调用方须通过 reducer 维护表结构；允许直接编辑 `tasks` 的普通快照用
+    /// [`Self::task_page_within`]，不复用索引。
+    #[must_use]
+    pub fn projected_task_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+        byte_budget: usize,
+    ) -> (Vec<TaskDto>, Option<String>) {
+        let order = self.task_index.page_order.get_or_init(|| {
+            let mut order: Vec<_> = (0..self.tasks.len()).collect();
+            order.sort_unstable_by(|&a, &b| self.tasks[a].task_id.cmp(&self.tasks[b].task_id));
+            order
+        });
+        if order.len() != self.tasks.len() {
+            return self.task_page_within(cursor, limit, byte_budget);
+        }
+        let start = cursor.map_or(0, |cursor| {
+            order.partition_point(|&index| self.tasks[index].task_id.as_str() <= cursor)
+        });
+        let remaining = &order[start..];
+        let candidates = remaining
+            .iter()
+            .take(limit.max(1))
+            .map(|&index| &self.tasks[index]);
+        let count = crate::table_sync::task_rows_within(candidates.clone(), byte_budget).max(1);
+        let rows: Vec<_> = candidates.take(count).cloned().collect();
+        let next = (rows.len() < remaining.len())
+            .then(|| rows.last().map(|row| row.task_id.clone()))
+            .flatten();
+        (rows, next)
     }
 
     /// 同 [`Self::task_page`]，行字节预算由调用方给出；至少返回一行。

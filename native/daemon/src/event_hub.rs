@@ -112,7 +112,12 @@ impl DaemonEventHub {
         params: &fluxdown_protocol::TablePageParams,
     ) -> Result<fluxdown_protocol::TablePage, fluxdown_protocol::InvalidPageCursor> {
         let state = lock_or_recover(&self.state);
-        fluxdown_protocol::TablePage::build(&state.snapshot, &state.epoch, state.sequence, params)
+        fluxdown_protocol::TablePage::from_projection(
+            &state.snapshot,
+            &state.epoch,
+            state.sequence,
+            params,
+        )
     }
 
     /// 在临界区内只读访问当前投影，只提取调用方需要的字段（不克隆整份快照）。

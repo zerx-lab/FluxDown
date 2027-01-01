@@ -4110,8 +4110,11 @@ fn list_tasks(
         .map_or(max, |limit| usize::try_from(limit).unwrap_or(max))
         .clamp(1, max);
     let (tasks, next) =
-        snapshot.task_page_within(params.cursor.as_deref(), limit, TASK_LIST_BYTE_BUDGET);
-    if next.is_some() && tasks.len() < limit {
+        snapshot.projected_task_page(params.cursor.as_deref(), limit, TASK_LIST_BYTE_BUDGET);
+    if (next.is_some() && tasks.len() < limit)
+        || (tasks.len() == 1
+            && fluxdown_protocol::task_rows_within(&tasks, TASK_LIST_BYTE_BUDGET) == 0)
+    {
         return Err(task_list_too_large());
     }
     Ok(tasks)
@@ -4522,6 +4525,12 @@ mod tests {
         }
         assert_eq!(list(&snapshot, Some(20), None).unwrap().len(), 20);
         assert_eq!(list(&snapshot, Some(20), Some("t29")).unwrap().len(), 10);
+        let mut oversized = fluxdown_protocol::DaemonSnapshot {
+            tasks: vec![task(0)],
+            ..Default::default()
+        };
+        oversized.tasks[0].url = "a".repeat(super::TASK_LIST_BYTE_BUDGET);
+        assert!(list(&oversized, Some(1), None).is_err());
         // 装得进单帧的大应答照旧整份返回，不受翻页用的较小预算影响。
         snapshot.tasks.truncate(30);
         assert_eq!(list(&snapshot, None, None).unwrap().len(), 30);
