@@ -16,6 +16,7 @@ use fluxdown_protocol::{
 use crate::submission::{OfflineItem, RemoteItem};
 
 use super::aria2c::{RequestHints, input_lines, parse_command};
+use super::file_hash::is_expected_hash;
 use super::save_dir_category::predict_save_dir;
 use super::series_title::series_title;
 use super::url_range::{UrlRangeExpansion, parse_decimal_bounds};
@@ -325,6 +326,7 @@ pub(crate) fn check_subfolder(path: &std::path::Path) -> Result<(), SubfolderErr
 ///   以链接开头的缩进行（从网页 / 聊天复制常带前导空白）按普通行解析；
 /// - 零宽字符与 BOM（U+200B/C/D、U+2060、U+FEFF）先整体剔除，它们不可见且不属于链接；
 /// - `#` 开头为注释，空行跳过；
+/// - 独占一行的 40 位十六进制 BT 哈希补全为磁力链接；
 /// - 手动输入的完整 URL 原样保留；混合文本中含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
 /// - 其余行：`loose` 为 true 时取行内首个 `http(s)/ftp/thunder` 链接并去掉尾部标点
 ///   （TXT 导入），否则要求链接位于行首（手动输入）。`thunder://` 原样保留，由引擎
@@ -373,11 +375,12 @@ fn parse_input_impl(
     let mut current_manual = false;
     let mut ranges = UrlRangeExpansion::default();
     for (row, line) in input_lines(&visible) {
-        if (line.starts_with(' ') || line.starts_with('\t')) && !starts_with_link(line.trim()) {
+        let trimmed = line.trim();
+        let bare_btih = is_expected_hash("sha1", trimmed);
+        if line.starts_with([' ', '\t']) && !bare_btih && !starts_with_link(trimmed) {
             let Some(entry) = current.as_mut() else {
                 continue;
             };
-            let trimmed = line.trim();
             if let Some(name) = trimmed.strip_prefix("out=") {
                 entry.file_name = name.to_owned();
                 entry.file_name_prefilled = entry.file_name_prefilled && is_prefilled_line(row);
@@ -386,7 +389,6 @@ fn parse_input_impl(
             }
             continue;
         }
-        let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -416,7 +418,11 @@ fn parse_input_impl(
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(index) = lower.find("magnet:?") {
+        if bare_btih {
+            current = Some(UrlEntry::with_url(&format!(
+                "magnet:?xt=urn:btih:{trimmed}"
+            )));
+        } else if let Some(index) = lower.find("magnet:?") {
             current = Some(UrlEntry::with_url(&trimmed[index..]));
         } else if let Some(index) = lower.find("ed2k://") {
             current = Some(UrlEntry::with_url(&trimmed[index..]));
@@ -1736,6 +1742,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_accepts_standalone_btih() {
+        let hash = "0f17f24d7b265ff655a356f2787d3ed52ef8d3a2";
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        assert_eq!(
+            super::parse_manual_input(hash, &HashSet::new(), |_| false).entries,
+            [entry_of(&magnet)]
+        );
+    }
+
+    #[test]
+    fn parse_indented_btih_with_options() {
+        let hash = "0f17f24d7b265ff655a356f2787d3ed52ef8d3a2";
+        let url = format!("https://a.example/{hash}");
+        let mixed = "B0ee2F31fc19C9cf45aF80871606214a5f9Dc4a6";
+        let upper = hash.to_ascii_uppercase();
+        let text = format!("{url}\n  checksum=sha-1={hash}\n\t{mixed}  \n  out=a.bin\n{upper}");
+        for loose in [false, true] {
+            let entries = parse_entries(&text, loose);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[0].url, url);
+            assert_eq!(entries[0].checksum, format!("sha-1={hash}"));
+            assert_eq!(entries[1].url, format!("magnet:?xt=urn:btih:{mixed}"));
+            assert_eq!(entries[1].file_name, "a.bin");
+            assert_eq!(entries[2].url, format!("magnet:?xt=urn:btih:{upper}"));
+        }
+    }
+
+    #[test]
+    fn parse_rejects_partial_or_embedded_btih() {
+        let short = "a".repeat(39);
+        let text = format!("{short}\n{short}00\n{short}g\nhash: {short}0\n{short}0.txt");
+        assert!(parse_entries(&text, true).is_empty());
     }
 
     #[test]

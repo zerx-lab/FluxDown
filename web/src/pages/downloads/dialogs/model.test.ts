@@ -54,6 +54,32 @@ describe('explicit HTTP-FLV input', () => {
 describe('parseEntries', () => {
   const entry = (url: string, fileName = '') => ({ url, fileName, checksum: '' })
 
+  test('单独一行的 40 位十六进制 BT 哈希补全为磁力链接（#169）', () => {
+    const hash = '0f17f24d7b265ff655a356f2787d3ed52ef8d3a2'
+    const magnet = `magnet:?xt=urn:btih:${hash}`
+    expect(parseManualInput(hash).entries).toEqual([entry(magnet)])
+  })
+
+  test('缩进的 BT 哈希另起一条下载，前后选项各归其主', () => {
+    const hash = '0f17f24d7b265ff655a356f2787d3ed52ef8d3a2'
+    const url = `https://a.example/${hash}`
+    const mixed = 'B0ee2F31fc19C9cf45aF80871606214a5f9Dc4a6'
+    const upper = hash.toUpperCase()
+    const text = `${url}\n  checksum=sha-1=${hash}\n\t${mixed}  \n  out=a.bin\n${upper}`
+    for (const loose of [false, true]) {
+      expect(parseEntries(text, loose)).toEqual([
+        { ...entry(url), checksum: `sha-1=${hash}` },
+        entry(`magnet:?xt=urn:btih:${mixed}`, 'a.bin'),
+        entry(`magnet:?xt=urn:btih:${upper}`),
+      ])
+    }
+  })
+
+  test('不把长度不符、含非十六进制字符或夹在文本中的哈希当作磁链', () => {
+    const short = 'a'.repeat(39)
+    expect(parseEntries(`${short}\n${short}00\n${short}g\nhash: ${short}0\n${short}0.txt`, true)).toEqual([])
+  })
+
   test('手动输入：查询串里未编码的空格属于链接（#131）', () => {
     expect(parseEntries(
       'http://a.example/x.zip?n=aaa bbb ccc  \nhttps://b.example/y?q=1 2 https://c.example/z.bin', false,
@@ -71,6 +97,13 @@ describe('parseEntries', () => {
     ])
     expect(parseEntries('迅雷：thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=.\n', true))
       .toEqual([entry('thunder://QUFodHRwOi8vYS5iL2MuemlwWlo=')])
+  })
+
+  test('移除捕获链接时保留下一行缩进的 BT 哈希', () => {
+    const url = 'https://a.example/x'
+    const hash = '  0f17f24d7b265ff655a356f2787d3ed52ef8d3a2'
+    const draft = { text: [url, hash].join('\n'), literalUrls: new Set<string>() }
+    expect(removeDraftUrls(draft, new Set([url])).text).toBe(hash)
   })
 
   test('删除一行时，带空格的查询串与迅雷链接都能对上', () => {
