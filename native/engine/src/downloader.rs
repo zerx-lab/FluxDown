@@ -124,7 +124,7 @@ pub(crate) fn checked_range_len(
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>` 的三个字段；`total` 为 `*` 或缺失时为 `None`。
-fn parse_content_range(headers: &reqwest::header::HeaderMap) -> Option<(u64, u64, Option<u64>)> {
+pub(crate) fn parse_content_range(headers: &reqwest::header::HeaderMap) -> Option<(u64, u64, Option<u64>)> {
     let raw = headers.get("content-range")?.to_str().ok()?;
     let rest = strip_bytes_unit_prefix(raw)?;
     let (range, total) = match rest.split_once('/') {
