@@ -4,6 +4,7 @@
 import { emptyHints, joinContinuations, parseCommand, rustTrim, startsWithLink } from './aria2c'
 import type { ParsedInput, RequestHints } from './aria2c'
 import type { CaptureResolveParams, CategoryRouteDto, CreateTaskItem, CreateTaskRequest, DaemonPreflightCreateParams, DaemonPreflightCreateResult, PendingCaptureDto } from '../../../lib/rpc/protocol'
+import { isExpectedHash } from '../../../lib/fileHash'
 import { MAX_TASK_SEGMENTS } from '../../../lib/threadsRisk'
 import { routeBaseDir } from '../../../lib/categoryRoute'
 import { LOCAL_TARGET } from './target'
@@ -243,6 +244,7 @@ const INVISIBLE = /[\u200B\u200C\u200D\u2060\uFEFF]/g
  *   以链接开头的缩进行（从网页 / 聊天复制常带前导空白）按普通行解析；
  * - 零宽字符与 BOM 先整体剔除；
  * - `#` 开头为注释，空行跳过；
+ * - 独占一行的 40 位十六进制 BT 哈希补全为磁力链接；
  * - 手动输入的完整 URL 原样保留；混合文本中含 `magnet:?` / `ed2k://` 时从该位置截取到行尾；
  * - 其余行：`loose` 时取行内首个 http(s)/ftp/thunder 链接并去掉尾部标点（TXT 导入），否则要求链接位于行首。
  *   `thunder://` 原样保留，由引擎建任务时解出真实地址。
@@ -266,9 +268,10 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
   let hints: RequestHints | null = null
   let current: UrlEntry | null = null
   for (const [row, line] of joined.split('\n').entries()) {
-    if ((line.startsWith(' ') || line.startsWith('\t')) && !startsWithLink(rustTrim(line))) {
+    const trimmed = line.trim()
+    const bareBtih = isExpectedHash('sha1', trimmed)
+    if ((line.startsWith(' ') || line.startsWith('\t')) && !bareBtih && !startsWithLink(rustTrim(line))) {
       if (!current) continue
-      const trimmed = line.trim()
       if (trimmed.startsWith('out=')) {
         current.fileName = trimmed.slice(4)
         const prefill = prefills?.get(row - 1)
@@ -276,7 +279,6 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
       } else if (trimmed.startsWith('checksum=')) current.checksum = trimmed.slice(9)
       continue
     }
-    const trimmed = line.trim()
     if (trimmed === '' || trimmed.startsWith('#')) continue
     if (current) entries.push(current)
     current = null
@@ -293,7 +295,9 @@ function parseLines(text: string, loose: boolean, manualEntries?: Set<UrlEntry>,
     const lower = leading === trimmed ? '' : asciiLower(trimmed)
     const magnet = lower.indexOf('magnet:?')
     const ed2k = lower.indexOf('ed2k://')
-    if (magnet >= 0) {
+    if (bareBtih) {
+      current = entry(`magnet:?xt=urn:btih:${trimmed}`)
+    } else if (magnet >= 0) {
       current = entry(trimmed.slice(magnet))
     } else if (ed2k >= 0) {
       current = entry(trimmed.slice(ed2k))
@@ -463,7 +467,7 @@ export function removeDraftUrls(draft: UrlDraft, urls: ReadonlySet<string>): Url
     const clean = line.replace(INVISIBLE, '')
     const trimmed = clean.trim()
     if (trimmed !== '' && !trimmed.startsWith('#')) {
-      if (!/^[ \t]/.test(clean) || startsWithLink(rustTrim(clean))) {
+      if (!/^[ \t]/.test(clean) || startsWithLink(rustTrim(clean)) || isExpectedHash('sha1', trimmed)) {
         const head = LEADING_URL.exec(trimmed)?.[0]
         const url = head && manualUrl(trimmed, head)
         const command = url ? null : parseCommand(rustTrim(clean))
