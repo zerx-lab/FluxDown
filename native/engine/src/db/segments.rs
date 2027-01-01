@@ -2,8 +2,15 @@
 
 use super::Backend;
 use super::Db;
+use super::numbered_placeholders;
 use crate::error::DbError;
+use crate::model::SegmentDetail;
+use futures_util::TryStreamExt;
+use sqlx::AssertSqlSafe;
 use sqlx::Row;
+use sqlx::any::AnyRow;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub struct SegmentInfo {
     pub index: i32,
@@ -12,6 +19,32 @@ pub struct SegmentInfo {
     pub downloaded_bytes: i64,
     /// 含有其他用户设备提供、尚未经整文件校验的数据。
     pub from_peer: bool,
+}
+
+pub(crate) struct SegmentDistribution {
+    pub video: Option<PathBuf>,
+    pub segments: Vec<SegmentDetail>,
+}
+
+impl SegmentDistribution {
+    fn new(row: &AnyRow) -> Result<Self, sqlx::Error> {
+        let name: &str = row.try_get("video_name")?;
+        let dir: &str = row.try_get("video_dir")?;
+        Ok(Self {
+            video: (!name.is_empty()).then(|| PathBuf::from(dir).join(name)),
+            segments: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, row: &AnyRow) -> Result<(), sqlx::Error> {
+        self.segments.push(SegmentDetail {
+            index: row.try_get("segment_index")?,
+            start_byte: row.try_get("start_byte")?,
+            end_byte: row.try_get("end_byte")?,
+            downloaded_bytes: row.try_get("downloaded_bytes")?,
+        });
+        Ok(())
+    }
 }
 
 impl Db {
@@ -113,6 +146,43 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(found != 0)
+    }
+
+    /// 分布图只需要段坐标与轨对的视频路径，不读取完整任务或分段来源。
+    pub(crate) async fn segment_distributions<'a>(
+        &self,
+        ids: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Result<HashMap<String, Result<SegmentDistribution, sqlx::Error>>, DbError> {
+        let sql = format!(
+            "SELECT s.task_id, s.segment_index, s.start_byte, s.end_byte, s.downloaded_bytes,
+                    CASE WHEN t.audio_url <> '' THEN t.file_name ELSE '' END AS video_name,
+                    CASE WHEN t.audio_url <> '' THEN t.save_dir ELSE '' END AS video_dir
+             FROM task_segments s JOIN tasks t ON t.id = s.task_id
+             WHERE s.task_id IN ({}) ORDER BY s.task_id, s.segment_index",
+            numbered_placeholders(ids.len())
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql));
+        for id in ids {
+            query = query.bind(id);
+        }
+        let mut rows = query.fetch(&self.pool);
+        let mut groups = HashMap::new();
+        while let Some(row) = rows.try_next().await? {
+            let id: &str = row.try_get("task_id")?;
+            let group = match groups.get_mut(id) {
+                Some(group) => group,
+                None => groups
+                    .entry(id.to_owned())
+                    .or_insert_with(|| SegmentDistribution::new(&row)),
+            };
+            // 坏行只使该任务的分布图失效，不能发半份或丢掉同批其他任务。
+            if let Ok(distribution) = group
+                && let Err(error) = distribution.push(&row)
+            {
+                *group = Err(error);
+            }
+        }
+        Ok(groups)
     }
 
     pub async fn load_segments(&self, task_id: &str) -> Result<Vec<SegmentInfo>, DbError> {

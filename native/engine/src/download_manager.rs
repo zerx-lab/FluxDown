@@ -1495,31 +1495,6 @@ impl DownloadManager {
         self.purge_expired_completed_records(true).await;
     }
 
-    /// 轨对任务段行的任务坐标偏移：`audio_url` 标记存在且视频轨产物已就位
-    /// （最终文件存在、无 `.fdownloading` 临时文件）→ 段行属音频轨，偏移 =
-    /// 视频轨文件大小；其余情况 0（视频轨段行本就从任务坐标 0 起）。
-    async fn track_pair_segment_base(&self, task_id: &str) -> i64 {
-        match self.db.load_audio_url(task_id).await {
-            Ok(Some(audio)) if !audio.is_empty() => {}
-            _ => return 0,
-        }
-        let Ok(Some(t)) = self.db.load_task_by_id(task_id).await else {
-            return 0;
-        };
-        if t.file_name.is_empty() {
-            return 0;
-        }
-        let dest = std::path::Path::new(&t.save_dir).join(&t.file_name);
-        let temp = PathBuf::from(format!("{}{}", dest.display(), crate::path_guard::TEMP_EXT));
-        if tokio::fs::try_exists(&temp).await.unwrap_or(false) {
-            return 0;
-        }
-        tokio::fs::metadata(&dest)
-            .await
-            .map(|m| m.len() as i64)
-            .unwrap_or(0)
-    }
-
     /// 引擎数据库句柄（同 crate 内的只读查询用，如测速读取任务请求上下文）。
     pub(crate) fn database(&self) -> &Db {
         &self.db

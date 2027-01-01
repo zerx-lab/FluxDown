@@ -2248,7 +2248,11 @@ async fn execute_operation(
             return restart_task_file(engine, &task_id, fallback).await;
         }
         ActorOperation::PauseAll => {
-            let mut ids = pause_all_task_ids(&engine.db).await?;
+            let mut ids = engine
+                .db
+                .pause_all_task_ids()
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?;
             ids.extend(engine.manager.retry_pending_task_ids());
             // 重建连接 flush 窗口内的任务库里已是暂停态，不在上面的列表里。
             ids.extend(engine.manager.pending_resume_task_ids());
@@ -4380,28 +4384,6 @@ async fn existing_task_ids(
     Ok(task_ids)
 }
 
-/// 「全部暂停」的作用对象（对齐 qBittorrent Stop all）：下载中 / 排队 / 准备中，
-/// 以及做种中 / 排队做种的已完成 BT 任务（暂停 = 停止做种）。等待自动重试的失败任务
-/// 由调用方经 `retry_pending_task_ids` 追加（那是引擎内存态，库里看不出）。
-async fn pause_all_task_ids(db: &fluxdown_engine::db::Db) -> Result<Vec<String>, ActorError> {
-    use fluxdown_engine::model::{SEEDING_STATUS_ACTIVE, SEEDING_STATUS_QUEUED};
-    Ok(db
-        .load_all_tasks()
-        .await
-        .map_err(|error| ActorError::Operation(format!("{error:#}")))?
-        .into_iter()
-        .filter(|task| {
-            matches!(task.status, 0 | 1 | 5)
-                || (task.status == 3
-                    && matches!(
-                        task.seeding_status,
-                        SEEDING_STATUS_ACTIVE | SEEDING_STATUS_QUEUED
-                    ))
-        })
-        .map(|task| task.task_id)
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -4410,7 +4392,7 @@ mod tests {
 
     use super::{
         ActorError, ActorOperation, BT_DISABLED_MESSAGE, delete_site_auth, execute_operation,
-        pause_all_task_ids, resolve_queue_id, save_site_auth,
+        resolve_queue_id, save_site_auth,
     };
 
     async fn open_db() -> (fluxdown_engine::db::Db, std::path::PathBuf) {
@@ -4693,7 +4675,7 @@ mod tests {
                     .expect("set seeding status");
             }
         }
-        let mut ids = pause_all_task_ids(&db).await.expect("pause-all ids");
+        let mut ids = db.pause_all_task_ids().await.expect("pause-all ids");
         ids.sort();
         assert_eq!(
             ids,
