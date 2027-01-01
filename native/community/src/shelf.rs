@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::ContentBinding;
@@ -105,6 +106,7 @@ fn modified(metadata: &std::fs::Metadata) -> io::Result<Duration> {
 pub(crate) struct Shelf {
     dir: PathBuf,
     items: Mutex<Vec<Item>>,
+    removals_pending: AtomicBool,
     /// 正在使用的；最后一个会话结束后关闭文件，不妨碍用户弹出磁盘。
     open: Mutex<HashMap<ContentId, Weak<FileSeed>>>,
     /// 一次只建一个索引，见 [`Self::turn`]。
@@ -128,6 +130,7 @@ impl Shelf {
         let shelf = Self {
             dir: dir.to_owned(),
             items: Mutex::new(items),
+            removals_pending: AtomicBool::new(false),
             open: Mutex::default(),
             building: tokio::sync::Mutex::default(),
             staging: Arc::default(),
@@ -156,6 +159,47 @@ impl Shelf {
         self.revision.subscribe()
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        *self.revision.borrow()
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.revision.send_modify(|revision| *revision += 1);
+    }
+
+    /// 不访问磁盘。与 `oldest_kept` 一致，保留期的最后一秒仍可供给。
+    pub(crate) fn available_for(
+        &self,
+        binding: ContentBinding,
+        retention_secs: i64,
+    ) -> Option<Duration> {
+        let items = self.items();
+        let item = items.iter().find(|item| item.binding() == Some(binding))?;
+        if retention_secs == 0 {
+            return Some(Duration::MAX);
+        }
+        let until = item.added.saturating_add(retention_secs).saturating_add(1);
+        let until = Duration::from_secs(u64::try_from(until).ok()?);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        until.checked_sub(now).filter(|left| !left.is_zero())
+    }
+
+    pub(crate) fn can_renew(&self, revision: u64, retention_secs: i64, ready: usize) -> bool {
+        let items = self.items();
+        if self.revision() != revision {
+            return false;
+        }
+        let oldest = oldest_kept(retention_secs);
+        let mut mapped = 0;
+        for item in items.iter() {
+            if item.added < oldest {
+                return false;
+            }
+            mapped += usize::from(item.mapping.is_some());
+        }
+        mapped == ready
+    }
+
     /// 删除没有对应文件的索引，正在建立的除外。
     fn sweep(&self) -> io::Result<()> {
         let items = self.items();
@@ -176,7 +220,7 @@ impl Shelf {
     fn replace(&self, items: &mut Vec<Item>, next: Vec<Item>) -> io::Result<()> {
         private::store(&self.dir.join(FILE), &serde_json::to_vec(&next)?)?;
         *items = next;
-        self.revision.send_modify(|revision| *revision += 1);
+        self.invalidate();
         Ok(())
     }
 
@@ -280,10 +324,7 @@ impl Shelf {
     /// 此刻共享的文件，按所在目录分开，还没有看磁盘。
     /// 超过 `retention_secs`（`0` = 不限）的不再共享。
     pub(crate) fn listed(&self, retention_secs: i64) -> BTreeMap<PathBuf, Listed> {
-        let oldest = match retention_secs {
-            0 => i64::MIN,
-            secs => unix_now().saturating_sub(secs),
-        };
+        let oldest = oldest_kept(retention_secs);
         let mut listed = BTreeMap::new();
         for item in self.items().iter() {
             let here = listed.entry(item.dir().to_owned());
@@ -320,11 +361,24 @@ impl Shelf {
 
     fn retain(&self, keep: impl Fn(&Item) -> bool) -> io::Result<()> {
         let mut items = self.items();
-        let next: Vec<Item> = items.iter().filter(|item| keep(item)).cloned().collect();
-        if next.len() == items.len() {
+        let count = items.len();
+        items.retain(keep);
+        if items.len() != count {
+            // 先撤销授权。存盘失败也不能让旧清单继续公告或上传。
+            self.removals_pending.store(true, Ordering::Release);
+            self.invalidate();
+        }
+        drop(items);
+        self.flush_removals()
+    }
+
+    pub(crate) fn flush_removals(&self) -> io::Result<()> {
+        if !self.removals_pending.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.replace(&mut items, next)?;
+        let items = self.items();
+        private::store(&self.dir.join(FILE), &serde_json::to_vec(&*items)?)?;
+        self.removals_pending.store(false, Ordering::Release);
         drop(items);
         self.sweep()
     }
@@ -433,6 +487,13 @@ impl Draft {
             modified,
             content,
         })
+    }
+}
+
+fn oldest_kept(retention_secs: i64) -> i64 {
+    match retention_secs {
+        0 => i64::MIN,
+        secs => unix_now().saturating_sub(secs),
     }
 }
 

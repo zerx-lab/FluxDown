@@ -334,6 +334,8 @@
 
 另见 AGENTS.md §4：本机端口默认宽松显式严格（WSAEACCES 回退）、远程控制凭据与会话撤销、空闲静默、匿名部署事件及 BT 与 CDN 两项例外。
 
+- **共享清单变化不等于当前文件被撤权**：丢弃 `Exchange::serve` 会重置已接收的请求。打开文件后和应答期间都要复核当前绑定与保留期，其他文件上下架时保留原应答。回归用同一连接的后续流确认前一请求已接收 → `native/community/src/share.rs::{offered,respond}`、`share/tests.rs::other_files_do_not_interrupt_an_accepted_range_request`。
+
 - **系统打开种子与磁力链都要遵循跳过二次选择开关**：`CaptureService::create_torrent` 仅当请求允许且 `download.silent_download`、`download.silent_skip_selection` 都开启时传 `unattended=true`；`SystemOpen` 的免打扰分支同样传 `policy.skip_selection`，不能写死 `true`。两条路径每次提交重读偏好，复用 `ExternalPolicy` → `native/agent/src/capture.rs::{submit_many,create_torrent}`。
 
 - **需要行号／键名的配置草稿诊断须放在预览结果中，不能只依赖 RPC 错误 message**：现有 agent 网关会用 `agent RPC failed` 包装失败，Web 实测只剩通用文案，丢掉 daemon 原始逐行原因。Aria2 编辑器用 `Aria2OptionsResponse.error` 携带诊断，有错时 `values` 为空、两端禁止提交 patch → `native/protocol/src/aria2_options.rs`、`native/daemon/src/service.rs::aria2_options_preview_is_read_only_and_preserves_omitted_settings`、`native/agent/src/gateway.rs`。

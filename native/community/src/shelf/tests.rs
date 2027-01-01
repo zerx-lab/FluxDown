@@ -103,7 +103,13 @@ async fn files_are_dropped_on_rejection_expiry_or_request() {
     shelf.reject(&[fixture.binding.mapping_id]).unwrap();
     assert_eq!(indexes(&shelf), 0);
     again();
+    let revision = shelf.revision();
+    assert!(shelf.can_renew(revision, 60, 1));
+    assert!(!shelf.can_renew(revision, 60, 0));
+    assert!(shelf.available_for(fixture.binding, 60).is_some());
     shelf.items()[0].added -= 100;
+    assert!(!shelf.can_renew(revision, 60, 1));
+    assert!(shelf.available_for(fixture.binding, 60).is_none());
     assert!(current(&shelf, 60).is_empty());
     again();
     shelf.clear().unwrap();
@@ -114,6 +120,29 @@ async fn files_are_dropped_on_rejection_expiry_or_request() {
     let refused = add(&shelf, &path, &fixture, Some(other), &|| true);
     assert!(refused.is_err());
     assert_eq!(indexes(&shelf), 0);
+}
+
+#[tokio::test]
+async fn a_failed_write_does_not_restore_rejected_mappings() -> io::Result<()> {
+    let fixture = Fixture::new(1);
+    let dir = fixture.dir.path().join("own");
+    let offline = fixture.dir.path().join("offline");
+    let shelf = Shelf::open(&dir)?;
+    let path = fixture.dir.path().join("source");
+    add(&shelf, &path, &fixture, Some(fixture.binding), &|| true)?;
+    let revision = shelf.revision();
+    std::fs::rename(&dir, &offline)?;
+    std::fs::write(&dir, b"blocked")?;
+    assert!(shelf.reject(&[fixture.binding.mapping_id]).is_err());
+    assert!(!shelf.can_renew(revision, 0, 1));
+    assert!(shelf.locate(fixture.binding).is_none());
+    std::fs::remove_file(&dir)?;
+    std::fs::rename(offline, &dir)?;
+    shelf.flush_removals()?;
+    let reopened = Shelf::open(&dir)?;
+    assert!(reopened.locate(fixture.binding).is_none());
+    assert_eq!(indexes(&reopened), 0);
+    Ok(())
 }
 
 #[tokio::test]
