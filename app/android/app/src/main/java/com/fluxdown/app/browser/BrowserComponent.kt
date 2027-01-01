@@ -31,6 +31,7 @@ internal class BrowserComponent(
     var tabId = ""
         private set
     private var url: String? = null
+    private var resourceVersion: String? = null
     private var active = false
     private var incognito = false
     private var desktopSite = false
@@ -70,6 +71,7 @@ internal class BrowserComponent(
         when (name) {
             "tabId" -> tabId = value as? String ?: ""
             "url" -> url = value as? String
+            "resourceVersion" -> resourceVersion = value as? String
             "active" -> active = value == true
             "incognito" -> incognito = value == true
             "desktopSite" -> desktopSite = value == true
@@ -104,6 +106,7 @@ internal class BrowserComponent(
             "exitFullscreen" -> page?.exitFullscreen()
             "scriptReply" -> (fields?.get("id") as? String)?.let { page?.scripting?.reply(it, fields["reply"] as? String) }
             "addMedia" -> (fields?.get("items") as? List<*>)?.let { page?.addMedia(it) }
+            "syncResources" -> page?.syncResources()
         }
     }
 
@@ -202,7 +205,7 @@ internal class BrowserComponent(
         page.view.setUnderGlass(underGlass)
         domain.trim()
         domain.refresh()
-        page.announce()
+        page.announce(resourceVersion)
         val commands = waiting.toList().also { waiting.clear() }
         commands.forEach { it.run(page) }
     }

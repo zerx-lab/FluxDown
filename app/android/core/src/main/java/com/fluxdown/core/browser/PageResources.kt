@@ -2,6 +2,7 @@ package com.fluxdown.core.browser
 
 import com.fluxdown.core.files.FileMime
 import com.fluxdown.core.format.UrlText
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ResourceKind(val wire: String) {
     Video("video"), Audio("audio"), Hls("hls"), Dash("dash"), File("file");
@@ -129,8 +130,17 @@ data class Observation(
 )
 
 /** 交给界面的一批变化。[reset] 时 [added] 是全部；否则 id 已有的表示更新。 */
-data class ResourceBatch(val reset: Boolean, val added: List<BrowserResource>) {
-    fun toWire(): Map<String, Any?> = mapOf("reset" to reset, "added" to added.map { it.toWire() })
+data class ResourceBatch(
+    val documentId: String,
+    val version: String,
+    val previousVersion: String?,
+    val reset: Boolean,
+    val added: List<BrowserResource>,
+) {
+    fun toWire(): Map<String, Any?> = mapOf(
+        "documentId" to documentId, "version" to version, "previousVersion" to previousVersion,
+        "reset" to reset, "added" to added.map { it.toWire() },
+    )
 }
 
 /**
@@ -172,9 +182,14 @@ class PageResources {
     private val sounds = LinkedHashMap<String, Sound>()
     private var stale = false
     private var nextId = 1
+    private var documentId = documents.incrementAndGet().toString()
+    private var sentVersion: String? = null
+    private var evictedSinceReset = false
 
     /** 换了网页：之前的全部作废。 */
     fun clear() {
+        documentId = documents.incrementAndGet().toString()
+        sentVersion = null
         items.clear()
         newest.clear()
         changed.clear()
@@ -324,6 +339,8 @@ class PageResources {
         val key = victim ?: return false
         items.remove(key)?.let { newest.remove(it.variant, key) }
         changed -= key
+        // 界面会保留已勾选的项，重挂时需要校正两边各自淘汰后的列表。
+        evictedSinceReset = true
         return true
     }
 
@@ -339,14 +356,25 @@ class PageResources {
 
     /** 上次取走之后的变化；没有时为 null。 */
     fun take(): ResourceBatch? {
-        val batch = when {
-            stale -> ResourceBatch(reset = true, items.values.map { it.resource })
-            changed.isNotEmpty() -> ResourceBatch(reset = false, changed.mapNotNull { items[it]?.resource })
-            else -> null
+        val added = when {
+            stale -> items.values.map { it.resource }
+            changed.isNotEmpty() -> changed.mapNotNull { items[it]?.resource }
+            else -> return null
         }
+        val version = batches.incrementAndGet().toString().padStart(19, '0')
+        val batch = ResourceBatch(documentId, version, if (stale) null else sentVersion, stale, added)
+        if (stale) evictedSinceReset = false
+        sentVersion = version
         stale = false
         changed.clear()
         return batch
+    }
+
+    /** 新组件只确认它已经合并的版本。解绑期间的变化尚未生成批次，不能只比版本。 */
+    fun resume(cachedVersion: String?): Boolean {
+        if (cachedVersion != null && cachedVersion == sentVersion && !stale && !evictedSinceReset && changed.isEmpty()) return false
+        invalidate()
+        return true
     }
 
     /** 界面重新创建：下次交出全部。 */
@@ -367,6 +395,9 @@ class PageResources {
     }
 
     companion object {
+        // WebView 重建后资源 id 又从 r1 开始。整个进程共用一条序列，缓存也只活到进程结束。
+        private val documents = AtomicLong()
+        private val batches = AtomicLong()
         const val MAX_ITEMS = 1_000
         private const val MAX_LINKS = 2_000
         private const val MAX_NAME = 255

@@ -573,6 +573,8 @@
 
 ## NSH 移动端（`app/`）
 
+- **存活的 WebView 不保证界面还持有完整嗅探列表**：增量漏批、原生容量淘汰与界面保留勾选都可能让同一版本对应不同内容。只在文档和连续批次一致、无需校正时跳过全量 → `app/android/core/src/main/java/com/fluxdown/core/browser/PageResources.kt`、`app/src/features/browser/media/resources.ts`。
+
 - **`computed` 是急切的**：创建即算，依赖每变一次就算一次，没有读者也算；在组件或 effect 里惰性创建的，会随 owner 重跑停在旧值。跨组件的派生放模块级，热数据按任务订阅 → `app/src/store/keyedSignal.ts`。
 - **事件处理函数整体是一次 batch**：里面改了 signal，靠 `effect` 更新的结果要到函数结束后才变。搜索框输完立刻回车会打开旧结果的第一项；处理函数里要用新结果就同步算一遍 → `app/src/features/search/SearchPage.tsx`。
 - **`nsh.json` 写了 `capabilities` 就只有列出的能力可用**：没有 `network` 时远程图片全部被拒，只在日志里提示一次。现在只放行 GET → `app/nsh.json`。

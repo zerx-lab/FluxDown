@@ -2,9 +2,9 @@
 import { describe, expect, test } from "nsh/test";
 import type { PageResource } from "../../component";
 import { arrange, type MediaItem } from "../grouping";
-import { linkOf, namesOf } from "../labels";
-import { chooseSource, chosenSource, clearPicked, forgetTab, MAX_RESOURCES, mediaOf, pick, receiveResources, resourceCount } from "../resources";
-import { MB, resource } from "./samples";
+import { createNameCache, linkOf, namesOf } from "../labels";
+import { bindResources, chooseSource, chosenSource, clearPicked, forgetTab, MAX_RESOURCES, mediaOf, pick, resourceCount } from "../resources";
+import { MB, receiveResources, resource, unexpectedGap } from "./samples";
 
 let tabs = 0;
 /** 每个用例用自己的标签页，互不影响。 */
@@ -188,6 +188,98 @@ describe("名称", () => {
   });
 });
 
+describe("网页组件交接", () => {
+  test("跳批撤销确认，迟到的增量和旧全量都不能覆盖恢复后的页面", () => {
+    const tab = newTab();
+    let requests = 0;
+    const binding = bindResources(tab, () => requests++);
+    const film = resource({ size: 90 * MB });
+    const batch = { documentId: "1", version: "01", previousVersion: null, reset: true, added: [film] };
+    binding.receive(batch);
+    binding.receive({ ...batch, version: "03", previousVersion: "02", reset: false });
+    expect(requests).toBe(1);
+    const current = bindResources(tab, () => requests++);
+    expect(current.version).toBe(null);
+    current.receive({ ...batch, version: "04", added: [] });
+    const restored = mediaOf(tab);
+    current.receive({ ...batch, version: "02", previousVersion: "01", reset: false });
+    current.receive(batch);
+    expect(mediaOf(tab)).toBe(restored);
+    expect(restored.items.length).toBe(0);
+    expect(requests).toBe(1);
+    expect(bindResources(tab, unexpectedGap).version).toBe("04");
+    forgetTab(tab);
+  });
+
+  test("缺少基线或文档不符的增量不能成为可复用的缓存", () => {
+    const tab = newTab();
+    let requests = 0;
+    const delta = { documentId: "1", version: "02", previousVersion: "01", reset: false, added: [resource({})] };
+    bindResources(tab, () => requests++).receive(delta);
+    expect(requests).toBe(1);
+    const current = bindResources(tab, () => requests++);
+    expect(current.version).toBe(null);
+    expect(mediaOf(tab).items.length).toBe(0);
+    current.receive({ ...delta, reset: true, previousVersion: null, version: "03" });
+    current.receive({ ...delta, documentId: "2", previousVersion: "03", version: "04" });
+    expect(requests).toBe(2);
+    expect(bindResources(tab, unexpectedGap).version).toBe(null);
+    forgetTab(tab);
+  });
+
+  test("只确认已收到的版本，旧组件的事件和解绑不影响接手的组件", () => {
+    const tab = newTab();
+    const old = bindResources(tab, unexpectedGap);
+    expect(old.version).toBe(null);
+    const film = resource({ id: "r1", size: 90 * MB });
+    const batch = { documentId: "1", version: "1:1", previousVersion: null, reset: true, added: [film] };
+    old.receive(batch);
+    const item = mediaOf(tab).items[0];
+    if (!item) throw new Error("没有影片");
+    chooseSource(tab, item.key, item.sources[0]?.rendition ?? "");
+    const selected = mediaOf(tab);
+    const current = bindResources(tab, unexpectedGap);
+    expect(current.version).toBe(batch.version);
+    old.receive({ ...batch, version: "1:2", added: [] });
+    old.detach();
+    expect(mediaOf(tab)).toBe(selected);
+    current.receive({ ...batch, version: "1:3", added: [{ ...film, width: 1920 }] });
+    expect([...mediaOf(tab).picked]).toEqual([item.key]);
+    expect(mediaOf(tab).chosen.get(item.key)).toBe(item.sources[0]?.rendition);
+    current.detach();
+    const next = bindResources(tab, unexpectedGap);
+    expect(next.version).toBe("1:3");
+    // 重建的 WebView 可能再次发出相同的 r1 和地址。
+    next.receive({ ...batch, documentId: "2", version: "2:1" });
+    expect(mediaOf(tab).picked.size).toBe(0);
+    expect(mediaOf(tab).chosen.size).toBe(0);
+    forgetTab(tab);
+    next.receive(batch);
+    const fresh = bindResources(tab, unexpectedGap);
+    expect(fresh.version).toBe(null);
+    expect(mediaOf(tab).items).toEqual([]);
+    fresh.detach();
+  });
+
+  test("仅勾选复用名称；标题、画质和资源变化都要更新", () => {
+    const { tab, items } = load({ kind: "hls", url: "https://a.test/master.m3u8" });
+    const names = createNameCache();
+    const item = items[0];
+    if (!item) throw new Error("没有播放清单");
+    const first = names(mediaOf(tab), "春");
+    pick(tab, [item.key], true);
+    expect(names(mediaOf(tab), "春")).toBe(first);
+    const renamed = names(mediaOf(tab), "夏");
+    expect(renamed.get(item.key)?.text).toBe("夏");
+    chooseSource(tab, item.key, item.sources[0]?.rendition ?? "");
+    const chosen = names(mediaOf(tab), "夏");
+    expect(chosen === renamed).toBe(false);
+    receiveResources(tab, { reset: false, added: [resource({ name: "second.mp4" })] });
+    expect(names(mediaOf(tab), "夏").size).toBe(2);
+    forgetTab(tab);
+  });
+});
+
 describe("勾选", () => {
   test("又发现新的画质、大小与资源：勾选与选好的画质都在", () => {
     const { tab, items } = load({ id: "a", url: "https://cdn.example.com/f/story_720p.mp4?sign=1", size: 90 * MB });
@@ -220,7 +312,7 @@ describe("勾选", () => {
     expect(mediaOf(tab).picked.size).toBe(0);
     // 下一个网页也有同一个视频：没有在那里选过，不能算选中。
     pick(tab, mediaOf(tab).items.map(({ key }) => key), true);
-    receiveResources(tab, { reset: true, added: [resource({ url: "https://cdn.example.com/f/story.mp4", size: 90 * MB })] });
+    receiveResources(tab, { reset: true, added: [resource({ url: "https://cdn.example.com/f/story.mp4", size: 90 * MB })] }, `${tab}-next`);
     expect(mediaOf(tab).items.length).toBe(1);
     expect(mediaOf(tab).picked.size).toBe(0);
     forgetTab(tab);

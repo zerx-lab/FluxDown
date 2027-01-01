@@ -22,6 +22,23 @@ function containerOf({ url, kind, audioUrl }: Source["resource"]): string | null
   return kind === "audio" ? "m4a" : "mp4";
 }
 
+/** 面板只保留正在显示的这一份。单独勾选不改变名称。 */
+export function createNameCache() {
+  let last: (Pick<PageMedia, "items" | "chosen"> & { title: string; names: ReadonlyMap<string, MediaName> }) | undefined;
+  const empty: ReadonlyMap<string, MediaName> = new Map();
+  return (page: PageMedia | null, title: string): ReadonlyMap<string, MediaName> => {
+    if (page === null) {
+      last = undefined;
+      return empty;
+    }
+    const { items, chosen } = page;
+    if (last?.items !== items || last.chosen !== chosen || last.title !== title) {
+      last = { items, chosen, title, names: namesOf(page, title) };
+    }
+    return last.names;
+  };
+}
+
 /** 播放清单没有名字，不少视频的文件名只是编号或某一条轨的：主要内容这时用网页标题，几个都用时加序号。 */
 export function namesOf(page: PageMedia, title: string): ReadonlyMap<string, MediaName> {
   const names = new Map<string, MediaName>();

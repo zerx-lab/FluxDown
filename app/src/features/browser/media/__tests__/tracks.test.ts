@@ -3,8 +3,8 @@ import { describe, expect, test } from "nsh/test";
 import type { PageResource } from "../../component";
 import type { MediaItem } from "../grouping";
 import { detailOf, linkOf, namesOf } from "../labels";
-import { chosenSource, mediaOf, receiveResources } from "../resources";
-import { MB, resource } from "./samples";
+import { chosenSource, mediaOf } from "../resources";
+import { MB, receiveResources, resource } from "./samples";
 
 let tabs = 0;
 function load(...added: Partial<PageResource>[]): { tab: string; items: readonly MediaItem[] } {

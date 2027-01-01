@@ -71,11 +71,90 @@ class PageResourcesTest {
     @Test fun aNewPageStartsOver() {
         see("https://a.test/1.mp4")
         resources.clear()
-        assertEquals(ResourceBatch(true, emptyList()), resources.take())
+        val cleared = resources.take()!!
+        assertTrue(cleared.reset)
+        assertTrue(cleared.added.isEmpty())
         see("https://a.test/2.mp4")
         assertEquals("r2", resources.take()!!.added.single().id)
         resources.invalidate()
         assertTrue(resources.take()!!.reset)
+    }
+
+    @Test fun onlyAnAcknowledgedUnchangedBatchCanResumeWithoutReplay() {
+        val url = "https://a.test/v.mp4"
+        see(url)
+        assertTrue(resources.resume(null))
+        val first = resources.take()!!
+        assertTrue(first.reset)
+        see(url)
+        assertFalse(resources.resume(first.version))
+        assertNull(resources.take())
+
+        see(url, width = 1920)
+        see("https://a.test/b.mp4")
+        assertTrue(resources.resume(first.version))
+        val updated = resources.take()!!
+        assertTrue(updated.reset)
+        assertEquals(1920, updated.added.first().width)
+        assertEquals(2, updated.added.size)
+        assertEquals(first.documentId, updated.documentId)
+        assertFalse(resources.resume(updated.version))
+        // 上一个组件取走了事件，界面还没收到就换了组件。
+        assertTrue(resources.resume(first.version))
+        assertEquals(updated.added, resources.take()!!.added)
+        assertTrue(resources.resume(null))
+        assertTrue(resources.take()!!.reset)
+    }
+
+    @Test fun emptyPagesNavigationAndRecreatedViewsHaveDistinctVersions() {
+        assertTrue(resources.resume(null))
+        val empty = resources.take()!!
+        assertFalse(resources.resume(empty.version))
+        resources.clear()
+        assertTrue(resources.resume(empty.version))
+        val next = resources.take()!!
+        assertTrue(next.reset)
+        assertFalse(next.documentId == empty.documentId)
+        assertFalse(resources.resume(next.version))
+        val rebuilt = PageResources()
+        assertTrue(rebuilt.resume(null))
+        val initial = rebuilt.take()!!
+        assertFalse(initial.documentId == empty.documentId)
+        assertTrue(rebuilt.resume(empty.version))
+        assertTrue(rebuilt.take()!!.reset)
+    }
+
+    @Test fun withdrawnChildrenInvalidateEvenWithoutPendingAdditions() {
+        val child = "https://a.test/child.m3u8"
+        see(child, ResourceKind.Hls)
+        val first = resources.take()!!
+        resources.link("https://a.test/master.m3u8", listOf(child), emptyList())
+        assertTrue(resources.resume(first.version))
+        val reset = resources.take()!!
+        assertTrue(reset.reset)
+        assertTrue(reset.added.isEmpty())
+    }
+
+    @Test fun deltasNameTheirBaselineAndEvictionRequiresOneFullReplay() {
+        repeat(PageResources.MAX_ITEMS) { see("https://a.test/$it.mp4", size = 1_000L + it) }
+        assertTrue(resources.resume(null))
+        val baseline = resources.take()!!
+        assertNull(baseline.previousVersion)
+        see("https://a.test/new.mp4")
+        val eviction = resources.take()!!
+        assertFalse(eviction.reset)
+        assertEquals(baseline.version, eviction.previousVersion)
+        assertTrue(eviction.version > baseline.version)
+        // 界面可能还勾着被淘汰的最小片段。普通字段更新不能让两端重新一致。
+        see("https://a.test/new.mp4", width = 1920)
+        val update = resources.take()!!
+        assertEquals(eviction.version, update.previousVersion)
+        assertTrue(resources.resume(update.version))
+        val replay = resources.take()!!
+        assertTrue(replay.reset)
+        assertNull(replay.previousVersion)
+        assertFalse(replay.added.any { it.url == "https://a.test/0.mp4" })
+        assertFalse(resources.resume(replay.version))
     }
 
     @Test fun aFullListMakesRoomByDroppingTheLeastValuable() {

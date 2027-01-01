@@ -18,8 +18,11 @@ export interface PageMedia {
 
 const EMPTY: PageMedia = { items: [], picked: new Set(), chosen: new Map() };
 
-/** 标签页 → 资源 id → 资源，按发现的先后。 */
-const found = new Map<string, Map<string, Source>>();
+type ResourceBatch = PageEvents["resources"];
+type CachedResources = Pick<ResourceBatch, "documentId"> & { version: string | null; sources: Map<string, Source> };
+
+const found = new Map<string, CachedResources>();
+const receivers = new Map<string, (event: ResourceBatch) => void>();
 const pages = new Map<string, PageMedia>();
 
 const media = new KeyedSignal<string, PageMedia>((tabId) => pages.get(tabId) ?? EMPTY);
@@ -36,21 +39,45 @@ function changed(tabId: string): void {
   });
 }
 
-export function receiveResources(tabId: string, event: PageEvents["resources"]): void {
-  const before = found.get(tabId);
+/** 挂载时取一次版本。新旧组件重叠时，旧组件迟到的事件和清理都不能覆盖新组件。 */
+export function bindResources(tabId: string, requestReset: () => void) {
+  const version = found.get(tabId)?.version ?? null;
+  let latest = version;
+  const receive = (event: ResourceBatch): void => {
+    if (receivers.get(tabId) !== receive || (latest !== null && event.version <= latest)) return;
+    latest = event.version;
+    const cached = found.get(tabId);
+    if (!event.reset && (!cached?.version || cached.documentId !== event.documentId || cached.version !== event.previousVersion)) {
+      // 保留当前列表和勾选等全量校正，断档后的增量不能作为下一次挂载的凭据。
+      if (cached) cached.version = null;
+      requestReset();
+      return;
+    }
+    receiveResources(tabId, event, cached);
+  };
+  receivers.set(tabId, receive);
+  return {
+    version,
+    receive,
+    detach() {
+      if (receivers.get(tabId) === receive) receivers.delete(tabId);
+    },
+  };
+}
+
+function receiveResources(tabId: string, event: ResourceBatch, cached: CachedResources | undefined): void {
+  const before = cached?.documentId === event.documentId ? cached.sources : undefined;
   const sources = event.reset || before === undefined ? new Map<string, Source>() : before;
   for (const resource of event.added) sources.set(resource.id, sourceOf(resource, before?.get(resource.id)));
-  found.set(tabId, sources);
 
-  // 换了网页时给出的全是新资源；收回子清单、网页组件重建时，原来的多数还在。
-  const moved = event.reset && !event.added.some(({ id }) => before?.has(id));
-  const { items: last, picked, chosen } = (moved ? undefined : pages.get(tabId)) ?? EMPTY;
+  const { items: last, picked, chosen } = (before && pages.get(tabId)) ?? EMPTY;
   let items = groupSources(sources.values(), last);
   if (sources.size > MAX_RESOURCES) {
     trim(sources, items, picked);
     items = groupSources(sources.values(), items);
   }
   pages.set(tabId, { items, ...kept(items, picked, chosen) });
+  found.set(tabId, { documentId: event.documentId, version: event.version, sources });
   changed(tabId);
 }
 
@@ -80,6 +107,7 @@ function kept(
 
 /** 标签页已关闭：不再保留它的资源与勾选。 */
 export function forgetTab(tabId: string): void {
+  receivers.delete(tabId);
   if (!found.delete(tabId)) return;
   pages.delete(tabId);
   changed(tabId);
@@ -104,7 +132,7 @@ export function sourceAt(tabId: string, url: string): Source | undefined {
     sources.find(({ resource }) => resource.url === url) ??
     sources.find(({ resource: { kind }, identity }) => identify({ url, kind }).rendition === identity.rendition);
   // 先在列出来的里找：网络请求里单独看到的画面轨没有声音，不能拿它代替带音轨的那一项。
-  return match(mediaOf(tabId).items.flatMap((item) => item.sources)) ?? match([...(found.get(tabId)?.values() ?? [])]);
+  return match(mediaOf(tabId).items.flatMap((item) => item.sources)) ?? match([...(found.get(tabId)?.sources.values() ?? [])]);
 }
 
 const renditions = (urls: readonly string[], kind: "video" | "audio"): ReadonlySet<string> =>

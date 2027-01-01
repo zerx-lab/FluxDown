@@ -4,6 +4,7 @@ import type { CaptureRequest } from "../../bridge";
 
 export interface PageProps {
   tabId: string;
+  resourceVersion: string | null;
   /** 首次打开的地址；之后换地址用 `load` 命令。 */
   url: string | null;
   /** 正在显示；为 false 时网页暂停。 */
@@ -86,7 +87,7 @@ export interface ScriptCall {
 
 export interface PageEvents {
   navigation: PageNavigation;
-  resources: { reset: boolean; added: PageResource[] };
+  resources: { documentId: string; version: string; previousVersion: string | null; reset: boolean; added: PageResource[] };
   download: CaptureRequest;
   openTab: { url: string; foreground: boolean };
   /** 要关掉这个标签页。`blank`：从未显示过网页，只触发了下载；其余是网页或用户在弹窗里要求的。 */
@@ -104,7 +105,7 @@ export interface PageEvents {
 }
 
 export const WebPage = nativeComponent<PageProps, PageEvents>("fluxdown.browser", {
-  props: ["tabId", "url", "active", "incognito", "desktopSite", "underGlass"],
+  props: ["tabId", "resourceVersion", "url", "active", "incognito", "desktopSite", "underGlass"],
   events: [
     "navigation",
     "resources",
@@ -132,6 +133,7 @@ export interface PageCommands {
   find: { text: string };
   findNext: { forward: boolean };
   clearFind: undefined;
+  syncResources: undefined;
   proceedCertificate: undefined;
   openExternal: { id: string; allow: boolean };
   exitFullscreen: undefined;
