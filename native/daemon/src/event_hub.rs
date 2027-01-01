@@ -186,6 +186,31 @@ impl DaemonEventHub {
         self.publish_locked(&mut state, DaemonEvent::RuntimeStatsChanged(stats));
     }
 
+    /// 进度可能领先于落库值，重连和自动重试时库里的状态也不是当前对外状态。
+    /// 只合并已保存的设置，取行到发布之间不允许进度帧或删除插入。
+    pub(crate) fn publish_task_settings(&self, saved: fluxdown_engine::model::TaskInfo) {
+        let mut state = lock_or_recover(&self.state);
+        let Some(mut task) = state.snapshot.task(&saved.task_id).cloned() else {
+            return;
+        };
+        task.proxy_url = saved.proxy_url;
+        task.bt_sequential = saved.bt_sequential;
+        task.bt_first_last_pieces_first = saved.bt_first_last_pieces_first;
+        task.bt_download_limit_bps = saved.bt_download_limit_bps;
+        task.bt_super_seeding = saved.bt_super_seeding;
+        task.seed_ratio_limit_milli = saved.seed_ratio_limit_milli;
+        task.seed_post_ratio_limit_milli = saved.seed_post_ratio_limit_milli;
+        task.seed_time_limit_minutes = saved.seed_time_limit_minutes;
+        task.seed_inactive_time_limit_minutes = saved.seed_inactive_time_limit_minutes;
+        task.seed_upload_limit_bps = saved.seed_upload_limit_bps;
+        self.publish_with_stats_locked_at(
+            &mut state,
+            DaemonEvent::TaskChanged(task),
+            Instant::now(),
+        );
+        self.start_expiry(&mut state);
+    }
+
     fn publish_directory_updates(
         &self,
         updates: Vec<fluxdown_engine::events::TaskDirectoryUpdate>,
@@ -1536,6 +1561,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn settings_keep_live_progress_and_never_restore_deleted_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hub = DaemonEventHub::new(DaemonSnapshot::default(), 16);
+        for (live, stored) in [(1, 2), (1, 4), (4, 4), (2, 1), (3, 1)] {
+            let mut task = traffic_task("a", live, 9_000, 800);
+            task.error_message = "live".to_owned();
+            hub.publish(DaemonEvent::TaskChanged(task));
+            let mut subscriber = hub.subscribe();
+            let mut saved = engine_task("a", stored);
+            saved.bt_download_limit_bps = 32_000;
+            saved.seed_upload_limit_bps = 16_000;
+            saved.bt_super_seeding = true;
+            hub.publish_task_settings(saved);
+            let frame = subscriber.try_recv()?;
+            let fluxdown_protocol::ServiceEvent::Daemon(DaemonEvent::TaskChanged(row)) =
+                &frame.event
+            else {
+                return Err("expected one task, not a table replacement".into());
+            };
+            assert_eq!(row.status, live);
+            assert_eq!((row.downloaded_bytes, row.uploaded_bytes), (9_000, 800));
+            assert_eq!(row.error_message, "live");
+            assert_eq!(row.bt_download_limit_bps, 32_000);
+            assert_eq!(row.seed_upload_limit_bps, 16_000);
+            assert!(row.bt_super_seeding);
+            assert!(subscriber.try_recv().is_err());
+        }
+        hub.publish(DaemonEvent::TaskDeleted {
+            task_id: "a".to_owned(),
+        });
+        hub.publish_task_settings(engine_task("a", 1));
+        assert!(hub.inspect(|snapshot| snapshot.tasks.is_empty()));
+        Ok(())
+    }
+
     /// 批量创建事实只发一帧 `TasksChanged`，投影与运行统计按任务逐个入账。
     #[test]
     fn tasks_changed_is_one_frame_and_accounts_every_task() {
@@ -1927,6 +1988,39 @@ mod tests {
                 assert_eq!(accounting.rates(now), (0, MIB), "tick {tick}");
             }
         }
+    }
+
+    #[test]
+    fn settings_publish_the_zero_rate_when_the_last_sample_expires() {
+        let hub = DaemonEventHub::new(DaemonSnapshot::default(), 16);
+        {
+            let mut state = super::lock_or_recover(&hub.state);
+            let start = state.accounting.origin;
+            hub.publish_locked_at(
+                &mut state,
+                DaemonEvent::TaskChanged(traffic_task("a", 1, 0, 0)),
+                start,
+            );
+            hub.publish_locked_at(
+                &mut state,
+                traffic_progress("a", 1, 1024, 0),
+                start + std::time::Duration::from_millis(20),
+            );
+            hub.expire_locked_at(&mut state, start + std::time::Duration::from_millis(800));
+            assert!(state.snapshot.runtime_stats.total_download_bps > 0);
+            state.accounting.origin -= std::time::Duration::from_secs(5);
+        }
+        let mut receiver = hub.subscribe();
+        hub.publish_task_settings(engine_task("a", 1));
+        assert!(matches!(
+            receiver.try_recv().as_deref().map(|frame| &frame.event),
+            Ok(ServiceEvent::Daemon(DaemonEvent::TaskChanged(_)))
+        ));
+        assert!(matches!(
+            receiver.try_recv().as_deref().map(|frame| &frame.event),
+            Ok(ServiceEvent::Daemon(DaemonEvent::RuntimeStatsChanged(stats)))
+                if stats.total_download_bps == 0
+        ));
     }
 
     #[test]

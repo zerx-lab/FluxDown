@@ -1715,6 +1715,19 @@ async fn execute_drop_folder(
         .map(ActorResult::DropFolder)
 }
 
+async fn refresh_task_settings(
+    db: &fluxdown_engine::db::Db,
+    events: &crate::event_hub::DaemonEventHub,
+    task_id: &str,
+) {
+    let _order = db.lock_event_order().await;
+    match db.load_task_by_id(task_id).await {
+        Ok(Some(task)) => events.publish_task_settings(task),
+        Ok(None) => tracing::debug!("task removed before settings refresh"),
+        Err(error) => tracing::warn!(%error, "cannot refresh saved task settings"),
+    }
+}
+
 async fn execute_operation(
     operation: ActorOperation,
     engine: &mut Engine,
@@ -2168,8 +2181,7 @@ async fn execute_operation(
             if !updated {
                 return Err(ActorError::NotFound);
             }
-            // 非活跃任务引擎只改库不推事件：补一次快照让客户端看到新线程数。
-            engine.manager.send_tasks_snapshot().await;
+            // 线程数只在任务编辑和 eD2K 详情里读取，不是 TaskDto 字段。重连自行发布进度。
         }
         ActorOperation::SetTaskProxy { task_id, proxy_url } => {
             engine
@@ -2182,7 +2194,7 @@ async fn execute_operation(
                     "invalid-proxy" | "protocol-unsupported" => ActorError::InvalidArgument(error),
                     _ => ActorError::Operation(error),
                 })?;
-            engine.manager.send_tasks_snapshot().await;
+            refresh_task_settings(&engine.db, events, &task_id).await;
         }
         ActorOperation::SetTaskPiecePicking {
             task_id,
@@ -2197,8 +2209,7 @@ async fn execute_operation(
             if !updated {
                 return Err(ActorError::NotFound);
             }
-            // 引擎只改库与会话、不推事件：补一次快照让客户端看到新的选片方式。
-            engine.manager.send_tasks_snapshot().await;
+            refresh_task_settings(&engine.db, events, &task_id).await;
         }
         ActorOperation::SetTaskBtLimits {
             task_id,
@@ -2213,8 +2224,7 @@ async fn execute_operation(
             if !updated {
                 return Err(ActorError::NotFound);
             }
-            // 引擎只改库与会话、不推事件：补一次快照让客户端看到新的限速。
-            engine.manager.send_tasks_snapshot().await;
+            refresh_task_settings(&engine.db, events, &task_id).await;
         }
         ActorOperation::SetTaskSuperSeeding { task_id, enabled } => {
             let updated = engine
@@ -2225,8 +2235,7 @@ async fn execute_operation(
             if !updated {
                 return Err(ActorError::NotFound);
             }
-            // 引擎只改库与会话、不推事件：补一次快照让客户端看到新的开关。
-            engine.manager.send_tasks_snapshot().await;
+            refresh_task_settings(&engine.db, events, &task_id).await;
         }
         ActorOperation::DeleteTask {
             task_id,
@@ -2315,8 +2324,7 @@ async fn execute_operation(
                     upload_limit_bps,
                 )
                 .await;
-            // 引擎只改库与会话、不推事件：补一次快照，否则客户端下次提交会带回旧值。
-            engine.manager.send_tasks_snapshot().await;
+            refresh_task_settings(&engine.db, events, &task_id).await;
         }
         ActorOperation::CreateQueue {
             name,
@@ -6663,6 +6671,54 @@ mod tests {
             (task.bt_download_limit_bps, task.seed_upload_limit_bps)
         };
 
+        engine.manager.send_tasks_snapshot().await;
+        let mut subscriber = events.subscribe();
+        for operation in [
+            ActorOperation::SetTaskSegments {
+                task_id: "http".into(),
+                segments: 12,
+            },
+            ActorOperation::SetTaskProxy {
+                task_id: "http".into(),
+                proxy_url: " HTTP://proxy.example/ ".into(),
+            },
+            ActorOperation::SetTaskPiecePicking {
+                task_id: "bt".into(),
+                sequential: Some(true),
+                first_last_pieces_first: None,
+            },
+            ActorOperation::SetTaskSuperSeeding {
+                task_id: "bt".into(),
+                enabled: true,
+            },
+        ] {
+            assert!(
+                execute_operation(operation, &mut engine, &events)
+                    .await
+                    .is_ok()
+            );
+        }
+        for id in ["http", "bt", "bt"] {
+            assert!(matches!(
+                subscriber.try_recv().as_deref().map(|frame| &frame.event),
+                Ok(fluxdown_protocol::ServiceEvent::Daemon(
+                    fluxdown_protocol::DaemonEvent::TaskChanged(row)
+                )) if row.task_id == id
+            ));
+        }
+        assert!(subscriber.try_recv().is_err());
+        events.inspect(|snapshot| {
+            assert_eq!(
+                snapshot.task("http").map(|row| row.proxy_url.as_str()),
+                Some("http://proxy.example:8080")
+            );
+            assert!(
+                snapshot
+                    .task("bt")
+                    .is_some_and(|row| row.bt_sequential && row.bt_super_seeding)
+            );
+        });
+
         execute_operation(set("bt", Some(512_000), None), &mut engine, &events)
             .await
             .expect("BT task accepts a download limit");
@@ -6676,6 +6732,16 @@ mod tests {
             .expect("load bt")
             .expect("bt exists");
         assert_eq!(limits(bt), (512_000, 64_000));
+        for upload_limit in [0, 64_000] {
+            assert!(matches!(
+                subscriber.try_recv().as_deref().map(|frame| &frame.event),
+                Ok(fluxdown_protocol::ServiceEvent::Daemon(
+                    fluxdown_protocol::DaemonEvent::TaskChanged(row)
+                )) if row.task_id == "bt" && row.bt_download_limit_bps == 512_000
+                    && row.seed_upload_limit_bps == upload_limit
+            ));
+        }
+        assert!(subscriber.try_recv().is_err());
 
         execute_operation(set("bt", Some(0), None), &mut engine, &events)
             .await
