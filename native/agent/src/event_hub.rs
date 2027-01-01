@@ -705,7 +705,7 @@ impl AgentEventHub {
         params: &fluxdown_protocol::TablePageParams,
     ) -> Result<fluxdown_protocol::TablePage, fluxdown_protocol::InvalidPageCursor> {
         let state = lock_or_recover(&self.state);
-        fluxdown_protocol::TablePage::build(
+        fluxdown_protocol::TablePage::from_projection(
             &state.snapshot.daemon,
             &state.epoch,
             state.sequence,

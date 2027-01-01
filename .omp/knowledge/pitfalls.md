@@ -334,6 +334,8 @@
 
 另见 AGENTS.md §4：本机端口默认宽松显式严格（WSAEACCES 回退）、远程控制凭据与会话撤销、空闲静默、匿名部署事件及 BT 与 CDN 两项例外。
 
+- **共享清单变化不等于当前文件被撤权**：丢弃 `Exchange::serve` 会重置已接收的请求。打开文件后和应答期间都要复核当前绑定与保留期，其他文件上下架时保留原应答。回归用同一连接的后续流确认前一请求已接收 → `native/community/src/share.rs::{offered,respond}`、`share/tests.rs::other_files_do_not_interrupt_an_accepted_range_request`。
+
 - **系统打开种子与磁力链都要遵循跳过二次选择开关**：`CaptureService::create_torrent` 仅当请求允许且 `download.silent_download`、`download.silent_skip_selection` 都开启时传 `unattended=true`；`SystemOpen` 的免打扰分支同样传 `policy.skip_selection`，不能写死 `true`。两条路径每次提交重读偏好，复用 `ExternalPolicy` → `native/agent/src/capture.rs::{submit_many,create_torrent}`。
 
 - **需要行号／键名的配置草稿诊断须放在预览结果中，不能只依赖 RPC 错误 message**：现有 agent 网关会用 `agent RPC failed` 包装失败，Web 实测只剩通用文案，丢掉 daemon 原始逐行原因。Aria2 编辑器用 `Aria2OptionsResponse.error` 携带诊断，有错时 `values` 为空、两端禁止提交 patch → `native/protocol/src/aria2_options.rs`、`native/daemon/src/service.rs::aria2_options_preview_is_read_only_and_preserves_omitted_settings`、`native/agent/src/gateway.rs`。
@@ -453,6 +455,8 @@
 
 ## Web SPA
 
+- **全选和 Shift 连选必须使用目录重排、折叠后的可见序列**：用分组前的序列会把隐藏任务带进批量操作。已选再折叠不清选区；展开组的末成员若被子目录隐藏，Shift 取最后可见成员 → `web/src/pages/downloads/model/groupRows.ts::directoryView`、`selectGroupOnClick`，回归 `groupRows.test.ts`。
+
 - **带 `overflow-hidden` 的卡片放进限高的滚动列必须加 `shrink-0`**：`overflow` 非 visible 时弹性子项的自动最小高度变成 0，内容超高时先压扁它而不是出现滚动，选项整块消失（#1533，Webhook 高级选项高度为 0）→ `web/src/ui/Form.tsx::OptionGroup`，回归 `Form.test.ts`。
 - **录制预览不从 URL 猜文件名**：Web `dialogs/model.ts::recordingFileName` 与引擎 `download_manager.rs` 的显式 FLV 命名一致。未改名用 `live.flv`，用户输入缺 `.flv` 时分类按补齐后的名称预测。普通下载的 URL 推名会让预览、分类和成品不一致。
 - **NSH 显式 HTTP-FLV 不是普通 URL 导入**：不做 URL 分词/批量探测，独立调用录制方法；未知方法或回执丢失不能回落普通创建、也不能无确认再发一次。结束留给录制状态机，不给旧流普通重下入口。见 `app/src/features/newtask/{formLinks,readiness,submit}.ts` 与 `app/src/features/downloads/actions/{commands,rules}.ts`。
@@ -568,6 +572,8 @@
 - **模拟器的「文件」应用打不开任何应用的文件夹，「在“文件”中显示」只能在真机上验证**（iOS 27.2）：它按真机路径前缀 `/var/mobile/Containers/Data/Application/` 认应用文件夹，模拟器的路径对不上，用 `shareddocuments://` 跳转或手动点 `FluxDown` 都退回「我的 iPhone」，日志里是 `Cannot find source for location`。模拟器里看下载的文件：`open "$(xcrun simctl get_app_container booted com.fluxdown.app data)/Documents"` → `app/ios/ShellKit/Sources/ShellKit/DocumentTree.swift::filesAppURL`、`mobile/FluxDown/FluxDown/App/LocalPaths.swift::filesAppURL`。
 
 ## NSH 移动端（`app/`）
+
+- **存活的 WebView 不保证界面还持有完整嗅探列表**：增量漏批、原生容量淘汰与界面保留勾选都可能让同一版本对应不同内容。只在文档和连续批次一致、无需校正时跳过全量 → `app/android/core/src/main/java/com/fluxdown/core/browser/PageResources.kt`、`app/src/features/browser/media/resources.ts`。
 
 - **`computed` 是急切的**：创建即算，依赖每变一次就算一次，没有读者也算；在组件或 effect 里惰性创建的，会随 owner 重跑停在旧值。跨组件的派生放模块级，热数据按任务订阅 → `app/src/store/keyedSignal.ts`。
 - **事件处理函数整体是一次 batch**：里面改了 signal，靠 `effect` 更新的结果要到函数结束后才变。搜索框输完立刻回车会打开旧结果的第一项；处理函数里要用新结果就同步算一遍 → `app/src/features/search/SearchPage.tsx`。

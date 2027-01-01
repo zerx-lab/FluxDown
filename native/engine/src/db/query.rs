@@ -147,6 +147,22 @@ impl Db {
         Ok(tasks)
     }
 
+    /// 「全部暂停」的持久化目标。等待重试和重连的任务由调度器从内存追加。
+    ///
+    /// # Errors
+    /// 查询任务状态失败时返回数据库错误。
+    pub async fn pause_all_task_ids(&self) -> Result<Vec<String>, DbError> {
+        sqlx::query_scalar(
+            "SELECT id FROM tasks WHERE status IN (0, 1, 5)
+             OR (status = 3 AND seeding_status IN ($1, $2))",
+        )
+        .bind(crate::model::SEEDING_STATUS_ACTIVE)
+        .bind(crate::model::SEEDING_STATUS_QUEUED)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// 加载文件跟踪扫描所需的最小投影：活跃（0/1/5，用于目标路径占用判定）
     /// 与已完成（3，待探测）的任务，只取必要列且不排序。相对
     /// [`Self::load_all_tasks`] 省掉全表全列反序列化与一次排序——扫描每 5 分钟

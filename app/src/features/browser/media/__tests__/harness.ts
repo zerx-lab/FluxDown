@@ -23,9 +23,18 @@ export async function openWeb(options: ScreenOptions = {}): Promise<Shell> {
   return shell;
 }
 
+let batches = 0;
+const versions = new WeakMap<App, string>();
+
 /** 网页脚本又发现了一批资源。 */
-export const discover = (app: App, added: readonly Partial<PageResource>[], reset = false): Promise<void> =>
-  app.nativeEvent(WEB, "resources", { reset, added: added.map(resource) });
+export function discover(app: App, added: readonly Partial<PageResource>[], reset = false): Promise<void> {
+  const previousVersion = reset ? null : versions.get(app) ?? null;
+  const version = String(++batches).padStart(19, "0");
+  versions.set(app, version);
+  return app.nativeEvent(WEB, "resources", {
+    documentId: "1", version, previousVersion, reset: previousVersion === null, added: added.map(resource),
+  });
+}
 
 /** 打开网页、发现这些资源，再打开资源面板。 */
 export async function openResources(added: readonly Partial<PageResource>[], options?: ScreenOptions): Promise<Shell> {

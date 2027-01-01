@@ -32,6 +32,8 @@ use crate::{Announcement, Failed, Offer, Reach, Report, unix_now};
 mod tests;
 
 const REANNOUNCE: Duration = Duration::from_secs(300);
+/// 网络续约不延长磁盘核验期限。外部修改没有清单通知，供给前另有实时检查。
+const VERIFY_FILES: Duration = Duration::from_secs(3600);
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 /// 合并几乎同时发生的变化。
@@ -256,7 +258,13 @@ async fn tick(inner: &Arc<Inner>) {
         until_on(&mut status).await;
         tokio::time::sleep(TICK).await;
         inner.sharing.limits.refresh();
-        on_disk(inner, |own| own.limits.save()).await;
+        on_disk(inner, |own| {
+            if let Err(error) = own.shelf.flush_removals() {
+                tracing::warn!(%error, "could not persist revoked shared files");
+            }
+            own.limits.save()
+        })
+        .await;
     }
 }
 
@@ -322,6 +330,23 @@ async fn settle(inner: &Arc<Inner>, file: Pending) -> Result<(), Failed> {
     Ok(())
 }
 
+struct VerifiedFiles {
+    epoch: u64,
+    revision: u64,
+    checked: std::time::Instant,
+    items: Vec<ContentBinding>,
+}
+
+impl VerifiedFiles {
+    fn reusable(&self, own: &Sharing, now: std::time::Instant) -> bool {
+        now.duration_since(self.checked) < VERIFY_FILES
+            && own.epoch.load(Ordering::Relaxed) == self.epoch
+            && own
+                .shelf
+                .can_renew(self.revision, own.limits.retention_secs(), self.items.len())
+    }
+}
+
 /// 有共享或正在使用时保持公告，否则撤回。
 async fn announce(inner: &Arc<Inner>) {
     let own = &inner.sharing;
@@ -329,6 +354,7 @@ async fn announce(inner: &Arc<Inner>) {
     let mut using = own.using.subscribe();
     let mut reach = own.reach.subscribe();
     let mut backoff = RETRY_MIN;
+    let mut verified = None;
     loop {
         let state = *status.borrow_and_update();
         let busy = *using.borrow_and_update() > 0;
@@ -341,9 +367,13 @@ async fn announce(inner: &Arc<Inner>) {
                     if changed.is_err() {
                         return;
                     }
+                    verified = None;
                     continue;
                 }
-                announcement = announcement(inner, state) => announcement,
+                announcement = announcement(inner, state, &mut verified, std::time::Instant::now()) => announcement,
+            };
+            let Some(announcement) = announcement else {
+                continue;
             };
             // 应答丢失时公告仍可能已经生效，因此先记下。
             own.exposed.store(true, Ordering::Relaxed);
@@ -388,10 +418,10 @@ async fn announce(inner: &Arc<Inner>) {
         };
         tokio::select! {
             () = expired => {}
-            _ = status.changed() => {}
+            _ = status.changed() => verified = None,
             () = switched => {}
-            _ = reach.changed() => {}
-            () = own.stale.notified() => {}
+            _ = reach.changed() => verified = None,
+            () = own.stale.notified() => verified = None,
         }
         tokio::time::sleep(SETTLE).await;
     }
@@ -403,11 +433,28 @@ fn next(backoff: &mut Duration) -> Duration {
     now
 }
 
-async fn announcement(inner: &Arc<Inner>, status: Status) -> Announcement {
+async fn announcement(
+    inner: &Arc<Inner>,
+    status: Status,
+    verified: &mut Option<VerifiedFiles>,
+    checked: std::time::Instant,
+) -> Option<Announcement> {
     let own = &inner.sharing;
-    let items = if status == Status::Open {
+    let items = if status != Status::Open {
+        *verified = None;
+        Vec::new()
+    } else if let Some(files) = verified
+        .as_ref()
+        .filter(|files| files.reusable(own, checked))
+    {
+        files.items.clone()
+    } else {
+        *verified = None;
+        let epoch = own.epoch.load(Ordering::Relaxed);
+        let revision = own.shelf.revision();
+        let retention = own.limits.retention_secs();
         // 逐个目录看：一个没有应答的磁盘不妨碍公告其余的文件。
-        let listed = own.shelf.listed(own.limits.retention_secs());
+        let listed = own.shelf.listed(retention);
         let looked = listed
             .into_iter()
             .map(|(dir, listed)| async move { disk::access(&dir, move || listed.look()).await });
@@ -418,13 +465,26 @@ async fn announcement(inner: &Arc<Inner>, status: Status) -> Announcement {
             }
             items.extend(ready);
         }
+        if own.epoch.load(Ordering::Relaxed) != epoch
+            || own.shelf.revision() != revision
+            || own.limits.retention_secs() != retention
+        {
+            return None;
+        }
+        if retention != 0 {
+            items.retain(|&item| own.shelf.available_for(item, retention).is_some());
+        }
+        *verified = Some(VerifiedFiles {
+            epoch,
+            revision,
+            checked,
+            items: items.clone(),
+        });
         items
-    } else {
-        Vec::new()
     };
     let (rate, max_sessions) = own.limits.offer();
     let reach = own.reach.borrow().clone();
-    Announcement {
+    Some(Announcement {
         reach,
         sharing: status != Status::Off,
         paused_by: match status {
@@ -435,7 +495,7 @@ async fn announcement(inner: &Arc<Inner>, status: Status) -> Announcement {
         max_sessions,
         items,
         policy: *inner.sequence.borrow(),
-    }
+    })
 }
 
 /// 领取票据。先存盘，再确认，再使用。
@@ -606,7 +666,11 @@ async fn serve(inner: &Arc<Inner>, session: NativeSession) {
     let binding = exchange.binding();
     let seed = watch::Sender::new(None);
     if seat.is_some() {
-        seed.send_replace(offered(inner, binding).await);
+        let initial = offered(inner, binding).await;
+        if initial.is_none() {
+            own.stale.notify_one();
+        }
+        seed.send_replace(initial);
     }
     let supply = async {
         match seat {
@@ -656,13 +720,24 @@ async fn serve(inner: &Arc<Inner>, session: NativeSession) {
 
 /// 此刻可以交给对方的文件。暂停、撤回或文件变化之后为 `None`。
 async fn offered(inner: &Arc<Inner>, binding: ContentBinding) -> Option<Arc<FileSeed>> {
-    if *inner.sharing.limits.subscribe().borrow() != Status::Open {
+    let own = &inner.sharing;
+    let status = own.limits.subscribe();
+    let epoch = own.epoch.load(Ordering::Relaxed);
+    if *status.borrow() != Status::Open {
         return None;
     }
-    let located = inner.sharing.shelf.locate(binding)?;
+    own.shelf
+        .available_for(binding, own.limits.retention_secs())?;
+    let located = own.shelf.locate(binding)?;
     let dir = located.dir().to_owned();
-    match disk::access(&dir, move || located.open()).await? {
-        Ok(seed) => Some(inner.sharing.shelf.keep(seed?)),
+    let opened = disk::access(&dir, move || located.open()).await?;
+    if own.epoch.load(Ordering::Relaxed) != epoch || *status.borrow() != Status::Open {
+        return None;
+    }
+    own.shelf
+        .available_for(binding, own.limits.retention_secs())?;
+    match opened {
+        Ok(seed) => Some(own.shelf.keep(seed?)),
         Err(IndexLost) => {
             tracing::warn!("the index of a shared file is missing, so it is no longer shared");
             on_disk(inner, move |own| own.shelf.forget(binding.content_id)).await;
@@ -709,20 +784,39 @@ async fn respond(
     count: &(dyn Fn() + Sync),
 ) {
     let own = &inner.sharing;
-    let mut status = own.limits.subscribe();
-    while session.ticket().is_ok() {
+    let (mut status, mut revision) = (own.limits.subscribe(), own.shelf.subscribe());
+    let available = || {
+        own.shelf
+            .available_for(exchange.binding(), own.limits.retention_secs())
+    };
+    'request: while session.ticket().is_ok() {
+        revision.borrow_and_update();
         let open = *status.borrow_and_update() == Status::Open;
-        let now = seed.borrow_and_update().clone();
-        let answered = async {
-            match now.filter(|_| open) {
+        let now = seed.borrow_and_update().clone().filter(|_| open);
+        let has_seed = now.is_some();
+        let mut remaining = now.as_ref().and_then(|_| available());
+        let serving = remaining.is_some();
+        let mut answer = std::pin::pin!(async {
+            match now.filter(|_| serving) {
                 Some(seed) => exchange.serve(seed).await.map(drop),
                 None => exchange.decline().await,
             }
-        };
-        let answered = tokio::select! {
-            answered = answered => answered,
-            _ = status.changed() => continue,
-            _ = seed.changed() => continue,
+        });
+        let answered = loop {
+            let ttl = remaining.unwrap_or(Duration::MAX);
+            tokio::select! {
+                biased;
+                _ = status.changed() => continue 'request,
+                _ = seed.changed() => continue 'request,
+                _ = revision.changed(), if has_seed => {
+                    remaining = available();
+                    if remaining.is_some() != serving {
+                        continue 'request;
+                    }
+                }
+                () = tokio::time::sleep(ttl), if ttl != Duration::MAX => continue 'request,
+                answered = &mut answer => break answered,
+            }
         };
         count();
         if let Err(error) = answered {

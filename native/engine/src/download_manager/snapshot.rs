@@ -508,7 +508,7 @@ impl DownloadManager {
             }
         }
 
-        // Snapshot task info before sending AllTasks (which consumes `tasks`).
+        // 分段恢复复用快照的顺序和总大小，不持事件顺序锁等磁盘。
         let task_snapshots: Vec<(String, i64)> = tasks
             .iter()
             .map(|t| (t.task_id.clone(), t.total_bytes))
@@ -517,10 +517,8 @@ impl DownloadManager {
         self.sink.emit(EngineEvent::TasksSnapshot(tasks));
         drop(order);
 
-        // Send persisted segment data for each task so the UI can display
-        // download distribution immediately after app restart.
-        for (task_id, total_bytes) in &task_snapshots {
-            self.send_segments_from_db(task_id, *total_bytes).await;
+        for batch in task_snapshots.chunks(500) {
+            self.send_segment_batch(batch).await;
         }
         if is_first_run {
             // 文件跟踪：仅进程启动时扫一次；运行期检测交给 RescanFiles（桌面/
@@ -586,16 +584,14 @@ impl DownloadManager {
         }
     }
 
-    /// Load segment records from DB and emit a `SegmentProgress` event.
-    /// Used when pausing and on app startup to restore the download distribution
-    /// visualization without requiring an active download.
-    ///
-    /// 轨对任务（DASH 音视频分离）的段行是【当前轨相对坐标】：音频轨阶段须
-    /// 平移 +视频轨大小并合成 100% 前缀段（index=-1，与 coordinator 发射边界
-    /// 的 ReportScope 映射一致），否则暂停/重启后分布图会把音频段画到文件头。
     pub(super) async fn send_segments_from_db(&self, task_id: &str, total_bytes: i64) {
-        let db_segs = match self.db.load_segments(task_id).await {
-            Ok(segments) => segments,
+        self.send_segment_batch(&[(task_id, total_bytes)]).await;
+    }
+
+    async fn send_segment_batch(&self, tasks: &[(impl AsRef<str> + Sync, i64)]) {
+        let ids = tasks.iter().map(|(id, _)| id.as_ref());
+        let mut groups = match self.db.segment_distributions(ids).await {
+            Ok(groups) => groups,
             Err(error) => {
                 crate::logger::report_warning(
                     "download-manager",
@@ -605,18 +601,26 @@ impl DownloadManager {
                 return;
             }
         };
-        if !db_segs.is_empty() {
-            let base = self.track_pair_segment_base(task_id).await;
-            let mut segments: Vec<SegmentDetail> = db_segs
-                .iter()
-                .map(|s| SegmentDetail {
-                    index: s.index,
-                    start_byte: s.start_byte + base,
-                    end_byte: s.end_byte + base,
-                    downloaded_bytes: s.downloaded_bytes,
-                })
-                .collect();
-            if base > 0 {
+        for (id, total_bytes) in tasks {
+            let Some((task_id, group)) = groups.remove_entry(id.as_ref()) else {
+                continue;
+            };
+            let group = match group {
+                Ok(group) => group,
+                Err(error) => {
+                    tracing::warn!(%task_id, %error, "invalid persisted segment progress");
+                    continue;
+                }
+            };
+            let mut segments = group.segments;
+            // 音频轨段行从零开始，分布图用任务坐标，视频成品对应一个已完成前缀段。
+            if let Some(video) = group.video
+                && let Some(base) = Self::completed_video_size(&video).await
+            {
+                for segment in &mut segments {
+                    segment.start_byte += base;
+                    segment.end_byte += base;
+                }
                 segments.insert(
                     0,
                     SegmentDetail {
@@ -628,11 +632,32 @@ impl DownloadManager {
                 );
             }
             self.sink.emit(EngineEvent::SegmentProgress {
-                task_id: task_id.to_string(),
-                total_bytes,
+                task_id,
+                total_bytes: *total_bytes,
                 segment_count: segments.len() as i32,
                 segments,
             });
+        }
+    }
+
+    async fn completed_video_size(video: &Path) -> Option<i64> {
+        let mut temporary = video.as_os_str().to_owned();
+        temporary.push(crate::path_guard::TEMP_EXT);
+        match tokio::fs::try_exists(temporary).await {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "cannot check temporary video");
+                return None;
+            }
+        }
+        match tokio::fs::metadata(video).await {
+            Ok(metadata) => i64::try_from(metadata.len()).ok().filter(|size| *size > 0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                tracing::warn!(%error, "cannot read completed video size");
+                None
+            }
         }
     }
 

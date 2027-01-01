@@ -260,12 +260,16 @@ impl Node {
         self.revise(|known| known.set_operator(sharing));
     }
 
-    /// 公告里承诺的速度或会话数变了就重新公告，不等下一次定时公告。
+    /// 公告里的限额或文件保留期变化时立即更新。
     fn revise(&self, change: impl FnOnce(&Limits)) {
         let own = &self.inner.sharing;
-        let before = own.limits.offer();
+        let before = (own.limits.offer(), own.limits.retention_secs());
         change(&own.limits);
-        if own.limits.offer() != before {
+        let after = (own.limits.offer(), own.limits.retention_secs());
+        if before.1 != after.1 {
+            own.shelf.invalidate();
+        }
+        if before != after {
             own.stale.notify_one();
         }
     }

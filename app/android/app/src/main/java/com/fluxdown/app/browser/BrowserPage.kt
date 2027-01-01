@@ -256,15 +256,14 @@ internal class BrowserPage(
     fun snapshot(): Bundle? = Bundle().takeIf { view.saveState(it) != null }
         ?.apply { putStringArrayList(CONFIRMED_HOSTS, ArrayList(certificates.confirmedHosts)) }
 
-    /** 界面刚接上：把现状完整地说一遍。 */
-    fun announce() {
+    /** 界面刚接上：补齐新组件缺少的状态。 */
+    fun announce(resourceVersion: String?) {
         if (failed) lastError?.let { emit("error", it) }
         if (chrome.isFullscreen) fullscreenChanged(true)
         announceClose()
         lastNavigation = null
         navigationChanged()
-        resources.invalidate()
-        resourcesChanged()
+        if (resources.resume(resourceVersion)) resourcesChanged()
     }
 
     fun destroy() {
@@ -523,6 +522,11 @@ internal class BrowserPage(
     /** 网页可以伪造这条消息，是否算数见 [UserTouch.tap]。 */
     private fun tapped(urls: List<String>) {
         if (touch.tap(SystemClock.elapsedRealtime())) emit("mediaTap", mapOf("urls" to urls))
+    }
+
+    fun syncResources() {
+        resources.invalidate()
+        resourcesChanged()
     }
 
     private fun resourcesChanged() {

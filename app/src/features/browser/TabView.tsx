@@ -4,7 +4,7 @@ import { cleanup, untracked } from "nsh";
 import { usePageActive } from "../../shell";
 import { glassFloating } from "../../ui";
 import { type PageEvents, WebPage } from "./component";
-import { askExternal, receiveDownload, receiveResources, showPressMenu, tapMedia } from "./media";
+import { askExternal, bindResources, receiveDownload, showPressMenu, tapMedia } from "./media";
 import { flushScriptReplies, handleScriptCall } from "./scripts/calls";
 import { attachPage, type BrowserTab, failed, navigated, openTab, pageClosed, send } from "./tabs";
 
@@ -25,6 +25,8 @@ export function TabView(props: TabViewProps): JSX.Element {
   const tab = untracked(() => props.tab);
   const { id } = tab;
   const start = untracked(() => tab.url);
+  const resources = bindResources(id, () => send(id, "syncResources"));
+  cleanup(resources.detach);
   let detach = (): void => {};
   cleanup(() => detach());
   return (
@@ -37,6 +39,7 @@ export function TabView(props: TabViewProps): JSX.Element {
       style={{ visibility: props.shown ? "visible" : "hidden" }}
       testID={props.shown ? "web-page" : "web-page-waiting"}
       tabId={id}
+      resourceVersion={resources.version}
       url={start}
       active={props.shown && active()}
       incognito={tab.incognito}
@@ -46,7 +49,7 @@ export function TabView(props: TabViewProps): JSX.Element {
       onError={(problem) => failed(id, problem)}
       onOpenTab={({ url, foreground }) => openTab(url, { opener: id, foreground })}
       onClose={({ blank }) => pageClosed(id, blank)}
-      onResources={(event) => receiveResources(id, event)}
+      onResources={resources.receive}
       onMediaTap={({ urls }) => {
         if (!props.shown) return;
         const first = tapMedia(id, urls);

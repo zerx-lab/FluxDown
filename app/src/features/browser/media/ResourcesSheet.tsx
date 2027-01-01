@@ -10,7 +10,7 @@ import { type BarAction, Button, EmptyState, Icon, isLargeText, Row, Sheet, Text
 import { resolvePage, resolverName } from "../resolver";
 import { tabs } from "../tabs";
 import { type Arrangement, arrange, type MediaItem } from "./grouping";
-import { linkOf, type MediaName, namesOf } from "./labels";
+import { createNameCache, linkOf } from "./labels";
 import { ResourceRow } from "./ResourceRow";
 import { chooseSource, chosenSource, clearPicked, mediaOf, pick } from "./resources";
 
@@ -29,7 +29,6 @@ const MIN_HALF_WINDOW = 740;
 const ANIMATED_ROWS = 60;
 
 const NOTHING: Arrangement = { main: [], other: [] };
-const NO_NAMES: ReadonlyMap<string, MediaName> = new Map();
 
 export function ResourcesSheet(props: ResourcesSheetProps): JSX.Element {
   /** 从打开到退场结束。 */
@@ -43,7 +42,8 @@ export function ResourcesSheet(props: ResourcesSheetProps): JSX.Element {
   /** 只勾选时不变，列表不用重排。 */
   const items = computed(() => page().items);
   const tab = () => tabs().find((tab) => tab.id === props.tabId);
-  const names = computed(() => (visible() ? namesOf(page(), tab()?.title ?? "") : NO_NAMES));
+  const cachedNames = createNameCache();
+  const names = computed(() => (visible() ? cachedNames(page(), tab()?.title ?? "") : cachedNames(null, "")));
   const resolver = computed(() => (visible() ? resolverName(tab()?.url ?? null) : null));
   let shown: readonly string[] = [];
   const rows = computed((): Arrangement => {

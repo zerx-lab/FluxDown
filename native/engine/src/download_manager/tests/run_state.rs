@@ -391,6 +391,100 @@ async fn startup_cleanup_keeps_staging_dirs_in_use() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn startup_restores_only_saved_segments_in_track_coordinates() -> TestResult {
+    let work = tempfile::tempdir()?;
+    let db = Db::connect("sqlite::memory:").await?;
+    let dir = work.path().to_string_lossy();
+    for id in ["audio", "video", "plain", "empty"] {
+        insert_task_at_status(&db, id, &dir, id, 2).await;
+        db.update_task_total_bytes(id, 17).await?;
+        if id != "empty" {
+            db.insert_segments(id, &[(1, 4, 7), (0, 0, 3)]).await?;
+            db.update_segment_progress(id, 1, 2).await?;
+        }
+        if matches!(id, "audio" | "video") {
+            db.save_audio_url(id, "https://example.test/audio").await?;
+            std::fs::write(work.path().join(id), b"123456789")?;
+        }
+    }
+    std::fs::write(super::download_temp_path(&dir, "video"), b"partial")?;
+    let sink = Arc::new(RecordingSink::new());
+    let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
+    manager.load_and_send_all_tasks().await;
+    let mut seen = Vec::new();
+    let mut snapshot_sent = false;
+    for event in sink.events() {
+        match event {
+            EngineEvent::TasksSnapshot(tasks) => snapshot_sent = tasks.len() == 4,
+            EngineEvent::SegmentProgress {
+                task_id,
+                total_bytes,
+                segment_count,
+                segments,
+            } => {
+                assert!(snapshot_sent);
+                assert_eq!(total_bytes, 17);
+                assert_eq!(usize::try_from(segment_count)?, segments.len());
+                let rows: Vec<_> = segments
+                    .iter()
+                    .map(|s| (s.index, s.start_byte, s.end_byte, s.downloaded_bytes))
+                    .collect();
+                if task_id == "audio" {
+                    assert_eq!(rows, [(-1, 0, 8, 9), (0, 9, 12, 0), (1, 13, 16, 2)]);
+                } else {
+                    assert_eq!(rows, [(0, 0, 3, 0), (1, 4, 7, 2)]);
+                }
+                seen.push(task_id);
+            }
+            _ => {}
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, ["audio", "plain", "video"]);
+    manager.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_restores_segment_groups_across_batch_boundaries() -> TestResult {
+    let db = Db::connect("sqlite::memory:").await?;
+    sqlx::query(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<501)
+         INSERT INTO tasks (id, url, file_name, save_dir, status, created_at)
+         SELECT printf('%03d', n), 'https://example.test/file', 'f', '/tmp', 2, printf('%03d', n)
+         FROM seq",
+    )
+    .execute(db.pool())
+    .await?;
+    for id in ["001", "002", "501"] {
+        db.insert_segments(id, &[(0, 0, 10)]).await?;
+    }
+    db.insert_segments("003", &[(0, 0, 10), (1, 11, 20)])
+        .await?;
+    sqlx::query(
+        "UPDATE task_segments SET downloaded_bytes = 'broken'
+         WHERE task_id = '003' AND segment_index = 1",
+    )
+    .execute(db.pool())
+    .await?;
+    let sink = Arc::new(RecordingSink::new());
+    let mut manager = sched_manager_with_sink(&db, 1, sink.clone());
+    manager.startup_reset_done = true;
+    manager.load_and_send_all_tasks().await;
+    let restored: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            EngineEvent::SegmentProgress { task_id, .. } => Some(task_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored, ["501", "002", "001"]);
+    manager.shutdown().await;
+    Ok(())
+}
+
 /// 启动装载只有一次机会：库短暂被占用时要重试，不能整个会话都不矫正状态。
 #[tokio::test]
 async fn startup_retries_a_busy_database() -> TestResult {

@@ -2829,7 +2829,7 @@ async fn reopen_same_dir_is_idempotent() {
 ///  cargo test -p fluxdown_engine --lib pg_smoke -- --ignored --test-threads=1`
 #[tokio::test]
 #[ignore = "requires a running PostgreSQL instance (set PG_TEST_URL)"]
-async fn pg_smoke_roundtrip() {
+async fn pg_smoke_roundtrip() -> anyhow::Result<()> {
     let url =
         std::env::var("PG_TEST_URL").expect("set PG_TEST_URL to a disposable PostgreSQL database");
     let db = Db::connect(&url).await.expect("connect pg");
@@ -2877,6 +2877,15 @@ async fn pg_smoke_roundtrip() {
     let segs = db.load_segments(&id).await.expect("load segs");
     assert_eq!(segs.len(), 2);
     assert_eq!(segs[1].end_byte, 4_999_999_999);
+    let mut groups = db
+        .segment_distributions([id.as_str(), "absent"].into_iter())
+        .await?;
+    let group = groups
+        .remove(&id)
+        .ok_or_else(|| anyhow::anyhow!("missing segment group"))??;
+    assert!(groups.is_empty());
+    assert_eq!(group.segments[1].end_byte, 4_999_999_999);
+    assert!(db.pause_all_task_ids().await?.contains(&id));
     assert!(
         db.has_resume_checkpoint(&id)
             .await
@@ -2900,7 +2909,8 @@ async fn pg_smoke_roundtrip() {
     assert!(task.has_checkpoint);
     assert_eq!(task.audio_partial_name, "big.audio.m4a.fdownloading");
     assert!(facts.file_owners["/tmp"][&task.audio_partial_name].contains(&id));
-    db.update_task_status(&id, 2, "").await.expect("pause task");
+    db.update_task_status(&id, 2, "").await?;
+    assert!(!db.pause_all_task_ids().await?.contains(&id));
     assert_eq!(
         db.unfinished_cleanup_ids(std::slice::from_ref(&id))
             .await
@@ -2980,7 +2990,8 @@ async fn pg_smoke_roundtrip() {
         .entries
         .is_empty()
     );
-    db.delete_config("pg_smoke_key").await.expect("clean cfg");
+    db.delete_config("pg_smoke_key").await?;
+    Ok(())
 }
 
 #[tokio::test]

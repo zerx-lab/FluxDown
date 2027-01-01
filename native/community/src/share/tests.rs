@@ -184,6 +184,102 @@ async fn pausing_stops_a_running_upload_and_says_why() {
 }
 
 #[tokio::test]
+async fn rejection_stops_an_open_upload_without_waiting_for_the_next_disk_poll() -> io::Result<()> {
+    let pair = Pair::new(ON).await;
+    let file = pair.connect(9, true).await;
+    assert!(file.read(0, GROUP).await.is_ok());
+    let binding = pair.fixture.binding;
+    let inner = &pair.seeder.inner;
+    inner.sharing.shelf.reject(&[binding.mapping_id])?;
+    assert!(offered(inner, binding).await.is_none());
+    let read = tokio::time::timeout(Duration::from_secs(3), file.read(GROUP, GROUP)).await?;
+    assert!(read.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_files_do_not_interrupt_an_accepted_range_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fluxlink_proto::registry::StreamKind;
+    use fluxlink_xfer::RangeRequest;
+
+    let pair = Pair::new(ON).await;
+    let shelf = &pair.seeder.inner.sharing.shelf;
+    let other = Fixture::new(1);
+    let binding = ContentBinding {
+        mapping_id: [7; 16],
+        ..other.binding
+    };
+    let resource = crate::Resource::admit(&query(&other, "https://example.com/b.iso"))
+        .ok_or("second resource")?;
+    let draft = shelf.draft(other.dir.path().join("source"), resource, Some(binding))?;
+    let built = draft.build(&|| true)?;
+
+    let peer = &pair.fixture.local;
+    let remote = pair.seeder.id();
+    let address = pair.seeder.inner.sharing.reach.borrow().endpoints[0];
+    let ticket = ticket(peer.id, remote, pair.fixture.binding, 9, 90);
+    let session =
+        tokio::time::timeout(LIMIT, peer.endpoint.connect(address, remote, ticket)).await??;
+    let content = session.content()?;
+    let request = RangeRequest {
+        content_id: pair.fixture.binding.content_id,
+        start_group: 0,
+        group_count: 1,
+        omit_proof: false,
+    };
+    let expected = pair.fixture.seed.encode(&request)?;
+    let wire = request.encode();
+    let open = || content.open_bi(StreamKind::Range, &wire);
+    // 后开的流已收到应答时，前两个流已被接收，但还在等请求的 FIN。
+    let mut kept = open().await?;
+    let mut revoked = open().await?;
+    let mut barrier = open().await?;
+    barrier.finish()?;
+    assert_eq!(barrier.read_to_end(expected.len()).await?, expected);
+
+    shelf.add(built, &|| true)?;
+    shelf.reject(&[binding.mapping_id])?;
+    kept.finish()?;
+    let reply = tokio::time::timeout(LIMIT, kept.read_to_end(expected.len())).await??;
+    assert_eq!(reply, expected);
+
+    shelf.reject(&[pair.fixture.binding.mapping_id])?;
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        revoked.finish()?;
+        revoked.read_to_end(expected.len()).await
+    })
+    .await?;
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn opening_a_file_rechecks_its_own_retention_after_disk_access()
+-> Result<(), Box<dyn std::error::Error>> {
+    use futures_util::FutureExt;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let pair = Pair::new(ON).await;
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let blocked = tokio::task::spawn_blocking(move || wait.recv());
+            let mut opening = std::pin::pin!(offered(&pair.seeder.inner, pair.fixture.binding));
+            assert!(opening.as_mut().now_or_never().is_none());
+            pair.seeder.set_operator_rules(&serde_json::json!({
+                "version": 1, "role": "full", "transfer": {"maxCacheAgeSecs": 3600}
+            }));
+            release.send(())?;
+            blocked.await??;
+            assert!(opening.await.is_some());
+            Ok(())
+        })
+}
+
+#[tokio::test]
 async fn the_daily_limit_ends_uploads_for_the_day() {
     let pair = Pair::new(UserLimits {
         daily_bytes: 5 * GROUP,
@@ -348,6 +444,70 @@ async fn a_control_plane_that_forgot_the_node_is_told_again() {
     cloud.announcement.send_replace(None);
     cloud.forgotten.store(true, Ordering::Relaxed);
     cloud.announced(|now| !now.items.is_empty()).await;
+}
+
+#[tokio::test]
+async fn idle_renewals_do_not_extend_the_file_check_or_authorize_uploads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pair = Pair::new(ON).await;
+    let inner = &pair.seeder.inner;
+    let mut verified = None;
+    let first = announcement(inner, Status::Open, &mut verified, Instant::now())
+        .await
+        .ok_or("initial announcement")?;
+    assert_eq!(first.items, [pair.fixture.binding]);
+    let checked = verified.as_ref().ok_or("verified files")?.checked;
+    for tick in 1..12 {
+        let files = verified.as_ref().ok_or("lost verification")?;
+        assert!(files.reusable(&inner.sharing, checked + REANNOUNCE * tick));
+        let next = announcement(
+            inner,
+            Status::Open,
+            &mut verified,
+            checked + REANNOUNCE * tick,
+        )
+        .await
+        .ok_or("renewal")?;
+        assert_eq!(next.items, first.items);
+        assert_eq!(verified.as_ref().map(|files| files.checked), Some(checked));
+    }
+    let files = verified.as_ref().ok_or("verified files")?;
+    assert!(!files.reusable(&inner.sharing, checked + VERIFY_FILES));
+    std::fs::remove_file(pair.fixture.dir.path().join("source"))?;
+    assert!(offered(inner, pair.fixture.binding).await.is_none());
+    let expired = announcement(inner, Status::Open, &mut verified, checked + VERIFY_FILES).await;
+    assert!(expired.is_none_or(|offer| offer.items.is_empty()));
+    assert!(inner.sharing.shelf.locate(pair.fixture.binding).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewed_files_must_belong_to_the_current_sharing_epoch_and_shelf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pair = Pair::new(ON).await;
+    let inner = &pair.seeder.inner;
+    let mut verified = None;
+    announcement(inner, Status::Open, &mut verified, Instant::now())
+        .await
+        .ok_or("initial announcement")?;
+    let files = verified.as_ref().ok_or("verified files")?;
+    assert!(files.reusable(&inner.sharing, Instant::now()));
+    inner.sharing.abandon();
+    assert!(!files.reusable(&inner.sharing, Instant::now()));
+    announcement(inner, Status::Open, &mut verified, Instant::now())
+        .await
+        .ok_or("rechecked announcement")?;
+    let files = verified.as_ref().ok_or("rechecked files")?;
+    inner
+        .sharing
+        .shelf
+        .reject(&[pair.fixture.binding.mapping_id])?;
+    assert!(!files.reusable(&inner.sharing, Instant::now()));
+    let now = announcement(inner, Status::Open, &mut verified, Instant::now())
+        .await
+        .ok_or("after rejection")?;
+    assert!(now.items.is_empty());
+    Ok(())
 }
 
 #[tokio::test]

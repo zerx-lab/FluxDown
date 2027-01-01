@@ -293,6 +293,48 @@ function groupingDiffer(left: DownloadTaskView, right: DownloadTaskView): boolea
   )
 }
 
+/** 队列按任务 ID 唯一；行排序只依赖 order，不依赖插入、出队后重排的 position。 */
+export function syncQueueKeys(
+  keys: Map<string, number>,
+  prev: readonly QueuePositionDto[],
+  next: readonly QueuePositionDto[],
+  touched: Set<string>,
+): void {
+  let start = 0
+  let oldEnd = prev.length
+  let newEnd = next.length
+  while (start < oldEnd && start < newEnd && prev[start] === next[start]) start += 1
+  while (oldEnd > start && newEnd > start) {
+    const old = prev[oldEnd - 1]
+    const fresh = next[newEnd - 1]
+    if (!old || !fresh || old.taskId !== fresh.taskId || old.order !== fresh.order) break
+    oldEnd -= 1
+    newEnd -= 1
+  }
+
+  for (let i = start; i < newEnd; i += 1) {
+    const fresh = next[i]
+    if (!fresh || keys.get(fresh.taskId) === fresh.order) continue
+    keys.set(fresh.taskId, fresh.order)
+    touched.add(fresh.taskId)
+  }
+  // 插入、移位和改序后若没有多余键，就不必建立临时集合查找出队项。
+  if (keys.size === next.length) return
+  const kept = start < newEnd ? new Set<string>() : null
+  if (kept) {
+    for (let i = start; i < newEnd; i += 1) {
+      const fresh = next[i]
+      if (fresh) kept.add(fresh.taskId)
+    }
+  }
+  for (let i = start; i < oldEnd; i += 1) {
+    const old = prev[i]
+    if (!old || kept?.has(old.taskId)) continue
+    keys.delete(old.taskId)
+    touched.add(old.taskId)
+  }
+}
+
 export class RowEngine {
   private readonly entries = new Map<RowKey, Entry>()
 
@@ -411,7 +453,10 @@ export class RowEngine {
     const connectedChanged = !first && this.connected !== input.connected
     this.connected = input.connected
     const touched = new Set<string>()
-    this.syncQueue(input.queuePositions, touched)
+    if (this.prevQueue !== input.queuePositions) {
+      syncQueueKeys(this.queueKeys, this.prevQueue, input.queuePositions, touched)
+      this.prevQueue = input.queuePositions
+    }
     this.syncSpeeds(input.speeds, touched)
     this.syncUploads(input.uploads, touched)
     this.syncRuntimes(input.runtimes, touched)
@@ -519,43 +564,6 @@ export class RowEngine {
   }
 
   // ---- 输入差分 ----
-
-  private syncQueue(next: readonly QueuePositionDto[], touched: Set<string>): void {
-    const prev = this.prevQueue
-    if (prev === next) return
-    this.prevQueue = next
-    let i = 0
-    let j = 0
-    while (i < prev.length && j < next.length) {
-      const old = prev[i] as QueuePositionDto
-      const fresh = next[j] as QueuePositionDto
-      if (old === fresh) {
-        i += 1
-        j += 1
-      } else if (old.taskId === fresh.taskId) {
-        if (old.order !== fresh.order) {
-          this.queueKeys.set(fresh.taskId, fresh.order)
-          touched.add(fresh.taskId)
-        }
-        i += 1
-        j += 1
-      } else {
-        this.queueKeys.delete(old.taskId)
-        touched.add(old.taskId)
-        i += 1
-      }
-    }
-    for (; i < prev.length; i += 1) {
-      const old = prev[i] as QueuePositionDto
-      this.queueKeys.delete(old.taskId)
-      touched.add(old.taskId)
-    }
-    for (; j < next.length; j += 1) {
-      const fresh = next[j] as QueuePositionDto
-      this.queueKeys.set(fresh.taskId, fresh.order)
-      touched.add(fresh.taskId)
-    }
-  }
 
   private syncSpeeds(next: Readonly<Record<string, number>>, touched: Set<string>): void {
     const prev = this.prevSpeeds

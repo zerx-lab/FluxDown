@@ -138,6 +138,37 @@ impl TablePage {
         sequence: u64,
         params: &TablePageParams,
     ) -> Result<Self, InvalidPageCursor> {
+        Self::read(snapshot, epoch, sequence, params, DaemonSnapshot::task_page)
+    }
+
+    /// 只用于事件中心持锁维护的投影，复用任务顺序索引。
+    ///
+    /// # Errors
+    /// 队列游标不是十进制整数时返回 [`InvalidPageCursor`]。
+    pub fn from_projection(
+        snapshot: &DaemonSnapshot,
+        epoch: &str,
+        sequence: u64,
+        params: &TablePageParams,
+    ) -> Result<Self, InvalidPageCursor> {
+        Self::read(
+            snapshot,
+            epoch,
+            sequence,
+            params,
+            |snapshot, cursor, limit| {
+                snapshot.projected_task_page(cursor, limit, TASK_ROWS_BYTE_BUDGET)
+            },
+        )
+    }
+
+    fn read(
+        snapshot: &DaemonSnapshot,
+        epoch: &str,
+        sequence: u64,
+        params: &TablePageParams,
+        tasks: impl FnOnce(&DaemonSnapshot, Option<&str>, usize) -> (Vec<TaskDto>, Option<String>),
+    ) -> Result<Self, InvalidPageCursor> {
         let limit = params
             .limit
             .map_or(TASK_PAGE_DEFAULT_LIMIT, |limit| {
@@ -156,8 +187,7 @@ impl TablePage {
         match params.section {
             TableSection::Tasks => {
                 page.total = u64::try_from(snapshot.tasks.len()).unwrap_or(u64::MAX);
-                (page.tasks, page.next_cursor) =
-                    snapshot.task_page(params.cursor.as_deref(), limit);
+                (page.tasks, page.next_cursor) = tasks(snapshot, params.cursor.as_deref(), limit);
             }
             TableSection::Queue => {
                 page.total = u64::try_from(snapshot.queue_positions.len()).unwrap_or(u64::MAX);
@@ -463,7 +493,7 @@ mod tests {
         }
 
         fn page(&self, params: &TablePageParams) -> TablePage {
-            TablePage::build(&self.snapshot, "e", self.sequence, params).expect("page")
+            TablePage::from_projection(&self.snapshot, "e", self.sequence, params).expect("page")
         }
     }
 
@@ -525,6 +555,40 @@ mod tests {
         assert!(json["tasks"].as_array().is_some_and(Vec::is_empty));
         assert!(json["queuePositions"].as_array().is_some_and(Vec::is_empty));
         assert_eq!(json["taskTotal"], 7);
+    }
+
+    #[test]
+    fn projected_pages_follow_replacements_and_live_rows_without_reordering_the_table() {
+        let mut server = Server::new(["c", "a", "b"].map(str::to_owned));
+        let page = |server: &Server, cursor, budget| {
+            let (rows, next) = server.snapshot.projected_task_page(cursor, 2, budget);
+            let ids: Vec<_> = rows
+                .into_iter()
+                .map(|row| (row.task_id, row.status))
+                .collect();
+            (ids, next)
+        };
+        assert_eq!(
+            page(&server, None, 1),
+            (vec![("a".into(), 2)], Some("a".into()))
+        );
+        server.publish(DaemonEvent::TaskChanged(task("c", 1)));
+        assert_eq!(
+            page(&server, Some("a"), usize::MAX),
+            (vec![("b".into(), 2), ("c".into(), 1)], None)
+        );
+        assert_eq!(server.snapshot.tasks[0].task_id, "c");
+        server.publish(DaemonEvent::Engine(WsServerMsg::TasksSnapshot {
+            tasks: vec![task("x", 1), task("z", 1), task("y", 3)],
+        }));
+        assert_eq!(
+            page(&server, Some("x"), 0),
+            (vec![("y".into(), 3)], Some("y".into()))
+        );
+        let mut bare = server.snapshot.clone();
+        bare.tasks[1] = task("w", 0);
+        assert_eq!(bare.task_page(None, 1).1.as_deref(), Some("w"));
+        assert_eq!(page(&server, Some("z"), 0), (Vec::new(), None));
     }
 
     #[test]

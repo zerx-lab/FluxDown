@@ -8,7 +8,7 @@ import { SidebarCounts } from './counts'
 import { FILTER_ALL, LOCAL_DEVICE, STATUS_FILTERS, sameSelection, selectionMatches } from './filters'
 import type { SidebarSelection } from './filters'
 import { buildVisibleRows } from './groupRows'
-import { RowEngine } from './rowEngine'
+import { RowEngine, syncQueueKeys } from './rowEngine'
 import type { GroupTally, HoldClock, RowEngineInput, RowSnapshot } from './rowEngine'
 import { DYNAMIC_HOLD_MS, POINTER_HOLD_MS, isDynamicSortKey } from './rowOrder'
 import { resolveRowOrder } from './rowOrder.reference'
@@ -458,6 +458,42 @@ describe('RowEngine 基本语义', () => {
     ...patch,
   })
   const keys = (snapshot: RowSnapshot): string[] => snapshot.rows.map((row) => row.key)
+
+  test('队首插入和移除只触及该任务，名次变化不重写其余排序键', () => {
+    const queue = Array.from({ length: 4096 }, (_, i) => ({ taskId: `${i}`, order: i + 1, position: i + 1 }))
+    const head = { taskId: 'head', order: 0, position: 1 }
+    const inserted = [head, ...queue.map((item) => ({ ...item, position: item.position + 1 }))]
+    const queueKeys = new Map(queue.map(({ taskId, order }) => [taskId, order]))
+    const touched = new Set<string>()
+    syncQueueKeys(queueKeys, queue, inserted, touched)
+    expect([...touched]).toEqual(['head'])
+    expect(queueKeys.get('head')).toBe(0)
+    touched.clear()
+    syncQueueKeys(queueKeys, inserted, queue, touched)
+    expect([...touched]).toEqual(['head'])
+    expect(queueKeys.has('head')).toBe(false)
+  })
+
+  test('队列跨位移动、同键换位、整表替换和清空与重新建表一致', () => {
+    const engine = new RowEngine()
+    const tasks = ['a', 'b', 'c', 'd'].map((id) => task(id, { status: 0 }))
+    const frames: [string, number][][] = [
+      [['a', 1], ['b', 2], ['c', 3]],
+      [['c', 0], ['a', 1], ['b', 2]],
+      [['c', 0], ['b', 1], ['a', 1]],
+      [['c', 0], ['a', 1], ['b', 1]],
+      [['d', 7], ['a', 5]],
+      [],
+    ]
+    for (const frame of frames) {
+      const queuePositions = frame.map(([taskId, order], i) => ({ taskId, order, position: i + 1 }))
+      const input = base(tasks, { queuePositions, sortKey: 'smart' })
+      const current = engine.update(input, clock({ force: true }))
+      const fresh = new RowEngine().update(input, clock())
+      expect(keys(current)).toEqual(keys(fresh))
+      expect(current.rows.map((row) => row.view.queueKey)).toEqual(fresh.rows.map((row) => row.view.queueKey))
+    }
+  })
 
   test('completion sort replays first completion and restart on the same row', () => {
     const a = task('a', { status: 3, completedAt: '20', groupId: 'g2' })

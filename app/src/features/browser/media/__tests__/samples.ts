@@ -1,4 +1,18 @@
-import type { PageResource } from "../../component";
+import type { PageEvents, PageResource } from "../../component";
+import { bindResources } from "../resources";
+
+let batches = 0;
+
+export function unexpectedGap(): never {
+  throw new Error("资源批次意外断档");
+}
+
+export function receiveResources(tab: string, batch: Pick<PageEvents["resources"], "reset" | "added">, documentId = tab): void {
+  const binding = bindResources(tab, unexpectedGap);
+  const previousVersion = batch.reset ? null : binding.version;
+  binding.receive({ documentId, version: String(++batches).padStart(19, "0"), previousVersion, ...batch });
+  binding.detach();
+}
 
 export const MB = 1024 * 1024;
 

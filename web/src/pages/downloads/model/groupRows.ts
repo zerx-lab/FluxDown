@@ -396,15 +396,19 @@ export function buildVisibleRows(input: VisibleRowsInput): VisibleRows {
     }
   }
 
+  return visibleRows(out, folderMap, visibleCount)
+}
+
+function visibleRows(rows: readonly VisibleRow[], folders: VisibleRows['folders'], visibleCount: number): VisibleRows {
   let sequence: readonly RowKey[] | null = null
   return {
-    rows: out,
-    folders: folderMap,
+    rows,
+    folders,
     visibleCount,
     sequence: () => {
       if (sequence !== null) return sequence
       const keys: RowKey[] = []
-      for (const row of out) {
+      for (const row of rows) {
         if (row.type === 'task' || row.type === 'member') keys.push(row.key)
         else if (row.type === 'group' && !row.expanded) for (const key of row.orderedKeys()) keys.push(key)
       }
@@ -412,6 +416,21 @@ export function buildVisibleRows(input: VisibleRowsInput): VisibleRows {
       return keys
     },
   }
+}
+
+/** 目录改变顺序和可见范围；折叠组仍代表全部通过筛选的成员。 */
+export function directoryView(
+  built: VisibleRows,
+  items: readonly DirectoryItem[],
+  collapsed: ReadonlySet<string>,
+): VisibleRows {
+  const rows = groupRowsByDirectory(built.rows, items, collapsed)
+  let count = 0
+  for (const row of rows) {
+    if (row.type === 'task' || row.type === 'member') count += 1
+    else if (row.type === 'group' && !row.expanded) count += row.members.length
+  }
+  return visibleRows(rows, built.folders, count)
 }
 
 /** Reorder top-level entities into the shared directory tree while keeping group rows atomic. */
@@ -524,11 +543,24 @@ export interface GroupSelectionState {
   anchor: RowKey | null
 }
 
+/** 展开组的末成员可能在折叠的子目录中。只在这种点击时才需要查找其余成员。 */
+export function groupSelectionAnchor(memberKeys: readonly RowKey[], sequence: readonly RowKey[]): RowKey | null {
+  const last = memberKeys[memberKeys.length - 1]
+  if (last === undefined) return null
+  if (sequence.includes(last)) return last
+  const members = new Set(memberKeys)
+  for (let i = sequence.length - 1; i >= 0; i -= 1) {
+    const key = sequence[i]
+    if (key !== undefined && members.has(key)) return key
+  }
+  return null
+}
+
 /**
  * 组行点击的选区（规格 §2）：
- * - 普通单击：选区 = 通过成员，退出多选，锚点 = 组的最后一个成员，聚焦该组；
+ * - 普通单击：选区 = 通过成员，退出多选，锚点 = 组的最后一个可见成员，聚焦该组；
  * - Cmd/Ctrl 单击：成员已全选则全部移出，否则全部加入，进入多选，不聚焦；
- * - Shift 单击且有锚点：锚点到该组最后一个成员的范围，按可见任务序列取。
+ * - Shift 单击且有锚点：锚点到该组最后一个可见成员的范围，没有可见成员则保留选区。
  */
 export function selectGroupOnClick(
   state: GroupSelectionState,
@@ -537,14 +569,25 @@ export function selectGroupOnClick(
   sequence: readonly RowKey[],
   modifiers: { shift: boolean; secondary: boolean },
 ): GroupSelectionResult {
-  const last = memberKeys[memberKeys.length - 1] ?? null
-  if (modifiers.shift && state.anchor !== null && last !== null) {
-    const from = sequence.indexOf(state.anchor)
-    const to = sequence.indexOf(last)
-    if (from >= 0 && to >= 0) {
-      const [start, end] = from <= to ? [from, to] : [to, from]
-      return { selected: new Set(sequence.slice(start, end + 1)), multiSelect: state.multiSelect, anchor: last, focusedGroup: null }
+  const from = modifiers.shift && state.anchor !== null ? sequence.indexOf(state.anchor) : -1
+  if (modifiers.shift && from < 0) {
+    const members = new Set(memberKeys)
+    const selected = new Set<RowKey>()
+    let anchor: RowKey | null = null
+    for (const key of sequence) {
+      if (!members.has(key)) continue
+      selected.add(key)
+      anchor = key
     }
+    if (anchor === null) return { ...state, focusedGroup: null }
+    return { selected, multiSelect: state.multiSelect, anchor, focusedGroup: null }
+  }
+  const last = groupSelectionAnchor(memberKeys, sequence)
+  if (modifiers.shift) {
+    if (last === null) return { ...state, focusedGroup: null }
+    const to = sequence.indexOf(last)
+    const [start, end] = from <= to ? [from, to] : [to, from]
+    return { selected: new Set(sequence.slice(start, end + 1)), multiSelect: state.multiSelect, anchor: last, focusedGroup: null }
   }
   if (modifiers.secondary) {
     const next = new Set(state.selected)

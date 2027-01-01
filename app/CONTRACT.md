@@ -305,6 +305,7 @@ interface CaptureRequest {
 // nativeComponent("fluxdown.browser", …)
 interface BrowserProps {
   tabId: string; url: string | null; active: boolean; incognito: boolean; desktopSite: boolean
+  resourceVersion: string | null  // 挂载时界面已合并并保留的最后一批资源的版本，无缓存传 null
   underGlass: boolean  // 上面浮着玻璃（菜单、提示条）。期间外壳给网页单独的硬件图层，否则玻璃取样会让网页整片闪没；常驻图层则让每一帧都变慢
 }
 interface BrowserResource {
@@ -320,7 +321,7 @@ interface BrowserScript {   // 插件声明的一条页面脚本，字段同协�
   runAt: "document_start" | "document_end" | "document_idle"; world: "isolated" | "main"; allFrames: boolean; code: string;
 }
 组件事件 navigation  { url, title, loading, progress, canGoBack, canGoForward, security: "secure" | "insecure" | "invalid" } // progress 0–100
-组件事件 resources   { reset: boolean; added: BrowserResource[] }        // 合并后每 300 ms 至多一次
+组件事件 resources   { documentId: string; version: string; previousVersion: string | null; reset: boolean; added: BrowserResource[] } // 合并后每 300 ms 至多一次
 组件事件 download    CaptureRequest                                      // source = "browser"
 组件事件 openTab     { url, foreground: boolean }                        // 网页迟迟不来时（约 400 ms）先发，此时还不知道是网页还是文件
 组件事件 close       { blank: boolean }                                  // 请界面关掉这个标签页；blank = 从未显示过网页，只触发了下载
@@ -334,7 +335,7 @@ interface BrowserScript {   // 插件声明的一条页面脚本，字段同协�
 组件事件 error       { code: "dns" | "connect" | "timeout" | "certificate" | "http" | "crashed" | "other"; message; text?; url }
 组件命令 load {url} · reload · stop · back · forward · find {text} · findNext {forward} · clearFind
          · proceedCertificate · openExternal {id, allow} · exitFullscreen
-         · scriptReply {id, reply: string} · addMedia {items: { url, title: string | null, mime: string | null }[]}
+         · scriptReply {id, reply: string} · addMedia {items: { url, title: string | null, mime: string | null }[]} · syncResources
 
 // 标签页没有组件时代替组件事件，只发给主界面；标签页已经 closeTab 之后仍可能收到 browser.captured
 事件 "browser.captured" { tabId, request: CaptureRequest }
@@ -355,7 +356,9 @@ interface BrowserScript {   // 插件声明的一条页面脚本，字段同协�
 "browser.setIcon"        { on: boolean } → 同上
 ```
 
-- 组件销毁后网页由外壳暂停并留着，同一 `tabId` 的新组件直接接手（表单、播放进度都在），并重新收到当前的 `navigation`、`resources`、`error`、`fullscreen`；新旧组件谁先谁后都可以。组件里的加上留着的最多 3 个，超出时从最久没用的开始释放；`closeTab`、界面销毁、系统内存紧张时也释放。
+- 组件销毁后网页由外壳暂停并留着，同一 `tabId` 的新组件直接接手（表单、播放进度都在），并重新收到当前的 `navigation`、`error`、`fullscreen`。组件里的加上留着的最多 3 个，超出时从最久没用的开始释放；`closeTab`、界面销毁、系统内存紧张时也释放。
+- `resources` 的 `documentId` 在新建 WebView 和每次换页（含页内切换内容）时分配，`version` 是进程内递增的定宽十进制串，按字典序比较。两者只在内存里用。新旧组件重叠时界面只接收新组件的资源，忽略重复和迟到的批次。不同 `documentId` 不能沿用勾选和画质，即使资源 id 重复。
+- `reset: true` 发全部，空页也发，`previousVersion` 为 null。增量的 `previousVersion` 必须等于界面已合并的同一页的版本，否则界面撤销确认，发 `syncResources` 要求下一批全量恢复。接手时仅当 `resourceVersion` 等于当前页最后发出的 `version`、没有待发变化且上次全量后外壳没因容量淘汰过资源，才省略资源事件。界面会保护勾选项，淘汰结果可能与外壳不同，重挂时用全量校正。
 - 网页释放后状态由外壳按 `tabId` 保存在内存里，同一 `tabId` 再次创建时恢复；进程结束后没有状态，按 `url` 打开。
 - `url` 只是初始地址，之后换地址用 `load`。`openTab` 的新标签页要原样使用事件里的 `url` 并在事件发出后 15 秒内创建，才能接上网页打开的那个窗口。
 - `close`：界面关闭该标签页，回到打开它的那一页，再调 `browser.closeTab`。`blank` 为 `false` 时，是由网页打开的标签页调用了 `window.close()`，或用户在接连弹出的对话框里选了「关闭标签页」。`blank` 为 `true` 时没有内容可留：没有来源标签页就换成新的空白标签页，也不再保存这个地址；同一次下载需要确认时先发 `download` 再发 `close`。
